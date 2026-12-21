@@ -2306,11 +2306,18 @@ failure leaves no live `Slot`), keyed by the stable slot id the
 gateway derives injectively from the route alias
 (`slot_id_for_alias`). In-memory v1 only: never persisted to the
 S-01 `slots` rows (`failure_reason` untouched); a daemon restart
-starts with a clear breaker. Timestamps are the caller-supplied
-`now_ms` of the spawning `ensure_loaded` call (stored per pending
-record so detached completions in `reconcile_pending` stamp the
-same clock) — tests advance a synthetic clock, never sleep out a
-backoff. Half-open singularity is structural: scheduler methods
+starts with a clear breaker. Timestamps are failure
+**completion** times (review fix): the spawning call's synthetic
+`now_ms` plus the attempt's real elapsed time (`Instant` stored
+per pending record, so detached completions in
+`reconcile_pending` stamp the same way). Stamping attempt start
+was a defect — with the gateway's 300s health timeout and
+`now_ms` sampled at attempt start, every pre-park backoff
+(30–240s) was already expired before the first retry, so the
+always-timeout scenario only throttled at park. Tests advance a
+synthetic clock with ≥5s slack over each completion-stamped
+expiry (attempt elapsed is ~200ms health + kill/reap), never
+sleep out a backoff. Half-open singularity is structural: scheduler methods
 take `&mut self`, the gateway worker processes backend commands
 one at a time on its dedicated thread, and a trial's pending
 reservation absorbs reattachers (`await_existing_pending`).
@@ -2323,11 +2330,11 @@ breaker-only id now succeeds (clears the record, `Ok`) instead of
 `Ok(true)` (unknown ids still `Ok(false)`/`SlotNotFound`), so the
 existing gateway pin/unload endpoints reset a parked slot with
 `200` unchanged. A failed `unload` stop propagates and keeps the
-breaker. Known v1 limitation (pre-existing shape): a
-retained-child `Failed` reservation is returned by the existing
-live-slot path until `unload` — the breaker records its failure,
-but the gate is only consulted when no live/reserved `Slot`
-exists.
+breaker. A retained-child `Failed` reservation is **not** handed
+out `Ok` while the breaker is tripped (review fix): the
+existing-slot path surfaces `CrashLooping` for it exactly like
+the no-live-slot path; with an expired/clear breaker the
+pre-existing retained-reservation semantics are unchanged.
 
 Gateway: `RuntimeError::CrashLooping{slot_id, retry_after_secs}`
 converts structurally to `GatewayError::CrashLooping` (other
@@ -2343,16 +2350,17 @@ response headers other than content-type are not forwarded.)
 
 Tests (deterministic synthetic clocks; short health timeouts on
 the closed port 1, existing pattern): always-health-timeout fake —
-attempt 1 spawns, immediate retry `CrashLooping` with
-`retry_after_s=29` and zero additional builds (counting factory),
-half-open at +30s spawns exactly once more and re-backs-off
-(`59s`); park after 5 refuses even at +10⁷ms until `unload` (and,
-in a twin test, `pin`) resets; success-after-failure clears
-(proven via kill-child, no pin/unload: next failure restarts at
-base `29s`, not `59s`); spawn-`Io` failure counts; repeated
-preflight `InvalidLaunch` (estimate + build-command),
-`BudgetExceeded`, and `InsufficientHostRam` never trip the
-breaker and a valid load then spawns immediately. The pre-S-03
+attempt 1 spawns, immediate retry `CrashLooping` at the base
+level (≥29s, completion-stamp slack) with zero additional builds
+(counting factory), half-open past the stamped expiry spawns
+exactly once more and re-backs-off at the 60s level; park after 5
+refuses even at +10⁷ms until `unload` (and, in a twin test, `pin`)
+resets; success-after-failure clears (proven via kill-child, no
+pin/unload: next failure restarts at the base level, not 60s);
+spawn-`Io` failure counts; repeated preflight `InvalidLaunch`
+(estimate + build-command), `BudgetExceeded`, and
+`InsufficientHostRam` never trip the breaker and a valid load
+then spawns immediately. The pre-S-03
 `health_timeout_retains_no_slot_and_retry_succeeds` test now
 advances its synthetic clock past the base backoff for the
 half-open retry (its assertions are otherwise unchanged).
@@ -2361,4 +2369,21 @@ Gateway: `MockBackend::crash_looping` drives `503` +
 `/v1/chat/completions` and `/v1/messages`, plus unit tests for
 the typed `RuntimeError → GatewayError` conversion and the
 zero-clamp.
+
+**Review fixes.** (1) Completion stamps as above, with a
+dedicated regression: a cancelled attempt whose `Instant` is
+backdated 60s in-module (simulating a production attempt longer
+than the 30s base backoff, no real sleeps) records its failure at
+≈start+60s, so the retry at simulated completion+1s is refused
+with zero builds — a start stamp would have spawned. Existing
+offsets gained 5s slack per step for the elapsed term.
+(2) Retained-child `Failed` existing-slot path surfaces
+`CrashLooping` while tripped (white-box test: real
+`TerminationUnconfirmed` cannot be forced deterministically),
+expired-breaker semantics preserved. (3) A joiner of a pending
+attempt that settles failed gets `CrashLooping` with remaining
+seconds instead of `InvalidLaunch("startup did not complete")`
+(deterministic cancelled-caller test on the closed port).
+(4) `retry_after` ceil uses `saturating_add(999)`; boundary unit
+test pins `i64::MAX` behaviour.
 
