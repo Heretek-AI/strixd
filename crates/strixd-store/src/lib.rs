@@ -25,6 +25,8 @@ pub enum StoreError {
     Sqlite(#[from] sqlx::Error),
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("invalid benchmark measurement: {0} must not be NaN")]
+    InvalidBenchmarkMeasurement(&'static str),
 }
 
 #[must_use]
@@ -157,11 +159,15 @@ impl Store {
 
     /// Opens an in-memory `SQLite` database (`sqlite::memory:`) with a
     /// single-connection pool, then runs embedded migrations. `WAL` is a
-    /// no-op for in-memory databases and is handled gracefully.
+    /// no-op for in-memory databases and is handled gracefully. Idle and
+    /// lifetime expiry are disabled so pool maintenance cannot reap the
+    /// sole connection (which would discard the database).
     pub async fn connect_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(options)
             .await?;
         Self::init(pool).await
@@ -169,22 +175,33 @@ impl Store {
 
     /// Opens the `SQLite` database at `url` (for example
     /// `sqlite:data.db` or `sqlite::memory:`), enables `WAL` plus
-    /// foreign-key enforcement, and runs embedded migrations.
+    /// foreign-key enforcement, and runs embedded migrations. Memory
+    /// databases are detected after decoding query parameters (matching
+    /// `sqlx` parsing) and get a single non-expiring connection.
     pub async fn connect_url(url: &str) -> Result<Self, StoreError> {
-        let max_connections = if url.contains(":memory:") || url.contains("mode=memory") {
-            1
-        } else {
-            5
-        };
+        let is_memory = is_memory_url(url);
         let options = SqliteConnectOptions::from_str(url)?
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
             .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(max_connections)
-            .connect_with(options)
-            .await?;
+        let pool_options = if is_memory {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+        } else {
+            SqlitePoolOptions::new().max_connections(5)
+        };
+        let pool = pool_options.connect_with(options).await?;
         Self::init(pool).await
+    }
+
+    /// Whether the pool is a single non-expiring in-memory connection.
+    #[must_use]
+    pub fn is_memory(&self) -> bool {
+        self.pool.options().get_max_connections() == 1
+            && self.pool.options().get_idle_timeout().is_none()
+            && self.pool.options().get_max_lifetime().is_none()
     }
 
     async fn init(pool: SqlitePool) -> Result<Self, StoreError> {
@@ -652,11 +669,14 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Inserts a benchmark record and returns it.
+    /// Inserts a benchmark record and returns it. `NaN` measurements are
+    /// rejected because `SQLite` stores them as `NULL`, which would make
+    /// the returned record differ from a later read.
     pub async fn insert_benchmark(
         &self,
         record: &BenchmarkRecord,
     ) -> Result<BenchmarkRecord, StoreError> {
+        validate_benchmark_measurements(record)?;
         sqlx::query(
             "INSERT INTO benchmarks (id, recipe_id, route, engine, ttft_ms, \
              prefill_tok_s, decode_tok_s, peak_gtt_bytes, peak_vram_bytes, \
@@ -708,6 +728,7 @@ impl Store {
 
     /// Updates one benchmark record; returns `true` if a row matched.
     pub async fn update_benchmark(&self, record: &BenchmarkRecord) -> Result<bool, StoreError> {
+        validate_benchmark_measurements(record)?;
         let result = sqlx::query(
             "UPDATE benchmarks SET recipe_id = ?, route = ?, engine = ?, \
              ttft_ms = ?, prefill_tok_s = ?, decode_tok_s = ?, \
@@ -739,6 +760,31 @@ impl Store {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+}
+
+/// Whether `url` names an in-memory `SQLite` database, decoding query
+/// parameters the same way `sqlx` does (`%6demory` counts as `memory`).
+fn is_memory_url(url: &str) -> bool {
+    if url.contains(":memory:") {
+        return true;
+    }
+    url.split_once('?').is_some_and(|(_, query)| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "mode" && value == "memory")
+    })
+}
+
+fn validate_benchmark_measurements(record: &BenchmarkRecord) -> Result<(), StoreError> {
+    for (field, value) in [
+        ("ttft_ms", record.ttft_ms),
+        ("prefill_tok_s", record.prefill_tok_s),
+        ("decode_tok_s", record.decode_tok_s),
+    ] {
+        if value.is_some_and(f64::is_nan) {
+            return Err(StoreError::InvalidBenchmarkMeasurement(field));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1186,5 +1232,83 @@ mod tests {
 
         store.pool().close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn memory_store_connection_never_expires() {
+        let store = Store::connect_memory().await.expect("memory store");
+        assert!(store.is_memory(), "memory pool must not expire");
+        store
+            .insert_slot(&sample_slot())
+            .await
+            .expect("insert slot");
+        // Records survive pool maintenance boundaries because the sole
+        // connection has no idle/lifetime expiry.
+        assert_eq!(
+            store.get_slot("slot-1").await.expect("get slot"),
+            Some(sample_slot())
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_url_detects_memory_after_decoding() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite:review-private?mode=memory&cache=private",
+            "sqlite:review-private?mode=%6demory&cache=private",
+        ] {
+            let store = Store::connect_url(url).await.expect("connect url");
+            assert!(store.is_memory(), "expected memory pool for {url}");
+            assert_eq!(
+                store.pool().options().get_max_connections(),
+                1,
+                "single connection for {url}"
+            );
+            store
+                .insert_slot(&sample_slot())
+                .await
+                .expect("insert slot");
+            assert_eq!(
+                store.get_slot("slot-1").await.expect("get slot"),
+                Some(sample_slot())
+            );
+        }
+        let file_store = Store::connect_url("sqlite::memory:?cache=private")
+            .await
+            .expect("connect memory url");
+        assert!(file_store.is_memory());
+    }
+
+    #[tokio::test]
+    async fn benchmark_rejects_nan_measurements() {
+        let store = Store::connect_memory().await.expect("memory store");
+        for field in ["ttft_ms", "prefill_tok_s", "decode_tok_s"] {
+            let mut record = sample_benchmark();
+            match field {
+                "ttft_ms" => record.ttft_ms = Some(f64::NAN),
+                "prefill_tok_s" => record.prefill_tok_s = Some(f64::NAN),
+                _ => record.decode_tok_s = Some(f64::NAN),
+            }
+            let err = store
+                .insert_benchmark(&record)
+                .await
+                .expect_err("NaN must be rejected");
+            assert!(
+                err.to_string().contains(field),
+                "error must name {field}: {err}"
+            );
+            assert!(
+                store
+                    .update_benchmark(&record)
+                    .await
+                    .expect_err("NaN update must be rejected")
+                    .to_string()
+                    .contains(field)
+            );
+        }
+        assert!(
+            store.list_benchmarks().await.expect("list").is_empty(),
+            "no NaN row may be persisted"
+        );
     }
 }

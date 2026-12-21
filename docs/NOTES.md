@@ -173,3 +173,45 @@ encode directly.
   uses `sqlite::memory:` with a single-connection pool (each pooled
   connection would otherwise see a different in-memory database), and
   `connect_url(&str)` covers both shapes.
+
+## M2 — review fixes: MSRV, pool expiry, memory-URL decoding, `NaN` benchmarks
+
+Verified against live sources during PR #15 review (all four findings
+reproduced before fixing):
+
+- **MSRV raised 1.88 → 1.94 (intentional, docs updated together).**
+  `sqlx 0.9.1` declares `rust-version = "1.94.0"` (`cargo info
+  sqlx@0.9.1`), conflicting with the workspace `rust-version = "1.88"`.
+  Downgrading to `sqlx 0.8.6` is not viable: it pins
+  `libsqlite3-sys = "=0.30.1"` exactly (see
+  `~/.cargo/registry/src/*/sqlx-sqlite-0.8.6/Cargo.toml`), which
+  `cargo deny check advisories` flags as RUSTSEC-2026-0459
+  (CVE-2026-119375, bundled SQLite < 3.54.0) — even with the
+  `sqlite-unbundled` feature, which still resolves 0.30.1. `sqlx 0.9.1`
+  allows `libsqlite3-sys >=0.30.1, <0.41.0`; lockfile pins 0.40.0
+  (patched). `uuid 1.29.3` needs Rust 1.89, subsumed by 1.94. CI
+  installs stable, so no workflow change was needed. Updated
+  `Cargo.toml` `rust-version` and `docs/IMPLEMENTATION_PROMPT.md`
+  Section 3 together.
+- **Memory pools never expire.** `sqlx-core` pool defaults are
+  `idle_timeout = 600s`, `max_lifetime = 1800s`
+  (`~/.cargo/registry/src/*/sqlx-core-0.9.1/src/pool/options.rs:161-162`),
+  which can reap the sole `sqlite::memory:` connection and discard the
+  database. `connect_memory()` and the memory branch of
+  `connect_url()` now set `.idle_timeout(None).max_lifetime(None)`;
+  regression test `memory_store_connection_never_expires` asserts
+  `Store::is_memory()` plus record retention.
+- **Memory-URL detection decodes query params.** `sqlx-sqlite` parses
+  `mode` via `url::form_urlencoded` (see `options/parse.rs`), so
+  `mode=%6demory` is `memory`. The substring check missed that and
+  picked 5 connections (each private-cache connection a separate DB).
+  `is_memory_url()` now decodes with the `url` crate (workspace dep);
+  test `connect_url_detects_memory_after_decoding` covers plain,
+  encoded, and `:memory:` URLs.
+- **`NaN` benchmark measurements rejected.** `SQLite` stores `NaN` as
+  `NULL` in the nullable `REAL` columns, while `insert_benchmark`
+  returned the original record (`Some(NaN)`), so the returned value
+  differed from a later read. `insert_benchmark`/`update_benchmark`
+  now return `StoreError::InvalidBenchmarkMeasurement(field)` before
+  executing; regression test `benchmark_rejects_nan_measurements`
+  covers all three fields.

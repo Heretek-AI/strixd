@@ -26,7 +26,7 @@ Build **`strixd`**, a Linux-native Rust AI inference control plane, OpenAI + Ant
 - Disposable scratch directory (git-ignored): `<SCRATCH_DIR>` = `<REPO_ROOT>/.scratch`.
 - Topic branch naming: `git checkout -b feat/m01-core-schema` (matching the GitHub issue number).
 - Verified toolchain baseline:
-  - `rustc --version` -> `rustc 1.100.1` (MSRV `1.88`, edition `2024`)
+  - `rustc --version` -> `rustc 1.100.1` (MSRV `1.94`, edition `2024`)
   - `cargo --version` -> `cargo 1.100.1`
   - `cargo deny --version` -> `cargo-deny 0.20.2`
   - `bun --version` -> `1.4.4`
