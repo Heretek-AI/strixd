@@ -23,6 +23,8 @@ strixd-store = { path = "../strixd-store" }
 strixd-sysfs = { path = "../strixd-sysfs" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tower-http = { workspace = true }
+uuid = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

@@ -133,6 +133,11 @@ pub(crate) fn api_error(status: StatusCode, message: &str, kind: &str, code: &st
     (status, Json(body)).into_response()
 }
 
+/// Plain management `400` without `details` (S-10): retained
+/// for non-validation messages; validation failures use
+/// [`bad_request_detailed`]. Currently every former call site
+/// is a validation failure, hence `dead_code` allowance.
+#[allow(dead_code)]
 fn bad_request(message: &str) -> Response {
     api_error(
         StatusCode::BAD_REQUEST,
@@ -140,6 +145,140 @@ fn bad_request(message: &str) -> Response {
         "invalid_request_error",
         "invalid_request",
     )
+}
+
+/// One `details.fields[]` entry of the management error envelope
+/// (S-10): where the failure lives (`loc`, empty for
+/// body-level failures), a human-readable `msg`, and a stable
+/// machine `type`. Deliberately carries NO submitted value:
+/// field names and fixed category strings only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct FieldError {
+    loc: Vec<String>,
+    msg: String,
+    #[serde(rename = "type")]
+    field_type: String,
+}
+
+impl FieldError {
+    fn new(loc: Vec<String>, msg: impl Into<String>, field_type: &str) -> Self {
+        Self {
+            loc,
+            msg: msg.into(),
+            field_type: field_type.to_string(),
+        }
+    }
+
+    /// Single-field validation failure (`loc == [field]`).
+    fn for_field(field: &str, msg: impl Into<String>) -> Self {
+        Self::new(vec![field.to_string()], msg, "validation_error")
+    }
+
+    /// Body-level validation failure (`loc == []`).
+    fn body_level(msg: impl Into<String>) -> Self {
+        Self::new(Vec::new(), msg, "validation_error")
+    }
+}
+
+/// Management `400` with structured `details.fields` (S-10).
+/// The envelope is `{error:{message,type,code,details}}`;
+/// `details` is present ONLY on these validation responses —
+/// every other management error keeps its historical shape.
+fn bad_request_detailed(message: &str, fields: Vec<FieldError>) -> Response {
+    let fields = serde_json::to_value(fields).unwrap_or(Value::Array(Vec::new()));
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "invalid_request",
+            "details": { "fields": fields },
+        }
+    });
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+/// Single-field validation `400` (`loc == [field]`, top-level
+/// message mirrored into `fields[0].msg`).
+fn bad_request_field(field: &str, message: &str) -> Response {
+    bad_request_detailed(message, vec![FieldError::for_field(field, message)])
+}
+
+/// Body-level validation `400` (`loc == []`).
+fn bad_request_body(message: &str) -> Response {
+    bad_request_detailed(message, vec![FieldError::body_level(message)])
+}
+
+/// Extracts the field name from a narrow set of `serde_json`
+/// messages ("missing field `X`", "unknown field `X`", and
+/// "duplicate field `X`"). The returned name is a struct field
+/// name (or, for unknown fields, the submitted KEY name the
+/// caller sent — never a submitted VALUE). Returns `None` for
+/// anything else; the raw error text is never emitted.
+fn serde_field_name(message: &str, prefix: &str) -> Option<String> {
+    let rest = message.strip_prefix(prefix)?;
+    let name = rest.strip_prefix('`')?.split('`').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Classifies a `serde_json` request-body parse failure into a
+/// [`FieldError`] WITHOUT interpolating the raw error: raw
+/// `serde_json` messages can embed submitted values (type
+/// mismatches render the offending value), so only the
+/// category (`io`/`eof`/`syntax`/`data` via the typed `is_*`
+/// predicates), the line/column position, and — for the three
+/// field-shaped messages — the field name are surfaced.
+fn serde_body_field_error(error: &serde_json::Error) -> FieldError {
+    let text = error.to_string();
+    for (prefix, field_type, label) in [
+        ("missing field ", "missing_field", "missing field"),
+        ("unknown field ", "unknown_field", "unknown field"),
+        ("duplicate field ", "duplicate_field", "duplicate field"),
+    ] {
+        if let Some(name) = serde_field_name(&text, prefix) {
+            return FieldError::new(vec![name.clone()], format!("{label} `{name}`"), field_type);
+        }
+    }
+    if error.is_eof() {
+        return FieldError::new(Vec::new(), "request body is empty or truncated", "eof");
+    }
+    if error.is_io() {
+        return FieldError::new(Vec::new(), "request body could not be read", "io_error");
+    }
+    if error.is_syntax() {
+        return FieldError::new(
+            Vec::new(),
+            format!(
+                "invalid JSON syntax at line {} column {}",
+                error.line(),
+                error.column()
+            ),
+            "syntax_error",
+        );
+    }
+    // Data/shape mismatches (wrong types, out-of-shape values):
+    // the raw message would embed the submitted value, so only
+    // the fixed category string and position are surfaced.
+    FieldError::new(
+        Vec::new(),
+        format!(
+            "request body does not match the expected shape at line {} column {}",
+            error.line(),
+            error.column()
+        ),
+        "invalid_type",
+    )
+}
+
+/// Parses a management JSON request body from raw bytes (S-10).
+/// Handlers take `Bytes` instead of axum's `Json<T>` extractor
+/// so parse failures land HERE, where they become structured
+/// `details.fields` (axum's extractor rejection carries no such
+/// shape and echoes the raw `serde_json` error). The router's
+/// `DefaultBodyLimit` layer still bounds the body.
+fn parse_json_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|error| {
+        bad_request_detailed("invalid request body", vec![serde_body_field_error(&error)])
+    })
 }
 
 fn not_found(message: &str) -> Response {
@@ -325,6 +464,7 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PinRequest {
     pinned: bool,
 }
@@ -332,8 +472,12 @@ struct PinRequest {
 async fn pin_slot(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
-    Json(request): Json<PinRequest>,
+    body: Bytes,
 ) -> Response {
+    let request: PinRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     match state.backend.pin_slot(&id, request.pinned).await {
         Ok(true) => Json(json!({ "id": id, "pinned": request.pinned })).into_response(),
         Ok(false) => not_found(&format!("slot {id} not found")),
@@ -448,7 +592,7 @@ async fn list_runners(
     if let Some(channel) = &query.channel
         && !matches!(channel.as_str(), "nightly" | "verified")
     {
-        return bad_request("channel must be nightly or verified");
+        return bad_request_field("channel", "channel must be nightly or verified");
     }
     if let Some(engine) = &query.engine {
         let known = [
@@ -459,7 +603,8 @@ async fn list_runners(
             Engine::LlamaCpp,
         ];
         if !known.iter().any(|candidate| candidate.as_str() == engine) {
-            return bad_request(&format!("unknown engine: {engine}"));
+            // S-10: the submitted engine value is not echoed.
+            return bad_request_field("engine", "unknown engine");
         }
     }
     let Some(url) = state.runners_url.clone() else {
@@ -531,6 +676,7 @@ async fn get_route(State(state): State<GatewayState>, Path(alias): Path<String>)
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RouteRequest {
     alias: String,
     recipe_ids: Vec<String>,
@@ -606,16 +752,23 @@ impl Drop for RouteClaimGuard {
     }
 }
 
-async fn create_route(
-    State(state): State<GatewayState>,
-    Json(request): Json<RouteRequest>,
-) -> Response {
+async fn create_route(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: RouteRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let route = Route {
         alias: request.alias,
         recipe_ids: request.recipe_ids,
     };
+    // S-10: core validation failures map to `details` with a
+    // body-level loc. The message is the core validator's own
+    // text: it names the submitted `Route` alias (the caller's
+    // own identifier echoed in its own error — accepted) but
+    // never a request body or value dump.
     if let Err(error) = route.validate() {
-        return bad_request(&error.to_string());
+        let message = error.to_string();
+        return bad_request_detailed(&message, vec![FieldError::body_level(message.clone())]);
     }
     // Claim the alias in memory first (409 guard), then persist
     // before broadcasting to the backend: with a store configured,
@@ -641,11 +794,10 @@ async fn create_route(
         armed: true,
     };
     if let Some(store) = &state.store {
-        let recipe_ids_json = match serde_json::to_string(&route.recipe_ids) {
-            Ok(json) => json,
-            Err(error) => {
-                return bad_request(&format!("invalid recipe_ids: {error}"));
-            }
+        // S-10: never interpolate the raw `serde_json` error
+        // (it can embed the values being encoded).
+        let Ok(recipe_ids_json) = serde_json::to_string(&route.recipe_ids) else {
+            return bad_request_field("recipe_ids", "invalid recipe_ids");
         };
         let now = now_ms();
         // Finding 19: record the INTENDED created_at BEFORE the
@@ -865,6 +1017,7 @@ async fn list_downloads(State(state): State<GatewayState>) -> Response {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DownloadRequest {
     source: String,
     dest_path: Option<String>,
@@ -873,40 +1026,66 @@ struct DownloadRequest {
     recipe_id: Option<String>,
 }
 
-async fn create_download(
-    State(state): State<GatewayState>,
-    Json(request): Json<DownloadRequest>,
-) -> Response {
+/// Resolves the download `tier` field (S-10: the submitted
+/// tier value is not echoed in the error).
+fn download_tier(tier: Option<&str>) -> Result<ArtifactTier, Response> {
+    match tier {
+        None | Some("model_dir") => Ok(ArtifactTier::ModelDir),
+        Some("nvme_tier_dir") => Ok(ArtifactTier::NvmeTierDir),
+        Some(_) => Err(bad_request_field(
+            "tier",
+            "tier must be model_dir or nvme_tier_dir",
+        )),
+    }
+}
+
+/// A download `dest_path` must be a plain file name inside the
+/// Tier Store root (no separators, not `.`/`..`).
+fn validate_download_dest(dest_path: &str) -> Result<(), Response> {
+    let plain_name = !dest_path.trim().is_empty()
+        && !dest_path.contains('/')
+        && !dest_path.contains('\\')
+        && dest_path != "."
+        && dest_path != "..";
+    if plain_name {
+        Ok(())
+    } else {
+        Err(bad_request_field(
+            "dest_path",
+            "dest_path must be a plain file name inside the Tier Store root",
+        ))
+    }
+}
+
+async fn create_download(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: DownloadRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
     };
     if request.source.trim().is_empty() {
-        return bad_request("source must not be empty");
+        return bad_request_field("source", "source must not be empty");
     }
-    let tier = match request.tier.as_deref() {
-        None | Some("model_dir") => ArtifactTier::ModelDir,
-        Some("nvme_tier_dir") => ArtifactTier::NvmeTierDir,
-        Some(other) => {
-            return bad_request(&format!(
-                "tier must be model_dir or nvme_tier_dir, got {other}"
-            ));
-        }
+    let tier = match download_tier(request.tier.as_deref()) {
+        Ok(tier) => tier,
+        Err(response) => return response,
     };
-    if let Some(dest_path) = &request.dest_path {
-        let plain_name = !dest_path.trim().is_empty()
-            && !dest_path.contains('/')
-            && !dest_path.contains('\\')
-            && dest_path != "."
-            && dest_path != "..";
-        if !plain_name {
-            return bad_request("dest_path must be a plain file name inside the Tier Store root");
-        }
+    if let Some(dest_path) = &request.dest_path
+        && let Err(response) = validate_download_dest(dest_path)
+    {
+        return response;
     }
     let download_url = if request.source.starts_with("hf://") {
         match hf_resolve_url(&request.source) {
             Ok(url) => url,
-            Err(error) => return bad_request(&format!("invalid hf source: {error}")),
+            // S-10: the resolver error can embed the submitted
+            // source; surface only the fixed message.
+            Err(_) => {
+                return bad_request_field("source", "invalid hf source");
+            }
         }
     } else {
         request.source.clone()
@@ -937,7 +1116,11 @@ async fn create_download(
                 "tier_not_configured",
             );
         }
-        Err(error) => return bad_request(&format!("invalid download destination: {error}")),
+        // S-10: the runtime error can embed the submitted source
+        // or destination path; surface only the fixed message.
+        Err(_) => {
+            return bad_request_body("invalid download destination");
+        }
     };
     let stamp = now_ms();
     let draft = DownloadRecord {
@@ -1057,6 +1240,7 @@ fn benchmark_json(record: &BenchmarkRecord) -> Value {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateChatRequest {
     title: Option<String>,
     route_alias: Option<String>,
@@ -1077,10 +1261,11 @@ async fn list_chats(State(state): State<GatewayState>) -> Response {
     }
 }
 
-async fn create_chat(
-    State(state): State<GatewayState>,
-    Json(request): Json<CreateChatRequest>,
-) -> Response {
+async fn create_chat(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: CreateChatRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
@@ -1117,6 +1302,7 @@ async fn get_chat(State(state): State<GatewayState>, Path(id): Path<String>) -> 
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateChatRequest {
     title: Option<String>,
     route_alias: Option<String>,
@@ -1130,8 +1316,12 @@ struct UpdateChatRequest {
 async fn update_chat(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
-    Json(request): Json<UpdateChatRequest>,
+    body: Bytes,
 ) -> Response {
+    let request: UpdateChatRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
@@ -1188,6 +1378,7 @@ async fn list_messages(State(state): State<GatewayState>, Path(id): Path<String>
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateMessageRequest {
     role: String,
     content: String,
@@ -1196,14 +1387,18 @@ struct CreateMessageRequest {
 async fn create_message(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
-    Json(request): Json<CreateMessageRequest>,
+    body: Bytes,
 ) -> Response {
+    let request: CreateMessageRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
     };
     if request.role.trim().is_empty() || request.content.trim().is_empty() {
-        return bad_request("role and content must not be empty");
+        return bad_request_body("role and content must not be empty");
     }
     let record = ChatMessageRecord {
         id: new_record_id(),
@@ -1222,6 +1417,7 @@ async fn create_message(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreatePromptRequest {
     title: String,
     body: String,
@@ -1242,16 +1438,17 @@ async fn list_prompts(State(state): State<GatewayState>) -> Response {
     }
 }
 
-async fn create_prompt(
-    State(state): State<GatewayState>,
-    Json(request): Json<CreatePromptRequest>,
-) -> Response {
+async fn create_prompt(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: CreatePromptRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
     };
     if request.title.trim().is_empty() || request.body.trim().is_empty() {
-        return bad_request("title and body must not be empty");
+        return bad_request_body("title and body must not be empty");
     }
     let stamp = now_ms();
     let record = PromptRecord {
@@ -1281,6 +1478,7 @@ async fn get_prompt(State(state): State<GatewayState>, Path(id): Path<String>) -
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdatePromptRequest {
     title: Option<String>,
     body: Option<String>,
@@ -1290,8 +1488,12 @@ struct UpdatePromptRequest {
 async fn update_prompt(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
-    Json(request): Json<UpdatePromptRequest>,
+    body: Bytes,
 ) -> Response {
+    let request: UpdatePromptRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
@@ -1302,12 +1504,12 @@ async fn update_prompt(
     if let Some(title) = &request.title
         && title.trim().is_empty()
     {
-        return bad_request("title must not be empty");
+        return bad_request_field("title", "title must not be empty");
     }
-    if let Some(body) = &request.body
-        && body.trim().is_empty()
+    if let Some(prompt_body) = &request.body
+        && prompt_body.trim().is_empty()
     {
-        return bad_request("body must not be empty");
+        return bad_request_field("body", "body must not be empty");
     }
     match store
         .merge_prompt_fields(
@@ -1342,6 +1544,7 @@ async fn delete_prompt(State(state): State<GatewayState>, Path(id): Path<String>
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateBenchmarkRequest {
     recipe_id: Option<String>,
     route: Option<String>,
@@ -1369,16 +1572,17 @@ async fn list_benchmarks(State(state): State<GatewayState>) -> Response {
     }
 }
 
-async fn create_benchmark(
-    State(state): State<GatewayState>,
-    Json(request): Json<CreateBenchmarkRequest>,
-) -> Response {
+async fn create_benchmark(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: CreateBenchmarkRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
     };
     if request.engine.trim().is_empty() {
-        return bad_request("engine must not be empty");
+        return bad_request_field("engine", "engine must not be empty");
     }
     // Non-finite measurements never reach the store (a raw `NaN`
     // literal is invalid JSON and fails body parsing with `400`
@@ -1390,13 +1594,19 @@ async fn create_benchmark(
         ("decode_tok_s", request.decode_tok_s),
     ] {
         if value.is_some_and(|measurement| !measurement.is_finite()) {
-            return bad_request(&format!("{field} must be finite"));
+            return bad_request_detailed(
+                &format!("{field} must be finite"),
+                vec![FieldError::for_field(
+                    field,
+                    format!("{field} must be finite"),
+                )],
+            );
         }
     }
     if request.peak_gtt_bytes.is_some_and(|bytes| bytes < 0)
         || request.peak_vram_bytes.is_some_and(|bytes| bytes < 0)
     {
-        return bad_request("peak byte counts must not be negative");
+        return bad_request_body("peak byte counts must not be negative");
     }
     let report_json = request.report_json.as_ref().map(|value| match value {
         Value::String(text) => text.clone(),
@@ -1454,6 +1664,7 @@ async fn delete_benchmark(State(state): State<GatewayState>, Path(id): Path<Stri
 /// `engine` is not part of the gate document; it only decides
 /// whether a benchmark row is also persisted (see the handler).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GateReportRequest {
     runner_id: String,
     version: String,
@@ -1560,15 +1771,19 @@ fn metric_bytes(metrics: Option<&Value>, key: &str) -> Option<i64> {
 /// a benchmark row is also persisted with the serialized
 /// document as `report_json`; without a store or an engine the
 /// row is skipped and the document is still returned.
-async fn create_gate_report(
-    State(state): State<GatewayState>,
-    Json(request): Json<GateReportRequest>,
-) -> Response {
+async fn create_gate_report(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: GateReportRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     if request.runner_id.is_empty() || request.runner_id.chars().any(char::is_whitespace) {
-        return bad_request("runner_id must be non-empty without whitespace");
+        return bad_request_field(
+            "runner_id",
+            "runner_id must be non-empty without whitespace",
+        );
     }
     if request.version.is_empty() || request.version.chars().any(char::is_whitespace) {
-        return bad_request("version must be non-empty without whitespace");
+        return bad_request_field("version", "version must be non-empty without whitespace");
     }
     let sha256_valid = request.sha256.len() == 64
         && request
@@ -1576,25 +1791,25 @@ async fn create_gate_report(
             .chars()
             .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase());
     if !sha256_valid {
-        return bad_request("sha256 must be 64 lowercase hex characters");
+        return bad_request_field("sha256", "sha256 must be 64 lowercase hex characters");
     }
     if !matches!(request.result.as_str(), "pass" | "fail") {
-        return bad_request("result must be pass or fail");
+        return bad_request_field("result", "result must be pass or fail");
     }
     if let Some(url) = &request.url
         && !is_valid_https_url(url)
     {
-        return bad_request("url must be a valid https URL with a non-empty host");
+        return bad_request_field("url", "url must be a valid https URL with a non-empty host");
     }
     if let Some(hardware) = &request.hardware
         && !hardware.is_object()
     {
-        return bad_request("hardware must be an object when present");
+        return bad_request_field("hardware", "hardware must be an object when present");
     }
     if let Some(metrics) = &request.metrics
         && !metrics.is_object()
     {
-        return bad_request("metrics must be an object when present");
+        return bad_request_field("metrics", "metrics must be an object when present");
     }
 
     let mut document = json!({

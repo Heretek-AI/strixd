@@ -3063,3 +3063,85 @@ Decisions:
   method-agnostic core a `WS` upgrade handler (a `GET`
   handshake, exempt above) must call directly. Unit tests
   cover the WS-shaped handshake against the core.
+
+## S-10 (issue #36) — request-id + access-log query scrub + mgmt error `details`
+
+Adapted from Hal0's pure-ASGI request-id middleware, query
+scrub, and validation `input` stripping (pinned Hal0 commit
+`21401b7`). Implemented in the new
+`strixd-gateway/src/request_id.rs` (middleware + scrubbed span)
+and `api.rs` (management `details`); `tower-http` `0.6` with
+the `trace` feature (already in the lock graph via `axum`)
+provides `TraceLayer`.
+
+Decisions:
+
+- **Layer order: request-id outermost, trace inside it.**
+  `request_id::instrument` wraps the assembled router last
+  (`router.layer(trace).layer(request_id)` — last-added runs
+  first), so the id is resolved and planted as an extension
+  BEFORE the trace span is created, and the `X-Request-Id`
+  response header is stamped after every inner layer — auth
+  `401`, `Origin` `403`, fallback `404`, `500`s, SPA, and `SSE`
+  connects (header at connect time; the body is never touched,
+  so streams pass through unbuffered). `tower-http`'s
+  `SetResponseHeaderLayer` was rejected: its maker closure
+  sees only the response, so it cannot echo a per-request
+  validated id or plant the extension.
+- **Validity (echo rule):** non-empty, ≤128 bytes, RFC 9110
+  `token` characters only (no whitespace/CRLF/controls/
+  separators/non-ASCII). Absent or invalid ⇒ minted `UUIDv4`
+  (`uuid` was already a workspace dependency; no new crate).
+  The sanitized id replaces the request header downstream.
+- **Scrubbed span:** `ScrubbedMakeSpan` records `method`,
+  `path` (query string dropped — `?api_key=...` never reaches
+  a log line), and `request_id` at `INFO`;
+  `DefaultOnRequest`/`DefaultOnResponse` are raised to `INFO`
+  (the access-log pair), body-chunk/eos hooks disabled.
+  Handler logs inherit the span fields. No other gateway site
+  logs a URI/query (origin rejection logs the path only).
+- **S-12 seam (exact):** the id rides request extensions as
+  `strixd_gateway::RequestId` (defined in `request_id.rs`,
+  re-exported at the crate root; `RequestId::as_str()` /
+  `Display`). Handlers extract
+  `axum::extract::Extension<RequestId>` or read
+  `request.extensions().get::<RequestId>()`; S-12's audit
+  writer consumes it from there. Always present on routed
+  requests (minted when absent/invalid).
+- **Management `details`:** the management envelope gains
+  `error.details.fields[{loc,msg,type}]` on validation `400`s
+  only (`bad_request_detailed`/`bad_request_field`/
+  `bad_request_body` in `api.rs`); all other management errors
+  keep their historical shape, and the `OpenAI`/`Anthropic`
+  envelopes are byte-identical (existing suites pin them;
+  their raw-serde interpolation in `completion_meta`/
+  `anthropic_meta` is deliberately untouched per spec).
+  Handlers now take raw `Bytes` + `parse_json_body` instead of
+  axum's `Json<T>` extractor (whose rejection has no such
+  shape), and every management request struct gained
+  `#[serde(deny_unknown_fields)]` (mirroring `strixd-core`).
+  Mapping (never any submitted VALUE; the raw serde text is
+  used only to extract a field NAME for three shapes):
+
+  | serde failure | `loc` | `type` |
+  | --- | --- | --- |
+  | `missing field \`X\`` | `[X]` | `missing_field` |
+  | `unknown field \`X\`` | `[X]` | `unknown_field` |
+  | `duplicate field \`X\`` | `[X]` | `duplicate_field` |
+  | EOF (empty/truncated) | `[]` | `eof` |
+  | syntax | `[]` | `syntax_error` (+line/column) |
+  | data/shape mismatch | `[]` | `invalid_type` (+line/column) |
+  | IO | `[]` | `io_error` |
+
+  Post-parse validation (empty fields, gate-report rules,
+  runner query filters, …) maps to `validation_error` with
+  `loc=[field]` where one field is named, else `[]`;
+  `Route::validate()` likewise `loc=[]` — its message names
+  the submitted alias (the caller's own identifier in its own
+  error; accepted, no body dump). Raw-interpolation audit:
+  the remaining `{error}` interpolations in `api.rs` are
+  store/backend/runner-client errors (not request-body serde
+  errors), left as-is; the two former request-serde sites
+  (`invalid recipe_ids`, validate) are converted above.
+  Acceptance field: `POST /api/v1/prompts` missing `title`
+  ⇒ `details.fields[0].loc == ["title"]`.

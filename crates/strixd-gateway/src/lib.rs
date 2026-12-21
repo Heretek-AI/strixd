@@ -41,6 +41,15 @@
 //! BEFORE the loopback bypass and the credential check at
 //! every bind posture; rejection is `403` in the surface's own
 //! error envelope and never echoes the raw `Origin` value.
+//!
+//! Since S-10 every response carries `X-Request-Id` (echoed
+//! when the client supplied a valid token, otherwise a minted
+//! `UUIDv4`; see [`request_id`]), bound to the access-log
+//! `tracing` span whose path field never carries the query
+//! string. Management validation failures carry structured
+//! `details.fields` without echoing submitted values (see
+//! [`api`]); the `OpenAI`/`Anthropic` client envelopes are
+//! unchanged.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -79,6 +88,7 @@ pub mod anthropic;
 pub mod api;
 pub mod authz;
 pub mod origin;
+pub mod request_id;
 
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
@@ -87,6 +97,9 @@ pub use api::SysfsRoots;
 pub use authz::{PresentedTier, RouteClass, classify_route};
 pub use origin::{
     ALLOWED_ORIGINS_ENV, OriginPolicy, is_state_changing, origin_allowed, parse_allowed_origins,
+};
+pub use request_id::{
+    MAX_REQUEST_ID_LEN, RequestId, is_valid_request_id, mint_request_id, resolve_request_id,
 };
 
 #[derive(Embed)]
@@ -2375,7 +2388,7 @@ async fn require_auth(
 
 /// Builds the bare router (health only, no state) for compatibility.
 pub fn build_router() -> Router {
-    Router::new().route("/healthz", get(healthz))
+    request_id::instrument(Router::new().route("/healthz", get(healthz)))
 }
 
 /// Builds the full gateway router for `state`.
@@ -2406,12 +2419,19 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
     let status = Router::new()
         .route("/api/v1/auth/status", get(api::auth_status))
         .with_state(state.clone());
-    Router::new()
-        .route("/healthz", get(healthz))
-        .merge(status)
-        .merge(v1)
-        .merge(api::router(state))
-        .fallback(api::spa_fallback)
+    // S-10: the request-id + access-log trace stack is the
+    // OUTERMOST layer (see `request_id::instrument`): it runs
+    // before `require_auth`/`Origin` on the sub-routers, so
+    // `401`/`403` answers carry the header too, and its span
+    // wraps every handler on every surface.
+    request_id::instrument(
+        Router::new()
+            .route("/healthz", get(healthz))
+            .merge(status)
+            .merge(v1)
+            .merge(api::router(state))
+            .fallback(api::spa_fallback),
+    )
 }
 
 /// Validates bind/auth, then binds and serves the gateway.
