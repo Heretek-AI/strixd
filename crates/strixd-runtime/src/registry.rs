@@ -25,9 +25,25 @@ impl Default for RunnerRegistryClient {
 }
 
 impl RunnerRegistryClient {
-    /// Creates a client around an injected `reqwest` client.
+    /// Creates a client from an injected [`reqwest::ClientBuilder`],
+    /// installing the shared no-downgrade redirect policy before
+    /// building. A pre-built `Client`'s redirect policy cannot be
+    /// replaced, so injection takes the builder (tests point it at
+    /// loopback mocks; the policy still applies).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Http`] when the builder cannot build.
+    pub fn new(builder: reqwest::ClientBuilder) -> Result<Self, RuntimeError> {
+        let client = builder.redirect(redirect_policy()).build()?;
+        Ok(Self { client })
+    }
+
+    /// Creates a client from an already-built client WITHOUT any
+    /// redirect-policy guarantee (test seam only; production callers
+    /// must use [`Self::new`] or [`Self::with_default_client`]).
     #[must_use]
-    pub const fn new(client: reqwest::Client) -> Self {
+    pub const fn with_client_unchecked(client: reqwest::Client) -> Self {
         Self { client }
     }
 
@@ -358,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_manifest_parses_served_json_and_rejects_bad_inputs() {
-        let client = RunnerRegistryClient::new(reqwest::Client::new());
+        let client = RunnerRegistryClient::with_client_unchecked(reqwest::Client::new());
         let (url, handle) = serve_once(manifest_json()).await;
         let fetched = client.fetch_manifest(&url).await.expect("fetch manifest");
         assert_eq!(fetched.runners.len(), 3);
