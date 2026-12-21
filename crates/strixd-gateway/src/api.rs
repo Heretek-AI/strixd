@@ -278,7 +278,18 @@ async fn telemetry_stream(State(state): State<GatewayState>) -> Response {
 }
 
 async fn list_slots(State(state): State<GatewayState>) -> Response {
-    json_array(state.backend.list_slots().await)
+    // S-05 additive envelope: live `Slot`s under `slots`
+    // (each carrying the additive `stalled` flag when hung) plus
+    // retained dead-`Slot` tombstones under `tombstones`.
+    let slots = state.backend.list_slots().await;
+    let tombstones = state.backend.tombstones().await;
+    let slots_value = serde_json::to_value(&slots).unwrap_or(Value::Array(Vec::new()));
+    let tombstones_value = serde_json::to_value(&tombstones).unwrap_or(Value::Array(Vec::new()));
+    Json(json!({
+        "slots": slots_value,
+        "tombstones": tombstones_value,
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]

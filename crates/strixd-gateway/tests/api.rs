@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use strixd_core::{
     ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory,
-    Slot, SlotState, StrixdConfig, TierStore,
+    Slot, SlotState, SlotTombstone, StrixdConfig, TierStore,
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
 use strixd_store::Store;
@@ -35,6 +35,7 @@ fn sample_slot(id: &str, pinned: bool) -> Slot {
         estimated_ram_bytes: 1024,
         pid: Some(4242),
         last_used_at_unix_ms: 1_700_000_000_000,
+        stalled: false,
     }
 }
 
@@ -326,13 +327,15 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
 
     let (status, body) = get_json(&client, &format!("{base}/api/v1/slots")).await;
     assert_eq!(status, 200);
-    let ids: Vec<&str> = body
+    // S-05: envelope `{slots, tombstones}` (additive `tombstones`).
+    let ids: Vec<&str> = body["slots"]
         .as_array()
         .expect("slots array")
         .iter()
         .map(|slot| slot["id"].as_str().expect("slot id"))
         .collect();
     assert_eq!(ids, vec!["slot-1", "slot-2"]);
+    assert_eq!(body["tombstones"].as_array().expect("tombstones").len(), 0);
 
     let response = client
         .post(format!("{base}/api/v1/slots/slot-1/pin"))
@@ -344,7 +347,7 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
     let body: Value = response.json().await.expect("pin json");
     assert_eq!(body["pinned"], true);
     let (_, slots) = get_json(&client, &format!("{base}/api/v1/slots")).await;
-    let pinned_slot = slots
+    let pinned_slot = slots["slots"]
         .as_array()
         .expect("slots array")
         .iter()
@@ -402,7 +405,7 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
         .expect("unload request");
     assert_eq!(response.status().as_u16(), 200);
     let (_, slots) = get_json(&client, &format!("{base}/api/v1/slots")).await;
-    assert_eq!(slots.as_array().expect("slots array").len(), 1);
+    assert_eq!(slots["slots"].as_array().expect("slots array").len(), 1);
     let response = client
         .delete(format!("{base}/api/v1/slots/slot-2"))
         .send()
@@ -415,6 +418,67 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
     let recipes = body.as_array().expect("recipes array");
     assert_eq!(recipes.len(), 1);
     assert_eq!(recipes[0]["id"], "recipes/test");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn slots_list_carries_stalled_flag_and_tombstones() {
+    // S-05 API shape: envelope `{slots, tombstones}`; a hung-but-
+    // accepting `Slot` carries additive `stalled: true` (healthy
+    // slots omit the key); tombstone fields round-trip.
+    let mut hung = sample_slot("slot-hung", false);
+    hung.stalled = true;
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![hung, sample_slot("slot-ok", false)])
+            .with_tombstones(vec![SlotTombstone {
+                slot_id: "slot-dead".to_string(),
+                recipe_id: Some("recipes/test".to_string()),
+                pid: Some(4243),
+                last_error: "child exited: exit status: 1".to_string(),
+                died_at_ms: 1_700_000_500_000,
+                exit_code: Some(1),
+                exit_signal: None,
+                exit_status: Some("exit status: 1".to_string()),
+                flap_count: 3,
+            }]),
+    );
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(status, 200);
+    let slots = body["slots"].as_array().expect("slots array");
+    let hung_slot = slots
+        .iter()
+        .find(|slot| slot["id"] == "slot-hung")
+        .expect("hung slot listed");
+    assert_eq!(hung_slot["stalled"], true, "hung slot flagged: {hung_slot}");
+    let ok_slot = slots
+        .iter()
+        .find(|slot| slot["id"] == "slot-ok")
+        .expect("healthy slot listed");
+    assert!(
+        ok_slot.get("stalled").is_none(),
+        "healthy slot omits stalled (additive serde): {ok_slot}"
+    );
+    let tombstones = body["tombstones"].as_array().expect("tombstones array");
+    assert_eq!(tombstones.len(), 1, "one tombstone: {body}");
+    let tombstone = &tombstones[0];
+    assert_eq!(tombstone["slot_id"], "slot-dead");
+    assert_eq!(tombstone["recipe_id"], "recipes/test");
+    assert_eq!(tombstone["pid"], 4243);
+    assert_eq!(tombstone["died_at_ms"], 1_700_000_500_000_i64);
+    assert_eq!(tombstone["exit_code"], 1);
+    assert_eq!(tombstone["flap_count"], 3);
+    assert!(
+        tombstone["last_error"]
+            .as_str()
+            .expect("last_error string")
+            .contains("exited"),
+        "{tombstone}"
+    );
     handle.abort();
 }
 

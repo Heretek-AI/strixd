@@ -147,6 +147,11 @@ pub struct SlotSupervisor {
     pump_tasks: Vec<JoinHandle<()>>,
     /// State-transition sink from the active launch (S-04).
     state_tx: Option<std::sync::mpsc::Sender<Slot>>,
+    /// Most recent child exit captured by `poll_child` (S-05):
+    /// `(exit code, terminating signal, display status)` — feeds
+    /// the scheduler tombstone's exit info. `None` until an exit
+    /// is observed through a poll.
+    last_exit: Option<(Option<i32>, Option<i32>, String)>,
 }
 
 impl SlotSupervisor {
@@ -171,6 +176,7 @@ impl SlotSupervisor {
             logs: Arc::new(Mutex::new(VecDeque::new())),
             pump_tasks: Vec::new(),
             state_tx: None,
+            last_exit: None,
         }
     }
 
@@ -560,12 +566,22 @@ impl SlotSupervisor {
         tokio::time::timeout(budget, poll).await.unwrap_or(false)
     }
 
+    /// Captured exit of the most recent poll-observed child exit
+    /// (S-05): `(exit code, terminating signal, display status)`.
+    pub(crate) fn last_exit_info(&self) -> Option<(Option<i32>, Option<i32>, String)> {
+        self.last_exit.clone()
+    }
+
     /// `try_wait` without state changes; reaps the child on exit.
     fn poll_child(&mut self) -> Option<std::process::ExitStatus> {
         let status = self
             .child
             .as_mut()
             .and_then(|child| child.try_wait().ok().flatten());
+        if let Some(exited) = status {
+            use std::os::unix::process::ExitStatusExt;
+            self.last_exit = Some((exited.code(), exited.signal(), exited.to_string()));
+        }
         if status.is_some()
             && matches!(
                 self.slot.as_ref().map(|slot| slot.state),
@@ -853,6 +869,7 @@ mod tests {
             estimated_ram_bytes: 1024,
             pid: None,
             last_used_at_unix_ms: 1_700_000_000_000,
+            stalled: false,
         }
     }
 
