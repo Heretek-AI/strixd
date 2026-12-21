@@ -237,7 +237,7 @@ impl SlotScheduler {
         let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
         let allocatable = self.allocatable();
         let used = self.used_bytes_unpruned();
-        if need > allocatable || need > allocatable.saturating_sub(self.pinned_used_bytes()) {
+        if need > allocatable || need > allocatable.saturating_sub(self.protected_used_bytes()) {
             return Err(RuntimeError::BudgetExceeded {
                 needed_bytes: need,
                 allocatable_bytes: allocatable,
@@ -592,6 +592,50 @@ impl SlotScheduler {
     /// # Errors
     ///
     /// Propagates the supervisor stop error.
+    /// Records the start of an in-flight request on `slot_id`.
+    /// In-use Slots are eviction-protected until [`Self::unmark_in_use`].
+    /// Returns `false` for unknown/dead slots.
+    pub fn mark_in_use(&mut self, slot_id: &str) -> bool {
+        self.prune_dead();
+        match self
+            .slots
+            .iter_mut()
+            .find(|managed| managed.slot.id == slot_id)
+        {
+            Some(managed) => {
+                managed.users = managed.users.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Releases one in-flight request previously recorded with
+    /// [`Self::mark_in_use`]. Returns `false` for unknown slots.
+    pub fn unmark_in_use(&mut self, slot_id: &str) -> bool {
+        match self
+            .slots
+            .iter_mut()
+            .find(|managed| managed.slot.id == slot_id)
+        {
+            Some(managed) => {
+                managed.users = managed.users.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `slot_id` currently serves in-flight requests.
+    #[must_use]
+    pub fn in_use_count(&mut self, slot_id: &str) -> u32 {
+        self.prune_dead();
+        self.slots
+            .iter()
+            .find(|managed| managed.slot.id == slot_id)
+            .map_or(0, |managed| managed.users)
+    }
+
     pub async fn unload(&mut self, slot_id: &str) -> Result<bool, RuntimeError> {
         self.prune_dead();
         let Some(index) = self
@@ -702,7 +746,9 @@ impl SlotScheduler {
         })
     }
 
-    fn pinned_used_bytes(&self) -> u64 {
+    /// Bytes that can never be evicted right now: pinned Slots plus
+    /// Slots with in-flight requests.
+    fn protected_used_bytes(&self) -> u64 {
         self.slots
             .iter()
             .filter(|managed| managed.slot.pinned || managed.users > 0 || managed.pending)

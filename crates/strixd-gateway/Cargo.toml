@@ -4,11 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
 axum = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
 rust-embed = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+strixd-core = { path = "../strixd-core" }
+strixd-runtime = { path = "../strixd-runtime" }
+strixd-store = { path = "../strixd-store" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

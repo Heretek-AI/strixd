@@ -1923,7 +1923,6 @@ name = "strixd-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
  "clap",
  "serde_json",
  "strixd-core",
@@ -1949,8 +1948,18 @@ name = "strixd-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
+ "reqwest",
  "rust-embed",
+ "serde",
  "serde_json",
+ "sha2",
+ "strixd-core",
+ "strixd-runtime",
+ "strixd-store",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

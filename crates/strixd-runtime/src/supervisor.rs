@@ -29,12 +29,13 @@ use crate::error::RuntimeError;
 
 /// Maximum number of log lines retained per `Slot`.
 const LOG_RING_CAPACITY: usize = 500;
+/// Hard bound for reaping a (`SIGKILL`-ed) child.
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Grace period between `SIGTERM` and `SIGKILL` in [`SlotSupervisor::stop`].
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a signalled child to exit.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// Hard bound for reaping a (`SIGKILL`-ed) child.
-const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound for draining log pumps to EOF after child exit.
 const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -383,6 +384,9 @@ impl SlotSupervisor {
                 self.child = Some(child);
                 return false;
             }
+            // SIGKILLed child should exit promptly; bound the reap
+            // anyway (uninterruptible-sleep children must not hang
+            // shutdown forever — a leaked zombie beats a hung Drop).
             if wait_bounded(&mut child).await {
                 true
             } else {
@@ -489,7 +493,8 @@ where
     })
 }
 
-/// Waits for `child` to exit with a hard bound.
+/// Waits for `child` to exit with a hard bound. Returns `true` when
+/// the child exited within [`REAP_TIMEOUT`].
 async fn wait_bounded(child: &mut Child) -> bool {
     tokio::time::timeout(REAP_TIMEOUT, child.wait())
         .await
@@ -520,7 +525,8 @@ async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
 }
 
 /// Sends `signal` (e.g. `-TERM`) to `pid` via the `kill` program.
-/// Returns whether the program reported success.
+/// Returns whether the program reported success. Bounded: a wedged
+/// `kill` binary must not hang shutdown paths forever.
 async fn send_signal(pid: u32, signal: &str) -> bool {
     let run = Command::new("kill")
         .args([signal, &pid.to_string()])
