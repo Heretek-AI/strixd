@@ -1485,6 +1485,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_ram_one_gib_below_minimum_refuses_equal_admits() {
+        // Regression (S-02 fix round, MAJOR) at the enforcement
+        // layer: an injected 63 GiB host refuses a 64-minimum
+        // recipe but admits a 63-minimum one. (The sysfs
+        // conversion tests pin how MemTotal bytes become this
+        // integer: a true 63 GiB host's colonized MemTotal floors
+        // to 61, also a refusal.)
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::with_host_memory(
+            budget(100 * GIB),
+            fake_factory(),
+            Some(63 * GIB),
+            Some(63),
+        );
+        let too_big = recipe_with_min("a", 10.0, 64);
+        let error = load_recipe_result(
+            &mut scheduler,
+            "a",
+            &too_big,
+            1000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("64 GiB minimum must be refused on a 63 GiB host");
+        let RuntimeError::InsufficientHostRam {
+            min_host_ram_gib,
+            host_ram_gib,
+            ..
+        } = error
+        else {
+            panic!("expected InsufficientHostRam, got {error:?}");
+        };
+        assert_eq!(min_host_ram_gib, 64);
+        assert_eq!(host_ram_gib, 63);
+        assert_eq!(scheduler.list_slots().len(), 0);
+
+        let just_fits = recipe_with_min("b", 10.0, 63);
+        load_recipe_result(
+            &mut scheduler,
+            "b",
+            &just_fits,
+            2000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("63 GiB minimum must be admitted on a 63 GiB host");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn capped_ceiling_tracks_fixture_hosts_32_64_128() {
         // S-02 acceptance: effective ceiling = min(config, live
         // pool). Configured allocatable is the static default

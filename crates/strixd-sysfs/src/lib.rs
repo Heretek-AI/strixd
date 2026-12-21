@@ -253,10 +253,17 @@ impl HostMemory {
     }
 
     /// Host RAM in whole `GiB` for `min_host_ram_gib` comparisons;
-    /// see [`host_ram_gib_from_bytes`] for the rounding rule.
+    /// see [`host_ram_gib_from_bytes`] for the conversion rule.
+    /// `None` when `MemTotal` is unknown **or below one whole
+    /// `GiB`**: a sub-`GiB` counter yields no honest integer host
+    /// size, so the minimum check treats it as unknown (the
+    /// exact sub-`GiB` bytes still count toward
+    /// [`HostMemory::live_pool_bytes`]).
     #[must_use]
     pub fn host_ram_gib(&self) -> Option<u64> {
-        self.host_ram_bytes().map(host_ram_gib_from_bytes)
+        self.host_ram_bytes()
+            .map(host_ram_gib_from_bytes)
+            .filter(|gib| *gib > 0)
     }
 
     /// Conservative effective pool: `min(MemTotal, finite cgroup
@@ -279,15 +286,26 @@ impl HostMemory {
 
 /// Whole-`GiB` host size for `min_host_ram_gib` comparisons.
 ///
-/// `MemTotal` excludes kernel/firmware carve-outs, so a marketed
-/// 64 `GiB` host reports ~62.5 `GiB`; comparing against the raw
-/// floor would refuse recipes written for that host size. A byte
-/// count within 8% below a power-of-two `GiB` boundary
-/// (4…1024 `GiB`) therefore reads as that marketed size. Any
-/// other size rounds to the nearest `GiB` (halves round up).
-/// This conversion is used **only** for the integer
-/// `min_host_ram_gib` check — the live-pool ceiling always uses
-/// exact bytes.
+/// `min_host_ram_gib` declares a **marketed** host size (32/64/128
+/// `GiB` machines), but `MemTotal` never equals it: kernel and
+/// firmware carve-outs (“OS colonization”) typically leave
+/// 97–98% of marketed RAM visible (this host class reports
+/// 65519320 kB ≈ 62.48 `GiB`, 2.4% below 64). A byte count
+/// within **3%** below a power-of-two `GiB` boundary
+/// (4…1024 `GiB`) therefore reads as that marketed size; any
+/// other size is the exact **floor** (`bytes / GiB`, no upward
+/// rounding). The 3% band is deliberately narrow: the original
+/// 8% band admitted a 64-minimum recipe on a true 63 `GiB` host
+/// (whose colonized `MemTotal` is ~61.5 `GiB`, 3.9% below 64 —
+/// below this band, so it floors to 61 and is refused), while a
+/// true marketed 64 `GiB` host (~62.5 `GiB` visible) still reads
+/// as 64. Colonization varies by kernel/BIOS, so a `MemTotal`
+/// landing inside the band is indistinguishable from a
+/// marketed-size host minus carve-outs — doctor surfaces the
+/// sampled `MemTotal` bytes alongside this figure so operators
+/// always see the truth. This conversion is used **only** for
+/// the integer `min_host_ram_gib` check — the live-pool ceiling
+/// always uses exact bytes.
 #[must_use]
 pub fn host_ram_gib_from_bytes(bytes: u64) -> u64 {
     if bytes == 0 {
@@ -295,12 +313,12 @@ pub fn host_ram_gib_from_bytes(bytes: u64) -> u64 {
     }
     for marketed_gib in [4_u64, 8, 16, 32, 64, 128, 256, 512, 1024] {
         let marketed_bytes = marketed_gib * GIB_BYTES;
-        let threshold = marketed_bytes - (marketed_bytes * 8 / 100);
+        let threshold = marketed_bytes - (marketed_bytes * 3 / 100);
         if bytes < marketed_bytes && bytes >= threshold {
             return marketed_gib;
         }
     }
-    bytes.saturating_add(GIB_BYTES / 2) / GIB_BYTES
+    bytes / GIB_BYTES
 }
 
 /// Parse `MemTotal` (in `kB`, `1024` bytes each) from
@@ -610,11 +628,13 @@ fn check_ttm_pages_limit(sys_root: &Path) -> DoctorCheck {
 /// S-02 minimal doctor check: the host-memory counters behind
 /// the effective `Memory Budget` ceiling. The full doctor shape
 /// is a later issue (S-18); this check only surfaces
-/// known-vs-unknown. Unknown (`Warn`, never `Fail`) means the
-/// configured ceiling stands unchanged and `min_host_ram_gib`
-/// enforcement is skipped — never a silent 0. Roots are derived
-/// from the existing doctor arguments (`sys_root` carries
-/// `fs/cgroup`; `proc_root` is the grandparent of
+/// known-vs-unknown. Unknown host RAM (`Warn`, never `Fail`)
+/// skips `min_host_ram_gib` enforcement — never a silent 0 —
+/// and the detail says what the ceiling actually is: capped by
+/// the live pool when a finite `cgroup` (or sub-`GiB` `MemTotal`)
+/// pool is known, unchanged only when no pool is known. Roots
+/// are derived from the existing doctor arguments (`sys_root`
+/// carries `fs/cgroup`; `proc_root` is the grandparent of
 /// `proc_status`, normally `/proc` from `/proc/self/status`),
 /// so [`doctor`]'s signature is unchanged.
 fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
@@ -623,41 +643,60 @@ fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
         .and_then(Path::parent)
         .map_or_else(|| proc_status.to_path_buf(), Path::to_path_buf);
     let host = read_host_memory(sys_root, &proc_root);
-    match host.host_ram_gib() {
-        Some(host_gib) => {
-            let pool_bytes = host.live_pool_bytes().unwrap_or(0);
-            let pool_note = match host.cgroup_limit_bytes {
-                Some(cgroup) if cgroup < host.host_ram_bytes().unwrap_or(u64::MAX) => {
-                    ", cgroup-capped"
-                }
-                _ => "",
-            };
-            let pool_gib = format!(
-                "{}.{}",
-                pool_bytes / GIB_BYTES,
-                (pool_bytes % GIB_BYTES) * 10 / GIB_BYTES
-            );
-            check(
-                "host_memory",
-                DoctorStatus::Pass,
-                format!(
-                    "host RAM {host_gib} GiB (MemTotal), live pool {pool_bytes} bytes \
-                     ({pool_gib} GiB){pool_note}, gtt_total={} vram_total={}",
-                    host.gtt_total_bytes
-                        .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
-                    host.vram_total_bytes
-                        .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
-                ),
-            )
-        }
-        None => check(
+    if let Some(host_gib) = host.host_ram_gib() {
+        let pool_bytes = host.live_pool_bytes().unwrap_or(0);
+        let pool_note = match host.cgroup_limit_bytes {
+            Some(cgroup) if cgroup < host.host_ram_bytes().unwrap_or(u64::MAX) => ", cgroup-capped",
+            _ => "",
+        };
+        let pool_gib = format!(
+            "{}.{}",
+            pool_bytes / GIB_BYTES,
+            (pool_bytes % GIB_BYTES) * 10 / GIB_BYTES
+        );
+        let mem_total_bytes = host.host_ram_bytes().unwrap_or(0);
+        check(
             "host_memory",
-            DoctorStatus::Warn,
-            "host memory counters unknown (MemTotal missing or unreadable); \
-             configured Memory Budget ceiling stands unchanged (never treated as 0) \
-             and min_host_ram_gib enforcement is skipped"
+            DoctorStatus::Pass,
+            format!(
+                "host RAM {host_gib} GiB (MemTotal {mem_total_bytes} bytes), \
+                     live pool {pool_bytes} bytes \
+                     ({pool_gib} GiB){pool_note}, gtt_total={} vram_total={}",
+                host.gtt_total_bytes
+                    .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                host.vram_total_bytes
+                    .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+            ),
+        )
+    } else {
+        // Host RAM unknown, but the ceiling may still be
+        // capped by a known live pool (finite cgroup limit,
+        // or a sub-GiB MemTotal). Say what is actually true
+        // (S-02 fix round, MINOR 3).
+        let detail = match host.live_pool_bytes() {
+            Some(pool_bytes) => {
+                let cgroup_note = match host.cgroup_limit_bytes {
+                    Some(cgroup)
+                        if host
+                            .host_ram_bytes()
+                            .is_none_or(|mem_total| cgroup < mem_total) =>
+                    {
+                        " (finite cgroup limit)"
+                    }
+                    _ => "",
+                };
+                format!(
+                    "host RAM unknown (MemTotal missing, unreadable, or below 1 GiB); \
+                         Memory Budget ceiling capped by live pool {pool_bytes} bytes{cgroup_note}; \
+                         min_host_ram_gib enforcement is skipped"
+                )
+            }
+            None => "host memory counters unknown (MemTotal missing or unreadable); \
+                         configured Memory Budget ceiling stands unchanged (never treated as 0) \
+                         and min_host_ram_gib enforcement is skipped"
                 .to_owned(),
-        ),
+        };
+        check("host_memory", DoctorStatus::Warn, detail)
     }
 }
 
@@ -1485,11 +1524,45 @@ mod tests {
         assert_eq!(host.host_ram_gib(), Some(64));
 
         // `..` components in the /proc path can never escape the
-        // cgroup root: the trap file two levels up is ignored.
+        // cgroup root. The trap sits exactly where an UNFILTERED
+        // join would land (S-02 fix round, MINOR 4): cgroup_root
+        // is `<root>/sys/fs/cgroup`, so joining `../../etc/evil`
+        // resolves to `<root>/sys/etc/evil` — the earlier trap
+        // at `<root>/etc/evil` was unreachable either way and
+        // the test proved nothing. The filtered reader drops
+        // the `..` components and reads only under cgroup_root,
+        // where the chain for `etc/evil` finds nothing finite.
         root.write("proc/self/cgroup", "0::/../../etc/evil\n");
-        root.write("etc/evil/memory.max", &format!("{GIB_BYTES}\n"));
+        root.write("sys/etc/evil/memory.max", &format!("{GIB_BYTES}\n"));
+        let trap = root.path.join("sys/etc/evil/memory.max");
+        assert!(trap.is_file(), "trap must exist at the escape target");
         let trapped = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
         assert_eq!(trapped.cgroup_limit_bytes, None);
+    }
+
+    /// Documented current behavior (S-02 fix round, MINOR 4): a
+    /// symlink component under the cgroup root **is followed**
+    /// by the plain `fs` reads. Accepted low risk — the live
+    /// roots (`/sys/fs/cgroup`, `/proc`) are kernel-controlled,
+    /// and containment here guards the lexical `..` supplied
+    /// via `/proc/self/cgroup`, not symlink resolution under a
+    /// trusted root (see `docs/NOTES.md`). This test pins that
+    /// behavior so a change is a deliberate decision.
+    #[cfg(unix)]
+    #[test]
+    fn host_memory_cgroup_symlink_component_is_followed() {
+        let root = TestRoot::new("hostmem-cgroup-symlink");
+        write_meminfo(&root, 64);
+        root.write("proc/self/cgroup", "0::/linkdir\n");
+        root.write("outside/memory.max", &format!("{}\n", 8 * GIB_BYTES));
+        root.mkdir("sys/fs/cgroup");
+        std::os::unix::fs::symlink(
+            root.path.join("outside"),
+            root.path.join("sys/fs/cgroup/linkdir"),
+        )
+        .expect("create cgroup symlink fixture");
+        let host = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+        assert_eq!(host.cgroup_limit_bytes, Some(8 * GIB_BYTES));
     }
 
     #[test]
@@ -1539,23 +1612,51 @@ mod tests {
     }
 
     #[test]
-    fn host_ram_gib_marketed_snap_and_nearest_rounding() {
+    fn host_ram_gib_snap_within_3pct_else_floor() {
+        // Regression (S-02 fix round, MAJOR): the snap band is 3%
+        // below a power-of-two size with floor elsewhere — the
+        // original 8% band admitted a 64-minimum recipe on a true
+        // 63 GiB host.
         assert_eq!(host_ram_gib_from_bytes(64 * GIB_BYTES), 64);
-        // This host class: 65519320 kB MemTotal reads ~62.48 GiB
-        // for a marketed 64 GiB host and must snap up to 64.
+        // Marketed 64 GiB host: 65519320 kB MemTotal (~62.48 GiB,
+        // 2.4% below 64 — inside the 3% colonization band) → 64,
+        // so a 64-minimum recipe is admitted as intended.
         assert_eq!(host_ram_gib_from_bytes(65_519_320 * 1024), 64);
+        // True 63 GiB host: colonized MemTotal is ~61.5 GiB
+        // (97.6% of 63), which is 3.9% below 64 — outside the
+        // band — so it floors to 61 and a 64-minimum recipe is
+        // refused (61 < 64).
+        assert_eq!(host_ram_gib_from_bytes(61 * GIB_BYTES + GIB_BYTES / 2), 61);
+        // Just below the 3% band edge (62.08 GiB for 64): floor.
+        assert_eq!(host_ram_gib_from_bytes(62 * GIB_BYTES), 62);
+        // 118 GiB is far below the 128 band edge (124.16 GiB):
+        // floors to 118, so a 128-minimum recipe is refused.
+        assert_eq!(host_ram_gib_from_bytes(118 * GIB_BYTES), 118);
+        // Inside the 128 band (125 >= 124.16): marketed 128.
+        assert_eq!(host_ram_gib_from_bytes(125 * GIB_BYTES), 128);
+        // Non-band sizes floor — no nearest rounding (33.9 → 33,
+        // never 34).
+        assert_eq!(
+            host_ram_gib_from_bytes(33 * GIB_BYTES + GIB_BYTES * 9 / 10),
+            33
+        );
         assert_eq!(host_ram_gib_from_bytes(56 * GIB_BYTES), 56);
         assert_eq!(host_ram_gib_from_bytes(100 * GIB_BYTES), 100);
-        assert_eq!(host_ram_gib_from_bytes(33 * GIB_BYTES), 33);
         assert_eq!(host_ram_gib_from_bytes(0), 0);
     }
 
     #[test]
     fn doctor_warns_host_memory_when_counters_missing_but_stays_ok() {
         let fixture = pass_fixture();
-        assert_eq!(
-            check_named(&run_doctor(&fixture), "host_memory").status,
-            DoctorStatus::Pass
+        let pass_report = run_doctor(&fixture);
+        let passing = check_named(&pass_report, "host_memory");
+        assert_eq!(passing.status, DoctorStatus::Pass);
+        // Pass detail must show the sampled MemTotal bytes so
+        // operators see the truth behind the GiB figure.
+        assert!(
+            passing.detail.contains("68719476736"),
+            "Pass detail must include sampled MemTotal bytes: {}",
+            passing.detail
         );
         fs::remove_file(fixture.root.path.join("proc/meminfo")).expect("remove meminfo fixture");
         let report = run_doctor(&fixture);
@@ -1564,6 +1665,71 @@ mod tests {
         assert!(
             entry.detail.contains("unknown"),
             "detail must say unknown: {}",
+            entry.detail
+        );
+        assert!(
+            entry.detail.contains("stands unchanged"),
+            "with no pool known the ceiling really is unchanged: {}",
+            entry.detail
+        );
+        assert!(report.ok, "a Warn must not fail the report");
+    }
+
+    #[test]
+    fn doctor_warns_cgroup_capped_when_memtotal_missing() {
+        // Regression (S-02 fix round, MINOR 3): MemTotal missing
+        // but a finite cgroup limit known — the ceiling IS
+        // capped by the cgroup pool, so the Warn detail must
+        // say "capped", not "stands unchanged".
+        let fixture = pass_fixture();
+        fs::remove_file(fixture.root.path.join("proc/meminfo")).expect("remove meminfo fixture");
+        fixture
+            .root
+            .write("proc/self/cgroup", "0::/user.slice/test.service\n");
+        fixture.root.write(
+            "sys/fs/cgroup/user.slice/memory.max",
+            &format!("{}\n", 48 * GIB_BYTES),
+        );
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert!(
+            entry.detail.contains("capped by live pool"),
+            "detail must say the ceiling is cgroup-capped: {}",
+            entry.detail
+        );
+        assert!(
+            entry.detail.contains("finite cgroup"),
+            "detail must name the cgroup source: {}",
+            entry.detail
+        );
+        assert!(
+            !entry.detail.contains("stands unchanged"),
+            "detail must not claim unchanged when capped: {}",
+            entry.detail
+        );
+        assert!(report.ok, "a Warn must not fail the report");
+    }
+
+    #[test]
+    fn doctor_warns_host_memory_for_sub_gib_memtotal() {
+        // Regression (S-02 fix round, MINOR 2): a sub-GiB
+        // MemTotal floors to 0 GiB and must read as unknown
+        // (Warn), never doctor Pass "0 GiB". The exact tiny
+        // pool still caps the live pool.
+        let fixture = pass_fixture();
+        fixture
+            .root
+            .write("proc/meminfo", "MemTotal:       524288 kB\n");
+        let host = read_host_memory(&fixture.sys, &fixture.root.path.join("proc"));
+        assert_eq!(host.host_ram_gib(), None);
+        assert_eq!(host.live_pool_bytes(), Some(512 * 1024 * 1024));
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert!(
+            entry.detail.contains("capped by live pool 536870912 bytes"),
+            "detail must report the tiny live pool: {}",
             entry.detail
         );
         assert!(report.ok, "a Warn must not fail the report");

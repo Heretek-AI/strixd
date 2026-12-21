@@ -110,16 +110,18 @@ impl MemoryBudget {
     ///
     /// `None` (the live pool is unknown — e.g. the host counters
     /// could not be read) leaves the operator's configured ceiling
-    /// unchanged; unknown is never treated as zero. `Some(pool)`
-    /// yields `min(allocatable_bytes(), pool)`, so a host smaller
-    /// than the configuration (or a tighter `cgroup` limit) lowers
-    /// the ceiling but a larger host never raises it above the
-    /// configured [`MemoryBudget`]. Callers must pass `None` for an
-    /// unknown pool, never `Some(0)` as a stand-in for unknown.
+    /// unchanged; unknown is never treated as zero. `Some(0)` is
+    /// treated exactly like `None` (a zero pool is never a real
+    /// measurement — this guards the latent API trap of passing
+    /// a defaulted 0 for "unknown"). `Some(pool)` with
+    /// `pool > 0` yields `min(allocatable_bytes(), pool)`, so a
+    /// host smaller than the configuration (or a tighter
+    /// `cgroup` limit) lowers the ceiling but a larger host
+    /// never raises it above the configured [`MemoryBudget`].
     #[must_use]
     pub const fn allocatable_capped(self, live_pool_bytes: Option<u64>) -> u64 {
         match live_pool_bytes {
-            None => self.allocatable_bytes(),
+            None | Some(0) => self.allocatable_bytes(),
             Some(pool) => {
                 let allocatable = self.allocatable_bytes();
                 if pool < allocatable {
@@ -1309,9 +1311,10 @@ revision = "art/1.0"
         let pool_128 = 128 * 1024 * 1024 * 1024;
         assert_eq!(budget.allocatable_capped(Some(pool_128)), allocatable);
 
-        // `Some(0)` is a literal zero pool, not "unknown" — callers
-        // pass `None` for unknown (see the method docs).
-        assert_eq!(budget.allocatable_capped(Some(0)), 0);
+        // Regression (S-02 fix round, MINOR 1): `Some(0)` is the
+        // latent API trap for "unknown" — it must behave like
+        // `None`, never zero the ceiling.
+        assert_eq!(budget.allocatable_capped(Some(0)), allocatable);
     }
 
     #[test]

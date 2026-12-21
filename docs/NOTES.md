@@ -2157,21 +2157,36 @@ Decisions:
   deliberately **not** cgroup-capped, since the minimum is a
   host-size requirement and a tighter cgroup is enforced via
   the live-pool cap instead. Integer `GiB` conversion
-  (`host_ram_gib_from_bytes`) snaps a value within 8% below a
-  power-of-two GiB boundary up to that marketed size
-  (65519320 kB ≈ 62.48 GiB → 64): `MemTotal` excludes
-  kernel/firmware carve-outs, so a raw floor would refuse
-  recipes written for the marketed host size. Everything else
-  rounds to nearest GiB. The snap is used **only** for the
-  integer minimum check; the budget ceiling always uses exact
-  pool bytes.
+  (`host_ram_gib_from_bytes`, **amended in the fix round**):
+  `min_host_ram_gib` declares a *marketed* host size, but
+  `MemTotal` never equals it — kernel/firmware carve-outs
+  typically leave 97–98% visible (65519320 kB ≈ 62.48 GiB =
+  2.4% below marketed 64). A byte count within **3%** below a
+  power-of-two GiB boundary therefore reads as that marketed
+  size; **everything else is the exact floor** (no nearest
+  rounding, no upward snap). The original 8% band was a review
+  defect: it admitted a 64-minimum recipe on a true 63 GiB
+  host (colonized `MemTotal` ≈ 61.5 GiB, 3.9% below 64 — below
+  the 3% band, floors to 61, refused; regression-tested at
+  both the conversion and scheduler layers, plus 118 GiB
+  refusing 128). Residual ambiguity is inherent: a `MemTotal`
+  inside the band (e.g. exactly 63.0 GiB) is indistinguishable
+  from a marketed host minus carve-outs, so doctor's Pass
+  detail shows the sampled `MemTotal` bytes next to the GiB
+  figure. The conversion is used **only** for the integer
+  minimum check; the budget ceiling always uses exact pool
+  bytes. A sub-`GiB` `MemTotal` floors to 0 and reads as
+  **unknown** (`host_ram_gib() → None`, doctor `Warn`), while
+  its exact bytes still cap the live pool (fix round MINOR 2).
 - **Missing counter = unknown:** both-pool-unknown yields
   `None` end-to-end — core `allocatable_capped(None)` returns
   the configured allocatable unchanged, the scheduler skips
   host enforcement, and doctor reports `Warn`. `Some(0)` is
-  sanitized to `None` at the sysfs/scheduler boundaries;
-  parsers reject zero counters outright. Never 0, never a
-  default dressed as a measurement.
+  sanitized to `None` at the sysfs/scheduler boundaries **and
+  inside `allocatable_capped` itself** (fix round MINOR 1: a
+  defaulted 0 must never zero the ceiling through the core
+  API); parsers reject zero counters outright. Never 0, never
+  a default dressed as a measurement.
 - **Scheduler injection shape:** snapshot primitives at
   construction via `SlotScheduler::with_host_memory(budget,
   factory, live_pool_bytes, host_ram_gib)`; `SlotScheduler::new`
@@ -2197,12 +2212,40 @@ Decisions:
   `GatewayError::Backend(error.to_string())`.
 - **Doctor (minimal S-02 slice only):** one `host_memory`
   check — `Pass` when `MemTotal` is known (detail reports
-  host GiB, live-pool bytes, cgroup-cap note, and the raw
-  `GTT`/`VRAM` totals or `unknown`), `Warn` when unknown
-  (`Warn` never fails `DoctorReport.ok`). It is derived from
-  the existing `doctor()` roots (`sys_root/fs/cgroup`,
-  grandparent of `proc_status`), so `doctor()`'s signature is
-  unchanged for the CLI and gateway callers. The full doctor
-  shape is S-18 (later issue); `check_host_memory` +
-  `HostMemory` are the seam it extends.
+  host GiB, sampled `MemTotal` bytes, live-pool bytes,
+  cgroup-cap note, and the raw `GTT`/`VRAM` totals or
+  `unknown`), `Warn` when unknown (`Warn` never fails
+  `DoctorReport.ok`). The `Warn` detail distinguishes
+  *ceiling capped by the live pool* (finite `cgroup` limit or
+  sub-`GiB` `MemTotal` known — fix round MINOR 3; the CLI
+  boot log uses the same three-way wording) from *ceiling
+  unchanged* (no pool known). It is derived from the existing
+  `doctor()` roots (`sys_root/fs/cgroup`, grandparent of
+  `proc_status`), so `doctor()`'s signature is unchanged for
+  the CLI and gateway callers. The full doctor shape is S-18
+  (later issue); `check_host_memory` + `HostMemory` are the
+  seam it extends.
+
+**Fix round (review defects).** MAJOR: snap 8%→3% + floor
+elsewhere (see Host RAM bullet; regression tests pin
+62.48→64 admit, 61.5→61 refuse-64, 118→118 refuse-128, and
+scheduler-level 63 refuses 64 / admits 63). MINOR 1:
+`allocatable_capped(Some(0))` == `allocatable_capped(None)`.
+MINOR 2: sub-`GiB` `MemTotal` → `host_ram_gib()` `None` →
+doctor `Warn` (tiny-pool bytes still cap the pool).
+MINOR 3: doctor/CLI wording now reflects capped-vs-unchanged
+truth (fixture asserts “capped by live pool … finite
+cgroup” and the absence of “stands unchanged”). MINOR 4:
+the `..`-containment trap now sits at the real escape target
+(`<root>/sys/etc/evil` for cgroup root
+`<root>/sys/fs/cgroup` joined with `../../etc/evil`) so an
+unfiltered join *would* find it — the old `<root>/etc/evil`
+trap was unreachable either way. Symlink components under
+the cgroup root are **followed** by the plain `fs` reads
+(pinned by a dedicated test): accepted low risk, because
+the live roots are kernel-controlled and the containment
+guarantee covers the lexical `..` supplied via
+`/proc/self/cgroup`, not symlink resolution under a trusted
+root — changing that would be a deliberate, separately
+reviewed decision.
 

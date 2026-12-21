@@ -501,7 +501,9 @@ fn catalog_maps(
 /// The live host memory is read once here (S-02) and injected
 /// into the scheduler worker: the effective ceiling is capped
 /// at the live pool and `min_host_ram_gib` is enforced. Unknown
-/// counters warn and leave the configured ceiling unchanged.
+/// host RAM warns: with a known live pool (finite `cgroup`
+/// limit) the ceiling is still capped by it; with no pool at
+/// all the configured ceiling stands unchanged.
 fn build_scheduler_backend(
     config: &StrixdConfig,
     routes: Vec<Route>,
@@ -519,7 +521,15 @@ fn build_scheduler_backend(
                 "host memory read for the Memory Budget ceiling (S-02)"
             );
         }
-        _ => {
+        (Some(pool_bytes), None) => {
+            warn!(
+                live_pool_bytes = pool_bytes,
+                "host RAM unknown (MemTotal missing, unreadable, or below 1 GiB); \
+                 Memory Budget ceiling capped by the live pool and \
+                 min_host_ram_gib enforcement is skipped"
+            );
+        }
+        (None, _) => {
             warn!(
                 "host memory counters unknown (MemTotal/cgroup unreadable); \
                  configured Memory Budget ceiling stands unchanged and \
