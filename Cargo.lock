@@ -1958,6 +1958,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "strixd-core",
  "strixd-runtime",
  "strixd-store",
@@ -1965,6 +1966,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

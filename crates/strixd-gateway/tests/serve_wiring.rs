@@ -28,6 +28,7 @@ use strixd_runtime::{EngineAdapter, LaunchCommand, LaunchRequest, RuntimeError, 
 use strixd_store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tracing_subscriber::prelude::*;
 
 /// Serializes tests that bind the deterministic scheduler ports
 /// (19000+): cargo runs integration tests in parallel threads, and
@@ -378,45 +379,108 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
     )
 }
 
+/// Field collector for [`RecordingLayer`]: appends
+/// `name=value` pairs to the rendered warning line.
+struct Collector<'a>(&'a mut String);
+
+impl tracing::field::Visit for Collector<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+}
+
+/// `tracing` layer recording formatted `WARN` events (finding
+/// 13). Installed as the GLOBAL default subscriber for this
+/// test process (once, guarded): scoped dispatch does not cross
+/// to the scheduler worker thread, but the global default does.
+/// Only this test's slot id is asserted, so concurrent test
+/// warnings cannot false-positive it.
+struct RecordingLayer {
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl<S> tracing_subscriber::layer::Layer<S> for RecordingLayer
+where
+    S: tracing::Subscriber,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut line = format!("WARN {}", event.metadata().target());
+        event.record(&mut Collector(&mut line));
+        // `message` is a record_debug field for literal messages:
+        // it lands in the collected line via record_debug above.
+        self.events.lock().expect("events lock").push(line);
+    }
+}
+
 #[tokio::test]
 async fn slot_load_succeeds_when_store_write_fails_and_persists_when_healthy() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
 
-    // Failure injection: a closed pool makes the best-effort
-    // persistence sink fail on every write. The load itself must
-    // still succeed (warning logged inside the worker). The
-    // backend is `mem::forget`-ed afterwards: dropping it would
-    // drain through the closed pool (30s acquire timeouts in the
-    // shutdown sweep) — the injected failure is the point here,
-    // teardown is not under test.
-    let broken = Store::connect_memory().await.expect("memory store");
-    broken.pool().close().await;
-    let dead_backend = fake_backend(Some(broken));
+    // Failure injection (recoverable): a trigger rejecting
+    // INSERTs into `slots` makes every persistence-sink write
+    // fail while reads keep working — cleaner teardown than a
+    // closed pool, and the same warn-path coverage (finding 13
+    // captures the warning below).
+    let dir = unique_temp_dir("store-failure");
+    let broken = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    sqlx::query(
+        "CREATE TRIGGER fail_slot_insert BEFORE INSERT ON slots \
+         BEGIN SELECT RAISE(ABORT, 'injected slot-write failure'); END",
+    )
+    .execute(broken.pool())
+    .await
+    .expect("install slot-write trigger");
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let layer = RecordingLayer {
+        events: Arc::clone(&events),
+    };
+    // Global default (once): the worker thread inherits it,
+    // unlike scoped task-local dispatch.
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let _installed = tracing::subscriber::set_global_default(subscriber);
+    let dead_backend = fake_backend(Some(broken.clone()));
     let target = dead_backend
         .ensure_loaded("fake-model")
         .await
         .expect("load must succeed despite store-write failure");
+    // Unload so teardown completes cleanly (trigger only blocks
+    // INSERTs; deletes still work).
+    let _ = dead_backend.unload_slot("fake-model").await;
+    drop(dead_backend);
     assert!(
         target.base_url.starts_with("http://127.0.0.1:"),
         "target: {}",
         target.base_url
     );
     assert_eq!(target.engine, Engine::LlamaCpp);
-    // Kill the child before forgetting: a forgotten backend
-    // leaks its engine listener onto the next test's port.
-    let child_pid = dead_backend
-        .list_slots()
-        .await
-        .iter()
-        .find(|slot| slot.id == "fake-model")
-        .and_then(|slot| slot.pid)
-        .expect("failed-store slot pid");
-    let _ = tokio::process::Command::new("kill")
-        .args(["-KILL", &child_pid.to_string()])
-        .status()
-        .await;
-    std::mem::forget(dead_backend);
-
+    // Finding 13: the sink's best-effort warning naming this
+    // Slot must have been emitted (worker thread event).
+    let captured = events.lock().expect("events lock").clone();
+    assert!(
+        captured
+            .iter()
+            .any(|line| line.contains("fake-model")
+                && line.contains("failed to persist slot record")),
+        "expected a WARN naming slot fake-model, captured: {captured:?}"
+    );
+    broken.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
     // Healthy store: the load persists a Running row, pin mirrors
     // into it, and unload deletes it. File-backed (production
     // shape): the 1-connection memory pool stalls backend drop()
@@ -1143,10 +1207,15 @@ async fn failed_row_survives_unload_ok_false_attempt() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Unpin durability (`CodeRabbit` #93 finding 12): an acknowledged
-/// unpin whose store write fails must NOT be reversed by a later
-/// reuse load restoring the stale stored pin. The live pin wins
-/// for already-live Slots; only NEW loads inherit stored pins.
+/// Unpin durability (`CodeRabbit` #93 findings 12+17+18): an
+/// acknowledged unpin whose store write fails must NOT be
+/// reversed by a later REUSE load restoring the stale stored
+/// pin. Failure is injected RECOVERABLY (a trigger rejecting
+/// pinned-column updates), so the stored row stays READABLE and
+/// provably still pinned while the live Slot is unpinned —
+/// before reuse. Removing the identity-based reuse guard must
+/// fail this test (the reuse would re-pin live + overwrite the
+/// row through the now-healthy store).
 #[tokio::test]
 async fn acknowledged_unpin_survives_reuse_despite_store_write_failure() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
@@ -1166,9 +1235,17 @@ async fn acknowledged_unpin_survives_reuse_despite_store_write_failure() {
             .pinned
     );
 
-    // Break the store, then unpin: the API acknowledges (live
-    // pin cleared) but the persisted row keeps pinned=true.
-    store.pool().close().await;
+    // Inject a RECOVERABLE write failure scoped to pinned flips:
+    // RAISE(ABORT) on UPDATE of pinned only. Reads keep working.
+    sqlx::query(
+        "CREATE TRIGGER fail_pin_update BEFORE UPDATE OF pinned ON slots \
+         BEGIN SELECT RAISE(ABORT, 'injected pin-write failure'); END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("install pin-write trigger");
+
+    // Unpin: acknowledged live, but the persisted write fails.
     assert!(
         backend
             .pin_slot("fake-model", false)
@@ -1177,8 +1254,31 @@ async fn acknowledged_unpin_survives_reuse_despite_store_write_failure() {
         "unpin must succeed live despite store failure"
     );
 
-    // Reuse the live Slot through a chat-style ensure: the stale
-    // stored pin must NOT be restored (finding 12).
+    // Pre-reuse divergence proven READABLE: live unpinned,
+    // stored row still pinned=true.
+    assert!(
+        backend.list_slots().await.iter().all(|slot| !slot.pinned),
+        "live slot must be unpinned after acknowledged unpin"
+    );
+    assert!(
+        store
+            .get_slot("fake-model")
+            .await
+            .expect("stored row still readable")
+            .expect("row present")
+            .pinned,
+        "stored row must still claim pinned (write was rejected)"
+    );
+
+    // Remove the injection: the reuse load's reads must now see
+    // stored pinned=true — THIS is what makes the test fail if
+    // the reuse pin-restore guard is removed.
+    sqlx::query("DROP TRIGGER fail_pin_update")
+        .execute(store.pool())
+        .await
+        .expect("drop pin-write trigger");
+
+    // Reuse the SAME live Slot through a chat-style ensure.
     backend
         .ensure_loaded("fake-model")
         .await
@@ -1188,6 +1288,18 @@ async fn acknowledged_unpin_survives_reuse_despite_store_write_failure() {
         live.iter().all(|slot| !slot.pinned),
         "acknowledged unpin must not be reversed on reuse: {live:?}"
     );
+    // And the persisted row must now reflect the live pin (the
+    // reuse upsert wrote pinned=false), not a restored true.
+    assert!(
+        !store
+            .get_slot("fake-model")
+            .await
+            .expect("get slot after reuse")
+            .expect("row present")
+            .pinned,
+        "reuse persist must keep the live (unpinned) state"
+    );
     drop(backend);
+    store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

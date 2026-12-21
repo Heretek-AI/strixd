@@ -1994,3 +1994,32 @@ their live pin, so an acknowledged unpin whose store write
 failed is never reversed by reuse. Test: unpin against a closed
 pool, then reuse — still unpinned.
 
+**CodeRabbit fix round 3 (PR #93, 6 findings, all verified valid).**
+(13) Store-failure warning asserted: a recording `tracing` layer
+(global default — scoped dispatch does not cross to the worker
+thread) captures the sink's `warn!`; the failed-store load test
+asserts a `WARN` naming slot `fake-model` ("failed to persist
+slot record") alongside load success. Injection is now a
+recoverable trigger (`RAISE(ABORT)` on `slots` INSERT), so
+teardown is clean; `sqlx` + `tracing-subscriber` added as
+gateway dev-dependencies (both already in the lockfile/workspace;
+`cargo deny` green). (14) `RouteClaimGuard` holds the alias claim
+until its detached cleanup finishes (retry 409s meanwhile) and
+scopes the delete to its OWN row (`created_at` from the
+upsert `RETURNING`), so a successor's row can never be deleted
+by alias; successor-survival regression test added. (15+16)
+`add_route` now returns `Result` (enqueue confirmation = send
+completion; closed worker = `Err`): `create_route` spawns the
+send detached and awaits ONLY its oneshot confirmation before
+201; on failure the still-armed guard rolls back claim + own
+row and the handler answers `503` via `backend_error`. (17)
+Pin restore derives new-vs-reused from the load itself by PID
+identity against the pre-load snapshot — NOT `last_used`, which
+the scheduler stamps on reuse (verified empirically: composite
+identity never matched) — so a prune+respawn Slot (new pid)
+inherits the stored pin while a reused Slot (same pid) keeps
+its live pin. (18) Unpin test reworked: trigger-based
+recoverable failure, readable stored row asserted still-pinned
++ live unpinned BEFORE reuse; removing the identity guard
+re-pins on reuse and fails the test.
+

@@ -167,10 +167,14 @@ pub trait SlotBackend: Send + Sync {
     }
 
     /// Registers a runtime-created `Route` so later proxy requests
-    /// can resolve it. Default: no-op (mock backends resolve any
+    /// can resolve it. Resolves once the route is ENQUEUED to the
+    /// backend worker (finding 15: callers confirming before
+    /// answering success); `Err` when the worker is gone
+    /// (finding 16: never report success for an unregistered
+    /// route). Default: no-op `Ok` (mock backends resolve any
     /// alias; the gateway state list is the registry there).
-    fn add_route(&self, _route: Route) -> BackendFuture<()> {
-        Box::pin(async {})
+    fn add_route(&self, _route: Route) -> BackendFuture<Result<(), GatewayError>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -790,15 +794,23 @@ impl SchedulerWorker {
         })?;
         let slot_id = slot_id_for_alias(alias);
         let now_ms = now_unix_ms();
-        // Was this Slot already live BEFORE the load? The
-        // scheduler returns existing Slots unchanged (`ensure_
-        // loaded` fast path), and only a NEW Slot may inherit a
-        // stored pin (finding 12).
-        let pre_existing = self
+        // Pre-load snapshot identity for the returned Slot
+        // (finding 12+17): `ensure_loaded` returns an existing
+        // live Slot unchanged EXCEPT `last_used_at_unix_ms`
+        // (stamped with the caller's `now_ms`), so PID is the
+        // stable identity: equality with this snapshot proves
+        // reuse. A membership-only check (`pre_existing`) goes
+        // stale when the Engine exits between the snapshot prune
+        // and the load's own prune — the load then spawns a NEW
+        // Slot (new pid) that must still inherit the stored pin,
+        // while a truly reused Slot keeps its live pin
+        // (acknowledged unpin wins).
+        let snapshot_pid: Option<Option<u32>> = self
             .scheduler
             .list_slots()
             .iter()
-            .any(|slot| slot.id == slot_id);
+            .find(|slot| slot.id == slot_id)
+            .map(|slot| slot.pid);
         // Clone the owned Slot out of the scheduler result before
         // the sweep: the scheduler borrow must end first.
         let load = match self
@@ -836,7 +848,17 @@ impl SchedulerWorker {
         // silently reverse an acknowledged unpin whose store
         // write failed.
         let mut record = slot_record(&slot, now_ms);
-        if !pre_existing
+        // NEW-vs-REUSED from the load itself (finding 17): the
+        // returned Slot is the snapshot Slot only when its pid
+        // matches exactly (the scheduler stamps `now_ms` into
+        // `last_used` on reuse, so that field cannot identify).
+        // `Some(None) == Some(None)` (both pids unknown) also
+        // counts as reuse — the pre-load slot was live either
+        // way. A reused Slot keeps its live pin; a genuinely new
+        // Slot (no snapshot, or a different pid after
+        // prune+respawn) inherits the stored pin.
+        let reused = snapshot_pid.is_some_and(|pid| pid == slot.pid);
+        if !reused
             && let Some(store) = self.store.as_ref()
             && let Ok(Some(stored)) = store.get_slot(&slot_id).await
             && stored.pinned
@@ -1045,12 +1067,21 @@ impl SlotBackend for SchedulerBackend {
         Box::pin(async move { recipes })
     }
 
-    fn add_route(&self, route: Route) -> BackendFuture<()> {
+    fn add_route(&self, route: Route) -> BackendFuture<Result<(), GatewayError>> {
         let sender = self.sender.clone();
         Box::pin(async move {
-            if let Some(sender) = sender {
-                let _ = sender.send(BackendCommand::AddRoute { route }).await;
-            }
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            // Enqueue confirmation is the send itself completing
+            // (the bounded channel accepted the command). A
+            // closed worker channel is an error, never silent 201.
+            sender
+                .send(BackendCommand::AddRoute { route })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))
         })
     }
 }
