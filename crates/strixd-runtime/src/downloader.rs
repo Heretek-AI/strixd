@@ -9,10 +9,11 @@
 //! never left claiming progress that did not happen).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use strixd_core::budget::{UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_READ_IDLE};
 use strixd_store::{DownloadRecord, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedSender;
@@ -143,8 +144,8 @@ impl Downloader {
     /// silently falling back to a policy-free client.
     pub fn with_default_client() -> Result<Self, RuntimeError> {
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .read_timeout(UPSTREAM_READ_IDLE)
             .redirect(redirect_policy())
             .build()?;
         Ok(Self { client })

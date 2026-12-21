@@ -68,6 +68,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
 use strixd_core::{Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotState, SlotTombstone};
 use tracing::{info, warn};
 
@@ -111,11 +112,12 @@ pub const SLOT_TOMBSTONE_RING_CAPACITY: usize = 64;
 /// Consecutive failed watchdog health probes after which a live
 /// `Running` `Slot` is flagged `stalled` (S-05). The `Slot` is
 /// reported only — never killed, never dispatch-gated on this flag.
-const STALL_PROBE_FAILURE_THRESHOLD: u32 = 3;
-/// Per-probe bound for watchdog health re-probes (S-05): short
-/// enough that a hung-but-accepting `Engine` cannot wedge the tick
+/// The strike count is watchdog policy and stays here; the probe
+/// timeout itself is a lifecycle budget (S-06,
+/// `strixd_core::budget::WATCHDOG_PROBE_TIMEOUT`): short enough
+/// that a hung-but-accepting `Engine` cannot wedge the tick
 /// (probes run sequentially over the few live `Slot`s).
-const WATCHDOG_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const STALL_PROBE_FAILURE_THRESHOLD: u32 = 3;
 
 /// Per-`Slot` crash-loop breaker state (S-03), keyed by slot id
 /// outside the live-`Slot` map: a failed confirmed-cleanup load
@@ -843,7 +845,11 @@ impl SlotScheduler {
                 // Live wins (S-05): a successful (re)load removes
                 // any tombstone for this id (flap count persists).
                 self.clear_tombstone_for(&slot.id);
-                slot.state = SlotState::Running;
+                transition_slot_state(
+                    &mut slot,
+                    SlotState::Running,
+                    "starter outcome sync refused",
+                );
                 slot.pinned = false;
                 slot.last_used_at_unix_ms = now_ms;
                 self.slots[index].slot = slot;
@@ -869,7 +875,11 @@ impl SlotScheduler {
                 let retained = matches!(error, RuntimeError::TerminationUnconfirmed { .. });
                 if retained {
                     let mut failed = outcome.slot;
-                    failed.state = SlotState::Failed;
+                    transition_slot_state(
+                        &mut failed,
+                        SlotState::Failed,
+                        "retained-failure sync refused",
+                    );
                     failed.last_used_at_unix_ms = now_ms;
                     self.slots[index].slot = failed;
                     self.slots[index].supervisor = None;
@@ -995,11 +1005,14 @@ impl SlotScheduler {
                     detail: "slot starter thread is gone; exit unconfirmed".to_string(),
                 });
             }
-            // Bounded wait: starter stop() itself is bounded
-            // (TERM grace + bounded reap); allow generous margin.
-            return match tokio::time::timeout(std::time::Duration::from_secs(30), async move {
-                ack_rx.recv().unwrap_or(false)
-            })
+            // Bounded wait derived from the lifecycle budgets
+            // (S-06): one unload worst case (terminate calls +
+            // stop grace + reap) — the starter's own stop() is
+            // bounded by exactly those phases.
+            return match tokio::time::timeout(
+                Duration::from_secs(lifecycle_timeout_s(0, 1)),
+                async move { ack_rx.recv().unwrap_or(false) },
+            )
             .await
             {
                 Ok(true) => Ok(()),
@@ -1284,7 +1297,13 @@ impl SlotScheduler {
             for snapshot in snapshots {
                 let managed = &mut self.slots[index];
                 if snapshot.state != SlotState::Running {
-                    managed.slot.state = snapshot.state;
+                    // Guarded (S-06): snapshots are applied
+                    // through the legal table (with catch-up for
+                    // the un-emitted initial `Starting` — see
+                    // `sync_snapshot_state`); an illegal snapshot
+                    // is refused (warn-logged) rather than
+                    // free-assigned over the record.
+                    sync_snapshot_state(&mut managed.slot, snapshot.state);
                 }
                 managed.slot.pid = snapshot.pid;
             }
@@ -1320,9 +1339,11 @@ impl SlotScheduler {
                     let mut slot = outcome.slot;
                     // Live wins (S-05): see `await_pending_outcome`.
                     self.clear_tombstone_for(&slot.id);
-                    if slot.state != SlotState::Running {
-                        slot.state = SlotState::Running;
-                    }
+                    transition_slot_state(
+                        &mut slot,
+                        SlotState::Running,
+                        "reconciled outcome sync refused",
+                    );
                     self.slots[index].slot = slot;
                     self.slots[index].supervisor = None;
                 }
@@ -1337,7 +1358,11 @@ impl SlotScheduler {
                     self.record_crash_loop_failure(&failed_slot_id, failure_ms);
                     if matches!(error, RuntimeError::TerminationUnconfirmed { .. }) {
                         let mut failed = outcome.slot;
-                        failed.state = SlotState::Failed;
+                        transition_slot_state(
+                            &mut failed,
+                            SlotState::Failed,
+                            "reconciled retained-failure sync refused",
+                        );
                         self.slots[index].slot = failed;
                         self.slots[index].supervisor = None;
                     } else {
@@ -1654,6 +1679,47 @@ impl SlotScheduler {
             })
             .map(|(index, _)| index)
     }
+}
+
+/// Guarded `Slot` state move for scheduler-side sync sites
+/// (S-06): snapshots/outcomes are supervisor-authoritative, so
+/// the target is applied through [`Slot::transition`] — a no-op
+/// when the record already carries it, warn-logged and refused
+/// when illegal. Never forced: forcing is reserved for the
+/// supervisor's confirmed-cleanup completion.
+fn transition_slot_state(slot: &mut Slot, to: SlotState, context: &str) {
+    if slot.state == to {
+        return;
+    }
+    if let Err(error) = slot.transition(to, false) {
+        warn!(
+            slot_id = %slot.id,
+            from = %slot.state.as_str(),
+            to = %to.as_str(),
+            "{context}: {error}"
+        );
+    }
+}
+
+/// Snapshot catch-up for pending records (S-06 companion): the
+/// supervisor assigns the initial `Starting` directly (no sink
+/// emission), so the first emitted snapshot a `Pending` record
+/// sees may already be `Warming` (or `Failed`) — phases ahead of
+/// it. Replay the missed legal step (`Pending -> Starting`) on
+/// the way, so the record only ever moves along legal edges;
+/// anything else is refused warn-logged via
+/// [`transition_slot_state`].
+fn sync_snapshot_state(slot: &mut Slot, snapshot_state: SlotState) {
+    if slot.state == SlotState::Pending
+        && matches!(snapshot_state, SlotState::Warming | SlotState::Failed)
+    {
+        transition_slot_state(
+            slot,
+            SlotState::Starting,
+            "pending snapshot catch-up refused",
+        );
+    }
+    transition_slot_state(slot, snapshot_state, "pending snapshot sync refused");
 }
 
 /// Wall-clock Unix epoch milliseconds for entry-point prune

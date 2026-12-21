@@ -43,6 +43,10 @@ use rust_embed::Embed;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use strixd_core::budget::{
+    HEALTH_INTERVAL, HEALTH_TIMEOUT, REAP_WAIT, STOP_GRACE, UPSTREAM_CONNECT_TIMEOUT,
+    UPSTREAM_READ_IDLE, lifecycle_timeout_s,
+};
 use strixd_core::{
     ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone, StrixdConfig,
 };
@@ -635,6 +639,13 @@ impl Drop for SchedulerBackend {
         let sender = self.sender.take();
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        // Derived shutdown budgets (S-06), numerically identical
+        // to the historical bounds: the ack wait covers one
+        // worst-case unload plus a stop-grace margin for the
+        // blocking send/queue ahead of it; the done wait adds one
+        // reap bound for the helper's report hop.
+        let ack_budget_s = lifecycle_timeout_s(0, 1) + STOP_GRACE.as_secs();
+        let done_budget_s = ack_budget_s + REAP_WAIT.as_secs();
         let helper = sender.as_ref().map(|sender| {
             let sender = sender.clone();
             std::thread::Builder::new()
@@ -646,9 +657,12 @@ impl Drop for SchedulerBackend {
                         .build();
                     let drained = runtime.is_ok_and(|runtime| {
                         runtime.block_on(async {
-                            tokio::time::timeout(std::time::Duration::from_secs(35), ack_rx)
-                                .await
-                                .is_ok_and(|result| result.is_ok())
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(ack_budget_s),
+                                ack_rx,
+                            )
+                            .await
+                            .is_ok_and(|result| result.is_ok())
                         })
                     });
                     let _ = done_tx.send(drained);
@@ -657,7 +671,7 @@ impl Drop for SchedulerBackend {
         // No helper ran (spawn refused): report accurately, detach.
         let drained = if let Some(Ok(_helper)) = helper {
             done_rx
-                .recv_timeout(std::time::Duration::from_secs(40))
+                .recv_timeout(std::time::Duration::from_secs(done_budget_s))
                 .unwrap_or(false)
         } else {
             warn!("scheduler shutdown helper unavailable; detaching worker");
@@ -1071,8 +1085,8 @@ impl SchedulerWorker {
                 self.mode,
                 self.image.clone(),
                 now_ms,
-                Duration::from_secs(300),
-                Duration::from_secs(1),
+                HEALTH_TIMEOUT,
+                HEALTH_INTERVAL,
             )
             .await
         {
@@ -1760,16 +1774,17 @@ impl Clone for GatewayState {
 
 /// Builds the upstream HTTP client: loopback `http` plus `https`
 /// with native roots, no total timeout (long generations), a
-/// bounded redirect policy, and a 30-second read-idle timeout
-/// inherited from the runtime downloader policy.
+/// bounded redirect policy, and the shared upstream connect /
+/// read-idle budgets (`strixd_core::budget`, S-06) also used by
+/// the runtime fetch clients.
 ///
 /// # Errors
 ///
 /// Returns [`GatewayError::HttpClient`] when the client cannot build.
 pub fn upstream_client() -> Result<reqwest::Client, GatewayError> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .read_timeout(UPSTREAM_READ_IDLE)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| GatewayError::HttpClient(error.to_string()))

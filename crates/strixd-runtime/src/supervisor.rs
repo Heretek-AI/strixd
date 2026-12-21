@@ -18,6 +18,10 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use strixd_core::budget::{
+    HEALTH_INTERVAL, HEALTH_REQUEST_TIMEOUT, HEALTH_TIMEOUT, PUMP_DRAIN_TIMEOUT, REAP_WAIT,
+    SENTINEL_TIMEOUT, SIGNAL_CALL_TIMEOUT, STOP_GRACE, TERMINATE_CALL_TIMEOUT,
+};
 use strixd_core::{Slot, SlotState};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -29,21 +33,17 @@ use crate::error::RuntimeError;
 
 /// Maximum number of log lines retained per `Slot`.
 const LOG_RING_CAPACITY: usize = 500;
-/// Hard bound for reaping a (`SIGKILL`-ed) child.
-const REAP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Grace period between `SIGTERM` and `SIGKILL` in [`SlotSupervisor::stop`].
-const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a signalled child to exit.
+/// Local poll cadence, not a lifecycle budget (S-06 boundary:
+/// `strixd_core::budget` owns the phase bounds, not poll ticks).
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// Bound for draining log pumps to EOF after child exit.
-const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default opt-in sentinel timeout (S-04): one short completion
-/// must answer within 30s. Slow-prefill false positives are the
-/// accepted tradeoff of an opt-in probe; recipes that enable the
-/// sentinel accept this bound (see `docs/NOTES.md`).
-pub(crate) const DEFAULT_SENTINEL_TIMEOUT: Duration = Duration::from_secs(30);
+/// must answer within the budget sentinel bound. Slow-prefill
+/// false positives are the accepted tradeoff of an opt-in probe;
+/// recipes that enable the sentinel accept this bound (see
+/// `docs/NOTES.md`).
+pub(crate) const DEFAULT_SENTINEL_TIMEOUT: Duration = SENTINEL_TIMEOUT;
 
 /// A launch: the `Slot` record to update, the command to spawn, and
 /// the health-wait parameters.
@@ -79,16 +79,17 @@ pub struct SlotLaunch {
 }
 
 impl SlotLaunch {
-    /// A launch with a 300-second health timeout and 1-second poll
-    /// interval (model loads are slow).
+    /// A launch with the central lifecycle health budget (S-06:
+    /// `strixd_core::budget::HEALTH_TIMEOUT` / `HEALTH_INTERVAL`;
+    /// model loads are slow).
     #[must_use]
     pub fn new(slot: Slot, command: crate::adapters::LaunchCommand, health_url: String) -> Self {
         Self {
             slot,
             command,
             health_url,
-            health_timeout: Duration::from_secs(300),
-            health_interval: Duration::from_secs(1),
+            health_timeout: HEALTH_TIMEOUT,
+            health_interval: HEALTH_INTERVAL,
             readiness_url: None,
             sentinel: false,
             sentinel_timeout: DEFAULT_SENTINEL_TIMEOUT,
@@ -161,12 +162,13 @@ impl SlotSupervisor {
     pub fn new(adapter: Box<dyn EngineAdapter>) -> Self {
         Self {
             adapter,
-            // Bounded per-poll (2s): an accept-and-stall peer must
-            // not wedge health polling past its deadline. Fail fast
-            // on build error rather than falling back unbounded.
+            // Bounded per-poll (health request budget): an
+            // accept-and-stall peer must not wedge health polling
+            // past its deadline. Fail fast on build error rather
+            // than falling back unbounded.
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .connect_timeout(Duration::from_secs(2))
+                .timeout(HEALTH_REQUEST_TIMEOUT)
+                .connect_timeout(HEALTH_REQUEST_TIMEOUT)
                 .build()
                 .expect("health client build (bounded timeouts are required)"),
             child: None,
@@ -260,7 +262,12 @@ impl SlotSupervisor {
         self.container_runtime = Some(launch.command.program.clone());
         self.state_tx.clone_from(&launch.state_tx);
         let mut slot = launch.slot.clone();
-        slot.state = SlotState::Starting;
+        // Guarded (S-06): a launch record must enter via Pending;
+        // anything else is a caller bug, refused before spawn.
+        slot.transition(SlotState::Starting, false)
+            .map_err(|error| {
+                RuntimeError::InvalidLaunch(format!("slot {} cannot start: {error}", slot.id))
+            })?;
         slot.pid = None;
         self.slot = Some(slot);
 
@@ -275,7 +282,7 @@ impl SlotSupervisor {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                self.set_state(SlotState::Failed);
+                self.set_state(SlotState::Failed, false);
                 return Err(error.into());
             }
         };
@@ -303,7 +310,7 @@ impl SlotSupervisor {
                 );
                 self.child = None;
                 self.drain_pumps().await;
-                self.set_state(SlotState::Failed);
+                self.set_state(SlotState::Failed, false);
                 return Err(RuntimeError::InvalidLaunch(detail));
             }
             let remaining = launch
@@ -319,7 +326,7 @@ impl SlotSupervisor {
                     // the Failed slot record) so the caller retains
                     // ownership and can retry stop() instead of the
                     // supervisor being discarded over a live child.
-                    self.set_state(SlotState::Failed);
+                    self.set_state(SlotState::Failed, false);
                     return Err(RuntimeError::TerminationUnconfirmed {
                         slot_id: self
                             .slot
@@ -329,7 +336,7 @@ impl SlotSupervisor {
                     });
                 }
                 self.drain_pumps().await;
-                self.set_state(SlotState::Failed);
+                self.set_state(SlotState::Failed, false);
                 return Err(RuntimeError::HealthTimeout {
                     url: launch.health_url.clone(),
                     timeout_secs: launch.health_timeout.as_secs(),
@@ -347,7 +354,7 @@ impl SlotSupervisor {
         // failure (never a preflight refusal).
         let model_hint = self.wait_readiness(&launch, started).await?;
         self.run_sentinel(&launch, model_hint).await?;
-        self.set_state(SlotState::Running);
+        self.set_state(SlotState::Running, false);
         Ok(())
     }
 
@@ -366,7 +373,7 @@ impl SlotSupervisor {
         let Some(url) = launch.readiness_url.clone() else {
             return Ok(None);
         };
-        self.set_state(SlotState::Warming);
+        self.set_state(SlotState::Warming, false);
         loop {
             if let Some(status) = self.poll_child() {
                 let detail = format!("child exited ({status}) during readiness probe");
@@ -479,7 +486,7 @@ impl SlotSupervisor {
     /// like the historical health-timeout path.
     async fn fail_after_spawn(&mut self, error: RuntimeError) -> RuntimeError {
         if !self.kill_and_reap().await {
-            self.set_state(SlotState::Failed);
+            self.set_state(SlotState::Failed, false);
             return RuntimeError::TerminationUnconfirmed {
                 slot_id: self
                     .slot
@@ -489,12 +496,12 @@ impl SlotSupervisor {
             };
         }
         self.drain_pumps().await;
-        self.set_state(SlotState::Failed);
+        self.set_state(SlotState::Failed, false);
         error
     }
 
     /// Gracefully stops the child: `SIGTERM` (via the `kill`
-    /// program), up to [`STOP_GRACE`] to exit, then `SIGKILL`
+    /// program), up to the stop-grace budget to exit, then `SIGKILL`
     /// escalation and a final `wait` so no zombie remains. The
     /// `Slot` ends `Stopped`; stopping an already-stopped or
     /// absent child is a no-op success.
@@ -509,7 +516,7 @@ impl SlotSupervisor {
         if self.child.is_none() {
             return Ok(());
         }
-        self.set_state(SlotState::Stopping);
+        self.set_state(SlotState::Stopping, false);
         if let Some(mut child) = self.child.take() {
             let termed = self.terminate_child(&mut child, "-TERM").await;
             self.child = Some(child);
@@ -548,7 +555,12 @@ impl SlotSupervisor {
         }
         debug_assert!(self.exit_confirmed());
         self.drain_pumps().await;
-        self.set_state(SlotState::Stopped);
+        // Confirmed-cleanup force site (S-06): the child exit is
+        // confirmed above, so force `Stopped` even if the record
+        // drifted out of `Stopping` (e.g. an exit poll stamped
+        // `Failed` first) — a reaped `Slot` must never strand in a
+        // non-terminal state.
+        self.set_state(SlotState::Stopped, true);
         Ok(())
     }
 
@@ -588,7 +600,7 @@ impl SlotSupervisor {
                 Some(SlotState::Starting | SlotState::Warming | SlotState::Running)
             )
         {
-            self.set_state(SlotState::Failed);
+            self.set_state(SlotState::Failed, false);
         }
         status
     }
@@ -691,10 +703,33 @@ impl SlotSupervisor {
         }
     }
 
-    fn set_state(&mut self, state: SlotState) {
-        if let Some(slot) = self.slot.as_mut() {
-            slot.state = state;
-            slot.last_used_at_unix_ms = now_unix_ms();
+    /// Guarded state move (S-06): applies `state` through
+    /// [`Slot::transition`] and stamps/emits only on success. An
+    /// illegal unforced transition is warn-logged and refused —
+    /// the physical lifecycle (spawn/kill/reap already in flight)
+    /// continues regardless, and a later confirmed-cleanup force
+    /// site (`Stopped` after a confirmed exit) rescues the record.
+    fn set_state(&mut self, state: SlotState, force: bool) {
+        let applied = match self.slot.as_mut() {
+            Some(slot) => match slot.transition(state, force) {
+                Ok(()) => {
+                    slot.last_used_at_unix_ms = now_unix_ms();
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        slot_id = %slot.id,
+                        from = %slot.state.as_str(),
+                        to = %state.as_str(),
+                        "refusing illegal slot state transition: {error}"
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
+        if !applied {
+            return;
         }
         if let Some(tx) = self.state_tx.as_ref()
             && let Some(slot) = self.slot.as_ref()
@@ -797,9 +832,9 @@ where
 }
 
 /// Waits for `child` to exit with a hard bound. Returns `true` when
-/// the child exited within [`REAP_TIMEOUT`].
+/// the child exited within the reap budget (`REAP_WAIT`).
 async fn wait_bounded(child: &mut Child) -> bool {
-    tokio::time::timeout(REAP_TIMEOUT, child.wait())
+    tokio::time::timeout(REAP_WAIT, child.wait())
         .await
         .is_ok_and(|result| result.is_ok())
 }
@@ -822,7 +857,7 @@ async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    tokio::time::timeout(Duration::from_secs(10), run)
+    tokio::time::timeout(TERMINATE_CALL_TIMEOUT, run)
         .await
         .is_ok_and(|result| result.is_ok_and(|status| status.success()))
 }
@@ -837,7 +872,7 @@ async fn send_signal(pid: u32, signal: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    tokio::time::timeout(Duration::from_secs(2), run)
+    tokio::time::timeout(SIGNAL_CALL_TIMEOUT, run)
         .await
         .is_ok_and(|result| result.is_ok_and(|status| status.success()))
 }
@@ -984,6 +1019,30 @@ mod tests {
         assert!(supervisor.is_running());
         supervisor.stop().await.expect("stop sleep");
         assert_eq!(supervisor.state(), Some(SlotState::Stopped));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_with_drifted_state_forces_stopped_after_confirmed_exit() {
+        // S-06 forced path at the real call site: drift the record
+        // to Pending (illegal -> Stopping and -> Stopped) while the
+        // child is live; stop() must still terminate/reap the child
+        // and land on Stopped via the confirmed-cleanup force.
+        let (health_url, server) = spawn_health_server().await;
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = SlotLaunch::new(slot(), command("sleep", &["30"]), health_url)
+            .with_health(Duration::from_secs(5), Duration::from_millis(25));
+        supervisor.start(launch).await.expect("start sleep");
+        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
+        if let Some(record) = supervisor.slot.as_mut() {
+            record.state = SlotState::Pending;
+        }
+        supervisor
+            .stop()
+            .await
+            .expect("drifted stop still confirms");
+        assert_eq!(supervisor.state(), Some(SlotState::Stopped));
+        assert!(pid_gone(pid).await, "child pid {pid} must be reaped");
         server.abort();
     }
 
