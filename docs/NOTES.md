@@ -2545,6 +2545,12 @@ never burst). **Accepted delay (S-29):** a long `Ensure` load is
 handled inline on the same worker, so ticks fire between commands
 and can be delayed by a load. No lane restructuring here — that is
 S-29's scope; the tick is delayed, never starved out permanently.
+Worst-case tick duration is sequential by design: prune polls
+cost ≤200ms per `Slot` only when a starter thread wedges without
+acking, probes ≤ probe_timeout (2s) per Running-idle `Slot` —
+≈ `N_slots × 200ms + N_running_idle × 2s` wedged, milliseconds
+plus fast local probes healthy. Probes are not parallelized
+(the live set is a handful of `Slot`s).
 
 ### Tombstones: classification (what records, what does not)
 
@@ -2573,8 +2579,10 @@ record) whose child is found dead. NOT tombstoned:
   live child is therefore never tombstoned.
 - **Deliberate stops**: explicit `unload` of a live `Slot`, LRU
   eviction, gateway shutdown drain. (An `unload` whose
-  entry-point prune finds the child *already* dead tombstones
-  that death — correctly attributed to the death, not the call.)
+  entry-point prune finds the child *already* dead records the
+  death in that prune, then the same call's tombstone-only
+  branch clears the just-recorded tombstone as operator cleanup
+  — see the flap paragraph below.)
 
 Every recorded death emits a `warn!` lifecycle event carrying
 `slot_id`, `recipe_id`, `pid`, state at death, exit info, and
@@ -2582,16 +2590,42 @@ Every recorded death emits a `warn!` lifecycle event carrying
 counts consecutive recorded deaths per slot id; a successful
 reload removes the tombstone record (live wins, `info!` event)
 but **not** the count (a reload-then-die sequence is the only way
-a second death can occur, and it must read 2, 3, …); operator
-`pin`/`unload` reset it alongside the breaker.
+a second death can occur, and it must read 2, 3, …).
+
+Flap resets are operator-only and success-only (review M-1/M-2,
+symmetric):
+
+- Operator `pin` resets flap **only when the pin succeeds** (live
+  `Slot`, or a breaker record it cleared — the two `Ok` paths); a
+  `SlotNotFound` pin changes nothing, flap included (pinned by
+  test: tombstone-only id, failed pin, reload+die still reads 2).
+- `unload` resets flap whenever it clears state: live-`Slot`
+  removal, breaker-record clear, **or tombstone-only clear** —
+  unloading a dead id is the operator explicitly clearing its
+  tombstone record, so the tombstone is removed too and the call
+  reports `Ok(true)` (truly unknown ids stay `Ok(false)`).
+- The gateway's stored-pin **state restoration** on reload uses
+  `pin_for_state_restore`, NOT operator `pin`: restoration is not
+  operator intent, so flap survives it (die → reload-with-stored-pin
+  → die reads 2; pinned by scheduler + gateway tests). Breaker
+  reset semantics are unchanged (already cleared by the
+  successful load restoration follows).
 
 **Persistence seam (deliberate):** tombstones are in-memory only
 (v1, like the breaker) — no store table this issue; a restart
 starts with an empty ring. The S-01 store rows for pruned `Slot`s
-keep their existing lifecycle: the tick sweeps evicted `running`
-rows best-effort only when it recorded deaths (same helper loads
-already run), so the store never claims a tombstoned `Slot` is
-running after the next tick/load/shutdown.
+keep their existing lifecycle with one exact guarantee (review
+M-3): the scheduler counts tombstones recorded since the last
+sweep ack (`unacked_tombstone_count`, incremented by
+`record_tombstone` on **every** discovery path — tick or any
+entry-point prune), and the gateway tick sweeps evicted
+`running` rows iff that count is > 0 at tick time, then acks the
+count it observed. So a tombstoned `Slot`'s persisted `running`
+row is swept best-effort (warn-only on store failure, acked
+after the attempt) by the first tick after its death was
+discovered by any path — or by the pre-existing load/shutdown
+sweeps, whichever comes first. It is NOT swept by the discovering
+entry-point call itself (non-tick commands never sweep).
 
 ### `stalled`: real probe, report-only
 
@@ -2651,3 +2685,14 @@ reload clears, explicit unload records nothing. API:
 envelope + `stalled: true` only on the hung fixture +
 tombstone field round-trip. Core: `stalled` absent-default /
 skipped-when-false / present-when-true; tombstone round-trip.
+Review-fix additions: failed (tombstone-only) `pin` leaves flap
+at 2 after reload+die while tombstone-only `unload` clears
+record+flap (`Ok(true)`, next death reads 1; unknown id stays
+`Ok(false)`); `pin_for_state_restore` preserves flap (scheduler
+unit + gateway stored-pin reload reads flap 2, pin restored);
+entry-prune discovery increments `unacked_tombstone_count`
+(scheduler unit) and a **file-backed store gateway test** proves
+the next tick sweeps that death's `running` row while recording
+nothing new itself; self-`exit(3)` child tombstones with
+`exit_code = Some(3)`; in-use (`mark_in_use`) ticks accrue no
+probe streak.

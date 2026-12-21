@@ -256,9 +256,16 @@ pub struct SlotScheduler {
     tombstones: VecDeque<SlotTombstone>,
     /// Consecutive recorded deaths per slot id (S-05 flap count):
     /// incremented per tombstoned death, reset only by operator
-    /// `pin`/`unload` (a successful reload removes the tombstone
-    /// record itself, not this count).
+    /// `pin` (on success) / `unload` (a successful reload removes
+    /// the tombstone record itself, not this count; the gateway's
+    /// state-restoration pin does not reset it either).
     flap_counts: HashMap<String, u32>,
+    /// Tombstones recorded since the consumer last acked a sweep
+    /// (S-05 review M-3): incremented on EVERY recorded death,
+    /// whichever path discovered it (tick or any entry-point
+    /// prune), so the gateway worker can sweep persisted rows on
+    /// its next tick for deaths discovered off-tick too.
+    tombstones_unacked: u64,
     /// Watchdog health-probe client (S-05), bounded per request
     /// like the supervisor's health client.
     health_client: reqwest::Client,
@@ -311,6 +318,7 @@ impl SlotScheduler {
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
+            tombstones_unacked: 0,
             health_client: reqwest::Client::builder()
                 .timeout(WATCHDOG_PROBE_TIMEOUT)
                 .connect_timeout(WATCHDOG_PROBE_TIMEOUT)
@@ -881,31 +889,70 @@ impl SlotScheduler {
     /// the cause, so the next load runs unthrottled. A parked or
     /// backing-off id has no live `Slot`, so a pin that clears a
     /// breaker record succeeds (`Ok`) even with no live `Slot`.
-    /// Pinning likewise resets the S-05 flap count for the id (the
-    /// tombstone record itself is history and is kept).
+    /// Pinning likewise resets the S-05 flap count for the id —
+    /// but ONLY on success (live `Slot`, or a breaker record this
+    /// call cleared): a `SlotNotFound` pin changes nothing,
+    /// flap count included (the tombstone record itself is
+    /// history and is kept either way).
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::SlotNotFound`] when no live `Slot`
     /// has that id and no breaker record exists for it.
     pub fn pin(&mut self, slot_id: &str, pinned: bool) -> Result<(), RuntimeError> {
+        self.pin_inner(slot_id, pinned, true)
+    }
+
+    /// State-restoration pin (S-05 review M-2): the gateway calls
+    /// this when a freshly (re)loaded `Slot` inherits a pin stored
+    /// before a restart/death. Restoration is NOT operator intent,
+    /// so — unlike [`Self::pin`] — it does NOT reset the flap
+    /// count: a slot that died (flap 1), reloads with its stored
+    /// pin restored, and dies again must read flap 2. The breaker
+    /// reset is kept (it is already cleared by the successful load
+    /// that precedes restoration, so it is a no-op in practice).
+    ///
+    /// # Errors
+    ///
+    /// Same `SlotNotFound` contract as [`Self::pin`].
+    pub fn pin_for_state_restore(
+        &mut self,
+        slot_id: &str,
+        pinned: bool,
+    ) -> Result<(), RuntimeError> {
+        self.pin_inner(slot_id, pinned, false)
+    }
+
+    /// Shared pin implementation: `operator_reset` gates the flap
+    /// reset (see `pin` vs `pin_for_state_restore`); the flap is
+    /// removed only on a success path, never on `SlotNotFound`.
+    fn pin_inner(
+        &mut self,
+        slot_id: &str,
+        pinned: bool,
+        operator_reset: bool,
+    ) -> Result<(), RuntimeError> {
         self.prune_dead();
-        self.flap_counts.remove(slot_id);
-        let reset = self.crash_loops.remove(slot_id).is_some();
+        let reset_breaker = self.crash_loops.remove(slot_id).is_some();
         let Some(managed) = self
             .slots
             .iter_mut()
             .find(|managed| managed.slot.id == slot_id)
         else {
-            return if reset {
-                Ok(())
-            } else {
-                Err(RuntimeError::SlotNotFound {
-                    slot_id: slot_id.to_string(),
-                })
-            };
+            if reset_breaker {
+                if operator_reset {
+                    self.flap_counts.remove(slot_id);
+                }
+                return Ok(());
+            }
+            return Err(RuntimeError::SlotNotFound {
+                slot_id: slot_id.to_string(),
+            });
         };
         managed.slot.pinned = pinned;
+        if operator_reset {
+            self.flap_counts.remove(slot_id);
+        }
         Ok(())
     }
 
@@ -1076,6 +1123,22 @@ impl SlotScheduler {
             .map_or(0, |managed| managed.users)
     }
 
+    /// Stops and removes `slot_id` if loaded.
+    ///
+    /// Returns `Ok(true)` when this call removed a live `Slot` or
+    /// cleared operator-resettable state for the id (crash-loop
+    /// breaker record, and/or S-05 tombstone record — an unload of
+    /// a tombstone-only id is the operator explicitly clearing the
+    /// dead-`Slot` record, so it removes the tombstone and resets
+    /// the flap count, symmetric with the breaker reset); `Ok(false)`
+    /// only for a truly unknown id. The entry-point prune above may
+    /// first tombstone a `Slot` that died on its own; the
+    /// tombstone-only branch then clears that just-recorded record
+    /// as part of this same operator action.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the supervisor stop error (record retained).
     pub async fn unload(&mut self, slot_id: &str) -> Result<bool, RuntimeError> {
         self.prune_dead();
         let Some(index) = self
@@ -1083,25 +1146,29 @@ impl SlotScheduler {
             .iter()
             .position(|managed| managed.slot.id == slot_id)
         else {
-            // No live `Slot`: an unload that clears a breaker
-            // record (S-03 operator reset for a backing-off/parked
-            // id, which has no live `Slot`) reports `Ok(true)`;
-            // a truly unknown id stays `Ok(false)`.
-            let reset = self.crash_loops.remove(slot_id).is_some();
-            if reset {
+            // No live `Slot`: clearing a breaker record (S-03) or
+            // a tombstone record (S-05 operator cleanup, M-1) is
+            // an operator reset — flap included — and reports
+            // `Ok(true)`; a truly unknown id stays `Ok(false)`.
+            let reset_breaker = self.crash_loops.remove(slot_id).is_some();
+            let cleared_tombstone = self.remove_tombstones_for(slot_id);
+            let cleared = reset_breaker || cleared_tombstone;
+            if cleared {
                 self.flap_counts.remove(slot_id);
             }
-            return Ok(reset);
+            return Ok(cleared);
         };
         self.stop_managed(index).await?;
         self.slots.remove(index);
         // Confirmed stop: clear the breaker (S-03). A failed stop
         // propagates above and keeps both record and breaker.
         // Explicit unload of a live `Slot` is an operator action,
-        // NOT a death (S-05): no tombstone is recorded here — the
-        // entry-point `prune_dead` above may already have
-        // tombstoned a `Slot` that had died on its own before this
-        // call, which is a death, not this unload.
+        // NOT a death (S-05): no tombstone is recorded here. (Had
+        // the child died on its own before this call, the
+        // entry-point prune above would have tombstoned and
+        // removed it, taking the tombstone-only branch instead —
+        // reaching here means the child was alive at prune time
+        // and this stop is the deliberate cause of exit.)
         self.crash_loops.remove(slot_id);
         self.flap_counts.remove(slot_id);
         Ok(true)
@@ -1398,6 +1465,9 @@ impl SlotScheduler {
         while self.tombstones.len() > SLOT_TOMBSTONE_RING_CAPACITY {
             self.tombstones.pop_front();
         }
+        // M-3: counted here so EVERY discovery path (entry-point
+        // prunes included) is visible to the next tick's sweep.
+        self.tombstones_unacked = self.tombstones_unacked.saturating_add(1);
         Some(tombstone)
     }
 
@@ -1405,11 +1475,18 @@ impl SlotScheduler {
     /// (re)load means live wins over the death record. The flap
     /// count is NOT reset here (see `flap_counts`).
     fn clear_tombstone_for(&mut self, slot_id: &str) {
-        let before = self.tombstones.len();
-        self.tombstones.retain(|t| t.slot_id != slot_id);
-        if self.tombstones.len() != before {
+        if self.remove_tombstones_for(slot_id) {
             info!(slot_id, "slot reloaded; tombstone cleared (live wins)");
         }
+    }
+
+    /// Drops every tombstone for `slot_id`; returns whether any
+    /// existed (S-05 review M-1: the operator-cleanup half of
+    /// `unload` on a tombstone-only id).
+    fn remove_tombstones_for(&mut self, slot_id: &str) -> bool {
+        let before = self.tombstones.len();
+        self.tombstones.retain(|t| t.slot_id != slot_id);
+        self.tombstones.len() != before
     }
 
     /// Retained tombstones, oldest first (S-05). Dead `Slot`s are
@@ -1420,6 +1497,24 @@ impl SlotScheduler {
     pub fn tombstones(&mut self) -> Vec<SlotTombstone> {
         self.prune_dead();
         self.tombstones.iter().cloned().collect()
+    }
+
+    /// Tombstones recorded since the sweep consumer last acked
+    /// (S-05 review M-3): > 0 means deaths were discovered (by the
+    /// tick OR any entry-point prune) whose persisted-row sweep
+    /// has not run yet. The gateway worker checks this on every
+    /// tick, sweeps when nonzero, then acks the count it saw.
+    #[must_use]
+    pub const fn unacked_tombstone_count(&self) -> u64 {
+        self.tombstones_unacked
+    }
+
+    /// Acks `count` swept tombstones (saturating): callers pass the
+    /// [`Self::unacked_tombstone_count`] they observed before
+    /// sweeping, so deaths recorded during the sweep (possible
+    /// for non-serialized callers) stay unacked for the next tick.
+    pub fn ack_tombstones(&mut self, count: u64) {
+        self.tombstones_unacked = self.tombstones_unacked.saturating_sub(count);
     }
 
     /// Overrides the watchdog probe timeout (S-05; tests use short
@@ -1448,8 +1543,20 @@ impl SlotScheduler {
     /// dispatch-gated on this flag. A child that dies during its
     /// probe is pruned on the next tick.
     ///
-    /// Returns the tombstones recorded by this tick (the gateway
-    /// worker uses a non-empty result to sweep persisted rows).
+    /// Returns the tombstones recorded by this tick. (The gateway
+    /// worker's persisted-row sweep keys off
+    /// [`Self::unacked_tombstone_count`] instead, so deaths
+    /// discovered by entry-point prunes between ticks are swept
+    /// by the next tick too — review M-3.)
+    ///
+    /// Worst-case duration (sequential by design — the live `Slot`
+    /// set is a handful; parallelizing probes is deliberately not
+    /// done): prune polls are bounded at 200ms per `Slot` only
+    /// when a starter thread wedges without acking (normal polls
+    /// reply promptly), and probes cost at most `probe_timeout`
+    /// (2s default) per Running-idle `Slot`. So a worst-wedged
+    /// tick approaches `N_slots × 200ms + N_running_idle × 2s`;
+    /// a healthy tick is milliseconds plus fast local probes.
     pub async fn watchdog_tick(&mut self, now_ms: i64) -> Vec<SlotTombstone> {
         let recorded = self.prune_dead_at(now_ms);
         // Probe candidates by index: no `Slot` is added/removed
@@ -3098,6 +3205,222 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pin_error_preserves_flap_unload_tombstone_only_clears_it() {
+        // Review M-1: a `SlotNotFound` pin resets NOTHING (flap
+        // included); an unload of a tombstone-only id is operator
+        // cleanup — it clears the tombstone, resets flap, and
+        // reports `Ok(true)` (symmetric with the breaker reset).
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("pid");
+        sigkill_pid(pid).await;
+        let recorded = tick_until_tombstone(&mut scheduler, 5000).await;
+        assert_eq!(recorded[0].flap_count, 1);
+
+        // Tombstone-only id: no live slot, no breaker -> pin errors…
+        let error = scheduler.pin("a", true).expect_err("pin tombstone-only id");
+        assert!(
+            matches!(&error, RuntimeError::SlotNotFound { slot_id } if slot_id == "a"),
+            "got {error:?}"
+        );
+        // …and the failed pin must NOT have reset the flap count:
+        // reload + die again reads flap 2, not 1.
+        load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
+        let pid2 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid2).await;
+        let recorded2 = tick_until_tombstone(&mut scheduler, 6000).await;
+        assert_eq!(recorded2[0].flap_count, 2, "failed pin must not reset flap");
+
+        // Unload of the tombstone-only id: clears record + flap.
+        assert!(
+            scheduler.unload("a").await.expect("unload tombstone-only"),
+            "clearing a tombstone is an operator reset -> Ok(true)"
+        );
+        assert!(
+            scheduler.tombstones().is_empty(),
+            "tombstone-only unload clears the tombstone"
+        );
+        load_ok(&mut scheduler, "a", 10.0, 3000, port).await;
+        let pid3 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid3).await;
+        let recorded3 = tick_until_tombstone(&mut scheduler, 7000).await;
+        assert_eq!(recorded3[0].flap_count, 1, "unload must have reset flap");
+        // Truly unknown id still reports false.
+        assert!(
+            !scheduler
+                .unload("never-existed")
+                .await
+                .expect("unload unknown"),
+            "unknown id stays Ok(false)"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn state_restore_pin_preserves_flap_count() {
+        // Review M-2 (scheduler side): `pin_for_state_restore`
+        // (gateway stored-pin restoration) must NOT reset flap —
+        // die (1), reload + restore pin, die again reads flap 2.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("pid");
+        sigkill_pid(pid).await;
+        assert_eq!(
+            tick_until_tombstone(&mut scheduler, 5000).await[0].flap_count,
+            1
+        );
+
+        load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
+        scheduler
+            .pin_for_state_restore("a", true)
+            .expect("restore pin on live slot");
+        assert!(
+            scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "a" && slot.pinned),
+            "restore must apply the pin"
+        );
+        let pid2 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid2).await;
+        let recorded = tick_until_tombstone(&mut scheduler, 6000).await;
+        assert_eq!(recorded[0].flap_count, 2, "restore pin must not reset flap");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn entry_prune_death_counts_as_unacked_tombstone() {
+        // Review M-3 (scheduler side): a death discovered by an
+        // ENTRY-POINT prune (here `list_slots`, no tick) still
+        // increments the unacked count, survives a tick that
+        // records nothing new, and acks saturating.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        assert_eq!(scheduler.unacked_tombstone_count(), 0);
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("pid");
+        sigkill_pid(pid).await;
+        // Entry prune discovers the death (bounded poll like the
+        // other prune tests — no watchdog_tick call).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !scheduler.list_slots().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "entry prune never fired"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(scheduler.tombstones().len(), 1);
+        assert_eq!(
+            scheduler.unacked_tombstone_count(),
+            1,
+            "entry-prune discovery must count as unacked for the next tick sweep"
+        );
+        // A tick that records nothing new must not clear it (the
+        // gateway sweeps + acks based on this count).
+        assert_eq!(scheduler.watchdog_tick(6000).await.len(), 0);
+        assert_eq!(scheduler.unacked_tombstone_count(), 1);
+        scheduler.ack_tombstones(1);
+        assert_eq!(scheduler.unacked_tombstone_count(), 0);
+        scheduler.ack_tombstones(99);
+        assert_eq!(scheduler.unacked_tombstone_count(), 0, "ack saturates");
+        server.abort();
+    }
+
+    /// Adapter whose child reaches `Running` under the external
+    /// health server, then exits with code 3 on its own (review
+    /// pin TEST: exit-code capture, complementing the SIGKILL
+    /// signal capture).
+    struct ExitThreeAdapter {
+        engine: Engine,
+    }
+
+    impl EngineAdapter for ExitThreeAdapter {
+        fn engine(&self) -> Engine {
+            self.engine
+        }
+
+        fn binary_name(&self) -> &'static str {
+            "python3"
+        }
+
+        fn health_url(&self, host: &str, port: u16) -> String {
+            format!("http://{host}:{port}/health")
+        }
+
+        fn readiness_probe_kind(&self) -> crate::ReadinessProbeKind {
+            crate::ReadinessProbeKind::ModelsNonEmpty
+        }
+
+        fn build_command(&self, req: &LaunchRequest) -> Result<crate::LaunchCommand, RuntimeError> {
+            Ok(crate::LaunchCommand {
+                program: "python3".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "import sys, time; time.sleep(1); sys.exit(3)".to_string(),
+                ],
+                env: Vec::new(),
+                mode: req.mode,
+                container_image: req.container_image.clone(),
+                container_name: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn self_exit_code_3_tombstone_carries_exit_code() {
+        let (port, server) = spawn_health_server().await;
+        let factory: AdapterFactory =
+            Arc::new(|engine| Box::new(ExitThreeAdapter { engine }) as Box<dyn EngineAdapter>);
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), factory);
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        // Child exits(3) ~1s after spawn; tick (bounded) tombstones.
+        let recorded = tick_until_tombstone(&mut scheduler, 5000).await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].exit_code,
+            Some(3),
+            "exit code captured: {:?}",
+            recorded[0]
+        );
+        assert_eq!(recorded[0].exit_signal, None);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn tombstone_ring_bounded_64_fifo_and_dedupes() {
         // S-05 unit acceptance: ring capacity 64 with FIFO
         // eviction; same slot-id+pid re-presentation dedupes.
@@ -3152,6 +3475,23 @@ mod tests {
         let pid = slot.pid.expect("pid");
 
         mode.store(HEALTH_FAIL, Ordering::SeqCst);
+        // In-use guard (review pin TEST): while a request is in
+        // flight the tick must skip probing entirely — a long run
+        // holds health down by itself — so no streak accrues.
+        assert!(scheduler.mark_in_use("a"));
+        for _ in 0..3 {
+            scheduler.watchdog_tick(2500).await;
+        }
+        assert!(scheduler.unmark_in_use("a"));
+        let listed = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .expect("in-use slot still listed");
+        assert!(
+            !listed.stalled,
+            "in-use ticks must not accrue probe failures"
+        );
         for tick_no in 1..=3 {
             scheduler.watchdog_tick(3000).await;
             let listed = scheduler

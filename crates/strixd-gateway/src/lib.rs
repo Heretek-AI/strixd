@@ -881,15 +881,21 @@ impl SchedulerWorker {
     }
 
     /// One S-05 watchdog tick on the worker runtime: scheduler
-    /// reconcile/prune/probe, then — only when the tick actually
-    /// recorded deaths — the best-effort sweep of persisted
-    /// `running` rows for the pruned `Slot`s (the same sweep loads
-    /// already run; tombstones themselves stay in-memory only, the
-    /// S-01 persistence seam noted in `docs/NOTES.md` S-05).
+    /// reconcile/prune/probe, then the best-effort sweep of
+    /// persisted `running` rows whenever tombstones are unacked
+    /// (review M-3: deaths discovered by ANY entry-point prune
+    /// since the last ack — not just deaths this tick recorded —
+    /// leave unacked count > 0, so the first tick after any
+    /// discovery sweeps; the sweep itself also runs after loads
+    /// and at shutdown, unchanged. Tombstones themselves stay
+    /// in-memory only, the S-01 persistence seam noted in
+    /// `docs/NOTES.md` S-05.)
     async fn watchdog_tick(&mut self) {
-        let recorded = self.scheduler.watchdog_tick(now_unix_ms()).await;
-        if !recorded.is_empty() {
+        let _ = self.scheduler.watchdog_tick(now_unix_ms()).await;
+        let unacked = self.scheduler.unacked_tombstone_count();
+        if unacked > 0 {
             self.delete_evicted_slot_rows().await;
+            self.scheduler.ack_tombstones(unacked);
         }
     }
 
@@ -1114,7 +1120,10 @@ impl SchedulerWorker {
             && !record.pinned
         {
             record.pinned = true;
-            let _ = self.scheduler.pin(&slot_id, true);
+            // State restoration, NOT an operator pin (review
+            // M-2): restoring the stored pin must not reset the
+            // S-05 flap count — only an operator `pin` does.
+            let _ = self.scheduler.pin_for_state_restore(&slot_id, true);
         }
         persist_slot_best_effort(self.store.as_ref(), &record).await;
         // Sweep AGAIN (finding 11): the child may have exited

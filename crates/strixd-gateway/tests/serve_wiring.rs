@@ -1039,6 +1039,220 @@ async fn watchdog_tick_tombstones_killed_child_without_api_call() {
     drop(backend);
 }
 
+/// Polls `backend.tombstones()` until non-empty (bounded) and
+/// returns them — the S-05 tick tests' discovery wait.
+async fn poll_tombstones(backend: &SchedulerBackend) -> Vec<strixd_core::SlotTombstone> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let tombstones = backend.tombstones().await;
+        if !tombstones.is_empty() {
+            return tombstones;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick never tombstoned the killed child"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// S-05 review M-3 end-to-end WITH a file-backed store: a death
+/// discovered by an ENTRY-POINT prune (`list_slots` command, not
+/// the tick) still gets its persisted `running` row swept by the
+/// NEXT tick — the tick that sweeps it records no new tombstone
+/// itself, so only the unacked-count signal can trigger the sweep.
+/// The 2s tick interval keeps the post-discovery window
+/// tick-free long enough to assert the row survives discovery,
+/// then disappears with no further backend call.
+#[tokio::test]
+async fn tick_sweeps_row_for_entry_prune_discovered_death() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("sweep-entry-prune");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend_with_watchdog_interval(
+        vec![Route {
+            alias: "fake-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+        std::time::Duration::from_secs(2),
+    );
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake slot");
+    let row = store
+        .get_slot("fake-model")
+        .await
+        .expect("get persisted slot")
+        .expect("load must persist a row");
+    assert_eq!(row.state, "running");
+    let child_pid = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("live slot pid");
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status()
+        .await
+        .expect("kill child");
+
+    // Entry-point discovery: `list_slots` prunes the corpse (the
+    // death is recorded by the ListSlots command, not by a tick).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !backend.list_slots().await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "entry prune never discovered the death"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(backend.tombstones().await.len(), 1);
+    // Not yet swept: the next tick boundary has not fired (2s
+    // interval; we are well inside the first window after load).
+    let row = store
+        .get_slot("fake-model")
+        .await
+        .expect("get persisted slot after entry prune");
+    assert!(
+        row.as_ref().is_some_and(|record| record.state == "running"),
+        "row must survive entry-prune discovery until the next tick: {row:?}"
+    );
+
+    // No further backend calls: the next tick (which records no
+    // new tombstone) sweeps the row via the unacked count.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if store
+            .get_slot("fake-model")
+            .await
+            .expect("poll row")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "next tick never swept the entry-prune-discovered death's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-05 review M-2 end-to-end: a reload that inherits its pin
+/// from the persisted row uses state-restoration pinning (not
+/// operator pinning), so the flap count survives: die (flap 1) ->
+/// reload with stored pin -> die again reads flap 2, never 1.
+#[tokio::test]
+async fn stored_pin_restore_on_reload_preserves_flap_count() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("restore-flap");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend_with_watchdog_interval(
+        vec![Route {
+            alias: "fake-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+        std::time::Duration::from_millis(50),
+    );
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake slot");
+    assert!(backend.pin_slot("fake-model", true).await.expect("pin"));
+    let child_pid = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("live slot pid");
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status()
+        .await
+        .expect("kill child");
+    let tombstones = poll_tombstones(&backend).await;
+    assert_eq!(tombstones[0].flap_count, 1);
+
+    // The tick sweep deletes the pinned `running` row with the
+    // death (wait for that sweep to actually land — the tombstone
+    // poll above can return from an entry-prune before the tick
+    // acks/sweeps, and a row inserted now would be swept with it).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while store
+        .get_slot("fake-model")
+        .await
+        .expect("poll row")
+        .is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick sweep never deleted the dead slot's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // Re-stamp a reconciled-style pinned row (the same shape boot
+    // reconciliation leaves) so the reload's stored-pin restore
+    // path fires.
+    store
+        .upsert_slot(&strixd_store::SlotRecord {
+            id: "fake-model".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            engine: "llama-cpp".to_string(),
+            state: "running".to_string(),
+            pinned: true,
+            estimated_ram_bytes: 1024 * 1024 * 1024,
+            pid: Some(999_999),
+            last_used_at_unix_ms: 1_700_000_100_000,
+            created_at: 1_700_000_000_000,
+            failure_reason: None,
+        })
+        .await
+        .expect("insert reconciled-style pinned row");
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("reload with stored pin");
+    let live = backend.list_slots().await;
+    assert!(
+        live.iter()
+            .any(|slot| slot.id == "fake-model" && slot.pinned),
+        "stored pin must be restored on reload: {live:?}"
+    );
+    let child_pid2 = live
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("reloaded pid");
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid2.to_string()])
+        .status()
+        .await
+        .expect("kill reloaded child");
+    let tombstones2 = poll_tombstones(&backend).await;
+    assert_eq!(
+        tombstones2[0].flap_count, 2,
+        "state-restoration pin must not reset flap (M-2)"
+    );
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// S-02 end-to-end through the gateway worker: a `Recipe` with
 /// `min_host_ram_gib = 128` on an injected 64 `GiB` host is
 /// refused by the scheduler before any adapter build, and the
