@@ -794,7 +794,9 @@ Manual CodeRabbit review of PR #18 (7 threads, all verified):
   no partial eviction); otherwise it stops+removes LRU unpinned
   slots one at a time until `used + need <= allocatable`. The
   adapter command is built and the provisional `Slot` validated
-  before any eviction, so `InvalidLaunch` also evicts nothing.
+  before any eviction, so a PREFLIGHT `InvalidLaunch` evicts
+  nothing (an `InvalidLaunch` after the child starts — early exit
+  before health — may occur after evictions).
 - **Factory design.** `SlotScheduler::new(budget, factory)` takes
   `AdapterFactory = Arc<dyn Fn(Engine) -> Box<dyn EngineAdapter> +
   Send + Sync>`: each supervisor owns its adapter, so every load
