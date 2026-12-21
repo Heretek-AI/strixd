@@ -67,6 +67,8 @@ interface RecipeMemory {
   estimated_ram_gib: number;
   min_host_ram_gib: number;
   context_assumption?: number;
+  source?: "measured" | "vendor" | "estimated";
+  measured_on?: string;
 }
 
 interface RecipeLaunch {

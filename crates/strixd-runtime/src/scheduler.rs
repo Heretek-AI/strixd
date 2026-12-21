@@ -905,7 +905,7 @@ fn sanitize_slot_name(slot_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strixd_core::{ArtifactTier, RecipeArtifact, RecipeLaunch, RecipeMemory};
+    use strixd_core::{ArtifactTier, FootprintSource, RecipeArtifact, RecipeLaunch, RecipeMemory};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -961,6 +961,8 @@ mod tests {
                 estimated_ram_gib,
                 min_host_ram_gib: 32,
                 context_assumption: None,
+                source: FootprintSource::default(),
+                measured_on: None,
             },
             launch: RecipeLaunch {
                 extra_args: Vec::new(),

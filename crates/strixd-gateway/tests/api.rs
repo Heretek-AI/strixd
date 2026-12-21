@@ -15,8 +15,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory, Slot, SlotState,
-    StrixdConfig, TierStore,
+    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory,
+    Slot, SlotState, StrixdConfig, TierStore,
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
 use strixd_store::Store;
@@ -51,6 +51,8 @@ fn sample_recipe() -> Recipe {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
             context_assumption: None,
+            source: FootprintSource::default(),
+            measured_on: None,
         },
         launch: RecipeLaunch::default(),
         artifacts: vec![RecipeArtifact {
