@@ -1806,3 +1806,103 @@ no `web/dist` output is tracked, `.gitkeep` restored. No commit
 was made for M12 — changes are left in the working tree for
 review.)
 
+## S-01 (issue #27) — `serve` catalog wiring, config honoring, Route/Slot persistence, boot reconcile
+
+**Catalog source decision.** New `catalog_path` config key
+(`Option<PathBuf>`, default `None`). When set, `run_serve` loads
+`RecipeCatalog::load_from_path` (`strixd.catalog.v1` in
+`strixd-core`): the path may be the sibling recipes repo
+`dist/catalog.json` file **or** a directory containing
+`catalog.json` (`dist/`). A configured-but-missing/invalid
+catalog is a boot error (refuse to serve) — silently serving an
+empty catalog would hide operator misconfiguration; `None` keeps
+the historical empty-catalog boot. Catalog schema carries
+**Recipe**s only (verified read-only against sibling
+`strixd-recipes/dist/catalog.json` + `scripts/build-catalog.py`:
+`{schema, recipes[]}`, no routes/model-paths), so model paths
+are derived at boot: primary artifact (`kind == "weights"`, else
+first) resolved through `TierStoreManager` inside the configured
+**Tier Store**; an unresolvable artifact (e.g. unconfigured
+`nvme_tier_dir` primary) warns and leaves that **Recipe** without
+a model path instead of aborting boot for all recipes.
+**Route**s are *not* catalog data: they come from the persisted
+store (below), so no **Route** is auto-created from the catalog.
+
+**Config honoring.** `SchedulerBackend::with_mode_and_store`
+replaces the hardcoded `ExecutionMode::Native` in
+`SchedulerBackend::new` (kept delegating with `Native`/`Nightly`
+for existing callers); `run_serve` passes
+`file_config.execution_mode` and `file_config.default_channel`
+via `build_scheduler_backend`. The backend stores both (worker
+launches use the mode; the **Channel** is carried for
+**Runner** selection — `RunnerRegistryClient::select_release`
+consumes a `Channel`; the `/api/v1/runners` endpoint stays
+query-param driven, unchanged).
+
+**Persistence (migration `0002_routes_and_slot_failure.sql`).**
+New `routes` table (`alias` PK, `recipe_ids_json`, timestamps)
+with `RouteRecord` CRUD + `upsert_route` in `strixd-store`
+(mirroring the `SlotRecord` shape; `schema_version()` is now 2).
+`POST /api/v1/routes` claims the alias in memory (409 guard),
+persists via `upsert_route` before registering with the
+scheduler backend, and rolls the claim back + answers 500 on
+store failure — persist-before-broadcast (Hal0 evidence). Without
+a store, routes stay memory-only (existing test/dev states).
+Boot loads persisted routes into both `GatewayState` and
+`SchedulerBackend`; unreadable/invalid rows warn + skip.
+`Slot` lifecycle mirrors best-effort into `slots` rows from the
+scheduler worker (load upsert, pin update, unload delete): a
+store-write failure only `warn!`s — the load that triggered it
+already succeeded and is never failed by the sink.
+
+**Boot reconcile.** `Store::reconcile_stale_slots` moves
+persisted `pending`/`starting`/`running` rows to
+`state='failed'` with `failure_reason='daemon_restart'` (new
+`slots.failure_reason` column) and `pid` cleared, **pin
+preserved** (and every other field), returning the reconciled
+rows; `run_serve` calls it at boot and warns with ids/count.
+Nothing is respawned or adopted: adoption would first need a
+port/pid/cmdline probe proving the recorded process is the same
+**Engine** — deferred as a future slice; v1's minimum (landed
+here) is reconcile-to-`Failed`, pin preserved, no phantom port
+conflict (the port allocator starts fresh each boot and the
+cleared pid claims no live process).
+
+**Migration numbering note.** `0002` is taken by S-01; later
+store migrations (S-12 audit, S-37 metrics, …) must sequence
+after it (`0003_…` onward, in stacked-PR order).
+
+**Regression tests (new; all reference APIs absent on
+`origin/main` — `catalog_path`/`RouteRecord` grep counts are 0
+there).** Core: catalog fixture parse + file/dir load, schema/
+duplicate/bad-recipe rejection, missing-path `CatalogIo`,
+`catalog_path` config validation, `SlotState::as_str`.
+Store: `routes` CRUD + upsert-preserves-`created_at`, slot
+upsert, reconcile (running→`failed{daemon_restart}`, pin kept,
+pid cleared, terminal rows untouched, idempotent), file-backed
+restart survival. Gateway unit: slot-record conversion +
+closed-pool sink swallows failure. Gateway integration
+(`tests/serve_wiring.rs`): route created via API survives a
+file-store restart (routes + `/v1/models` + duplicate 409);
+slot load through `SchedulerBackend` with a **closed-pool**
+store still succeeds, and with a healthy store persists
+running/pin/unload (fake `sleep` adapter + health server on
+port 19000, the runtime scheduler-test pattern). CLI unit:
+catalog→maps derivation, backend honors
+`execution_mode=container`/`default_channel=verified`, boot
+helpers (persisted routes + reconcile) survive a file restart.
+
+**Live verification (read-only sibling catalog).** Built
+`strixd`, booted `serve` with temp config/data dirs and
+`catalog_path` pointing at the sibling `dist/catalog.json`:
+`loaded recipe catalog count=19`; `GET /api/v1/recipes` → 19;
+`POST /api/v1/routes {alias: probe-model}` → 201 and visible in
+`/v1/models`; after kill + restart the route still served; a
+hand-inserted `running`+pinned slot row reconciled at boot
+(log: `reconciled stale slots … count=1`) to
+`('failed', pinned=1, pid=NULL, failure_reason='daemon_restart')`.
+A real-**Engine** `/v1/chat/completions` load needs engine
+binaries/weights not present on this host; the load path is
+exercised end-to-end by the fake-adapter integration test above
+plus the existing scheduler/supervisor suites.
+

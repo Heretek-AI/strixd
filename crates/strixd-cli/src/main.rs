@@ -9,13 +9,14 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use strixd_core::StrixdConfig;
+use strixd_core::{Recipe, RecipeCatalog, Route, StrixdConfig, TierStore};
 use strixd_gateway::{GatewayState, SchedulerBackend};
+use strixd_runtime::TierStoreManager;
 use strixd_store::Store;
 use strixd_sysfs::{DoctorReport, SetupCommand, SetupPlan};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -120,7 +121,8 @@ enum SlotsCommand {
 enum RoutesCommand {
     /// List gateway `Route`s.
     List,
-    /// Create a runtime `Route` (in-memory only; resets on restart).
+    /// Create a runtime `Route` (persisted in the gateway store;
+    /// survives a `serve` restart).
     Create {
         /// Stable API model alias.
         #[arg(long)]
@@ -454,16 +456,137 @@ async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
     }
 }
 
+/// Derives the scheduler maps from a loaded catalog: recipes by
+/// id, and a model path per recipe resolved from its primary
+/// (`weights`, else first) artifact inside the configured
+/// `Tier Store`. A recipe whose artifact cannot resolve (e.g.
+/// its `NVMe` tier is unconfigured) keeps its catalogue entry
+/// but gets no model path — loads for it fail later with a clear
+/// backend error instead of aborting boot for every recipe.
+fn catalog_maps(
+    catalog: &RecipeCatalog,
+    tier_store: &TierStore,
+) -> (HashMap<String, Recipe>, HashMap<String, PathBuf>) {
+    let manager = TierStoreManager::new(tier_store.clone());
+    let mut recipes = HashMap::new();
+    let mut model_paths = HashMap::new();
+    for recipe in &catalog.recipes {
+        let primary = recipe
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "weights")
+            .or_else(|| recipe.artifacts.first());
+        if let Some(artifact) = primary {
+            match manager.resolve(artifact) {
+                Ok(path) => {
+                    model_paths.insert(recipe.id.clone(), path);
+                }
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe artifact did not resolve in the Tier Store; no model path"
+                    );
+                }
+            }
+        }
+        recipes.insert(recipe.id.clone(), recipe.clone());
+    }
+    (recipes, model_paths)
+}
+
+/// Builds the scheduler backend from daemon config: the
+/// configured `Memory Budget`, `execution_mode`, and default
+/// `Channel` are honored (previously `Native` was hardcoded).
+fn build_scheduler_backend(
+    config: &StrixdConfig,
+    routes: Vec<Route>,
+    recipes: HashMap<String, Recipe>,
+    model_paths: HashMap<String, PathBuf>,
+    store: Option<Store>,
+) -> SchedulerBackend {
+    SchedulerBackend::with_mode_and_store(
+        config.memory_budget,
+        Arc::new(|engine| strixd_runtime::adapter_for(engine)),
+        routes,
+        recipes,
+        model_paths,
+        config.execution_mode,
+        None,
+        config.default_channel,
+        store,
+    )
+}
+
+/// Loads persisted `Route`s for boot. Unreadable or invalid rows
+/// are skipped with a warning (one corrupt row must not brick
+/// boot); a store read failure likewise yields no routes.
+async fn persisted_routes(store: &Store) -> Vec<Route> {
+    let records = match store.list_routes().await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(error = %error, "failed to load persisted routes at boot; starting with none");
+            return Vec::new();
+        }
+    };
+    let mut routes = Vec::new();
+    for record in records {
+        let parsed = serde_json::from_str::<Vec<String>>(&record.recipe_ids_json)
+            .map_err(|error| error.to_string())
+            .and_then(|recipe_ids| {
+                let route = Route {
+                    alias: record.alias.clone(),
+                    recipe_ids,
+                };
+                route.validate().map_err(|error| error.to_string())?;
+                Ok(route)
+            });
+        match parsed {
+            Ok(route) => routes.push(route),
+            Err(error) => {
+                warn!(
+                    alias = %record.alias,
+                    error = %error,
+                    "skipping invalid persisted route at boot"
+                );
+            }
+        }
+    }
+    routes
+}
+
+/// Boot reconciliation (S-01): persisted `Slot` rows left in a
+/// live state by a previous daemon process become
+/// `Failed{daemon_restart}` with pins preserved. Nothing is
+/// respawned or adopted (adoption would require a prior
+/// port/pid/cmdline probe). Failures warn and never block boot.
+async fn reconcile_stale_slots_at_boot(store: &Store) {
+    match store.reconcile_stale_slots().await {
+        Ok(rows) if !rows.is_empty() => {
+            let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+            warn!(
+                count = rows.len(),
+                slot_ids = ?ids,
+                "reconciled stale slots from a previous daemon run to failed \
+                 (daemon_restart); pins preserved, nothing respawned or adopted"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(error = %error, "boot slot reconciliation failed; continuing to serve");
+        }
+    }
+}
+
 async fn run_serve(bind: &str) -> Result<()> {
-    // Full M9 wiring: config file (memory budget, Tier
-    // Store), the SQLite store under the data dir, and a
-    // scheduler-backed gateway. Recipes/model paths are
-    // not loaded yet (empty catalog: routes are created
-    // at runtime via the management API and reset on
-    // restart) — catalog loading lands with the later
-    // milestones. Auth still comes from the env bootstrap
-    // (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN`), and the
-    // runners registry URL from `STRIXD_RUNNERS_URL`.
+    // S-01 wiring: config file (Memory Budget, Tier Store,
+    // execution_mode/default_channel, catalog_path), the SQLite
+    // store under the data dir, boot reconciliation of stale
+    // persisted Slots, catalog recipes + derived model paths,
+    // persisted Routes, and a scheduler-backed gateway honoring
+    // the configured execution mode. Auth still comes from the
+    // env bootstrap (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN`), and
+    // the runners registry URL from `STRIXD_RUNNERS_URL`.
     let file_config = load_config()
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
     let bind_addr: std::net::SocketAddr = bind
@@ -480,19 +603,36 @@ async fn run_serve(bind: &str) -> Result<()> {
     let store = Store::connect(&db_path).await.map_err(|error| {
         anyhow::anyhow!("failed to open store at {}: {error}", db_path.display())
     })?;
-    let backend = Arc::new(SchedulerBackend::new(
-        file_config.memory_budget,
-        Arc::new(|engine| strixd_runtime::adapter_for(engine)),
-        Vec::new(),
-        HashMap::new(),
-        HashMap::new(),
+    reconcile_stale_slots_at_boot(&store).await;
+    // A configured catalog path must load: silently serving an
+    // empty catalog would hide an operator misconfiguration.
+    let catalog = match &file_config.catalog_path {
+        Some(path) => Some(RecipeCatalog::load_from_path(path).map_err(|error| {
+            anyhow::anyhow!("failed to load catalog at {}: {error}", path.display())
+        })?),
+        None => None,
+    };
+    let (recipes, model_paths) = catalog.as_ref().map_or_else(
+        || (HashMap::new(), HashMap::new()),
+        |catalog| {
+            info!(count = catalog.recipes.len(), "loaded recipe catalog");
+            catalog_maps(catalog, &file_config.tier_store)
+        },
+    );
+    let routes = persisted_routes(&store).await;
+    let backend = Arc::new(build_scheduler_backend(
+        &file_config,
+        routes.clone(),
+        recipes,
+        model_paths,
+        Some(store.clone()),
     ));
     let env_config = strixd_gateway::env_gateway_config(bind_addr);
     let runners_url = std::env::var("STRIXD_RUNNERS_URL")
         .ok()
         .filter(|url| !url.trim().is_empty());
     let state = GatewayState::with_store(
-        Vec::new(),
+        routes,
         env_config.api_keys,
         env_config.ui_token,
         bind_addr,
@@ -722,5 +862,143 @@ mod tests {
             Some(PathBuf::from("/home/tester/.local/share/strixd/strixd.db"))
         );
         assert_eq!(data_db_path_from(None, None), None);
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-cli-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    const FIXTURE_CATALOG_JSON: &str = r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "source": "hf://example/Test-Model/model.gguf", "tier": "model_dir"}
+      ],
+      "context_length": 32768,
+      "engine": "llama-cpp",
+      "id": "recipes/test",
+      "launch": {"extra_args": []},
+      "memory": {"estimated_ram_gib": 1.0, "min_host_ram_gib": 32},
+      "name": "Test Recipe",
+      "schema": "strixd.recipe.v1"
+    }
+  ],
+  "schema": "strixd.catalog.v1"
+}"#;
+
+    #[test]
+    fn catalog_maps_and_backend_honor_config() {
+        let dir = unique_temp_dir("catalog-maps");
+        let model_dir = dir.join("models");
+        std::fs::write(dir.join("catalog.json"), FIXTURE_CATALOG_JSON).expect("write catalog");
+        // Directory form: catalog_path points at the catalog dir.
+        let catalog = RecipeCatalog::load_from_path(&dir).expect("load catalog from directory");
+        let tier_store = TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        };
+        let (recipes, model_paths) = catalog_maps(&catalog, &tier_store);
+        assert!(recipes.contains_key("recipes/test"));
+        let model_path = model_paths
+            .get("recipes/test")
+            .expect("model path derived from primary artifact");
+        assert_eq!(
+            model_path.parent(),
+            Some(
+                std::fs::canonicalize(&model_dir)
+                    .expect("canonical model dir")
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            model_path.file_name().and_then(|name| name.to_str()),
+            Some("model.gguf")
+        );
+
+        // Config honoring: execution_mode and default_channel from
+        // the file config reach the scheduler backend (previously
+        // Native was hardcoded in SchedulerBackend::new).
+        let config = StrixdConfig {
+            execution_mode: strixd_core::ExecutionMode::Container,
+            default_channel: strixd_core::Channel::Verified,
+            catalog_path: Some(dir.clone()),
+            tier_store,
+            ..StrixdConfig::default()
+        };
+        let backend = build_scheduler_backend(&config, Vec::new(), recipes, model_paths, None);
+        assert_eq!(
+            backend.execution_mode(),
+            strixd_core::ExecutionMode::Container
+        );
+        assert_eq!(backend.default_channel(), strixd_core::Channel::Verified);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_routes_and_boot_reconcile_survive_restart() {
+        use strixd_store::{RouteRecord, SlotRecord};
+
+        let dir = unique_temp_dir("restart");
+        let db_path = dir.join("strixd.db");
+        {
+            let store = Store::connect(&db_path).await.expect("first boot store");
+            store
+                .insert_route(&RouteRecord {
+                    alias: "persisted-model".to_string(),
+                    recipe_ids_json: r#"["recipes/test"]"#.to_string(),
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_000_000,
+                })
+                .await
+                .expect("insert route");
+            store
+                .insert_slot(&SlotRecord {
+                    id: "persisted-model".to_string(),
+                    recipe_id: "recipes/test".to_string(),
+                    engine: "llama-cpp".to_string(),
+                    state: "running".to_string(),
+                    pinned: true,
+                    estimated_ram_bytes: 1024,
+                    pid: Some(4242),
+                    last_used_at_unix_ms: 1_700_000_100_000,
+                    created_at: 1_700_000_000_000,
+                    failure_reason: None,
+                })
+                .await
+                .expect("insert running slot");
+            store.pool().close().await;
+        }
+
+        // Simulated restart through the same boot helpers run_serve uses.
+        let store = Store::connect(&db_path).await.expect("restarted store");
+        let routes = persisted_routes(&store).await;
+        assert_eq!(
+            routes,
+            vec![Route {
+                alias: "persisted-model".to_string(),
+                recipe_ids: vec!["recipes/test".to_string()],
+            }]
+        );
+        reconcile_stale_slots_at_boot(&store).await;
+        let slot = store
+            .get_slot("persisted-model")
+            .await
+            .expect("get slot")
+            .expect("slot present");
+        assert_eq!(slot.state, "failed");
+        assert_eq!(slot.failure_reason.as_deref(), Some("daemon_restart"));
+        assert!(slot.pinned, "pin preserved across boot reconcile");
+        assert_eq!(slot.pid, None);
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

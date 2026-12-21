@@ -8,9 +8,12 @@
 //!
 //! Store-backed endpoints answer `503` when no [`Store`] is
 //! configured on the state. Runtime `Route`s created via
-//! `POST /api/v1/routes` are in-memory only (the M2 schema has no
-//! routes table) and reset on restart; the `Slot` pin/unload
-//! endpoints act on the live scheduler directly.
+//! `POST /api/v1/routes` are persisted to the `routes` table
+//! (migration `0002`) when a store is configured — persist
+//! before registering in memory — and loaded back at boot, so
+//! they survive a restart; without a store they are memory-only.
+//! The `Slot` pin/unload endpoints act on the live scheduler
+//! directly (and mirror into `slots` rows best-effort).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -29,8 +32,8 @@ use serde_json::{Value, json};
 use strixd_core::{ArtifactTier, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
-    BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord, Store,
-    StoreError, new_record_id,
+    BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord, RouteRecord,
+    Store, StoreError, new_record_id,
 };
 
 use super::{GatewayError, GatewayState, WebAssets};
@@ -492,6 +495,11 @@ async fn create_route(
     if let Err(error) = route.validate() {
         return bad_request(&error.to_string());
     }
+    // Claim the alias in memory first (409 guard), then persist
+    // before broadcasting to the backend: with a store configured,
+    // a failed write rolls the in-memory claim back, answers 500,
+    // and the route never reaches the scheduler backend. Without
+    // a store the route stays memory-only (tests/dev states).
     if !state.insert_route(route.clone()) {
         return api_error(
             StatusCode::CONFLICT,
@@ -500,8 +508,33 @@ async fn create_route(
             "route_exists",
         );
     }
+    if let Some(store) = &state.store {
+        let recipe_ids_json = match serde_json::to_string(&route.recipe_ids) {
+            Ok(json) => json,
+            Err(error) => {
+                state.remove_route(&route.alias);
+                return bad_request(&format!("invalid recipe_ids: {error}"));
+            }
+        };
+        let now = now_ms();
+        let record = RouteRecord {
+            alias: route.alias.clone(),
+            recipe_ids_json,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(error) = store.upsert_route(&record).await {
+            tracing::warn!(
+                alias = %route.alias,
+                error = %error,
+                "failed to persist route (rolling back registration)"
+            );
+            state.remove_route(&route.alias);
+            return store_failure(&error);
+        }
+    }
     // Keep the scheduler backend's registry in sync so the new
-    // runtime route can actually proxy; state stays in-memory only.
+    // runtime route can actually proxy.
     state.backend.add_route(route.clone()).await;
     let value = serde_json::to_value(&route).unwrap_or(Value::Null);
     created_json(value)

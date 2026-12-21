@@ -2,9 +2,9 @@
 //!
 //! The `Store` owns a `SQLite` connection pool opened in `WAL` journal
 //! mode with foreign-key enforcement enabled. Embedded migrations create
-//! the `Slot`, download, API key, chat, prompt, and benchmark tables used
-//! by later milestones. Timestamps are Unix epoch milliseconds unless a
-//! column name says otherwise.
+//! the `Slot`, `Route`, download, API key, chat, prompt, and benchmark
+//! tables used by later milestones. Timestamps are Unix epoch
+//! milliseconds unless a column name says otherwise.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -31,8 +31,15 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    1
+    2
 }
+
+/// `failure_reason` stamped on persisted `Slot` rows that boot
+/// reconciliation moved to `failed` because the previous daemon
+/// process exited (or was killed) while they were live. Reconciliation
+/// never respawns or adopts a `Slot`; a future adoption path must
+/// probe port/pid/cmdline first (see `docs/NOTES.md`, S-01).
+pub const DAEMON_RESTART_FAILURE: &str = "daemon_restart";
 
 /// New random text id (`uuid` v4) for a record primary key.
 #[must_use]
@@ -52,6 +59,19 @@ pub struct SlotRecord {
     pub pid: Option<u32>,
     pub last_used_at_unix_ms: i64,
     pub created_at: i64,
+    /// Why this `Slot` failed, when known (e.g. `daemon_restart`
+    /// from boot reconciliation); `None` for live/healthy rows.
+    pub failure_reason: Option<String>,
+}
+
+/// One persisted `Route`: a stable `/v1/*` alias and the JSON array
+/// of `Recipe` ids it maps to (`recipe_ids_json`).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct RouteRecord {
+    pub alias: String,
+    pub recipe_ids_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// One persisted download into the `Tier Store`.
@@ -231,8 +251,8 @@ impl Store {
     pub async fn insert_slot(&self, record: &SlotRecord) -> Result<SlotRecord, StoreError> {
         sqlx::query(
             "INSERT INTO slots (id, recipe_id, engine, state, pinned, \
-             estimated_ram_bytes, pid, last_used_at_unix_ms, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             estimated_ram_bytes, pid, last_used_at_unix_ms, created_at, \
+             failure_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.recipe_id)
@@ -243,6 +263,7 @@ impl Store {
         .bind(record.pid)
         .bind(record.last_used_at_unix_ms)
         .bind(record.created_at)
+        .bind(&record.failure_reason)
         .execute(&self.pool)
         .await?;
         Ok(record.clone())
@@ -252,7 +273,8 @@ impl Store {
     pub async fn get_slot(&self, id: &str) -> Result<Option<SlotRecord>, StoreError> {
         let record = sqlx::query_as::<_, SlotRecord>(
             "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
-             pid, last_used_at_unix_ms, created_at FROM slots WHERE id = ?",
+             pid, last_used_at_unix_ms, created_at, failure_reason \
+             FROM slots WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -264,7 +286,8 @@ impl Store {
     pub async fn list_slots(&self) -> Result<Vec<SlotRecord>, StoreError> {
         let records = sqlx::query_as::<_, SlotRecord>(
             "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
-             pid, last_used_at_unix_ms, created_at FROM slots \
+             pid, last_used_at_unix_ms, created_at, failure_reason \
+             FROM slots \
              ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -277,7 +300,7 @@ impl Store {
         let result = sqlx::query(
             "UPDATE slots SET recipe_id = ?, engine = ?, state = ?, pinned = ?, \
              estimated_ram_bytes = ?, pid = ?, last_used_at_unix_ms = ?, \
-             created_at = ? WHERE id = ?",
+             created_at = ?, failure_reason = ? WHERE id = ?",
         )
         .bind(&record.recipe_id)
         .bind(&record.engine)
@@ -287,16 +310,173 @@ impl Store {
         .bind(record.pid)
         .bind(record.last_used_at_unix_ms)
         .bind(record.created_at)
+        .bind(&record.failure_reason)
         .bind(&record.id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
     }
 
+    /// Inserts a `Slot` record, or updates the mutable fields of the
+    /// existing row with the same id (preserving its original
+    /// `created_at`). The scheduler-backend persistence sink uses
+    /// this so reloading the same `Slot` never fails on a duplicate
+    /// primary key.
+    pub async fn upsert_slot(&self, record: &SlotRecord) -> Result<SlotRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO slots (id, recipe_id, engine, state, pinned, \
+             estimated_ram_bytes, pid, last_used_at_unix_ms, created_at, \
+             failure_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET recipe_id = excluded.recipe_id, \
+             engine = excluded.engine, state = excluded.state, \
+             pinned = excluded.pinned, \
+             estimated_ram_bytes = excluded.estimated_ram_bytes, \
+             pid = excluded.pid, \
+             last_used_at_unix_ms = excluded.last_used_at_unix_ms, \
+             failure_reason = excluded.failure_reason",
+        )
+        .bind(&record.id)
+        .bind(&record.recipe_id)
+        .bind(&record.engine)
+        .bind(&record.state)
+        .bind(record.pinned)
+        .bind(record.estimated_ram_bytes)
+        .bind(record.pid)
+        .bind(record.last_used_at_unix_ms)
+        .bind(record.created_at)
+        .bind(&record.failure_reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Boot reconciliation: persisted `Slot` rows still in a live
+    /// state (`pending`/`starting`/`running`) belonged to a previous
+    /// daemon process, so they are moved to `failed` with reason
+    /// `daemon_restart` and their `pid` cleared. `pinned` (and every
+    /// other field) is preserved, so an operator's pin survives for
+    /// the next explicit load. Nothing is respawned or adopted here:
+    /// adoption would first need a port/pid/cmdline probe proving
+    /// the recorded process is the same `Engine` (deferred; see
+    /// `docs/NOTES.md`). Returns the reconciled rows in their new
+    /// shape. Rows already in terminal states are untouched.
+    pub async fn reconcile_stale_slots(&self) -> Result<Vec<SlotRecord>, StoreError> {
+        let stale: Vec<SlotRecord> = sqlx::query_as::<_, SlotRecord>(
+            "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
+             pid, last_used_at_unix_ms, created_at, failure_reason FROM slots \
+             WHERE state IN ('pending', 'starting', 'running') \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        if stale.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(
+            "UPDATE slots SET state = 'failed', failure_reason = ?, pid = NULL \
+             WHERE state IN ('pending', 'starting', 'running')",
+        )
+        .bind(DAEMON_RESTART_FAILURE)
+        .execute(&self.pool)
+        .await?;
+        Ok(stale
+            .into_iter()
+            .map(|mut record| {
+                record.state = "failed".to_string();
+                record.failure_reason = Some(DAEMON_RESTART_FAILURE.to_string());
+                record.pid = None;
+                record
+            })
+            .collect())
+    }
+
     /// Deletes one `Slot` by id; returns `true` if a row was removed.
     pub async fn delete_slot(&self, id: &str) -> Result<bool, StoreError> {
         let result = sqlx::query("DELETE FROM slots WHERE id = ?")
             .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts a `Route` record and returns it. Fails when the
+    /// alias already exists (use [`Self::upsert_route`] to replace).
+    pub async fn insert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO routes (alias, recipe_ids_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&record.alias)
+        .bind(&record.recipe_ids_json)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one `Route` by alias, if present.
+    pub async fn get_route(&self, alias: &str) -> Result<Option<RouteRecord>, StoreError> {
+        let record = sqlx::query_as::<_, RouteRecord>(
+            "SELECT alias, recipe_ids_json, created_at, updated_at \
+             FROM routes WHERE alias = ?",
+        )
+        .bind(alias)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all `Route` records oldest-first.
+    pub async fn list_routes(&self) -> Result<Vec<RouteRecord>, StoreError> {
+        let records = sqlx::query_as::<_, RouteRecord>(
+            "SELECT alias, recipe_ids_json, created_at, updated_at FROM routes \
+             ORDER BY created_at ASC, alias ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one `Route` record; returns `true` if a row matched.
+    pub async fn update_route(&self, record: &RouteRecord) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE routes SET recipe_ids_json = ?, created_at = ?, \
+             updated_at = ? WHERE alias = ?",
+        )
+        .bind(&record.recipe_ids_json)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .bind(&record.alias)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts a `Route` record, or updates `recipe_ids_json` and
+    /// `updated_at` of the existing row with the same alias
+    /// (preserving its original `created_at`).
+    pub async fn upsert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO routes (alias, recipe_ids_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(alias) DO UPDATE SET \
+             recipe_ids_json = excluded.recipe_ids_json, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(&record.alias)
+        .bind(&record.recipe_ids_json)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Deletes one `Route` by alias; returns `true` if a row was removed.
+    pub async fn delete_route(&self, alias: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM routes WHERE alias = ?")
+            .bind(alias)
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
@@ -881,6 +1061,16 @@ mod tests {
             pid: Some(4242),
             last_used_at_unix_ms: 1_700_000_100_000,
             created_at: 1_700_000_000_000,
+            failure_reason: None,
+        }
+    }
+
+    fn sample_route() -> RouteRecord {
+        RouteRecord {
+            alias: "strixd/muse-glimmer".to_string(),
+            recipe_ids_json: r#"["libosmos/muse-glimmer-1.5"]"#.to_string(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
         }
     }
 
@@ -959,8 +1149,10 @@ mod tests {
     }
 
     #[test]
-    fn initial_schema_version_is_one() {
-        assert_eq!(schema_version(), 1);
+    fn schema_version_tracks_latest_migration() {
+        // Migration 0002 (routes table + slots.failure_reason) is
+        // the latest embedded migration.
+        assert_eq!(schema_version(), 2);
     }
 
     #[test]
@@ -981,6 +1173,7 @@ mod tests {
                 .expect("list tables");
         for table in [
             "slots",
+            "routes",
             "downloads",
             "api_keys",
             "chats",
@@ -1444,5 +1637,192 @@ mod tests {
             store.list_benchmarks().await.expect("list").is_empty(),
             "no NaN row may be persisted"
         );
+    }
+
+    #[tokio::test]
+    async fn route_crud_round_trip_and_upsert_preserves_created_at() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let route = sample_route();
+        assert_eq!(
+            store.insert_route(&route).await.expect("insert route"),
+            route
+        );
+        assert_eq!(
+            store
+                .get_route("strixd/muse-glimmer")
+                .await
+                .expect("get route"),
+            Some(route.clone())
+        );
+        assert_eq!(
+            store.list_routes().await.expect("list routes"),
+            vec![route.clone()]
+        );
+        assert!(
+            store.insert_route(&route).await.is_err(),
+            "duplicate alias insert must fail"
+        );
+
+        let mut updated = route.clone();
+        updated.recipe_ids_json =
+            r#"["libosmos/muse-glimmer-1.5","gufo/default-chat"]"#.to_string();
+        updated.updated_at = 1_700_000_050_000;
+        assert!(store.update_route(&updated).await.expect("update route"));
+        assert_eq!(
+            store
+                .get_route("strixd/muse-glimmer")
+                .await
+                .expect("get updated"),
+            Some(updated.clone())
+        );
+
+        // Upsert on an existing alias replaces ids/updated_at but
+        // preserves the original created_at in the stored row.
+        let mut upserted = sample_route();
+        upserted.recipe_ids_json = r#"["gufo/default-chat"]"#.to_string();
+        upserted.created_at = 1_700_000_999_000;
+        upserted.updated_at = 1_700_000_060_000;
+        store.upsert_route(&upserted).await.expect("upsert route");
+        let stored = store
+            .get_route("strixd/muse-glimmer")
+            .await
+            .expect("get upserted")
+            .expect("route present");
+        assert_eq!(stored.recipe_ids_json, r#"["gufo/default-chat"]"#);
+        assert_eq!(stored.updated_at, 1_700_000_060_000);
+        assert_eq!(stored.created_at, route.created_at);
+
+        assert!(
+            store
+                .delete_route("strixd/muse-glimmer")
+                .await
+                .expect("delete route")
+        );
+        assert_eq!(
+            store.get_route("strixd/muse-glimmer").await.expect("gone"),
+            None
+        );
+        assert!(
+            !store
+                .delete_route("strixd/muse-glimmer")
+                .await
+                .expect("delete missing route")
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_slot_updates_in_place_without_duplicate_key_failure() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let slot = sample_slot();
+        store.insert_slot(&slot).await.expect("insert slot");
+        let mut reloaded = slot.clone();
+        reloaded.state = "running".to_string();
+        reloaded.last_used_at_unix_ms = 1_700_000_200_000;
+        reloaded.created_at = 1_700_000_900_000;
+        store.upsert_slot(&reloaded).await.expect("upsert slot");
+        assert_eq!(store.list_slots().await.expect("list slots").len(), 1);
+        let stored = store
+            .get_slot("slot-1")
+            .await
+            .expect("get slot")
+            .expect("present");
+        assert_eq!(stored.last_used_at_unix_ms, 1_700_000_200_000);
+        assert_eq!(
+            stored.created_at, slot.created_at,
+            "upsert preserves original created_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_reconcile_running_to_failed_preserves_pin_and_clears_pid() {
+        let store = Store::connect_memory().await.expect("memory store");
+        // A pinned Running row from a previous daemon process.
+        let running = sample_slot();
+        assert!(running.pinned && running.pid.is_some());
+        store.insert_slot(&running).await.expect("insert running");
+        // Terminal rows must be untouched by reconciliation.
+        let mut stopped = sample_slot();
+        stopped.id = "slot-stopped".to_string();
+        stopped.state = "stopped".to_string();
+        stopped.pinned = false;
+        stopped.pid = None;
+        store.insert_slot(&stopped).await.expect("insert stopped");
+        let mut starting = sample_slot();
+        starting.id = "slot-starting".to_string();
+        starting.state = "starting".to_string();
+        store.insert_slot(&starting).await.expect("insert starting");
+
+        let reconciled = store.reconcile_stale_slots().await.expect("reconcile");
+        let ids: Vec<&str> = reconciled.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["slot-1", "slot-starting"]);
+
+        let row = store
+            .get_slot("slot-1")
+            .await
+            .expect("get reconciled")
+            .expect("row present");
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.failure_reason.as_deref(), Some(DAEMON_RESTART_FAILURE));
+        assert_eq!(row.failure_reason.as_deref(), Some("daemon_restart"));
+        assert!(row.pinned, "pin must be preserved across reconcile");
+        assert_eq!(
+            row.pid, None,
+            "stale pid must be cleared (no phantom process)"
+        );
+        assert_eq!(row.last_used_at_unix_ms, running.last_used_at_unix_ms);
+
+        let untouched = store
+            .get_slot("slot-stopped")
+            .await
+            .expect("get stopped")
+            .expect("stopped present");
+        assert_eq!(untouched, stopped);
+
+        // Idempotent: a second reconcile finds nothing stale.
+        assert_eq!(
+            store
+                .reconcile_stale_slots()
+                .await
+                .expect("second reconcile"),
+            Vec::<SlotRecord>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn routes_and_slots_survive_file_reconnect_restart() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-store-restart-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("strixd.db");
+        {
+            let store = Store::connect(&path).await.expect("first boot store");
+            store
+                .insert_route(&sample_route())
+                .await
+                .expect("insert route");
+            store
+                .insert_slot(&sample_slot())
+                .await
+                .expect("insert running slot");
+            store.pool().close().await;
+        }
+        // Simulated daemon restart: a fresh pool on the same file.
+        let store = Store::connect(&path).await.expect("restarted store");
+        assert_eq!(
+            store.list_routes().await.expect("routes after restart"),
+            vec![sample_route()],
+            "route created before restart must survive"
+        );
+        let reconciled = store.reconcile_stale_slots().await.expect("reconcile");
+        assert_eq!(reconciled.len(), 1);
+        assert!(reconciled[0].pinned);
+        assert_eq!(reconciled[0].state, "failed");
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
