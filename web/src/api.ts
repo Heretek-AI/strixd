@@ -72,7 +72,7 @@ interface RecipeLaunch {
   extra_args: string[];
 }
 
-interface Recipe {
+export interface Recipe {
   schema: string;
   id: string;
   name: string;
@@ -186,7 +186,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/// Same-origin guard for API paths: every gateway request goes to a
+/// relative `/api/v1/...` or `/v1/...` path on this origin. Anything
+/// else (absolute URLs, protocol-relative hosts, backslashes) is
+/// rejected before `fetch`, so user-influenced values can never steer
+/// requests (with the bearer token) to a third-party origin.
+export function assertSameOriginPath(path: string): void {
+  const allowed =
+    path === "/api/v1" || path.startsWith("/api/v1/") || path === "/v1" || path.startsWith("/v1/");
+  if (!allowed || path.includes("\\") || path.includes("://")) {
+    throw new Error(`Refusing non-gateway request path: ${path}`);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  assertSameOriginPath(path);
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -267,6 +281,102 @@ export function createRoute(route: Route): Promise<Route> {
 
 export function getDownloads(): Promise<DownloadRecord[]> {
   return request<DownloadRecord[]>("/api/v1/downloads");
+}
+
+export type DownloadTier = "model_dir" | "nvme_tier_dir";
+
+export function createDownload(input: {
+  source: string;
+  tier: DownloadTier;
+  sha256?: string;
+  recipe_id?: string;
+}): Promise<DownloadRecord> {
+  return request<DownloadRecord>("/api/v1/downloads", {
+    method: "POST",
+    body: JSON.stringify({
+      source: input.source,
+      tier: input.tier,
+      ...(input.sha256 !== undefined ? { sha256: input.sha256 } : {}),
+      ...(input.recipe_id !== undefined ? { recipe_id: input.recipe_id } : {}),
+    }),
+  });
+}
+
+/// Streams telemetry snapshots via authenticated `fetch` (the
+/// bearer token rides in `Authorization`, which `EventSource`
+/// cannot send). Parses SSE `data:` frames incrementally across
+/// chunk boundaries; aborts cleanly on `signal` abort/unmount.
+/// Malformed frames are skipped (last-good snapshot retained).
+export async function streamTelemetry(
+  signal: AbortSignal,
+  onSnapshot: (snapshot: TelemetrySnapshot) => void,
+): Promise<void> {
+  assertSameOriginPath("/api/v1/telemetry/stream");
+  const response = await fetch("/api/v1/telemetry/stream", {
+    headers: completionOrAuthHeaders(),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`Telemetry request failed (${response.status})`);
+  }
+  if (response.body === null) {
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const drained = drainTelemetryFrames(buffer, onSnapshot);
+    buffer = drained.rest;
+  }
+}
+
+/// Emits every complete SSE frame in `buffer` (snapshot per `data:`
+/// payload, malformed frames skipped) and returns the partial tail.
+function drainTelemetryFrames(
+  buffer: string,
+  onSnapshot: (snapshot: TelemetrySnapshot) => void,
+): { rest: string } {
+  let rest = buffer;
+  let boundary = rest.indexOf("\n\n");
+  while (boundary >= 0) {
+    const frame = rest.slice(0, boundary);
+    rest = rest.slice(boundary + 2);
+    for (const line of frame.split("\n")) {
+      emitTelemetryLine(line, onSnapshot);
+    }
+    boundary = rest.indexOf("\n\n");
+  }
+  return { rest };
+}
+
+function emitTelemetryLine(line: string, onSnapshot: (snapshot: TelemetrySnapshot) => void): void {
+  if (!line.startsWith("data:")) {
+    return;
+  }
+  const payload = line.slice(5).trim();
+  if (payload.length === 0) {
+    return;
+  }
+  try {
+    onSnapshot(JSON.parse(payload) as TelemetrySnapshot);
+  } catch {
+    // Skip malformed frames; keep the last good snapshot.
+  }
+}
+
+function completionOrAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const token = storedToken();
+  if (token !== null && token.trim().length > 0) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  return headers;
 }
 
 // Pure formatting/filtering helpers used by the views (unit-tested).
