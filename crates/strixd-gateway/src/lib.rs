@@ -1,6 +1,10 @@
 //! OpenAI-compatible `/v1/*` gateway: `Route` proxying to `Slot`s
 //! plus bind-aware bearer auth.
 //!
+//! `/v1/messages` (`Anthropic`) is proxied natively to `Engine`s
+//! with native `Anthropic` support and translated to/from
+//! `/v1/chat/completions` for the rest (see [`anthropic`]).
+//!
 //! Requests to `/v1/chat/completions` and `/v1/responses` are
 //! resolved through a [`SlotBackend`]: a `Route` alias maps to its
 //! first `Recipe`, the scheduler ensures that `Recipe` is loaded in
@@ -41,6 +45,12 @@ use strixd_store::Store;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::warn;
+
+pub mod anthropic;
+
+pub use anthropic::{
+    AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
+};
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -957,25 +967,32 @@ async fn proxy_responses(
 /// completion, error, or cancellation detaches the stream). The
 /// release fires an async unmark via a spawned task since `Drop`
 /// cannot await.
-struct SlotGuard {
+pub(crate) struct SlotGuard {
     backend: Arc<dyn SlotBackend>,
     alias: String,
+    /// Whether `mark_in_use` actually recorded a mark. Release must
+    /// only unmark marks this guard recorded — an unrecorded release
+    /// would decrement a LATER request's mark on the same Slot and
+    /// make it evictable mid-flight.
+    marked: bool,
     released: bool,
 }
 
 impl SlotGuard {
-    async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
+    pub(crate) async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
         backend.touch(alias).await;
-        let _marked = backend.mark_in_use(alias).await;
+        let marked = backend.mark_in_use(alias).await;
         Self {
             backend,
             alias: alias.to_string(),
+            marked,
             released: false,
         }
     }
 
     fn release(&mut self) {
-        if self.released {
+        if self.released || !self.marked {
+            self.released = true;
             return;
         }
         self.released = true;
@@ -991,6 +1008,23 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Wraps a response body so `guard` lives until the body finishes
+/// (completion/error/cancel), for handlers built outside lib.rs.
+pub(crate) fn attach_guard_to_response(response: &mut Response, guard: SlotGuard) {
+    let placeholder = Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .expect("static placeholder response");
+    let (parts, body) = std::mem::replace(response, placeholder).into_parts();
+    let data_stream = body.into_data_stream().map(
+        move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
+            let _held = &guard;
+            item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        },
+    );
+    *response = Response::from_parts(parts, Body::from_stream(data_stream));
 }
 
 async fn proxy_with_model(
@@ -1041,23 +1075,26 @@ async fn proxy_to_upstream_guarded(
     Response::from_parts(parts, Body::from_stream(data_stream))
 }
 
-async fn proxy_to_upstream(
+/// Sends raw `body` bytes to `{target}{path}`, forwarding the
+/// client's `Authorization` header when present. Shared by the
+/// `OpenAI` proxy and both `Anthropic` paths (native passthrough
+/// and translated); callers map the error into their own envelope.
+///
+/// # Errors
+///
+/// Bubbles up base-URL validation and transport failures as
+/// [`GatewayError`].
+pub(crate) async fn send_upstream_bytes(
     state: &GatewayState,
     target: &UpstreamTarget,
     path: &str,
     body: axum::body::Bytes,
-    stream: bool,
     headers: &HeaderMap,
-) -> Response {
-    let base = match validate_upstream_base(&target.base_url) {
-        Ok(url) => url,
-        Err(error) => return backend_unavailable(&error),
-    };
-    let Ok(url) = base.join(path) else {
-        return backend_unavailable(&GatewayError::InvalidConfig(format!(
-            "invalid upstream path: {path}"
-        )));
-    };
+) -> Result<reqwest::Response, GatewayError> {
+    let base = validate_upstream_base(&target.base_url)?;
+    let url = base
+        .join(path)
+        .map_err(|_| GatewayError::InvalidConfig(format!("invalid upstream path: {path}")))?;
     let mut request = state
         .client
         .post(url)
@@ -1066,9 +1103,24 @@ async fn proxy_to_upstream(
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         request = request.header(header::AUTHORIZATION, value.clone());
     }
-    let response = match request.send().await {
+    Ok(request.send().await?)
+}
+
+/// Proxies raw request bytes to an upstream `path`, streaming the
+/// response back for `stream` requests (or upstream errors) and
+/// buffering it otherwise. Status/body forward verbatim. Shared by
+/// the `OpenAI` routes.
+async fn proxy_to_upstream(
+    state: &GatewayState,
+    target: &UpstreamTarget,
+    path: &str,
+    body: axum::body::Bytes,
+    stream: bool,
+    headers: &HeaderMap,
+) -> Response {
+    let response = match send_upstream_bytes(state, target, path, body, headers).await {
         Ok(response) => response,
-        Err(error) => return backend_unavailable(&GatewayError::Upstream(error)),
+        Err(error) => return backend_unavailable(&error),
     };
     let status = response.status();
     let content_type = response
@@ -1173,6 +1225,15 @@ async fn require_auth(
     if store_key_valid(&state, presented).await {
         return next.run(request).await;
     }
+    // `/v1/messages` clients get the `Anthropic` error envelope
+    // even for auth rejections; `/v1/*` `OpenAI` routes keep theirs.
+    if request.uri().path() == "/v1/messages" {
+        return anthropic::anthropic_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid or missing API key",
+        );
+    }
     unauthorized()
 }
 
@@ -1191,6 +1252,7 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(proxy_completion))
         .route("/v1/responses", post(proxy_responses))
+        .route("/v1/messages", post(anthropic::handle_messages))
         // Explicit request-body ceiling for proxy endpoints (axum's
         // implicit default is 2 MiB; state it instead of inheriting).
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
