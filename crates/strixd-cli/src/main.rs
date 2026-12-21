@@ -41,17 +41,20 @@ enum Command {
     },
 }
 
-/// Load `~/.config/strixd/config.toml` (`$XDG_CONFIG_HOME` respected),
-/// falling back to defaults on any error or absence.
-fn load_config() -> StrixdConfig {
+/// Load `~/.config/strixd/config.toml` (`$XDG_CONFIG_HOME` respected).
+/// A missing file falls back to defaults silently; an existing but
+/// unreadable/invalid file is returned as an error string so doctor
+/// can report it (as a `config` check) instead of silently losing the
+/// configured `nvme_tier_dir`.
+fn load_config() -> Result<StrixdConfig, String> {
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    match config_dir {
-        Some(dir) => StrixdConfig::load_or_default(&dir.join("strixd").join("config.toml"))
-            .unwrap_or_default(),
-        None => StrixdConfig::default(),
-    }
+    let Some(dir) = config_dir else {
+        return Ok(StrixdConfig::default());
+    };
+    let path = dir.join("strixd").join("config.toml");
+    StrixdConfig::load_or_default(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn print_doctor_human(report: &DoctorReport) {
@@ -141,14 +144,17 @@ async fn main() -> Result<()> {
             axum::serve(listener, strixd_gateway::build_router()).await?;
         }
         Command::Doctor { json } => {
-            // Best-effort config load so the `O_DIRECT` probe sees the
-            // configured `nvme_tier_dir`; doctor stays read-only and
-            // falls back to defaults when no config file exists.
-            let cfg = load_config();
+            // Config load so the `O_DIRECT` probe sees the configured
+            // `nvme_tier_dir`; a corrupt existing config becomes a
+            // `config` doctor check (kept inside the JSON report).
+            let (cfg, config_error) = match load_config() {
+                Ok(cfg) => (cfg, None),
+                Err(detail) => (StrixdConfig::default(), Some(detail)),
+            };
             let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
                 .map(|value| std::env::split_paths(&value).collect())
                 .unwrap_or_default();
-            let report = strixd_sysfs::doctor(
+            let mut report = strixd_sysfs::doctor(
                 Path::new("/sys"),
                 Path::new("/dev"),
                 Path::new("/opt"),
@@ -157,6 +163,14 @@ async fn main() -> Result<()> {
                 &path_dirs,
                 cfg.tier_store.nvme_tier_dir.as_deref(),
             );
+            if let Some(detail) = config_error {
+                report.checks.push(strixd_sysfs::DoctorCheck {
+                    name: "config".to_owned(),
+                    status: strixd_sysfs::DoctorStatus::Fail,
+                    detail: format!("invalid config (using defaults): {detail}"),
+                });
+                report.ok = false;
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -165,6 +179,14 @@ async fn main() -> Result<()> {
         }
         Command::Setup { apply } => {
             let user = std::env::var("USER").unwrap_or_default();
+            // Resolve the target account BEFORE any host change: the
+            // dry-run keeps the `<user>` placeholder, but `--apply`
+            // never runs tee/modprobe ahead of a doomed usermod.
+            if apply && user.trim().is_empty() {
+                bail!(
+                    "--apply requires a target account: set USER (dry-run shows the placeholder plan)"
+                );
+            }
             let plan = strixd_sysfs::setup_plan(&user);
             print_setup_plan(&plan);
             if apply {

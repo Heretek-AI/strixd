@@ -260,6 +260,24 @@ fn check(name: &str, status: DoctorStatus, detail: String) -> DoctorCheck {
     }
 }
 
+/// Parse the effective primary group ID from the `Gid:` line of
+/// `/proc/self/status` content (real, effective, saved, filesystem;
+/// the effective one is second). The primary group may not appear in
+/// `Groups:` when it is not also a supplementary group.
+#[must_use]
+pub fn parse_status_primary_gid(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Gid:") {
+            return rest
+                .split_whitespace()
+                .filter_map(|token| token.parse::<u64>().ok())
+                .nth(1)
+                .or_else(|| rest.split_whitespace().next().and_then(|t| t.parse().ok()));
+        }
+    }
+    None
+}
+
 /// Parse the `Groups:` line of `/proc/self/status` content into group IDs.
 #[must_use]
 pub fn parse_status_group_gids(content: &str) -> Vec<u64> {
@@ -302,7 +320,13 @@ pub fn user_group_names(proc_status: &Path, group_path: &Path) -> Option<Vec<Str
     let status = fs::read_to_string(proc_status).ok()?;
     let group_db = fs::read_to_string(group_path).ok()?;
     let by_gid = parse_group_names(&group_db);
-    let names = parse_status_group_gids(&status)
+    let mut gids = parse_status_group_gids(&status);
+    if let Some(primary) = parse_status_primary_gid(&status)
+        && !gids.contains(&primary)
+    {
+        gids.push(primary);
+    }
+    let names = gids
         .iter()
         .filter_map(|gid| by_gid.get(gid).cloned())
         .collect();
@@ -1095,6 +1119,21 @@ mod tests {
         assert_eq!(
             user_group_names(&root.path.join("absent"), &root.path.join("group")),
             None
+        );
+        // Primary group (Gid:) is included even when supplementary
+        // Groups: omits it: Gid 105 = render, Groups 39 = video.
+        assert_eq!(
+            parse_status_primary_gid("Gid:\t105\t105\t105\t105\n"),
+            Some(105)
+        );
+        root.write("status2", "Gid:\t105\t105\t105\t105\nGroups:\t39\n");
+        root.write(
+            "group2",
+            "john:x:1000:\nrender:x:105:john\nvideo:x:39:john\n",
+        );
+        assert_eq!(
+            user_group_names(&root.path.join("status2"), &root.path.join("group2")),
+            Some(vec!["video".to_owned(), "render".to_owned()])
         );
     }
 
