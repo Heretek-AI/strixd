@@ -29,6 +29,7 @@ struct Captured {
 struct MockUpstream {
     addr: SocketAddr,
     captured: Arc<Mutex<Vec<Captured>>>,
+    release: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -101,12 +102,17 @@ async fn spawn_mock(config: MockConfig) -> MockUpstream {
     let addr = listener.local_addr().expect("mock addr");
     let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_loop = Arc::clone(&captured);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+        Arc::new(Mutex::new(Some(release_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let captured_conn = Arc::clone(&captured_loop);
+            let release_conn = Arc::clone(&release_rx);
             let config_conn = config.clone();
             tokio::spawn(async move {
                 let Some(request) = read_request(&mut socket).await else {
@@ -153,12 +159,17 @@ async fn spawn_mock(config: MockConfig) -> MockUpstream {
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 if content_type.contains("text/event-stream") && body.len() > 16 {
-                    // Split writes prove the gateway streams
-                    // incrementally instead of buffering whole bodies.
+                    // Hold the tail behind an explicit release signal:
+                    // the client must observe a complete first frame
+                    // BEFORE the mock sends the rest (no timing races,
+                    // no chunk-boundary assumptions).
                     let mid = body.len() / 2;
                     let _ = socket.write_all(&body[..mid]).await;
                     let _ = socket.flush().await;
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    let receiver = release_conn.lock().expect("release lock").take();
+                    if let Some(receiver) = receiver {
+                        let _ = receiver.await;
+                    }
                     let _ = socket.write_all(&body[mid..]).await;
                 } else {
                     let _ = socket.write_all(&body).await;
@@ -170,11 +181,19 @@ async fn spawn_mock(config: MockConfig) -> MockUpstream {
     MockUpstream {
         addr,
         captured,
+        release,
         handle,
     }
 }
 
 impl MockUpstream {
+    /// Releases a held SSE tail (one-shot; later calls are no-ops).
+    fn release_stream(&self) {
+        if let Some(sender) = self.release.lock().expect("release lock").take() {
+            let _ = sender.send(());
+        }
+    }
+
     fn stop(self) {
         self.handle.abort();
     }
@@ -423,20 +442,28 @@ async fn chat_completion_streams_sse() {
         content_type.contains("text/event-stream"),
         "expected SSE content type, got {content_type}"
     );
+    // Accumulate across chunk boundaries until a COMPLETE SSE frame
+    // (`\n\n`-terminated) arrives. The mock holds its tail behind
+    // `release_stream()`, so a complete frame here proves incremental
+    // streaming regardless of transport chunk sizes/timing.
     let mut stream = response.bytes_stream();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("first chunk must arrive before upstream finishes")
-        .expect("stream item")
-        .expect("first chunk bytes");
-    let mut text = String::from_utf8_lossy(&first).into_owned();
-    assert!(text.contains("\"hel\""), "first chunk missing: {text}");
-    // Incremental proof: the first chunk must NOT already contain the
-    // tail (a buffer-then-send gateway would deliver everything at once).
+    let mut text = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !text.contains("\n\n") {
+            let chunk = stream.next().await.expect("stream chunk")?;
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        Ok::<(), reqwest::Error>(())
+    })
+    .await
+    .expect("first complete frame must arrive before release")
+    .expect("first frame bytes");
+    assert!(text.contains("\"hel\""), "first frame missing hel: {text}");
     assert!(
         !text.contains("[DONE]"),
-        "first chunk already complete (buffered?): {text}"
+        "first frame already complete (buffered?): {text}"
     );
+    mock.release_stream();
     while let Some(item) = stream.next().await {
         let chunk = item.expect("stream chunk");
         text.push_str(&String::from_utf8_lossy(&chunk));
