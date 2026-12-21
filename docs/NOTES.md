@@ -973,3 +973,110 @@ without a key), loopback unauthenticated access, and
 `validate_bind_auth` for loopback / wildcard / LAN binds with and
 without credentials.
 
+## M8 — Anthropic `/v1/messages`: routing, error envelope, translator
+
+- **Routing.** `POST /v1/messages` is registered inside the same
+  auth-layer scope as the other `/v1/*` routes. The handler parses
+  only `model`/`stream` (plus the parsed body the translator
+  reuses) from the raw bytes, checks the `Route` alias exists,
+  calls `SlotBackend::ensure_loaded`, then branches on
+  `strixd_runtime::supports_native_anthropic(engine)` — the
+  canonical M5 roster (`project-maya`, `crucible-strix-halo`
+  native; `libosmos`, `gufo`, `llama-cpp` translated). The M5
+  `gufo` discrepancy (upstream docs claim native `/v1/messages`)
+  is unchanged: the roster wins, so `gufo` requests translate.
+- **Error envelope decision.** Gateway-generated errors on
+  `/v1/messages` use the `Anthropic` envelope
+  `{type:"error",error:{type,message}}` (`not_found_error` for
+  unknown models, `invalid_request_error` for bad bodies,
+  `api_error` for backend/upstream failures,
+  `authentication_error` when the shared auth middleware rejects
+  a `/v1/messages` request). The `OpenAI` routes keep the
+  `OpenAI` `{error:{message,type,param,code}}` envelope
+  byte-identically. Upstream error statuses/bodies still forward
+  verbatim in both native and translated modes, so an upstream
+  `OpenAI`-shaped error body reaches a translated client as-is —
+  documented limitation, matching the M7 passthrough rule.
+- **Refactor.** `proxy_to_upstream` now delegates sending to
+  `send_upstream_bytes(state,target,path,raw,headers)` (base-URL
+  validation, `Authorization` forwarding, transport) and keeps its
+  streaming/buffering tail unchanged; the `OpenAI` routes use it
+  directly, and native `Anthropic` passthrough (`proxy_native`)
+  uses it too but maps transport failures to the `Anthropic`
+  envelope (the shared `OpenAI` mapper would be unparseable by
+  `Anthropic` SDKs). No new dependencies (`serde_json` was already
+  present); `publish = false` unchanged.
+- **Request translation (`Anthropic` -> `OpenAI`).**
+
+  | Anthropic | OpenAI |
+  | --- | --- |
+  | `model`, `max_tokens`, `temperature`, `top_p`, `stream` | passed through when present |
+  | `stop_sequences` | `stop` |
+  | `system` string / text blocks | first `system` message (blocks joined with `\n`) |
+  | string content | `{role, content}` unchanged |
+  | text blocks (pure) | `content` string joined with `\n` |
+  | text + image blocks | content parts; `image` (`base64`/`url` source) -> `image_url` (`data:<media>;base64,<data>` or the URL) |
+  | `tool_use` (assistant) | `tool_calls[{id,type:function,function:{name,arguments}}]` (`arguments` = JSON string of `input`); preceding text becomes `content` (`null` when none) |
+  | `tool_result` (user) | `role:tool` message (`tool_call_id`, text joined with `\n`), flushed in order |
+  | `tools[{name,description,input_schema}]` | `tools[{type:function,function:{name,description,parameters:input_schema}}]` |
+  | `tool_choice` `auto`/`any`/`tool`/`none` | `"auto"` / `"required"` / `{type:function,function:{name}}` / `"none"` |
+
+- **Response translation (`OpenAI` -> `Anthropic`, non-stream).**
+  `content` string -> one `text` block (empty omitted);
+  `tool_calls` -> `tool_use` blocks (`input` = parsed `arguments`,
+  `{}` on parse failure); usage `prompt_tokens`/`completion_tokens`
+  -> `input_tokens`/`output_tokens`; `finish_reason`
+  `stop`/`tool_calls`/`length`/other ->
+  `end_turn`/`tool_use`/`max_tokens`/`end_turn`.
+- **Streaming translation.** `AnthropicStreamTranslator`
+  (`push_openai_chunk`/`finish`, pure and golden-tested) emits
+  `message_start` (id/model/usage from the first chunk),
+  `content_block_start`/`delta`/`stop` per block (`text_delta`,
+  `thinking_delta`, `input_json_delta`), `message_delta` deferred
+  to `finish()` (so trailing usage-only chunks count), and
+  `message_stop` at `[DONE]`/`finish()`. Tool
+  argument fragments arriving before the tool `id`/`name`
+  (`llama.cpp` chunking) are buffered and flushed on block open.
+  The HTTP layer buffers partial `SSE` lines across transport
+  chunks before feeding the translator.
+- **Known lossy edges (honest list).** (1) Request `thinking` /
+  `redacted_thinking` blocks are dropped on the translated path —
+  `OpenAI` chat completions cannot represent them (best-effort
+  lossless applies to system/tool/usage, not thinking). (2)
+  Response `thinking` blocks carry no `signature` (the `OpenAI`
+  upstream sends none). (3) Upstream message `id` passes through
+  verbatim (`chatcmpl-...`, not re-prefixed `msg_...`); only a
+  missing id falls back to `msg_unknown`. (4) `tool_result`
+  `is_error` and non-text tool-result parts (e.g. images) have no
+  `OpenAI` `tool`-message representation and are dropped. (5)
+  Parallel interleaved tool streams re-open blocks best-effort;
+  sequential tool calls (the observed shape) are exact.
+
+## M8 — verification results
+
+```text
+$ cargo test -p strixd-gateway
+cargo test: 40 passed (4 suites)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo test --workspace
+cargo test: 148 passed (13 suites)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+New tests: 11 golden unit tests in `anthropic.rs` (system string/
+blocks, tool_use+tool_result, tools+tool_choice `any`/`tool`,
+image blocks, thinking-drop, non-stream text+tool+usage+`length`,
+reasoning blocks, multi-chunk text/tool streaming, thinking
+streaming, buffered tool args) and 6 integration tests in
+`tests/anthropic.rs` (native verbatim + native `SSE` passthrough
+via mock upstream, translated non-stream and streaming for the
+`LlamaCpp` target asserting both the upstream-received
+`/v1/chat/completions` body and the client-visible `Anthropic`
+shape, unknown-model `Anthropic` `404`, non-loopback auth on
+`/v1/messages`). The 20 pre-existing M7 gateway tests stay green
+unweakened.
+
