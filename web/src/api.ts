@@ -135,6 +135,110 @@ export interface DownloadRecord {
   updated_at: number;
 }
 
+// Chat / Prompt Library / Benchmark shapes mirror the store records
+// (`crates/strixd-store/src/lib.rs`) as serialized by the handlers
+// in `crates/strixd-gateway/src/api.rs` (`chat_json`, `message_json`,
+// `prompt_json`, `benchmark_json`); nullable store columns are
+// `null` on the wire.
+
+export interface ChatRecord {
+  id: string;
+  title: string;
+  route_alias: string | null;
+  recipe_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  chat_id: string;
+  role: string;
+  content: string;
+  created_at: number;
+}
+
+export interface PromptRecord {
+  id: string;
+  title: string;
+  body: string;
+  system_prompt: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BenchmarkRecord {
+  id: string;
+  recipe_id: string | null;
+  route: string | null;
+  engine: string;
+  ttft_ms: number | null;
+  prefill_tok_s: number | null;
+  decode_tok_s: number | null;
+  peak_gtt_bytes: number | null;
+  peak_vram_bytes: number | null;
+  created_at: number;
+  notes: string | null;
+  report_json: string | null;
+}
+
+/// Canonical `strixd.verified-gate.v1` document returned by
+/// `POST /api/v1/benchmarks/gate-report` (mirrors the sibling
+/// `strixd-runners` validator contract).
+export interface GateReport {
+  schema: string;
+  runner_id: string;
+  result: "pass" | "fail";
+  sha256: string;
+  version: string;
+  url?: string;
+  hardware?: Record<string, unknown>;
+  evaluated_at: string;
+  metrics?: Record<string, unknown>;
+}
+
+interface CreateChatInput {
+  title?: string;
+  route_alias?: string;
+  recipe_id?: string;
+}
+
+interface CreatePromptInput {
+  title: string;
+  body: string;
+  system_prompt?: string;
+}
+
+interface UpdatePromptInput {
+  title?: string;
+  body?: string;
+  system_prompt?: string;
+}
+
+interface CreateBenchmarkInput {
+  engine: string;
+  route?: string;
+  recipe_id?: string;
+  ttft_ms?: number;
+  prefill_tok_s?: number;
+  decode_tok_s?: number;
+  peak_gtt_bytes?: number;
+  peak_vram_bytes?: number;
+  notes?: string;
+  report_json?: unknown;
+}
+
+interface GateReportRequest {
+  runner_id: string;
+  version: string;
+  sha256: string;
+  url?: string;
+  result: "pass" | "fail";
+  hardware?: Record<string, unknown>;
+  metrics?: Record<string, unknown>;
+  engine?: string;
+}
+
 const TOKEN_KEY = "strixd-token";
 
 function storedToken(): string | null {
@@ -269,6 +373,108 @@ export function getDownloads(): Promise<DownloadRecord[]> {
   return request<DownloadRecord[]>("/api/v1/downloads");
 }
 
+export function createChat(input: CreateChatInput): Promise<ChatRecord> {
+  const body: CreateChatInput = {};
+  if (input.title !== undefined) {
+    body.title = input.title;
+  }
+  if (input.route_alias !== undefined) {
+    body.route_alias = input.route_alias;
+  }
+  if (input.recipe_id !== undefined) {
+    body.recipe_id = input.recipe_id;
+  }
+  return request<ChatRecord>("/api/v1/chats", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function listChats(): Promise<ChatRecord[]> {
+  return request<ChatRecord[]>("/api/v1/chats");
+}
+
+export function updateChat(
+  id: string,
+  input: { title?: string; route_alias?: string; recipe_id?: string },
+): Promise<ChatRecord> {
+  return request<ChatRecord>(`/api/v1/chats/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export function getChat(id: string): Promise<ChatRecord> {
+  return request<ChatRecord>(`/api/v1/chats/${encodeURIComponent(id)}`);
+}
+
+export function listMessages(chatId: string): Promise<ChatMessageRecord[]> {
+  return request<ChatMessageRecord[]>(`/api/v1/chats/${encodeURIComponent(chatId)}/messages`);
+}
+
+export function postMessage(
+  chatId: string,
+  role: string,
+  content: string,
+): Promise<ChatMessageRecord> {
+  return request<ChatMessageRecord>(`/api/v1/chats/${encodeURIComponent(chatId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ role, content }),
+  });
+}
+
+export function deleteChat(id: string): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>(`/api/v1/chats/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function createPrompt(input: CreatePromptInput): Promise<PromptRecord> {
+  return request<PromptRecord>("/api/v1/prompts", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function listPrompts(): Promise<PromptRecord[]> {
+  return request<PromptRecord[]>("/api/v1/prompts");
+}
+
+export function getPrompt(id: string): Promise<PromptRecord> {
+  return request<PromptRecord>(`/api/v1/prompts/${encodeURIComponent(id)}`);
+}
+
+export function updatePrompt(id: string, input: UpdatePromptInput): Promise<PromptRecord> {
+  return request<PromptRecord>(`/api/v1/prompts/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deletePrompt(id: string): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>(`/api/v1/prompts/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function listBenchmarks(): Promise<BenchmarkRecord[]> {
+  return request<BenchmarkRecord[]>("/api/v1/benchmarks");
+}
+
+export function createBenchmark(input: CreateBenchmarkInput): Promise<BenchmarkRecord> {
+  return request<BenchmarkRecord>("/api/v1/benchmarks", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function createGateReport(payload: GateReportRequest): Promise<GateReport> {
+  return request<GateReport>("/api/v1/benchmarks/gate-report", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 // Pure formatting/filtering helpers used by the views (unit-tested).
 
 export function formatBytes(bytes: number): string {
@@ -363,4 +569,337 @@ export function hasActiveDownloads(downloads: DownloadRecord[]): boolean {
   return downloads.some(
     (download) => download.state === "downloading" || download.state === "pending",
   );
+}
+
+// --- M11 pure helpers (unit-tested) ---
+
+/// Token estimate via the documented heuristic: character count
+/// (Unicode code points, matching the CLI bench) divided by 4,
+/// rounded up. An estimate, never a tokenizer count.
+export function estimateTokens(text: string): number {
+  return Math.ceil(Array.from(text).length / 4);
+}
+
+function deltaFromSseLine(line: string): string {
+  const cleaned = line.endsWith("\r") ? line.slice(0, -1) : line;
+  if (!cleaned.startsWith("data:")) {
+    return "";
+  }
+  const payload = cleaned.slice("data:".length).trim();
+  if (payload.length === 0 || payload === "[DONE]") {
+    return "";
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(payload) as unknown;
+  } catch {
+    return "";
+  }
+  if (!isRecord(value) || !Array.isArray(value.choices)) {
+    return "";
+  }
+  const first: unknown = value.choices[0];
+  if (!isRecord(first) || !isRecord(first.delta)) {
+    return "";
+  }
+  return typeof first.delta.content === "string" ? first.delta.content : "";
+}
+
+/// Incremental `SSE` delta extractor for streamed chat
+/// completions: `push` accepts arbitrary chunk boundaries (a
+/// `data:` line may be split across reads) and returns the delta
+/// text completed by that chunk; `flush` drains a final line
+/// that never received its newline. `[DONE]`, non-`data:` lines,
+/// and malformed JSON payloads are ignored.
+export class SseDeltaParser {
+  private buffer = "";
+
+  push(chunk: string): string {
+    this.buffer += chunk;
+    const lines = this.buffer.split("\n");
+    this.buffer = lines.pop() ?? "";
+    return lines.map((line) => deltaFromSseLine(line)).join("");
+  }
+
+  flush(): string {
+    const line = this.buffer;
+    this.buffer = "";
+    return deltaFromSseLine(line);
+  }
+}
+
+interface BenchmarkTimingInput {
+  startedAtMs: number;
+  firstTokenAtMs: number | null;
+  endedAtMs: number;
+  outputText: string;
+}
+
+interface BenchmarkTimingSummary {
+  ttftMs: number;
+  totalMs: number;
+  decodeMs: number;
+  estTokens: number;
+  decodeTokS: number | null;
+}
+
+/// Partitions a streamed run into time-to-first-token (request
+/// start to the first delta, or the whole run when no token ever
+/// arrived) and the remaining decode window, then derives output
+/// tokens/second from the chars/4 estimate over that decode
+/// window (`null` when the window is empty). Prefill is not
+/// separated: TTFT already includes queueing and prefill, so no
+/// prefill rate is claimed from it.
+export function summarizeBenchmark(input: BenchmarkTimingInput): BenchmarkTimingSummary {
+  const totalMs = Math.max(0, input.endedAtMs - input.startedAtMs);
+  const rawTtft =
+    input.firstTokenAtMs === null ? totalMs : Math.max(0, input.firstTokenAtMs - input.startedAtMs);
+  const ttftMs = Math.min(rawTtft, totalMs);
+  const decodeMs = Math.max(0, totalMs - ttftMs);
+  const estTokens = estimateTokens(input.outputText);
+  const decodeTokS = decodeMs > 0 ? estTokens / (decodeMs / 1000) : null;
+  return { ttftMs, totalMs, decodeMs, estTokens, decodeTokS };
+}
+
+/// Markdown export of a chat: a `# title` heading, a metadata
+/// list, then one `## <role>` section per message, separated by
+/// blank lines and terminated by a trailing newline.
+export function exportChatMarkdown(chat: ChatRecord, messages: ChatMessageRecord[]): string {
+  const header = [
+    `# ${chat.title}`,
+    "",
+    `- Chat: ${chat.id}`,
+    `- Route: ${chat.route_alias ?? "—"}`,
+    `- Recipe: ${chat.recipe_id ?? "—"}`,
+    `- Created: ${chat.created_at}`,
+    `- Updated: ${chat.updated_at}`,
+  ].join("\n");
+  const body = messages.map((message) => `## ${message.role}\n\n${message.content}`).join("\n\n");
+  return body.length > 0 ? `${header}\n\n${body}\n` : `${header}\n`;
+}
+
+/// JSON export of a chat: `{chat, messages}` pretty-printed.
+export function exportChatJson(chat: ChatRecord, messages: ChatMessageRecord[]): string {
+  return JSON.stringify({ chat, messages }, null, 2);
+}
+
+function isValidHttpsUrl(value: string): boolean {
+  if (/\s/.test(value)) {
+    return false;
+  }
+  if (!value.startsWith("https://")) {
+    return false;
+  }
+  const rest = value.slice("https://".length);
+  const authority = rest.split(/[/?#]/)[0] ?? "";
+  const host = authority.startsWith("[")
+    ? (authority.slice(1).split("]")[0] ?? "")
+    : (authority.split(":")[0] ?? "");
+  return host.length > 0;
+}
+
+interface GateValidationInput {
+  runner_id: string;
+  version: string;
+  sha256: string;
+  url?: string;
+  result: string;
+  hardware?: unknown;
+  metrics?: unknown;
+}
+
+/// Client-side mirror of the gate-report validation the gateway
+/// (and the sibling `strixd-runners` validator) enforce; returns
+/// one message per violation, empty when the payload is valid.
+export function validateGateReportPayload(input: GateValidationInput): string[] {
+  const errors: string[] = [];
+  if (input.runner_id.length === 0 || /\s/.test(input.runner_id)) {
+    errors.push("Runner id must be non-empty without whitespace.");
+  }
+  if (input.version.length === 0 || /\s/.test(input.version)) {
+    errors.push("Version must be non-empty without whitespace.");
+  }
+  if (!/^[0-9a-f]{64}$/.test(input.sha256)) {
+    errors.push("SHA-256 must be 64 lowercase hex characters.");
+  }
+  if (input.result !== "pass" && input.result !== "fail") {
+    errors.push('Result must be "pass" or "fail".');
+  }
+  if (input.url !== undefined && !isValidHttpsUrl(input.url)) {
+    errors.push("URL must be a valid https URL with a non-empty host.");
+  }
+  if (
+    input.hardware !== undefined &&
+    (typeof input.hardware !== "object" || input.hardware === null || Array.isArray(input.hardware))
+  ) {
+    errors.push("Hardware must be an object when present.");
+  }
+  if (
+    input.metrics !== undefined &&
+    (typeof input.metrics !== "object" || input.metrics === null || Array.isArray(input.metrics))
+  ) {
+    errors.push("Metrics must be an object when present.");
+  }
+  return errors;
+}
+
+interface CompletionMessage {
+  role: string;
+  content: string;
+}
+
+/// Builds the `system` message applied to a chat run from a
+/// Prompt Library entry: its `system_prompt` when set, else its
+/// body; `null` when neither carries text.
+export function buildSystemMessage(
+  prompt: PromptRecord | null | undefined,
+): CompletionMessage | null {
+  if (prompt === null || prompt === undefined) {
+    return null;
+  }
+  const fromSystem = prompt.system_prompt;
+  const content =
+    fromSystem !== undefined && fromSystem !== null && fromSystem.trim().length > 0
+      ? fromSystem
+      : prompt.body;
+  if (content.trim().length === 0) {
+    return null;
+  }
+  return { role: "system", content };
+}
+
+interface CompletionRequest {
+  model: string;
+  messages: CompletionMessage[];
+  max_tokens?: number;
+}
+
+function completionHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = storedToken();
+  if (token !== null && token.trim().length > 0) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  return headers;
+}
+
+function postChatCompletion(
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: completionHeaders(),
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+async function responseError(response: Response): Promise<Error> {
+  let message = `Chat request failed (${response.status})`;
+  try {
+    const body = (await response.json()) as unknown;
+    if (isRecord(body) && isRecord(body.error) && typeof body.error.message === "string") {
+      message = body.error.message;
+    }
+  } catch {
+    // Keep the status-based message when the body is not JSON.
+  }
+  return new Error(message);
+}
+
+function completionContentFromJson(value: unknown): string {
+  if (!isRecord(value) || !Array.isArray(value.choices)) {
+    return "";
+  }
+  const first: unknown = value.choices[0];
+  if (!isRecord(first) || !isRecord(first.message)) {
+    return "";
+  }
+  return typeof first.message.content === "string" ? first.message.content : "";
+}
+
+async function readJsonCompletion(
+  response: Response,
+  onDelta: (delta: string) => void,
+): Promise<string> {
+  let value: unknown = null;
+  try {
+    value = (await response.json()) as unknown;
+  } catch {
+    value = null;
+  }
+  const content = completionContentFromJson(value);
+  if (content.length > 0) {
+    onDelta(content);
+  }
+  return content;
+}
+
+async function readStreamedCompletion(
+  response: Response,
+  payload: CompletionRequest,
+  signal: AbortSignal | undefined,
+  onDelta: (delta: string) => void,
+): Promise<string> {
+  const body = response.body;
+  if (body === null) {
+    return readJsonCompletion(response, onDelta);
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const parser = new SseDeltaParser();
+  let text = "";
+  const append = (delta: string) => {
+    if (delta.length > 0) {
+      text += delta;
+      onDelta(delta);
+    }
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      append(parser.push(decoder.decode(value, { stream: true })));
+    }
+  } catch (error) {
+    if (signal?.aborted === true || text.length > 0) {
+      throw error;
+    }
+    // Nothing was streamed yet: fall back to a non-stream
+    // request so an Engine that cannot stream still answers.
+    const fallback = await postChatCompletion({ ...payload, stream: false }, signal);
+    if (!fallback.ok) {
+      throw await responseError(fallback);
+    }
+    return readJsonCompletion(fallback, onDelta);
+  }
+  append(parser.push(decoder.decode()));
+  append(parser.flush());
+  return text;
+}
+
+/// Streams a chat completion via `POST /v1/chat/completions`
+/// with `stream: true`, invoking `onDelta` per content delta
+/// and resolving to the full assembled text. When the response
+/// is not an event stream (no body or a JSON content type) or
+/// the stream fails before any content arrives, it falls back
+/// to one non-stream request; a mid-stream failure after
+/// content, or an abort, propagates instead.
+export async function streamChatCompletion(
+  payload: CompletionRequest,
+  signal: AbortSignal | undefined,
+  onDelta: (delta: string) => void,
+): Promise<string> {
+  const response = await postChatCompletion({ ...payload, stream: true }, signal);
+  if (!response.ok) {
+    throw await responseError(response);
+  }
+  const contentType = response.headers.get("content-type") ?? "";
+  if (response.body === null || contentType.includes("application/json")) {
+    return readJsonCompletion(response, onDelta);
+  }
+  return readStreamedCompletion(response, payload, signal, onDelta);
 }

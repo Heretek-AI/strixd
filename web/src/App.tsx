@@ -8,6 +8,7 @@ import {
   formatTemp,
   getDoctor,
   getSlots,
+  type PromptRecord,
   percentUsed,
   pinSlot,
   type Slot,
@@ -15,14 +16,31 @@ import {
   totalEstimatedBytes,
   unloadSlot,
 } from "./api";
-import { LogsView, ModelsView, QueryError, RoutesView, RunnersView } from "./views";
+import {
+  BenchmarksView,
+  ChatView,
+  LogsView,
+  ModelsView,
+  PromptsView,
+  QueryError,
+  RoutesView,
+  RunnersView,
+} from "./views";
 
 export function formatMemoryGiB(bytes: number): string {
   const gib = bytes / (1024 * 1024 * 1024);
   return `${gib.toFixed(1)} GiB`;
 }
 
-type ViewName = "dashboard" | "models" | "runners" | "routes" | "logs";
+type ViewName =
+  | "dashboard"
+  | "models"
+  | "runners"
+  | "routes"
+  | "logs"
+  | "chat"
+  | "prompts"
+  | "benchmarks";
 
 const NAV_ITEMS: { name: ViewName; label: string }[] = [
   { name: "dashboard", label: "Dashboard" },
@@ -30,6 +48,9 @@ const NAV_ITEMS: { name: ViewName; label: string }[] = [
   { name: "runners", label: "Runners" },
   { name: "routes", label: "Routes & API" },
   { name: "logs", label: "Logs" },
+  { name: "chat", label: "Chat" },
+  { name: "prompts", label: "Prompts" },
+  { name: "benchmarks", label: "Benchmarks" },
 ];
 
 function errorMessage(error: unknown): string {
@@ -382,6 +403,7 @@ function statusDotClass(report: DoctorReport | undefined, isError: boolean): str
 
 export function App() {
   const [view, setView] = useState<ViewName>("dashboard");
+  const [pendingPrompt, setPendingPrompt] = useState<PromptRecord | null>(null);
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
 
   return (
@@ -435,6 +457,21 @@ export function App() {
             {view === "runners" ? <RunnersView /> : null}
             {view === "routes" ? <RoutesView /> : null}
             {view === "logs" ? <LogsView /> : null}
+            {view === "chat" ? (
+              <ChatView
+                pendingPrompt={pendingPrompt}
+                onConsumePendingPrompt={() => setPendingPrompt(null)}
+              />
+            ) : null}
+            {view === "prompts" ? (
+              <PromptsView
+                onUseInChat={(prompt) => {
+                  setPendingPrompt(prompt);
+                  setView("chat");
+                }}
+              />
+            ) : null}
+            {view === "benchmarks" ? <BenchmarksView /> : null}
           </main>
         </div>
       </div>

@@ -1,21 +1,31 @@
 import { describe, expect, test } from "bun:test";
 import { formatMemoryGiB } from "./App";
 import {
+  buildSystemMessage,
+  type ChatMessageRecord,
+  type ChatRecord,
   type DoctorReport,
   type DownloadRecord,
   doctorSeverity,
+  estimateTokens,
+  exportChatJson,
+  exportChatMarkdown,
   failingChecks,
   filterRunnersByChannel,
   formatBytes,
   formatTemp,
   hasActiveDownloads,
   isValidToken,
+  type PromptRecord,
   parseRecipeIds,
   percentUsed,
   type RunnerEntry,
   type Slot,
+  SseDeltaParser,
   shortDigest,
+  summarizeBenchmark,
   totalEstimatedBytes,
+  validateGateReportPayload,
 } from "./api";
 
 describe("isValidToken", () => {
@@ -187,5 +197,200 @@ describe("formatTemp and shortDigest", () => {
     expect(shortDigest(undefined)).toBe("—");
     expect(shortDigest("abc")).toBe("abc");
     expect(shortDigest("a".repeat(64))).toBe(`${"a".repeat(12)}…`);
+  });
+});
+
+function sampleChat(): ChatRecord {
+  return {
+    id: "chat-1",
+    title: "Hello bench",
+    route_alias: "fast-chat",
+    recipe_id: null,
+    created_at: 1000,
+    updated_at: 2000,
+  };
+}
+
+function sampleMessages(): ChatMessageRecord[] {
+  return [
+    { id: "m1", chat_id: "chat-1", role: "user", content: "Hi", created_at: 1100 },
+    { id: "m2", chat_id: "chat-1", role: "assistant", content: "Hello!", created_at: 1200 },
+  ];
+}
+
+describe("exportChatMarkdown", () => {
+  test("renders the exact heading, metadata, and role sections", () => {
+    expect(exportChatMarkdown(sampleChat(), sampleMessages())).toBe(
+      [
+        "# Hello bench",
+        "",
+        "- Chat: chat-1",
+        "- Route: fast-chat",
+        "- Recipe: —",
+        "- Created: 1000",
+        "- Updated: 2000",
+        "",
+        "## user",
+        "",
+        "Hi",
+        "",
+        "## assistant",
+        "",
+        "Hello!",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  test("an empty thread is just the header plus a newline", () => {
+    const text = exportChatMarkdown(sampleChat(), []);
+    expect(text.endsWith("- Updated: 2000\n")).toBe(true);
+    expect(text.includes("##")).toBe(false);
+  });
+});
+
+describe("exportChatJson", () => {
+  test("serializes the {chat, messages} shape", () => {
+    const parsed = JSON.parse(exportChatJson(sampleChat(), sampleMessages())) as unknown;
+    expect(parsed).toEqual({ chat: sampleChat(), messages: sampleMessages() });
+  });
+});
+
+describe("estimateTokens", () => {
+  test("uses the chars/4 ceil heuristic over code points", () => {
+    expect(estimateTokens("")).toBe(0);
+    expect(estimateTokens("abcd")).toBe(1);
+    expect(estimateTokens("abcde")).toBe(2);
+    expect(estimateTokens("hello world")).toBe(3);
+    expect(estimateTokens("héllo")).toBe(2);
+  });
+});
+
+describe("summarizeBenchmark", () => {
+  test("partitions TTFT and decode windows at fixed timestamps", () => {
+    const summary = summarizeBenchmark({
+      startedAtMs: 1000,
+      firstTokenAtMs: 1500,
+      endedAtMs: 3500,
+      outputText: "x".repeat(40),
+    });
+    expect(summary).toEqual({
+      ttftMs: 500,
+      totalMs: 2500,
+      decodeMs: 2000,
+      estTokens: 10,
+      decodeTokS: 5,
+    });
+  });
+
+  test("no first token means TTFT is the whole run and decode is null", () => {
+    const summary = summarizeBenchmark({
+      startedAtMs: 100,
+      firstTokenAtMs: null,
+      endedAtMs: 600,
+      outputText: "abcd",
+    });
+    expect(summary.ttftMs).toBe(500);
+    expect(summary.totalMs).toBe(500);
+    expect(summary.decodeMs).toBe(0);
+    expect(summary.decodeTokS).toBeNull();
+  });
+
+  test("a first token at the end leaves no decode window", () => {
+    const summary = summarizeBenchmark({
+      startedAtMs: 0,
+      firstTokenAtMs: 900,
+      endedAtMs: 900,
+      outputText: "abcdefgh",
+    });
+    expect(summary.decodeTokS).toBeNull();
+    expect(summary.estTokens).toBe(2);
+  });
+});
+
+describe("validateGateReportPayload", () => {
+  const valid = {
+    runner_id: "gufo-rocm-gfx1151",
+    version: "1.2.3",
+    sha256: "a".repeat(64),
+    url: "https://example.com/gufo.deb",
+    result: "pass",
+  };
+
+  test("accepts a canonical payload", () => {
+    expect(validateGateReportPayload(valid)).toEqual([]);
+    expect(validateGateReportPayload({ ...valid, url: undefined })).toEqual([]);
+    expect(validateGateReportPayload({ ...valid, result: "fail" })).toEqual([]);
+  });
+
+  test("rejects uppercase or short sha256 digests", () => {
+    expect(validateGateReportPayload({ ...valid, sha256: "A".repeat(64) }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, sha256: "abc" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, sha256: "g".repeat(64) }).length).toBe(1);
+  });
+
+  test("rejects bad urls, results, and whitespace ids", () => {
+    expect(validateGateReportPayload({ ...valid, url: "http://example.com/x.deb" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, url: "https:///x.deb" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, url: "https://exa mple.com/x" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, result: "passed" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, runner_id: "has space" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, runner_id: "" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, version: "1 2" }).length).toBe(1);
+  });
+});
+
+describe("SseDeltaParser", () => {
+  test("accumulates deltas across chunk boundaries split mid-line", () => {
+    const parser = new SseDeltaParser();
+    expect(parser.push('data: {"choices":[{"delta":{"content":"hel')).toBe("");
+    expect(parser.push('lo"}}]}\n\n')).toBe("hello");
+    expect(parser.push('data: {"choices":[{"delta":{"content":" world"}}]}\n')).toBe(" world");
+    expect(parser.push("data: [DONE]\n\n")).toBe("");
+  });
+
+  test("ignores non-data lines and malformed JSON, flush drains the tail", () => {
+    const parser = new SseDeltaParser();
+    expect(parser.push(": ping\n")).toBe("");
+    expect(parser.push("data: not-json\n")).toBe("");
+    expect(parser.push('data: {"choices":[{"delta":{"content":"tail"}}]}')).toBe("");
+    expect(parser.flush()).toBe("tail");
+    expect(parser.flush()).toBe("");
+  });
+
+  test("handles CRLF line endings", () => {
+    const parser = new SseDeltaParser();
+    expect(parser.push('data: {"choices":[{"delta":{"content":"x"}}]}\r\n')).toBe("x");
+  });
+});
+
+describe("buildSystemMessage", () => {
+  function prompt(systemPrompt: string | null, body: string): PromptRecord {
+    return {
+      id: "p1",
+      title: "Terse",
+      body,
+      system_prompt: systemPrompt,
+      created_at: 1,
+      updated_at: 2,
+    };
+  }
+
+  test("prefers system_prompt, falls back to body, null when empty", () => {
+    expect(buildSystemMessage(prompt("Be terse.", "Answer briefly."))).toEqual({
+      role: "system",
+      content: "Be terse.",
+    });
+    expect(buildSystemMessage(prompt(null, "Answer briefly."))).toEqual({
+      role: "system",
+      content: "Answer briefly.",
+    });
+    expect(buildSystemMessage(prompt("  ", "Body text."))).toEqual({
+      role: "system",
+      content: "Body text.",
+    });
+    expect(buildSystemMessage(prompt(null, "  "))).toBeNull();
+    expect(buildSystemMessage(null)).toBeNull();
+    expect(buildSystemMessage(undefined)).toBeNull();
   });
 });

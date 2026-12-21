@@ -938,3 +938,234 @@ async fn api_auth_non_loopback_requires_bearer_loopback_open() {
     assert_eq!(status, 200);
     handle.abort();
 }
+
+fn assert_rfc3339_utc(value: &str) {
+    // `2026-12-21T09:00:00+00:00` shape: fixed separators and the
+    // `+00:00` offset the sibling validator requires.
+    let bytes = value.as_bytes();
+    assert_eq!(bytes.len(), 25, "evaluated_at: {value}");
+    assert_eq!(bytes[4], b'-');
+    assert_eq!(bytes[7], b'-');
+    assert_eq!(bytes[10], b'T');
+    assert_eq!(bytes[13], b':');
+    assert_eq!(bytes[16], b':');
+    assert!(value.ends_with("+00:00"), "evaluated_at: {value}");
+    for index in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        assert!(
+            bytes[index].is_ascii_digit(),
+            "evaluated_at digit at {index}: {value}"
+        );
+    }
+}
+
+async fn post_gate_report(client: &reqwest::Client, base: &str, payload: Value) -> (u16, Value) {
+    let response = client
+        .post(format!("{base}/api/v1/benchmarks/gate-report"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("gate report request");
+    let status = response.status().as_u16();
+    let body = response.json().await.expect("gate report json");
+    (status, body)
+}
+
+#[tokio::test]
+async fn gate_report_valid_document_without_store() {
+    // No store configured: the export document is still returned
+    // (the benchmark row is skipped).
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let sha256 = "a".repeat(64);
+    let (status, body) = post_gate_report(
+        &client,
+        &base,
+        json!({
+            "runner_id": "gufo-rocm-gfx1151",
+            "version": "1.2.3",
+            "sha256": sha256,
+            "url": "https://example.invalid/gufo.deb",
+            "result": "pass",
+            "hardware": { "model": "Strix Halo" },
+            "metrics": { "ttft_ms": 12.5, "engine": "gufo" },
+            "engine": "gufo"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    let keys: std::collections::BTreeSet<&str> = body
+        .as_object()
+        .expect("document object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "evaluated_at",
+            "hardware",
+            "metrics",
+            "result",
+            "runner_id",
+            "schema",
+            "sha256",
+            "url",
+            "version"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(body["schema"], "strixd.verified-gate.v1");
+    assert_eq!(body["runner_id"], "gufo-rocm-gfx1151");
+    assert_eq!(body["result"], "pass");
+    assert_eq!(body["sha256"], sha256.as_str());
+    assert_eq!(body["version"], "1.2.3");
+    assert_eq!(body["url"], "https://example.invalid/gufo.deb");
+    assert_eq!(body["hardware"], json!({ "model": "Strix Halo" }));
+    assert_rfc3339_utc(body["evaluated_at"].as_str().expect("evaluated_at"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gate_report_minimal_document_omits_optionals() {
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = post_gate_report(
+        &client,
+        &base,
+        json!({
+            "runner_id": "gufo-rocm-gfx1151",
+            "version": "1.2.3",
+            "sha256": "b".repeat(64),
+            "result": "fail"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    let keys: std::collections::BTreeSet<&str> = body
+        .as_object()
+        .expect("document object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "evaluated_at",
+            "result",
+            "runner_id",
+            "schema",
+            "sha256",
+            "version"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(body["result"], "fail");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gate_report_rejects_uppercase_sha_bad_url_and_bad_result() {
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let valid = json!({
+        "runner_id": "gufo-rocm-gfx1151",
+        "version": "1.2.3",
+        "sha256": "a".repeat(64),
+        "result": "pass"
+    });
+
+    let mut uppercase = valid.clone();
+    uppercase["sha256"] = json!("A".repeat(64));
+    let (status, body) = post_gate_report(&client, &base, uppercase).await;
+    assert_eq!(status, 400, "uppercase sha body: {body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+
+    let mut short = valid.clone();
+    short["sha256"] = json!("abc");
+    let (status, _) = post_gate_report(&client, &base, short).await;
+    assert_eq!(status, 400);
+
+    let mut bad_url = valid.clone();
+    bad_url["url"] = json!("http://example.invalid/gufo.deb");
+    let (status, _) = post_gate_report(&client, &base, bad_url).await;
+    assert_eq!(status, 400);
+
+    let mut empty_host = valid.clone();
+    empty_host["url"] = json!("https:///gufo.deb");
+    let (status, _) = post_gate_report(&client, &base, empty_host).await;
+    assert_eq!(status, 400);
+
+    let mut bad_result = valid.clone();
+    bad_result["result"] = json!("passed");
+    let (status, _) = post_gate_report(&client, &base, bad_result).await;
+    assert_eq!(status, 400);
+
+    let mut spaced_runner = valid.clone();
+    spaced_runner["runner_id"] = json!("gufo rocm");
+    let (status, _) = post_gate_report(&client, &base, spaced_runner).await;
+    assert_eq!(status, 400);
+
+    let mut bad_metrics = valid.clone();
+    bad_metrics["metrics"] = json!("not-an-object");
+    let (status, _) = post_gate_report(&client, &base, bad_metrics).await;
+    assert_eq!(status, 400);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gate_report_with_store_persists_benchmark_row() {
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend)).await;
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = post_gate_report(
+        &client,
+        &base,
+        json!({
+            "runner_id": "gufo-rocm-gfx1151",
+            "version": "1.2.3",
+            "sha256": "c".repeat(64),
+            "result": "pass",
+            "metrics": {
+                "engine": "gufo",
+                "ttft_ms": 42.5,
+                "decode_tok_s": 7.0,
+                "peak_gtt_bytes": 2048,
+                "route": "test-model"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+
+    let (status, benchmarks) = get_json(&client, &format!("{base}/api/v1/benchmarks")).await;
+    assert_eq!(status, 200);
+    let rows = benchmarks.as_array().expect("benchmarks array");
+    assert_eq!(rows.len(), 1, "rows: {benchmarks}");
+    assert_eq!(rows[0]["engine"], "gufo");
+    assert_eq!(rows[0]["ttft_ms"], 42.5);
+    assert_eq!(rows[0]["route"], "test-model");
+    let stored: Value = serde_json::from_str(rows[0]["report_json"].as_str().expect("report_json"))
+        .expect("stored report json");
+    assert_eq!(stored["schema"], "strixd.verified-gate.v1");
+    assert_eq!(stored["runner_id"], "gufo-rocm-gfx1151");
+    assert_eq!(stored["sha256"], "c".repeat(64).as_str());
+    handle.abort();
+}

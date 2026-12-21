@@ -1358,3 +1358,165 @@ $ git status --short
 (`.opencode/` is untracked harness state and was never staged; no
 `web/dist` changes are tracked. Rust sources untouched.)
 
+## M11 — WebUI Chat, Prompt Library & Benchmark Suite + gate report
+
+CONTRACT: strixd.verified-gate.v1 mirrors sibling validate-gate-report.py — no sibling change needed.
+
+- **Gate contract (verified from the sibling, read-only).**
+  `Heretek-AI/strixd-runners/scripts/validate-gate-report.py` requires
+  `schema == "strixd.verified-gate.v1"`, `runner_id`, `result`
+  (`pass`|`fail`, promotion refuses anything but `pass`), `sha256`
+  (64 lowercase hex) and `version`; optional `url` (valid https,
+  must equal the nightly entry when present there), `hardware`
+  (object), `evaluated_at` (`RFC 3339` with offset) and `metrics`
+  (free-form object); unknown keys are ignored. The sibling
+  `.github/workflows/promote-verified.yml` additionally requires
+  `result == pass` and `sha256`/`version`/`url` equal to the
+  current nightly entry. The new gateway endpoint emits exactly
+  that document — no sibling file was changed.
+- **Gateway (`POST /api/v1/benchmarks/gate-report`, `api.rs`).**
+  Validates `runner_id`/`version` (non-empty, no whitespace),
+  `sha256` (64 lowercase hex — uppercase/mixed rejected `400`,
+  never normalized), `result` enum, `url` when present (https +
+  non-empty host, mirroring the sibling validator's host rule,
+  including `[ipv6]` and `:port` authorities), and `hardware`/
+  `metrics` as objects when present. Returns the canonical
+  document (`200`); `evaluated_at` is `now` formatted as
+  `RFC 3339` UTC with `+00:00` offset by a dependency-free
+  civil-from-days formatter (`format_rfc3339_utc`, unit-tested at
+  epochs 0, 2000-01-01, 2023-11-14T22:13:20, leap day
+  2024-02-29, and 2026-12-21T09:00:00). The document is an export
+  artifact, not a store row: when a store is configured **and** an
+  engine is known (request `engine` field, else `metrics.engine`),
+  a benchmarks row is also inserted with `report_json` set to the
+  serialized document and numeric fields lifted from `metrics`
+  when finite/valid; with no store or no engine the row is
+  skipped and the document is still returned. No new Rust
+  dependencies. Chat needs no new proxy: `POST /v1/chat/completions`
+  (and `/v1/messages`) already exist from M7/M8.
+- **Web client (`web/src/api.ts`).** Typed CRUD mirroring the M9
+  handler JSON (`chat_json`/`message_json`/`prompt_json`/
+  `benchmark_json` field names verbatim): `createChat`, `listChats`,
+  `getChat`, `listMessages`, `postMessage`, `deleteChat`, prompt
+  CRUD (`createPrompt`/`listPrompts`/`getPrompt`/`updatePrompt`/
+  `deletePrompt`), `listBenchmarks`, `createBenchmark`,
+  `createGateReport`. `streamChatCompletion` posts bearer-auth
+  (stored token, like `request`) streamed completions, parses
+  `SSE` client-side via the incremental `SseDeltaParser` (chunk
+  boundaries may split a `data:` line; `[DONE]`/malformed lines
+  ignored), supports `AbortSignal`, and falls back to one
+  non-stream request when the response is JSON/no-body or the
+  stream fails before any content (never after partial content).
+  Pure helpers (all used by the views and unit-tested):
+  `estimateTokens` (chars/4 ceil over code points, matching the
+  CLI bench), `summarizeBenchmark`, `exportChatMarkdown`
+  (`# title`, metadata list, `## <role>` sections, trailing
+  newline), `exportChatJson` (`{chat, messages}`),
+  `validateGateReportPayload` (client mirror of the gateway
+  rules), `buildSystemMessage` (Prompt Library `system_prompt`,
+  else body).
+- **Chat view.** Sidebar (create/select/delete with inline
+  confirm), Route picker synced from the chats' stored
+  `route_alias`, Prompt Library system-prompt selector (plus
+  "Use in Chat" hand-off via App-level pending-prompt state).
+  On send: the user message is persisted first, the reply
+  streams with incremental append, and the assistant message is
+  saved only on completion — backend errors (inline, role
+  `alert`) and stopped/empty replies are never saved. Stop uses
+  an `AbortController`. Markdown/JSON export downloads the
+  persisted thread.
+- **Prompt Library view.** CRUD list with body/system previews,
+  create/edit form (`getPrompt` loads the edit target; `PUT`
+  fetch-merge semantics respected), inline delete confirm, and
+  "Use in Chat" (sets the pending prompt and navigates to Chat).
+- **Benchmark Suite view — measurement honesty.** TTFT
+  (request start to first delta) and total time are *measured*
+  with `performance.now()`. Output tok/s is an *estimate*:
+  token count uses the documented chars/4 heuristic over the
+  full output, divided by the decode window (total minus TTFT);
+  the UI labels it "estimate" everywhere and stamps
+  `heuristic: "chars/4"` into the stored `report_json`. Prefill
+  tok/s is deliberately **not** derived from TTFT (TTFT already
+  includes queueing + prefill): WebUI runs store `prefill_tok_s`
+  empty, and the results table shows `—` for it (values posted
+  by other clients still display). Peak GTT/VRAM sampling: the
+  view opens its own `GET /api/v1/telemetry/stream`
+  `EventSource` for the duration of the run and keeps the maxima
+  of the `gtt_used_bytes`/`vram_used_bytes` fields across the
+  frames received (2s tick); peaks between frames are not
+  captured, and the UI says so. A benchmark row is posted at the
+  end, and also on failure (with `failed: <error>` in `notes`).
+  Side-by-side comparison selects two rows (checkboxes) and
+  shows per-metric values with a signed B−A delta column.
+- **Gate export flow.** The Runner select lists only manifest
+  entries with a populated nightly release carrying version +
+  SHA-256 (plus `rocm_base` when populated, matching the
+  sibling validator's alias handling); version/SHA-256/URL are
+  read-only from that nightly entry. `result` is an explicit
+  Pass/Fail choice (no default, no auto-pass from run success)
+  with a warning when Pass is selected ("only export Pass for
+  gate-verified runs"). Client-side validation mirrors the
+  gateway; on success the canonical JSON is downloaded as
+  `gate-report-<runner_id>.json` and previewed. Metrics (from
+  the last successful run this session, incl. the chars/4
+  heuristic label) and its engine are attached when available.
+- **Biome quirks found.** (1) `noExcessiveCognitiveComplexity`
+  (warn, max 15) forced real decomposition (`ChatSidebar`/
+  `ChatThread`/`performChatSend`/`finishChatSend`, `useBenchmarkRun`
+  helpers, `BenchmarkRunPanel`/`PastBenchmarksPanel`/
+  `GateReportPanel` + gate subcomponents) rather than three
+  large view functions. (2) `biome check --write` organize-imports
+  rewrote `summarizeBenchmark` as a *type* import (it is used via
+  `ReturnType<typeof …>`), which then broke `tsc`
+  (`TS1361: 'summarizeBenchmark' cannot be used as a value`);
+  the import stays a value import and plain `bun run lint`
+  (check, no `--write`) is clean. (3) `aria-label` on a plain
+  `div` is an a11y error; the message thread is a `section`.
+
+## M11 — verification results
+
+```text
+$ (cd web && bun run lint && bun test && bun run build && fallow dead-code --no-cache)
+$ bunx --bun @biomejs/biome check .
+Checked 11 files in 37ms. No fixes applied.
+$ bun test
+ 26 pass
+ 0 fail
+ 91 expect() calls
+$ bun run build
+✓ 76 modules transformed.
+dist/index.html                   0.47 kB │ gzip:  0.33 kB
+✓ built in 527ms
+$ fallow dead-code --no-cache
+✓ No issues found (0.03s)
+$ cargo test -p strixd-gateway
+cargo test: 60 passed (5 suites, 0.25s)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo test --workspace
+cargo test: 175 passed (14 suites, 0.72s)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok (exit 0; pre-existing duplicate/license warnings only)
+$ cargo machete
+cargo-machete didn't find any unused dependencies in this directory. Good job!
+$ git checkout HEAD -- web/dist/.gitkeep
+```
+
+New tests: 4 gateway integration tests (`gate_report_*`: exact
+document keys with and without optionals, uppercase/short SHA +
+bad URL + bad result/result-enum/whitespace/non-object metrics
+`400`s, no-store document still returned, store+`metrics.engine`
+row persistence with parseable `report_json`), 2 gateway unit
+tests (known-epoch `RFC 3339` formatting, https host rules), and
+15 web tests appended in `App.test.tsx` (exact Markdown export,
+JSON shape, chars/4 estimate incl. code points, TTFT/decode
+partitioning at fixed timestamps incl. no-token and zero-decode
+edges, gate-payload validation mirror, `SSE` parser across split
+chunks/`[DONE]`/malformed/CRLF/flush, system-message
+construction). No new Rust or web dependencies; M10 views are
+behaviorally untouched (imports/nav only). `.opencode/` was
+never staged and `web/dist` output is untracked (`.gitkeep`
+restored).
+
