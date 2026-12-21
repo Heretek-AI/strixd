@@ -79,7 +79,7 @@ jobs:
 
       - name: Build release binary
         run: |
-          cargo build --release -p strixd-cli
+          cargo build --release --locked -p strixd-cli
           ./target/release/strixd --help >/dev/null
 
       - name: Install nfpm 2.49.2 (SHA-256 verified)
