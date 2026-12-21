@@ -72,6 +72,17 @@ pub enum RuntimeError {
         /// Timeout that elapsed, in seconds.
         timeout_secs: u64,
     },
+    #[error("destination is already being downloaded: {path}")]
+    DestinationBusy {
+        /// The contested destination path.
+        path: PathBuf,
+    },
+    #[error("published bytes but completion persistence failed: {detail}")]
+    PublishPersistFailed {
+        /// The store error that prevented marking the row complete.
+        detail: String,
+    },
+
     #[error(transparent)]
     Http(#[from] reqwest::Error),
     #[error(transparent)]

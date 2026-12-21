@@ -61,6 +61,15 @@ impl TierStoreManager {
                 .ok_or(RuntimeError::TierNotConfigured)?,
         };
         let filename = destination_filename(&artifact.source)?;
+        // Reserve the staging namespace: a final artifact literally
+        // named `<name>.part` would collide with `<name>`'s staging
+        // file (truncation + rename-away of a completed artifact).
+        #[allow(clippy::case_sensitive_file_extension_comparisons)]
+        if filename.ends_with(".part") {
+            return Err(RuntimeError::PathEscape {
+                path: PathBuf::from(&artifact.source),
+            });
+        }
         // Only the two configured roots themselves may be created here.
         std::fs::create_dir_all(&root)?;
         // `lstat` every existing component of the configured root and
@@ -179,7 +188,21 @@ fn destination_filename(source: &str) -> Result<String, RuntimeError> {
     if no_query.is_empty() {
         return Err(escape());
     }
-    let segments: Vec<&str> = no_query.split('/').collect();
+    // Strip an `hf://…@revision` suffix BEFORE basename selection:
+    // slash-separated revisions (@refs/pr/1) must not leak their last
+    // component as the file name. Mirrors hf_resolve_url (last `@`).
+    let no_revision = if source.starts_with("hf://") {
+        match no_query.rsplit_once('@') {
+            Some((before, _revision)) => before,
+            None => no_query,
+        }
+    } else {
+        no_query
+    };
+    if no_revision.is_empty() {
+        return Err(escape());
+    }
+    let segments: Vec<&str> = no_revision.split('/').collect();
     if segments
         .iter()
         .any(|segment| segment.is_empty() || *segment == "..")
@@ -303,6 +326,31 @@ mod tests {
             hf.file_name().expect("file name"),
             std::ffi::OsStr::new("model.gguf")
         );
+        // Slash-shaped revision stripping: basename must be the model
+        // file, never the revision's last component ("1").
+        let hf_slash = mgr
+            .resolve(&artifact(
+                "hf://o/r/model.gguf@refs/pr/1",
+                ArtifactTier::ModelDir,
+            ))
+            .expect("hf slash resolve");
+        assert_eq!(
+            hf_slash.file_name().expect("file name"),
+            std::ffi::OsStr::new("model.gguf")
+        );
+        // Staging namespace reserved: *.part destinations rejected.
+        for source in [
+            "https://example.com/model.gguf.part",
+            "hf://o/r/model.gguf.part@v1",
+        ] {
+            let err = mgr
+                .resolve(&artifact(source, ArtifactTier::ModelDir))
+                .expect_err(".part destination must be rejected");
+            assert!(
+                matches!(err, RuntimeError::PathEscape { .. }),
+                "{source} gave {err:?}"
+            );
+        }
         let local = mgr
             .resolve(&artifact(
                 "local://weights/my%20model.gguf",

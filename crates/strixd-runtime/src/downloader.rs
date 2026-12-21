@@ -37,6 +37,46 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
+/// Process-wide registry of in-flight destination locks.
+///
+/// `Downloader` is `Clone` (cheap client handle), so per-instance
+/// state cannot serialize concurrent downloads to the same `.part`
+/// path — two clones racing on one destination could interleave
+/// truncation, verification and rename. A static registry keyed by
+/// the canonical destination path covers every clone in-process.
+static DESTINATION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn destination_locks() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    DESTINATION_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Exclusive ownership of one destination for the guard's lifetime.
+struct DestinationGuard {
+    key: PathBuf,
+}
+
+impl DestinationGuard {
+    fn acquire(key: PathBuf) -> Result<Self, RuntimeError> {
+        let mut locks = destination_locks()
+            .lock()
+            .map_err(|_| RuntimeError::InvalidUrl("destination lock poisoned".to_string()))?;
+        if !locks.insert(key.clone()) {
+            return Err(RuntimeError::DestinationBusy { path: key });
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for DestinationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut locks) = destination_locks().lock() {
+            locks.remove(&self.key);
+        }
+    }
+}
+
 /// HTTP downloader with an injectable [`reqwest::Client`] (tests inject
 /// a plain client pointed at a loopback mock server).
 #[derive(Debug, Clone)]
@@ -141,6 +181,19 @@ impl Downloader {
     ) -> Result<PathBuf, RuntimeError> {
         let store_ref: Option<&Store> = store.as_ref().map(|(store, _)| *store);
         let part = part_path(dest);
+        if dest
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".part"))
+        {
+            return Err(RuntimeError::InvalidUrl(format!(
+                "destination must not end in .part (staging suffix): {}",
+                dest.display()
+            )));
+        }
+        // Exclusive destination ownership BEFORE inspecting `.part`:
+        // concurrent calls (including cloned Downloaders) to the same
+        // destination fail fast instead of interleaving writes.
+        let _guard = DestinationGuard::acquire(dest.to_path_buf())?;
         // Materialize the row first so validation failures below still
         // leave a truthful `failed` row instead of a stale draft. The
         // normalized expected digest is recorded up front (when it is
@@ -166,6 +219,9 @@ impl Downloader {
             .await;
         match outcome {
             Ok(finished) => Ok(finished),
+            // Bytes already published at `dest`: do NOT apply the
+            // pre-publication `failed` transition.
+            Err(error @ RuntimeError::PublishPersistFailed { .. }) => Err(error),
             Err(error) => {
                 // Preserve the record's already-persisted byte counts:
                 // inner paths may have updated the row (including a
@@ -183,7 +239,7 @@ impl Downloader {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, unused_assignments)]
     async fn run_download(
         &self,
         url: &str,
@@ -200,6 +256,7 @@ impl Downloader {
             rec.sha256 = Some(exp.to_string());
         }
         let mut downloaded = existing_part_len(part).await?;
+        let mut resume_meta = load_resume_identity(part, url, &mut downloaded).await?;
         if let Some(rec) = record.as_mut() {
             rec.downloaded_bytes = i64::try_from(downloaded).unwrap_or(i64::MAX);
         }
@@ -210,13 +267,14 @@ impl Downloader {
         let total: Option<u64>;
         let mut restarted = false;
         loop {
-            let mut request = self.client.get(parsed.clone());
-            if downloaded > 0 && !restarted {
-                let range = format!("bytes={downloaded}-");
-                let value = reqwest::header::HeaderValue::from_str(&range)
-                    .map_err(|_| RuntimeError::InvalidUrl(url.to_string()))?;
-                request = request.header(reqwest::header::RANGE, value);
-            }
+            let request = build_download_request(
+                &self.client,
+                &parsed,
+                url,
+                downloaded,
+                restarted,
+                resume_meta.as_ref(),
+            )?;
             let response = request.send().await?;
             let status = response.status();
 
@@ -245,6 +303,9 @@ impl Downloader {
             if status != reqwest::StatusCode::OK && !append {
                 return Err(http_status_error(response));
             }
+            // Persist response identity for future resumes (a 200 to a
+            // resume request restarts from zero via stream truncation).
+            resume_meta = persist_response_identity(part, url, &response);
             // Validate the 206 slice BEFORE writing a single byte.
             let mut expected_slice: Option<u64> = None;
             if append {
@@ -261,21 +322,9 @@ impl Downloader {
                 response, part, append, downloaded, total, progress, store, record,
             )
             .await?;
-            // Slice gate (206 only): bytes actually streamed must equal
-            // the declared slice length — catches chunked responses
-            // with no Content-Length header, where the total gate alone
-            // cannot distinguish prefix+wrong-slice from prefix+slice.
-            if append
-                && let Some(slice_len) = expected_slice
-                && downloaded - before != slice_len
-            {
-                return Err(RuntimeError::InvalidPartialContent {
-                    url: url.to_string(),
-                    detail: format!(
-                        "streamed {} bytes, declared slice is {slice_len} bytes",
-                        downloaded - before
-                    ),
-                });
+            // Slice gate (206 only) with rollback of rejected bytes.
+            if append {
+                check_streamed_slice(part, url, before, downloaded, expected_slice, record).await?;
             }
             // Length gate: a server-reported total must match the bytes
             // actually on disk before anything can be finalized.
@@ -345,6 +394,107 @@ fn validate_partial_slice(
     Ok((total, expected_slice))
 }
 
+/// Builds one download request, adding `Range` (plus `If-Range` when
+/// resume validators are held) for a resumed attempt.
+fn build_download_request(
+    client: &reqwest::Client,
+    parsed: &reqwest::Url,
+    url: &str,
+    downloaded: u64,
+    restarted: bool,
+    resume_meta: Option<&PartMeta>,
+) -> Result<reqwest::RequestBuilder, RuntimeError> {
+    let mut request = client.get(parsed.clone());
+    if downloaded > 0 && !restarted {
+        let range = format!("bytes={downloaded}-");
+        let value = reqwest::header::HeaderValue::from_str(&range)
+            .map_err(|_| RuntimeError::InvalidUrl(url.to_string()))?;
+        request = request.header(reqwest::header::RANGE, value);
+        if let Some(meta) = resume_meta {
+            let validator = meta.etag.as_ref().or(meta.last_modified.as_ref());
+            if let Some(validator) = validator
+                && let Ok(header) = reqwest::header::HeaderValue::from_str(validator)
+            {
+                request = request.header(reqwest::header::IF_RANGE, header);
+            }
+        }
+    }
+    Ok(request)
+}
+
+/// Post-stream slice gate: bytes actually streamed must equal the
+/// declared slice length (catches chunked responses with no
+/// `Content-Length`). On mismatch, roll back ONLY the rejected
+/// response's bytes (truncate to the pre-response offset) so a retry
+/// cannot publish them; ordinary transport failures never reach here
+/// and keep the valid prefix.
+async fn check_streamed_slice(
+    part: &Path,
+    url: &str,
+    before: u64,
+    downloaded: u64,
+    expected_slice: Option<u64>,
+    record: &mut Option<DownloadRecord>,
+) -> Result<(), RuntimeError> {
+    let Some(slice_len) = expected_slice else {
+        return Ok(());
+    };
+    if downloaded - before == slice_len {
+        return Ok(());
+    }
+    truncate_part_to(part, before).await?;
+    if let Some(rec) = record.as_mut() {
+        rec.downloaded_bytes = i64::try_from(before).unwrap_or(i64::MAX);
+    }
+    Err(RuntimeError::InvalidPartialContent {
+        url: url.to_string(),
+        detail: format!(
+            "streamed {} bytes, declared slice is {slice_len} bytes",
+            downloaded - before
+        ),
+    })
+}
+
+/// Persists the response validators (`ETag`/`Last-Modified`, when
+/// sent) beside `.part` for future `If-Range` resumes; returns the
+/// stored identity on success.
+fn persist_response_identity(
+    part: &Path,
+    url: &str,
+    response: &reqwest::Response,
+) -> Option<PartMeta> {
+    let (etag, last_modified) = response_validators(response);
+    let meta = PartMeta {
+        url: url.to_string(),
+        etag,
+        last_modified,
+    };
+    meta_store(part, &meta).ok().map(|()| meta)
+}
+
+/// Loads the resume identity for an existing `.part` prefix: only a
+/// sidecar whose URL matches may be appended to (validators then go
+/// out as `If-Range`, or the expected `SHA-256` gates finalize).
+/// Unknown identity truncates the prefix and restarts clean.
+async fn load_resume_identity(
+    part: &Path,
+    url: &str,
+    downloaded: &mut u64,
+) -> Result<Option<PartMeta>, RuntimeError> {
+    if *downloaded == 0 {
+        return Ok(None);
+    }
+    match meta_load(part) {
+        Some(meta) if meta.url == url => Ok(Some(meta)),
+        _ => {
+            truncate_part(part).await?;
+            meta_remove(part);
+            *downloaded = 0;
+            Ok(None)
+        }
+    }
+}
+
 /// Handles a `416 Range Not Satisfiable` response. Returns `true` when
 /// the local `.part` was provably complete (matching `SHA-256`) and has
 /// been finalized; `false` when the caller should restart the download
@@ -382,6 +532,7 @@ async fn handle_range_not_satisfiable(
         return Err(http_status_error(response));
     }
     truncate_part(part).await?;
+    meta_remove(part);
     if let Some(rec) = record.as_mut() {
         rec.total_bytes = None;
         rec.downloaded_bytes = 0;
@@ -516,7 +667,8 @@ pub fn hf_resolve_url(source: &str) -> Result<String, RuntimeError> {
         return Err(invalid());
     }
     Ok(format!(
-        "https://huggingface.co/{owner}/{repo}/resolve/{revision}/{}",
+        "https://huggingface.co/{owner}/{repo}/resolve/{}/{}",
+        percent_encode_segment(revision),
         path_segments.join("/")
     ))
 }
@@ -578,6 +730,23 @@ fn is_valid_hub_revision(value: &str) -> bool {
     })
 }
 
+/// Percent-encodes a whole string as ONE URL path segment (the
+/// `huggingface_hub` `quote(revision, safe="")` behavior): `/` in a
+/// slash-separated revision becomes `%2F`, keeping the revision a
+/// single segment of `/resolve/{revision}/`.
+fn percent_encode_segment(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Percent-decodes one path segment (`%XX` hex; `+` stays literal).
 /// Returns `None` on malformed escapes or invalid `UTF-8`.
 fn percent_decode(value: &str) -> Option<String> {
@@ -605,6 +774,86 @@ const fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// Path of the resume-identity sidecar for a `.part` file
+/// (`<dest>.part.meta`): stores the source URL plus the response
+/// validators (`ETag`/`Last-Modified`, when the server sent any) so a
+/// later resume can send `If-Range` and prove the prefix still
+/// belongs to the same representation.
+fn meta_path(part: &Path) -> PathBuf {
+    let mut os = part.as_os_str().to_os_string();
+    os.push(".meta");
+    PathBuf::from(os)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartMeta {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+fn meta_load(part: &Path) -> Option<PartMeta> {
+    let raw = std::fs::read_to_string(meta_path(part)).ok()?;
+    let mut url = None;
+    let mut etag = None;
+    let mut last_modified = None;
+    for line in raw.lines() {
+        if let Some(value) = line.strip_prefix("url=") {
+            url = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("etag=") {
+            etag = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("last-modified=") {
+            last_modified = Some(value.to_string());
+        }
+    }
+    url.map(|url| PartMeta {
+        url,
+        etag,
+        last_modified,
+    })
+}
+
+fn meta_store(part: &Path, meta: &PartMeta) -> Result<(), RuntimeError> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let mut body = format!("url={}\n", meta.url);
+    if let Some(etag) = &meta.etag {
+        let _ = writeln!(body, "etag={etag}");
+    }
+    if let Some(last_modified) = &meta.last_modified {
+        let _ = writeln!(body, "last-modified={last_modified}");
+    }
+    // O_NOFOLLOW: refuse to write identity through a planted symlink.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(meta_path(part))?;
+    file.write_all(body.as_bytes())?;
+    Ok(())
+}
+
+fn meta_remove(part: &Path) {
+    let _ = std::fs::remove_file(meta_path(part));
+}
+
+fn response_validators(response: &reqwest::Response) -> (Option<String>, Option<String>) {
+    let get = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    (
+        get(reqwest::header::ETAG.as_str()),
+        get(reqwest::header::LAST_MODIFIED.as_str()),
+    )
 }
 
 /// Validates a download URL: `https://` with a non-empty host (mirroring
@@ -724,6 +973,14 @@ async fn truncate_part(path: &Path) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Truncates `.part` back to `len` bytes (rejected-slice rollback),
+/// refusing to follow a symlink swapped in at the path.
+async fn truncate_part_to(path: &Path, len: u64) -> Result<(), RuntimeError> {
+    let file = open_part(path, true).await?;
+    file.set_len(len).await?;
+    Ok(())
+}
+
 /// Lowercase hex encoding (`sha2 0.11` digests no longer implement
 /// `LowerHex` directly).
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
@@ -807,7 +1064,11 @@ async fn finalize_part(
     progress: &UnboundedSender<DownloadProgress>,
     store: Option<&Store>,
     record: &mut Option<DownloadRecord>,
-) -> Result<(), RuntimeError> {
+) -> Result<bool, RuntimeError> {
+    // Returns `true` once bytes are published at `dest` (renamed);
+    // a persistence failure AFTER publication is reported as
+    // PublishPersistFailed so callers never mark a published file
+    // `failed`.
     match tokio::fs::symlink_metadata(dest).await {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             persist_state(store, record, downloaded, total, "failed").await;
@@ -838,6 +1099,7 @@ async fn finalize_part(
         };
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = tokio::fs::remove_file(part).await;
+            meta_remove(part);
             persist_state(store, record, downloaded, total, "failed").await;
             return Err(RuntimeError::Sha256Mismatch {
                 expected: expected.to_string(),
@@ -850,10 +1112,19 @@ async fn finalize_part(
         return Err(error.into());
     }
     let _ = progress.send(DownloadProgress { downloaded, total });
-    persist_state(store, record, downloaded, total, "complete")
+    if let Err(error) = persist_state(store, record, downloaded, total, "complete")
         .await
-        .into_result()?;
-    Ok(())
+        .into_result()
+    {
+        // Bytes ARE published; only the completion row failed. Surface
+        // that distinctly instead of letting the caller mark `failed`.
+        meta_remove(part);
+        return Err(RuntimeError::PublishPersistFailed {
+            detail: error.to_string(),
+        });
+    }
+    meta_remove(part);
+    Ok(true)
 }
 
 /// Outcome of a best-effort store update that can also be propagated.
@@ -1127,6 +1398,20 @@ mod tests {
             .expect("resolve dest")
     }
 
+    fn seed_part_with_identity(dest: &Path, bytes: &[u8], url: &str) {
+        let part = part_path(dest);
+        std::fs::write(&part, bytes).expect("seed part");
+        meta_store(
+            &part,
+            &PartMeta {
+                url: url.to_string(),
+                etag: None,
+                last_modified: None,
+            },
+        )
+        .expect("seed part identity");
+    }
+
     #[tokio::test]
     async fn fresh_download_completes_with_sha_progress_and_store_row() {
         let root = temp_root("fresh");
@@ -1182,8 +1467,8 @@ mod tests {
         let root = temp_root("resume");
         let dest = resolved_dest(&root);
         let prefix_len = 10;
-        std::fs::write(part_path(&dest), &CONTENT[..prefix_len]).expect("seed .part");
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        seed_part_with_identity(&dest, &CONTENT[..prefix_len], &server.url);
         let (sender, mut receiver) = unbounded_channel();
         let downloader = Downloader::new(reqwest::Client::new());
         downloader
@@ -1210,6 +1495,7 @@ mod tests {
         let root = temp_root("restart");
         let dest = resolved_dest(&root);
         std::fs::write(part_path(&dest), b"GARBAGE!!!").expect("seed garbage .part");
+        // No identity sidecar: unknown prefix is discarded (restart).
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Ignore).await;
         let (sender, _receiver) = unbounded_channel();
         let downloader = Downloader::new(reqwest::Client::new());
@@ -1217,11 +1503,11 @@ mod tests {
             .download(&server.url, &dest, Some(sha256_of(CONTENT)), sender, None)
             .await
             .expect("restarted download");
-        assert_eq!(server.ranges(), vec![Some("bytes=10-".to_string())]);
+        assert_eq!(server.ranges(), vec![None::<String>]);
         assert_eq!(
             std::fs::read(&dest).expect("dest bytes"),
             CONTENT,
-            "200 response must truncate the garbage prefix, not append"
+            "unknown-identity prefix must be discarded, not appended"
         );
         server.stop();
         let _ = std::fs::remove_dir_all(&root);
@@ -1231,8 +1517,8 @@ mod tests {
     async fn complete_part_finalizes_on_416() {
         let root = temp_root("range416");
         let dest = resolved_dest(&root);
-        std::fs::write(part_path(&dest), CONTENT).expect("seed complete .part");
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        seed_part_with_identity(&dest, CONTENT, &server.url);
         let (sender, _receiver) = unbounded_channel();
         let downloader = Downloader::new(reqwest::Client::new());
         downloader
@@ -1360,8 +1646,8 @@ mod tests {
     async fn wrong_slice_206_is_rejected_without_sha() {
         let root = temp_root("wrongslice");
         let dest = resolved_dest(&root);
-        std::fs::write(part_path(&dest), &CONTENT[..10]).expect("seed part");
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::WrongSlice).await;
+        seed_part_with_identity(&dest, &CONTENT[..10], &server.url);
         let store = Store::connect_memory().await.expect("memory store");
         let (sender, _receiver) = unbounded_channel();
         let downloader = Downloader::new(reqwest::Client::new());
@@ -1397,8 +1683,8 @@ mod tests {
     async fn short_206_body_fails_length_gate() {
         let root = temp_root("shortbody");
         let dest = resolved_dest(&root);
-        std::fs::write(part_path(&dest), &CONTENT[..10]).expect("seed part");
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::ShortBody).await;
+        seed_part_with_identity(&dest, &CONTENT[..10], &server.url);
         let (sender, _receiver) = unbounded_channel();
         let downloader = Downloader::new(reqwest::Client::new());
         let error = downloader
@@ -1472,7 +1758,6 @@ mod tests {
         // bytes actually sent (reviewer probe: bytes 10-12/40 + 30B).
         let root = temp_root("endslice");
         let dest = resolved_dest(&root);
-        std::fs::write(part_path(&dest), &CONTENT[..10]).expect("seed part");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let body = CONTENT.to_vec();
@@ -1490,6 +1775,7 @@ mod tests {
             let _ = socket.write_all(&body).await;
             let _ = socket.flush().await;
         });
+        seed_part_with_identity(&dest, &CONTENT[..10], &format!("http://{addr}/model.gguf"));
         let (sender, _receiver) = unbounded_channel();
         let downloader = Downloader::new(reqwest::Client::new());
         let error = downloader
@@ -1518,9 +1804,9 @@ mod tests {
         // gate must reject it even though start/total both look right.
         let root = temp_root("chunkedslice");
         let dest = resolved_dest(&root);
-        std::fs::write(part_path(&dest), &CONTENT[..10]).expect("seed part");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        seed_part_with_identity(&dest, &CONTENT[..10], &format!("http://{addr}/model.gguf"));
         let body = CONTENT.to_vec();
         let handle = tokio::spawn(async move {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -1562,6 +1848,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn concurrent_downloads_to_same_destination_are_serialized() {
+        let root = temp_root("busy");
+        let dest = resolved_dest(&root);
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let downloader = Downloader::new(reqwest::Client::new());
+        let (sender, _receiver) = unbounded_channel();
+        let (sender2, _receiver2) = unbounded_channel();
+        let first = downloader.clone();
+        let url = server.url.clone();
+        let dest2 = dest.clone();
+        let handle =
+            tokio::spawn(async move { first.download(&url, &dest2, None, sender2, None).await });
+        // Hold the first download in flight briefly, then race a second
+        // call on a CLONED downloader to the same destination.
+        tokio::task::yield_now().await;
+        let second = downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await;
+        match second {
+            Err(RuntimeError::DestinationBusy { .. }) => {}
+            Ok(_) => {
+                // First may have finished before the second acquired
+                // the lock; either way no interleaved corruption: if
+                // it succeeded, bytes must be exactly CONTENT.
+                assert_eq!(std::fs::read(&dest).expect("dest bytes"), CONTENT);
+            }
+            Err(other) => panic!("unexpected second-download error: {other:?}"),
+        }
+        let _ = handle.await;
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unknown_identity_prefix_is_discarded_not_appended() {
+        let root = temp_root("noident");
+        let dest = resolved_dest(&root);
+        // Prefix bytes with NO sidecar: must restart, never append.
+        std::fs::write(part_path(&dest), &CONTENT[..10]).expect("seed no-identity part");
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::new(reqwest::Client::new());
+        downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await
+            .expect("restart download");
+        assert_eq!(server.ranges(), vec![None::<String>]);
+        assert_eq!(std::fs::read(&dest).expect("dest bytes"), CONTENT);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn hf_resolve_url_builds_and_validates() {
         assert_eq!(
@@ -1571,6 +1910,12 @@ mod tests {
         assert_eq!(
             hf_resolve_url("hf://owner/repo/model.gguf").expect("hf default revision"),
             "https://huggingface.co/owner/repo/resolve/main/model.gguf"
+        );
+        // Slash-shaped revisions stay ONE path segment (%2F), matching
+        // huggingface_hub quote(revision, safe="").
+        assert_eq!(
+            hf_resolve_url("hf://o/r/model.gguf@refs/pr/1").expect("slash revision"),
+            "https://huggingface.co/o/r/resolve/refs%2Fpr%2F1/model.gguf"
         );
         for source in [
             "hf://owner/model.gguf",
