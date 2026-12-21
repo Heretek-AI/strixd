@@ -75,6 +75,7 @@ use strixd_core::budget::{
     HEALTH_INTERVAL, HEALTH_TIMEOUT, REAP_WAIT, STOP_GRACE, UPSTREAM_CONNECT_TIMEOUT,
     UPSTREAM_READ_IDLE, lifecycle_timeout_s,
 };
+use strixd_core::redaction::redact_log_line;
 use strixd_core::{
     ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone, StrixdConfig,
 };
@@ -1966,9 +1967,12 @@ fn backend_unavailable(error: &GatewayError) -> Response {
             "slot_not_ready",
         );
     }
+    // S-11: only the message WE synthesize from backend/upstream
+    // error text is scanned; the client envelope shape is unchanged.
+    let message = redact_log_line(&format!("backend unavailable: {error}"));
     openai_error(
         StatusCode::SERVICE_UNAVAILABLE,
-        &format!("backend unavailable: {error}"),
+        &message,
         "server_error",
         "backend_unavailable",
     )
@@ -2213,7 +2217,11 @@ async fn proxy_to_upstream(
                 HeaderValue::from_static("application/json")
             }
         });
-    // Upstream error statuses forward their body verbatim.
+    // Upstream error statuses forward their body verbatim. S-11
+    // boundary: pass-through fidelity for client-requested inference
+    // responses (success and upstream-error bodies, streamed or
+    // buffered) is a feature — redaction targets logs, management
+    // echoes, and synthesized diagnostic messages, never these bytes.
     let is_error = !status.is_success();
     if stream || is_error {
         let byte_stream = response.bytes_stream().map(|item| {
