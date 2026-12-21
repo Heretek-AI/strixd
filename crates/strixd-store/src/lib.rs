@@ -357,7 +357,7 @@ impl Store {
     }
 
     /// Boot reconciliation: persisted `Slot` rows still in a live
-    /// state (`pending`/`starting`/`running`) belonged to a previous
+    /// state (`pending`/`starting`/`warming`/`running`) belonged to a previous
     /// daemon process, so they are moved to `failed` with reason
     /// `daemon_restart` and their `pid` cleared. `pinned` (and every
     /// other field) is preserved, so an operator's pin survives for
@@ -370,7 +370,7 @@ impl Store {
         let stale: Vec<SlotRecord> = sqlx::query_as::<_, SlotRecord>(
             "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
              pid, last_used_at_unix_ms, created_at, failure_reason FROM slots \
-             WHERE state IN ('pending', 'starting', 'running') \
+             WHERE state IN ('pending', 'starting', 'warming', 'running') \
              ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -380,7 +380,7 @@ impl Store {
         }
         sqlx::query(
             "UPDATE slots SET state = 'failed', failure_reason = ?, pid = NULL \
-             WHERE state IN ('pending', 'starting', 'running')",
+             WHERE state IN ('pending', 'starting', 'warming', 'running')",
         )
         .bind(DAEMON_RESTART_FAILURE)
         .execute(&self.pool)
@@ -1770,10 +1770,15 @@ mod tests {
         starting.id = "slot-starting".to_string();
         starting.state = "starting".to_string();
         store.insert_slot(&starting).await.expect("insert starting");
+        // S-04: a persisted `warming` row is equally stale.
+        let mut warming = sample_slot();
+        warming.id = "slot-warming".to_string();
+        warming.state = "warming".to_string();
+        store.insert_slot(&warming).await.expect("insert warming");
 
         let reconciled = store.reconcile_stale_slots().await.expect("reconcile");
         let ids: Vec<&str> = reconciled.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(ids, vec!["slot-1", "slot-starting"]);
+        assert_eq!(ids, vec!["slot-1", "slot-starting", "slot-warming"]);
 
         let row = store
             .get_slot("slot-1")

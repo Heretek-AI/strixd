@@ -17,8 +17,8 @@ mod tier_store;
 
 pub use adapters::{
     ContainerRuntime, CrucibleAdapter, EngineAdapter, GufoAdapter, LaunchCommand, LaunchRequest,
-    LibosmosAdapter, LlamaCppAdapter, ProjectMayaAdapter, adapter_for, crucible_adapter,
-    gufo_adapter, libosmos_adapter, llama_cpp_adapter, project_maya_adapter,
+    LibosmosAdapter, LlamaCppAdapter, ProjectMayaAdapter, ReadinessProbeKind, adapter_for,
+    crucible_adapter, gufo_adapter, libosmos_adapter, llama_cpp_adapter, project_maya_adapter,
 };
 pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
 pub use error::RuntimeError;

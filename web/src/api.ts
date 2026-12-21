@@ -73,6 +73,8 @@ interface RecipeMemory {
 
 interface RecipeLaunch {
   extra_args: string[];
+  // S-04 opt-in sentinel completion; omitted when off.
+  sentinel?: boolean;
 }
 
 export interface Recipe {

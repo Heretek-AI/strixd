@@ -39,6 +39,12 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bound for draining log pumps to EOF after child exit.
 const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default opt-in sentinel timeout (S-04): one short completion
+/// must answer within 30s. Slow-prefill false positives are the
+/// accepted tradeoff of an opt-in probe; recipes that enable the
+/// sentinel accept this bound (see `docs/NOTES.md`).
+pub(crate) const DEFAULT_SENTINEL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A launch: the `Slot` record to update, the command to spawn, and
 /// the health-wait parameters.
 #[derive(Debug, Clone)]
@@ -53,6 +59,23 @@ pub struct SlotLaunch {
     pub health_timeout: Duration,
     /// Delay between health polls.
     pub health_interval: Duration,
+    /// Layered-readiness probe URL (S-04; usually
+    /// `GET /v1/models` on the upstream base) polled after health
+    /// passes, bounded by the REMAINING health budget.
+    /// `None` = health-only (zero change).
+    pub readiness_url: Option<String>,
+    /// Opt-in sentinel completion (S-04): when true, one minimal
+    /// chat completion must return coherent nonempty text after
+    /// readiness passes, before `Running`. Default off.
+    pub sentinel: bool,
+    /// Bound for the single sentinel request (its own short
+    /// timeout, independent of the shared health budget).
+    pub sentinel_timeout: Duration,
+    /// Optional sink receiving a `Slot` snapshot on every state
+    /// transition (S-04 `Warming` observability): the scheduler
+    /// subscribes so a `Warming` snapshot is visible while the
+    /// starter thread still owns this supervisor.
+    pub state_tx: Option<std::sync::mpsc::Sender<Slot>>,
 }
 
 impl SlotLaunch {
@@ -66,6 +89,10 @@ impl SlotLaunch {
             health_url,
             health_timeout: Duration::from_secs(300),
             health_interval: Duration::from_secs(1),
+            readiness_url: None,
+            sentinel: false,
+            sentinel_timeout: DEFAULT_SENTINEL_TIMEOUT,
+            state_tx: None,
         }
     }
 
@@ -74,6 +101,34 @@ impl SlotLaunch {
     pub const fn with_health(mut self, timeout: Duration, interval: Duration) -> Self {
         self.health_timeout = timeout;
         self.health_interval = interval;
+        self
+    }
+
+    /// Sets the layered-readiness probe URL (`None` = health-only).
+    #[must_use]
+    pub fn with_readiness(mut self, readiness_url: Option<String>) -> Self {
+        self.readiness_url = readiness_url;
+        self
+    }
+
+    /// Enables or disables the opt-in sentinel completion.
+    #[must_use]
+    pub const fn with_sentinel(mut self, sentinel: bool) -> Self {
+        self.sentinel = sentinel;
+        self
+    }
+
+    /// Overrides the sentinel request timeout.
+    #[must_use]
+    pub const fn with_sentinel_timeout(mut self, timeout: Duration) -> Self {
+        self.sentinel_timeout = timeout;
+        self
+    }
+
+    /// Subscribes to `Slot` snapshots on every state transition.
+    #[must_use]
+    pub fn with_state_tx(mut self, state_tx: std::sync::mpsc::Sender<Slot>) -> Self {
+        self.state_tx = Some(state_tx);
         self
     }
 }
@@ -90,6 +145,8 @@ pub struct SlotSupervisor {
     container_runtime: Option<String>,
     logs: Arc<Mutex<VecDeque<String>>>,
     pump_tasks: Vec<JoinHandle<()>>,
+    /// State-transition sink from the active launch (S-04).
+    state_tx: Option<std::sync::mpsc::Sender<Slot>>,
 }
 
 impl SlotSupervisor {
@@ -113,6 +170,7 @@ impl SlotSupervisor {
             container_runtime: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             pump_tasks: Vec::new(),
+            state_tx: None,
         }
     }
 
@@ -194,7 +252,8 @@ impl SlotSupervisor {
         self.container_name
             .clone_from(&launch.command.container_name);
         self.container_runtime = Some(launch.command.program.clone());
-        let mut slot = launch.slot;
+        self.state_tx.clone_from(&launch.state_tx);
+        let mut slot = launch.slot.clone();
         slot.state = SlotState::Starting;
         slot.pid = None;
         self.slot = Some(slot);
@@ -272,8 +331,160 @@ impl SlotSupervisor {
             }
             tokio::time::sleep(launch.health_interval).await;
         }
+        // Layered readiness (S-04): the `Slot` is `Warming` while
+        // the post-health probe (and opt-in sentinel) run; it may
+        // enter `Running` only after both pass. Readiness shares
+        // the health budget (`started` deadline); the sentinel has
+        // its own short timeout. Any failure here is post-spawn:
+        // the child is killed/reaped and the error feeds the
+        // scheduler crash-loop breaker exactly like a health
+        // failure (never a preflight refusal).
+        let model_hint = self.wait_readiness(&launch, started).await?;
+        self.run_sentinel(&launch, model_hint).await?;
         self.set_state(SlotState::Running);
         Ok(())
+    }
+
+    /// Post-health readiness phase: polls `launch.readiness_url`
+    /// until it returns a success status with a nonempty
+    /// OpenAI-shaped model list, bounded by the remaining health
+    /// budget (same `started` deadline and poll interval as
+    /// health). Returns the first listed model id (`Some("")`
+    /// when the entry carries none) for sentinel use, or `None`
+    /// when readiness is health-only.
+    async fn wait_readiness(
+        &mut self,
+        launch: &SlotLaunch,
+        started: Instant,
+    ) -> Result<Option<String>, RuntimeError> {
+        let Some(url) = launch.readiness_url.clone() else {
+            return Ok(None);
+        };
+        self.set_state(SlotState::Warming);
+        loop {
+            if let Some(status) = self.poll_child() {
+                let detail = format!("child exited ({status}) during readiness probe");
+                return Err(self
+                    .fail_after_spawn(RuntimeError::ReadinessFailed { url, detail })
+                    .await);
+            }
+            let remaining = launch
+                .health_timeout
+                .checked_sub(started.elapsed())
+                .unwrap_or(Duration::ZERO);
+            if remaining.is_zero() {
+                let timeout_secs = launch.health_timeout.as_secs();
+                return Err(self
+                    .fail_after_spawn(RuntimeError::ReadinessFailed {
+                        url,
+                        detail: format!(
+                            "readiness probe timed out after {timeout_secs}s \
+                             (shared health budget exhausted)"
+                        ),
+                    })
+                    .await);
+            }
+            if let Some(first_id) = self.models_ready_bounded(&url, remaining).await {
+                return Ok(Some(first_id));
+            }
+            let remaining = launch
+                .health_timeout
+                .checked_sub(started.elapsed())
+                .unwrap_or(Duration::ZERO);
+            tokio::time::sleep(launch.health_interval.min(remaining)).await;
+        }
+    }
+
+    /// One readiness poll bounded by `budget`: success status plus
+    /// a body whose `data` array is nonempty. Garbage/non-JSON or
+    /// wrong-shape bodies are simply not ready (polled again until
+    /// the shared deadline). Returns the first model id.
+    async fn models_ready_bounded(&self, url: &str, budget: Duration) -> Option<String> {
+        let poll = async {
+            let response = self.client.get(url).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let body = response.text().await.ok()?;
+            models_first_id(&body)
+        };
+        tokio::time::timeout(budget, poll).await.ok().flatten()
+    }
+
+    /// Opt-in sentinel (S-04): POSTs one minimal chat completion
+    /// to the upstream base and requires coherent nonempty
+    /// completion text (shape check only, never exact-match).
+    /// No-op when `launch.sentinel` is off.
+    async fn run_sentinel(
+        &mut self,
+        launch: &SlotLaunch,
+        model_hint: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        if !launch.sentinel {
+            return Ok(());
+        }
+        let base_source = launch
+            .readiness_url
+            .as_deref()
+            .unwrap_or(&launch.health_url);
+        let url = format!("{}/v1/chat/completions", upstream_origin(base_source));
+        let model = model_hint.filter(|id| !id.is_empty()).unwrap_or_else(|| {
+            self.slot
+                .as_ref()
+                .map_or_else(String::new, |slot| slot.recipe_id.clone())
+        });
+        let budget = launch.sentinel_timeout;
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Say pong."}],
+            "max_tokens": 16,
+            "stream": false,
+            "temperature": 0,
+        });
+        let send = async {
+            self.client
+                .post(&url)
+                .timeout(budget)
+                .json(&body)
+                .send()
+                .await
+        };
+        let outcome = tokio::time::timeout(budget, send).await;
+        let detail = match outcome {
+            Ok(Ok(response)) if response.status().is_success() => match response.text().await {
+                Ok(text) if sentinel_coherent(&text) => return Ok(()),
+                Ok(_) => "response carried no nonempty completion text".to_string(),
+                Err(error) => format!("could not read sentinel response: {error}"),
+            },
+            Ok(Ok(response)) => format!("sentinel request returned HTTP {}", response.status()),
+            Ok(Err(error)) => format!("sentinel request failed: {error}"),
+            Err(_) => format!("sentinel request timed out after {}s", budget.as_secs()),
+        };
+        Err(self
+            .fail_after_spawn(RuntimeError::SentinelFailed { detail })
+            .await)
+    }
+
+    /// Post-spawn failure cleanup shared by the health, readiness,
+    /// and sentinel failures: kills/reaps the child and marks the
+    /// `Slot` `Failed`, returning the original error. Unconfirmed
+    /// termination retains the child and surfaces
+    /// [`RuntimeError::TerminationUnconfirmed`] instead, exactly
+    /// like the historical health-timeout path.
+    async fn fail_after_spawn(&mut self, error: RuntimeError) -> RuntimeError {
+        if !self.kill_and_reap().await {
+            self.set_state(SlotState::Failed);
+            return RuntimeError::TerminationUnconfirmed {
+                slot_id: self
+                    .slot
+                    .as_ref()
+                    .map_or_else(String::new, |slot| slot.id.clone()),
+                detail: format!("{error}; SIGKILL could not be confirmed"),
+            };
+        }
+        self.drain_pumps().await;
+        self.set_state(SlotState::Failed);
+        error
     }
 
     /// Gracefully stops the child: `SIGTERM` (via the `kill`
@@ -358,7 +569,7 @@ impl SlotSupervisor {
         if status.is_some()
             && matches!(
                 self.slot.as_ref().map(|slot| slot.state),
-                Some(SlotState::Starting | SlotState::Running)
+                Some(SlotState::Starting | SlotState::Warming | SlotState::Running)
             )
         {
             self.set_state(SlotState::Failed);
@@ -469,6 +680,82 @@ impl SlotSupervisor {
             slot.state = state;
             slot.last_used_at_unix_ms = now_unix_ms();
         }
+        if let Some(tx) = self.state_tx.as_ref()
+            && let Some(slot) = self.slot.as_ref()
+        {
+            // Best-effort observability sink (S-04 Warming): a gone
+            // receiver must never fail supervision.
+            let _ = tx.send(slot.clone());
+        }
+    }
+}
+
+/// Parses an OpenAI-shaped model list defensively (S-04): returns
+/// the first entry's `id` (`""` when absent) iff `data` is a
+/// nonempty array. Garbage, non-JSON, wrong-shape, and empty-list
+/// bodies all return `None` (not ready).
+fn models_first_id(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let data = value.get("data")?.as_array()?;
+    let first = data.first()?;
+    Some(
+        first
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+/// Sentinel coherence shape check (S-04): valid JSON carrying a
+/// first choice with nonempty completion text — either
+/// `choices[0].message.content` (string, or array of parts with a
+/// nonempty `text`) or legacy `choices[0].text`. Never an
+/// exact-match requirement.
+fn sentinel_coherent(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(choice) = value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        return false;
+    };
+    if let Some(text) = choice.get("text").and_then(serde_json::Value::as_str)
+        && !text.trim().is_empty()
+    {
+        return true;
+    }
+    let Some(content) = choice
+        .get("message")
+        .and_then(|message| message.get("content"))
+    else {
+        return false;
+    };
+    match content {
+        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Array(parts) => parts.iter().any(|part| {
+            part.get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+        }),
+        _ => false,
+    }
+}
+
+/// `scheme://authority` origin of `url` (path stripped), for
+/// deriving the sentinel endpoint from a health/readiness URL.
+fn upstream_origin(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = url[authority_start..]
+            .find('/')
+            .map_or(url.len(), |offset| authority_start + offset);
+        url[..authority_end].to_string()
+    } else {
+        url.trim_end_matches('/').to_string()
     }
 }
 
@@ -729,5 +1016,290 @@ mod tests {
                 .await
         );
         server.abort();
+    }
+
+    /// Configurable fake upstream for layered readiness (S-04):
+    /// `/health` always 200, `/v1/models` serves `models_body`
+    /// after `models_delay`, chat completions serve `chat_body`.
+    struct FakeUpstreamConfig {
+        models_body: String,
+        models_delay: Duration,
+        chat_body: String,
+    }
+
+    async fn spawn_fake_upstream(
+        config: FakeUpstreamConfig,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let addr = listener.local_addr().expect("fake upstream addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let models_body = config.models_body.clone();
+                let models_delay = config.models_delay;
+                let chat_body = config.chat_body.clone();
+                tokio::spawn(async move {
+                    let request = read_http_request(&mut socket).await;
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let (status, body) = if path.starts_with("/v1/models") {
+                        if !models_delay.is_zero() {
+                            tokio::time::sleep(models_delay).await;
+                        }
+                        ("200 OK", models_body)
+                    } else if path.starts_with("/v1/chat/completions") {
+                        ("200 OK", chat_body)
+                    } else {
+                        ("200 OK", "ok".to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Reads one HTTP request (headers + `Content-Length` body)
+    /// with a bounded wait, returning what arrived.
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buffer: Vec<u8> = Vec::new();
+        let read_more = async {
+            let mut chunk = [0_u8; 1024];
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        buffer.extend_from_slice(&chunk[..count]);
+                        let text = String::from_utf8_lossy(&buffer);
+                        if let Some(header_end) = text.find("\r\n\r\n") {
+                            let content_length: usize = text[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buffer.len() >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_more).await;
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    const MODELS_OK: &str = r#"{"object":"list","data":[{"id":"fixture-model","object":"model"}]}"#;
+    const CHAT_GARBAGE: &str = r#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#;
+    const CHAT_OK: &str =
+        r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"pong"}}]}"#;
+
+    fn readiness_launch(base: &str, timeout: Duration) -> SlotLaunch {
+        SlotLaunch::new(slot(), command("sleep", &["30"]), format!("{base}/health"))
+            .with_health(timeout, Duration::from_millis(25))
+            .with_readiness(Some(format!("{base}/v1/models")))
+            .with_sentinel_timeout(Duration::from_secs(2))
+    }
+
+    #[tokio::test]
+    async fn readiness_empty_models_fails_and_reaps_child() {
+        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
+            models_body: r#"{"object":"list","data":[]}"#.to_string(),
+            models_delay: Duration::ZERO,
+            chat_body: CHAT_OK.to_string(),
+        })
+        .await;
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = readiness_launch(&base, Duration::from_millis(700));
+        let error = supervisor
+            .start(launch)
+            .await
+            .expect_err("empty models list must fail readiness");
+        assert!(
+            matches!(&error, RuntimeError::ReadinessFailed { url, .. }
+                if url.ends_with("/v1/models")),
+            "got {error:?}"
+        );
+        assert_eq!(supervisor.state(), Some(SlotState::Failed));
+        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
+        assert!(pid_gone(pid).await, "readiness-failed child must be reaped");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_garbage_models_body_fails() {
+        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
+            models_body: "ok".to_string(),
+            models_delay: Duration::ZERO,
+            chat_body: CHAT_OK.to_string(),
+        })
+        .await;
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = readiness_launch(&base, Duration::from_millis(700));
+        let error = supervisor
+            .start(launch)
+            .await
+            .expect_err("garbage models body must fail readiness");
+        assert!(
+            matches!(&error, RuntimeError::ReadinessFailed { .. }),
+            "got {error:?}"
+        );
+        assert_eq!(supervisor.state(), Some(SlotState::Failed));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_slow_but_correct_models_reach_running_via_warming() {
+        // Slow-but-correct within budget => Running, and the
+        // Warming transition is observable on the state sink
+        // between Starting and Running (S-04).
+        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
+            models_body: MODELS_OK.to_string(),
+            models_delay: Duration::from_millis(400),
+            chat_body: CHAT_OK.to_string(),
+        })
+        .await;
+        let (state_tx, state_rx) = std::sync::mpsc::channel::<Slot>();
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = readiness_launch(&base, Duration::from_secs(5)).with_state_tx(state_tx);
+        supervisor
+            .start(launch)
+            .await
+            .expect("slow models must pass");
+        assert_eq!(supervisor.state(), Some(SlotState::Running));
+        let mut states = Vec::new();
+        while let Ok(snapshot) = state_rx.try_recv() {
+            states.push(snapshot.state);
+        }
+        let warming = states.iter().position(|state| *state == SlotState::Warming);
+        let running = states.iter().position(|state| *state == SlotState::Running);
+        assert!(
+            warming.is_some_and(|index| running.is_some_and(|end| index < end)),
+            "expected Starting -> Warming -> Running, got {states:?}"
+        );
+        supervisor.stop().await.expect("stop");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sentinel_on_garbage_completion_fails_distinct_and_reaps() {
+        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
+            models_body: MODELS_OK.to_string(),
+            models_delay: Duration::ZERO,
+            chat_body: CHAT_GARBAGE.to_string(),
+        })
+        .await;
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = readiness_launch(&base, Duration::from_secs(5)).with_sentinel(true);
+        let error = supervisor
+            .start(launch)
+            .await
+            .expect_err("garbage sentinel completion must fail");
+        assert!(
+            matches!(&error, RuntimeError::SentinelFailed { .. }),
+            "got {error:?} (must be distinct from ReadinessFailed)"
+        );
+        assert_eq!(supervisor.state(), Some(SlotState::Failed));
+        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
+        assert!(pid_gone(pid).await, "sentinel-failed child must be reaped");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sentinel_off_garbage_would_be_completion_still_running() {
+        // Documented tradeoff (S-04): sentinel off (default) does
+        // not probe completions at all — the same garbage chat
+        // body is irrelevant and the slot runs.
+        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
+            models_body: MODELS_OK.to_string(),
+            models_delay: Duration::ZERO,
+            chat_body: CHAT_GARBAGE.to_string(),
+        })
+        .await;
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = readiness_launch(&base, Duration::from_secs(5));
+        supervisor
+            .start(launch)
+            .await
+            .expect("sentinel off must reach Running");
+        assert_eq!(supervisor.state(), Some(SlotState::Running));
+        supervisor.stop().await.expect("stop");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sentinel_on_coherent_completion_reaches_running() {
+        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
+            models_body: MODELS_OK.to_string(),
+            models_delay: Duration::ZERO,
+            chat_body: CHAT_OK.to_string(),
+        })
+        .await;
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
+        let launch = readiness_launch(&base, Duration::from_secs(5)).with_sentinel(true);
+        supervisor
+            .start(launch)
+            .await
+            .expect("coherent sentinel must pass");
+        assert_eq!(supervisor.state(), Some(SlotState::Running));
+        supervisor.stop().await.expect("stop");
+        server.abort();
+    }
+
+    #[test]
+    fn models_and_sentinel_parsers_are_defensive() {
+        assert_eq!(models_first_id(MODELS_OK).as_deref(), Some("fixture-model"));
+        assert_eq!(models_first_id(r#"{"data":[{}]}"#).as_deref(), Some(""));
+        for body in [
+            "ok",
+            "",
+            "{}",
+            r#"{"data":[]}"#,
+            r#"{"data":{}}"#,
+            r#"[{"id":"x"}]"#,
+            "{not json",
+        ] {
+            assert_eq!(
+                models_first_id(body),
+                None,
+                "body {body:?} must not be ready"
+            );
+        }
+        assert!(sentinel_coherent(CHAT_OK));
+        assert!(sentinel_coherent(r#"{"choices":[{"text":"hi"}]}"#));
+        assert!(sentinel_coherent(
+            r#"{"choices":[{"message":{"content":[{"type":"text","text":"hi"}]}}]}"#
+        ));
+        for body in [
+            CHAT_GARBAGE,
+            r#"{"choices":[]}"#,
+            r#"{"choices":[{"message":{"content":"  "}}]}"#,
+            "not json",
+            "{}",
+        ] {
+            assert!(!sentinel_coherent(body), "body {body:?} must be incoherent");
+        }
+        assert_eq!(
+            upstream_origin("http://127.0.0.1:19000/v1/models"),
+            "http://127.0.0.1:19000"
+        );
+        assert_eq!(
+            upstream_origin("http://[::1]:8080/ready"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(upstream_origin("http://127.0.0.1:1"), "http://127.0.0.1:1");
     }
 }

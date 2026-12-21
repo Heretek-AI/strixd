@@ -27,7 +27,9 @@ use strixd_gateway::{
 mod common;
 
 use common::MockBackend;
-use strixd_runtime::{EngineAdapter, LaunchCommand, LaunchRequest, RuntimeError, TierStoreManager};
+use strixd_runtime::{
+    EngineAdapter, LaunchCommand, LaunchRequest, ReadinessProbeKind, RuntimeError, TierStoreManager,
+};
 use strixd_store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -177,6 +179,13 @@ impl EngineAdapter for FakeAdapter {
         format!("http://{host}:{port}/health")
     }
 
+    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
+        // The fake recipe engine is the verified LlamaCpp, so the
+        // fake adapter declares the S-04 models probe and the
+        // python engine below serves a nonempty `/v1/models`.
+        ReadinessProbeKind::ModelsNonEmpty
+    }
+
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
         // The child binds the allocated port itself (python HTTP
         // server): pre-binding health servers would now be
@@ -207,9 +216,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
     def do_GET(self):
-        body = b"ok"
+        if self.path.startswith("/v1/models"):
+            body = b'{"object":"list","data":[{"id":"fixture-model","object":"model"}]}'
+            ctype = "application/json"
+        else:
+            body = b"ok"
+            ctype = "text/plain"
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

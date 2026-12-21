@@ -110,6 +110,26 @@ pub struct LaunchCommand {
     pub container_name: Option<String>,
 }
 
+/// Post-health readiness probe kind for one `Engine` (S-04).
+///
+/// `HealthOnly` is the historical behavior (zero change): the
+/// health URL answering is sufficient. `ModelsNonEmpty` additionally
+/// requires `GET /v1/models` on the upstream base to return `200`
+/// with a nonempty OpenAI-shaped model list before the `Slot` may
+/// enter `Running`. A kind is enabled only where `/v1/models` is
+/// verified per `Engine` (see the per-`Engine` table in
+/// `docs/NOTES.md`, S-04): `gufo` and `llama-cpp` are verified;
+/// `libosmos`, `project-maya`, and `crucible-strix-halo` stay
+/// health-only until verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadinessProbeKind {
+    /// Health URL only (default; zero change).
+    #[default]
+    HealthOnly,
+    /// Additionally require a nonempty `/v1/models` list.
+    ModelsNonEmpty,
+}
+
 /// Builds launch commands and health URLs for one `Engine`.
 pub trait EngineAdapter {
     /// The `Engine` this adapter serves.
@@ -123,6 +143,22 @@ pub trait EngineAdapter {
     }
     /// Health/readiness URL for `host:port` on this `Engine`.
     fn health_url(&self, host: &str, port: u16) -> String;
+    /// Post-health readiness probe kind. Defaults to
+    /// [`ReadinessProbeKind::HealthOnly`] (zero change) until the
+    /// `/v1/models` requirement is verified for this `Engine`.
+    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
+        ReadinessProbeKind::HealthOnly
+    }
+    /// URL of the post-health readiness probe, or `None` for
+    /// health-only adapters. Derived from the probe kind: the
+    /// `/v1/models` sibling of the health URL on the same
+    /// `host:port` upstream base.
+    fn readiness_url(&self, host: &str, port: u16) -> Option<String> {
+        match self.readiness_probe_kind() {
+            ReadinessProbeKind::HealthOnly => None,
+            ReadinessProbeKind::ModelsNonEmpty => Some(health_url_for(host, port, "/v1/models")),
+        }
+    }
     /// Builds the argv-only launch command for `req`.
     ///
     /// # Errors
@@ -404,6 +440,10 @@ pub struct EngineSpec {
     engine: Engine,
     binary: &'static str,
     health_path: &'static str,
+    /// Whether this `Engine`'s `/v1/models` route is verified
+    /// (S-04 per-`Engine` table in `docs/NOTES.md`): `gufo` and
+    /// `llama-cpp` only today.
+    models_verified: bool,
     build_args: fn(&LaunchRequest, &str) -> Result<Vec<String>, RuntimeError>,
     parse_metrics: fn(&str) -> Option<f64>,
 }
@@ -419,6 +459,14 @@ impl EngineAdapter for EngineSpec {
 
     fn health_url(&self, host: &str, port: u16) -> String {
         health_url_for(host, port, self.health_path)
+    }
+
+    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
+        if self.models_verified {
+            ReadinessProbeKind::ModelsNonEmpty
+        } else {
+            ReadinessProbeKind::HealthOnly
+        }
     }
 
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
@@ -556,6 +604,7 @@ pub const fn libosmos_adapter() -> LibosmosAdapter {
         engine: Engine::Libosmos,
         binary: "osmos-api",
         health_path: "/health",
+        models_verified: false,
         build_args: build_libosmos_args,
         parse_metrics: libosmos_metrics,
     }
@@ -568,6 +617,7 @@ pub const fn project_maya_adapter() -> ProjectMayaAdapter {
         engine: Engine::ProjectMaya,
         binary: "maya.sh",
         health_path: "/health",
+        models_verified: false,
         build_args: build_project_maya_args,
         parse_metrics: no_metrics,
     }
@@ -580,6 +630,7 @@ pub const fn gufo_adapter() -> GufoAdapter {
         engine: Engine::Gufo,
         binary: "gufo",
         health_path: "/ready",
+        models_verified: true,
         build_args: build_gufo_args,
         parse_metrics: llamacpp_throughput,
     }
@@ -592,6 +643,7 @@ pub const fn crucible_adapter() -> CrucibleAdapter {
         engine: Engine::CrucibleStrixHalo,
         binary: "crucible",
         health_path: "/health",
+        models_verified: false,
         build_args: build_crucible_args,
         parse_metrics: no_metrics,
     }
@@ -604,6 +656,7 @@ pub const fn llama_cpp_adapter() -> LlamaCppAdapter {
         engine: Engine::LlamaCpp,
         binary: "llama-server",
         health_path: "/health",
+        models_verified: true,
         build_args: build_llama_cpp_args,
         parse_metrics: llamacpp_throughput,
     }
@@ -644,6 +697,7 @@ mod tests {
             },
             launch: RecipeLaunch {
                 extra_args: vec!["--extra-test".to_string()],
+                sentinel: None,
             },
             artifacts: Vec::new(),
             overlays: Vec::new(),
@@ -755,6 +809,51 @@ mod tests {
                 "{engine:?} supports_anthropic must mirror supports_native_anthropic"
             );
         }
+    }
+
+    #[test]
+    fn readiness_probe_kind_matches_verified_models_table() {
+        // S-04 per-Engine table (docs/NOTES.md): verified
+        // `/v1/models` only for gufo + llama-cpp; the rest stay
+        // health-only (zero change).
+        for (adapter, expected) in [
+            (
+                libosmos_adapter().readiness_probe_kind(),
+                ReadinessProbeKind::HealthOnly,
+            ),
+            (
+                project_maya_adapter().readiness_probe_kind(),
+                ReadinessProbeKind::HealthOnly,
+            ),
+            (
+                gufo_adapter().readiness_probe_kind(),
+                ReadinessProbeKind::ModelsNonEmpty,
+            ),
+            (
+                crucible_adapter().readiness_probe_kind(),
+                ReadinessProbeKind::HealthOnly,
+            ),
+            (
+                llama_cpp_adapter().readiness_probe_kind(),
+                ReadinessProbeKind::ModelsNonEmpty,
+            ),
+        ] {
+            assert_eq!(adapter, expected);
+        }
+        assert_eq!(
+            gufo_adapter().readiness_url("127.0.0.1", 8080),
+            Some("http://127.0.0.1:8080/v1/models".to_string())
+        );
+        assert_eq!(
+            llama_cpp_adapter().readiness_url("::1", 8080),
+            Some("http://[::1]:8080/v1/models".to_string())
+        );
+        assert_eq!(libosmos_adapter().readiness_url("127.0.0.1", 8091), None);
+        assert_eq!(
+            project_maya_adapter().readiness_url("127.0.0.1", 8080),
+            None
+        );
+        assert_eq!(crucible_adapter().readiness_url("127.0.0.1", 8790), None);
     }
 
     #[test]
