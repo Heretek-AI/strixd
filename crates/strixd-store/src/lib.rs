@@ -133,6 +133,9 @@ pub struct BenchmarkRecord {
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// Whether the database is in-memory `SQLite` (tracked separately
+    /// from pool settings; see `is_memory_url`).
+    in_memory: bool,
 }
 
 impl Store {
@@ -154,23 +157,26 @@ impl Store {
             .max_connections(5)
             .connect_with(options)
             .await?;
-        Self::init(pool).await
+        Self::init(pool, false).await
     }
 
     /// Opens an in-memory `SQLite` database (`sqlite::memory:`) with a
     /// single-connection pool, then runs embedded migrations. `WAL` is a
     /// no-op for in-memory databases and is handled gracefully. Idle and
     /// lifetime expiry are disabled so pool maintenance cannot reap the
-    /// sole connection (which would discard the database).
+    /// sole connection (which would discard the database), and
+    /// `test_before_acquire(false)` ensures a cancelled `acquire` cannot
+    /// drop it either (per `sqlx` pool docs).
     pub async fn connect_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .test_before_acquire(false)
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_with(options)
             .await?;
-        Self::init(pool).await
+        Self::init(pool, true).await
     }
 
     /// Opens the `SQLite` database at `url` (for example
@@ -187,24 +193,23 @@ impl Store {
         let pool_options = if is_memory {
             SqlitePoolOptions::new()
                 .max_connections(1)
+                .test_before_acquire(false)
                 .idle_timeout(None)
                 .max_lifetime(None)
         } else {
             SqlitePoolOptions::new().max_connections(5)
         };
         let pool = pool_options.connect_with(options).await?;
-        Self::init(pool).await
+        Self::init(pool, is_memory).await
     }
 
-    /// Whether the pool is a single non-expiring in-memory connection.
+    /// Whether the underlying database is in-memory `SQLite`.
     #[must_use]
-    pub fn is_memory(&self) -> bool {
-        self.pool.options().get_max_connections() == 1
-            && self.pool.options().get_idle_timeout().is_none()
-            && self.pool.options().get_max_lifetime().is_none()
+    pub const fn is_memory(&self) -> bool {
+        self.in_memory
     }
 
-    async fn init(pool: SqlitePool) -> Result<Self, StoreError> {
+    async fn init(pool: SqlitePool, in_memory: bool) -> Result<Self, StoreError> {
         sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
         // On a file database this switches (or confirms) `WAL` mode; on an
         // in-memory database it returns `memory` and is not an error.
@@ -212,7 +217,7 @@ impl Store {
             .fetch_one(&pool)
             .await?;
         MIGRATOR.run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self { pool, in_memory })
     }
 
     /// Re-runs embedded migrations. Already-applied migrations are skipped
@@ -765,10 +770,21 @@ impl Store {
 /// Whether `url` names an in-memory `SQLite` database, decoding query
 /// parameters the same way `sqlx` does (`%6demory` counts as `memory`).
 fn is_memory_url(url: &str) -> bool {
-    if url.contains(":memory:") {
+    // Mirrors `sqlx-sqlite` parsing: the database component must equal
+    // the exact `:memory:` sentinel (a file named `backup:memory:.db`
+    // is not memory), or the decoded query must carry `mode=memory`.
+    let (database, query) = match url.split_once('?') {
+        Some((database, query)) => (database, Some(query)),
+        None => (url, None),
+    };
+    let database = database
+        .strip_prefix("sqlite:")
+        .unwrap_or(database)
+        .trim_start_matches('/');
+    if database == ":memory:" {
         return true;
     }
-    url.split_once('?').is_some_and(|(_, query)| {
+    query.is_some_and(|query| {
         url::form_urlencoded::parse(query.as_bytes())
             .any(|(key, value)| key == "mode" && value == "memory")
     })
@@ -1234,10 +1250,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn memory_url_detection_matches_sqlx_parsing() {
+        assert!(is_memory_url("sqlite::memory:"));
+        assert!(is_memory_url("sqlite://:memory:"));
+        assert!(is_memory_url(
+            "sqlite:review-private?mode=memory&cache=private"
+        ));
+        assert!(is_memory_url(
+            "sqlite:review-private?mode=%6demory&cache=private"
+        ));
+        // A file whose name merely contains the sentinel is a file.
+        assert!(!is_memory_url("sqlite:backup:memory:.db"));
+        assert!(!is_memory_url("sqlite:data.db"));
+        assert!(!is_memory_url("sqlite://data.db?mode=ro"));
+        assert!(!is_memory_url("sqlite:///data.db"));
+    }
+
     #[tokio::test]
     async fn memory_store_connection_never_expires() {
         let store = Store::connect_memory().await.expect("memory store");
         assert!(store.is_memory(), "memory pool must not expire");
+        assert!(
+            !store.pool().options().get_test_before_acquire(),
+            "cancelled acquire must not drop the sole connection"
+        );
         store
             .insert_slot(&sample_slot())
             .await
