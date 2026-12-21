@@ -1906,3 +1906,32 @@ binaries/weights not present on this host; the load path is
 exercised end-to-end by the fake-adapter integration test above
 plus the existing scheduler/supervisor suites.
 
+**S-01 fix round (reviewer REQUESTED CHANGES).** (1) New E2E
+integration test (`tests/serve_wiring.rs`): fixture catalog on
+disk → real `SchedulerBackend` (fake adapter + loopback engine
+answering `/health` and `/v1/chat/completions` on port 19000) →
+`GatewayState` → `POST /v1/chat/completions` asserts 200 body
+and a persisted `running` Slot row. Tests binding the fixed
+scheduler ports serialize on a `LazyLock<tokio::Mutex<()>>`.
+(2) `default_channel` is now consumed: `GET /api/v1/runners`
+defaults to `state.config.default_channel` when `?channel` is
+absent (explicit `?channel` still overrides); existing runners
+test updated to the new semantics (param-less = nightly-only on
+the default config), plus a verified-config regression test.
+(3) Slot sink completeness: after each successful load the
+worker sweeps persisted `running` rows for Slots no longer
+live (LRU-evicted/pruned) and deletes them best-effort
+(historical `failed` rows are kept); `shutdown_all` deletes
+rows for unloaded/pruned Slots (`Ok`) but keeps rows on
+`Err` (retained child → boot reconcile). Tests cover eviction
+(budget fits one Slot) and shutdown deletion. **Discovery:**
+with the 1-connection in-memory pool, a delete issued from the
+scheduler worker during `SchedulerBackend::drop` starves
+(`PoolTimedOut` after 30s, `num_idle=0` before drop) because
+pool release bookkeeping is bound to the runtime thread that
+created the pool, which `drop()` blocks on `recv_timeout`;
+file-backed pools (production shape, 5 connections) open a
+fresh connection and are unaffected — drop-path tests therefore
+use file stores. `strixd-core/Cargo.toml` also gained
+`publish = false` (matching the other internal crates).
+

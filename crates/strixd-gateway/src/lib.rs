@@ -216,10 +216,10 @@ pub struct SchedulerBackend {
     recipes_snapshot: Vec<Recipe>,
     /// Configured execution mode every worker launch uses.
     mode: ExecutionMode,
-    /// Configured default `Channel` for `Runner` selection. The
-    /// worker stores it alongside the mode; `Runner` release
-    /// resolution by `Channel` lives in `strixd-runtime`
-    /// (`RunnerRegistryClient::select_release`).
+    /// Configured default `Channel` for `Runner` selection,
+    /// carried alongside the mode (the gateway's
+    /// `GET /api/v1/runners` consumes the same configured default
+    /// from `GatewayState` config when `?channel` is absent).
     default_channel: Channel,
 }
 
@@ -590,8 +590,46 @@ impl SchedulerWorker {
             .iter()
             .map(|slot| slot.id.clone())
             .collect();
-        for id in ids {
-            let _ = self.scheduler.unload(&id).await;
+        for id in &ids {
+            // Delete the persisted row best-effort once the Slot
+            // is gone (unloaded, or already pruned as dead). A
+            // retained child (unconfirmed termination, `Err`)
+            // keeps its `running` row for boot reconciliation.
+            if matches!(self.scheduler.unload(id).await, Ok(true | false)) {
+                delete_slot_best_effort(self.store.as_ref(), id).await;
+            }
+        }
+    }
+
+    /// Deletes persisted `running` rows for `Slot`s no longer live
+    /// in the scheduler (evicted by the load that just succeeded,
+    /// or pruned as dead), best-effort. Restricted to `running`
+    /// rows: historical `failed` rows (e.g. boot-reconciled) are
+    /// records, not live-state claims, and are kept.
+    async fn delete_evicted_slot_rows(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let live_ids: Vec<String> = self
+            .scheduler
+            .list_slots()
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect();
+        let rows = match store.list_slots().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "failed to list persisted slots for eviction sweep (continuing)"
+                );
+                return;
+            }
+        };
+        for row in rows {
+            if row.state == "running" && !live_ids.contains(&row.id) {
+                delete_slot_best_effort(Some(store), &row.id).await;
+            }
         }
     }
 
@@ -700,6 +738,10 @@ impl SchedulerWorker {
         // succeeded, so a store-write failure only warns (S-01).
         let record = slot_record(&slot, now_ms);
         persist_slot_best_effort(self.store.as_ref(), &record).await;
+        // The load may have evicted other Slots (LRU under the
+        // Memory Budget); drop their persisted `running` rows so
+        // the store never claims a dead Slot is live.
+        self.delete_evicted_slot_rows().await;
         Ok(UpstreamTarget {
             base_url: format!("http://127.0.0.1:{port}"),
             engine: slot.engine,

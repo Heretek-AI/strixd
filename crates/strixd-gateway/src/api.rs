@@ -29,7 +29,7 @@ use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
-use strixd_core::{ArtifactTier, Engine, RecipeArtifact, Route};
+use strixd_core::{ArtifactTier, Channel, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
     BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord, RouteRecord,
@@ -454,12 +454,21 @@ async fn list_runners(
             .runners
             .retain(|entry| entry.engine.as_str() == engine);
     }
-    if let Some(channel) = &query.channel {
-        manifest.runners.retain(|entry| match channel.as_str() {
-            "verified" => entry.channels.verified.is_some(),
-            _ => entry.channels.nightly.is_some(),
-        });
-    }
+    // Channel filter: explicit `?channel` wins; absent it, the
+    // configured default_channel applies (S-01 fix round: the
+    // config value was previously stored but never consumed).
+    let effective_channel =
+        query
+            .channel
+            .as_deref()
+            .unwrap_or(match state.config.default_channel {
+                Channel::Nightly => "nightly",
+                Channel::Verified => "verified",
+            });
+    manifest.runners.retain(|entry| match effective_channel {
+        "verified" => entry.channels.verified.is_some(),
+        _ => entry.channels.nightly.is_some(),
+    });
     let value = serde_json::to_value(&manifest).unwrap_or(Value::Null);
     Json(value).into_response()
 }
