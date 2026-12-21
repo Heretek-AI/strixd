@@ -72,6 +72,29 @@ pub enum RuntimeError {
         /// Timeout that elapsed, in seconds.
         timeout_secs: u64,
     },
+    #[error(
+        "memory budget exceeded: needed {needed_bytes} bytes, allocatable {allocatable_bytes} bytes, used {used_bytes} bytes"
+    )]
+    BudgetExceeded {
+        /// Estimated unified-RAM bytes the new `Slot` would need.
+        needed_bytes: u64,
+        /// `MemoryBudget::allocatable_bytes()` for the host.
+        allocatable_bytes: u64,
+        /// Estimated bytes accounted to live `Slots` when rejected.
+        used_bytes: u64,
+    },
+    #[error("child termination unconfirmed for slot {slot_id}: {detail}")]
+    TerminationUnconfirmed {
+        /// Slot whose child could not be confirmed stopped.
+        slot_id: String,
+        /// Why termination could not be confirmed.
+        detail: String,
+    },
+    #[error("slot not found: {slot_id}")]
+    SlotNotFound {
+        /// Identifier of the missing `Slot`.
+        slot_id: String,
+    },
     #[error("destination is already being downloaded: {path}")]
     DestinationBusy {
         /// The contested destination path.
