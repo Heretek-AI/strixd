@@ -1520,3 +1520,289 @@ behaviorally untouched (imports/nav only). `.opencode/` was
 never staged and `web/dist` output is untracked (`.gitkeep`
 restored).
 
+## M12 — nfpm install verification (pinned, SHA-256 checked)
+
+`go version` is present (`go1.27.5 linux/amd64`), but the pinned
+download was used instead of `go install ...@latest` so the local
+tool exactly matches the release workflow and the sibling
+`strixd-runners` nightly install (same version + hashes, read from
+`../strixd-runners/.github/workflows/nightly-build.yml:158-185`):
+
+```text
+$ uname -m
+x86_64
+$ NFPM_VERSION=2.49.2
+  asset="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+  sum="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+  url="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${asset}"
+$ curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$tmp/nfpm.tar.gz" "$url"
+$ printf '%s  %s\n' "$sum" "$tmp/nfpm.tar.gz" | sha256sum -c -
+/tmp/opencode/nfpm-install.XXXXXX/nfpm.tar.gz: OK
+$ tar -xzf "$tmp/nfpm.tar.gz" -C "$tmp" nfpm && install -m 0755 "$tmp/nfpm" /tmp/opencode/bin/nfpm
+$ /tmp/opencode/bin/nfpm --version
+GitVersion:    2.49.2
+GitCommit:     5614537372de80eba1476714a92af5cbb3ff5c46
+GoVersion:     go1.27.5
+Platform:      linux/amd64
+$ sha256sum /tmp/opencode/bin/nfpm
+d2291ef61f8547f891becf122e223baf843e3ac95d94237fe2a33888f0fdaeae  /tmp/opencode/bin/nfpm
+```
+
+No `sudo` used locally (user tooling under `/tmp/opencode/bin`);
+the release workflow installs the same pinned tarball to
+`/usr/local/bin` on the runner. `actionlint --version` ->
+`1.7.12` (verified). Exact `nfpm pkg` flags (never guessed):
+
+```text
+$ nfpm pkg --help
+USAGE
+  nfpm package [--flags]
+FLAGS
+  -f --config    Config file to be used (nfpm.yaml)
+  -h --help      Help for package
+  -p --packager  Which packager implementation to use [apk|archlinux|deb|ipk|msi|msix|rpm|srpm]
+  -t --target    Where to save the generated package (filename, folder or empty for current folder)
+```
+
+## M12 — nfpm version-expansion bug found and fixed (`packaging/nfpm.yaml`)
+
+The manifest shipped `version: "${STRIXD_VERSION:-0.1.0}"`. Verified
+experimentally with `nfpm` 2.49.2 (`STRIXD_VERSION=9.9.9-test1` in
+throwaway configs): `${STRIXD_VERSION}` and `$STRIXD_VERSION`
+expand, but the shell `:-default` syntax does **not** — the
+result sanitizes to an invalid version and `nfpm` silently falls
+back to `0.0.0~rc0` in the `.deb` `control` file (reproduced with
+the shipped manifest at `STRIXD_VERSION=0.1.0-test.1` ->
+`Version: 0.0.0~rc0`). Unset `${STRIXD_VERSION}` also yields
+`0.0.0~rc0`, so callers **must** set `STRIXD_VERSION` (the release
+workflow sets it from the tag and now fail-fasts on empty
+`RELEASE_VERSION`/`STRIXD_VERSION` before invoking nfpm). Fix:
+`version: "${STRIXD_VERSION}"` plus a YAML comment stating the
+requirement. The publish job also checks out `inputs.tag` (fails
+fast on a nonexistent dispatched ref) and creates the release
+with `gh release create --verify-tag` — no `--target`, so a tag
+that does not already exist aborts instead of being created at
+the dispatch commit with assets built from another ref. Observation (sibling
+read-only, not changed here): `strixd-runners` runner manifests
+use the same `${RUNNER_VERSION:-0.1.0}` pattern and would hit the
+same fallback when the variable is set.
+
+## M12 — package contents evidence (deb + rpm)
+
+Built from `cd web && bun run build` (embedded `web/dist`) then
+`cargo build --release -p strixd-cli`, then
+`STRIXD_VERSION=0.1.0-test.1 nfpm pkg --config packaging/nfpm.yaml
+--packager deb --target /tmp/opencode/strixd.deb` (and `--packager
+rpm`), both exit 0 (`created package: ...`). Assertions:
+
+```text
+$ ar t /tmp/opencode/strixd.deb
+debian-binary
+control.tar.gz
+data.tar.gz
+$ ar p strixd.deb control.tar.gz | tar -xzOf - ./control
+Package: strixd
+Version: 0.1.0~test.1
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: Heretek-AI <maintainers@heretek-ai.org>
+$ ar p strixd.deb data.tar.gz | tar -tzf -   (modes via python tarfile)
+0o755 15713672 ./usr/bin/strixd
+0o644        266 ./usr/lib/systemd/user/strixd.service
+$ rpm -qlp /tmp/opencode/strixd.rpm
+/usr/bin/strixd
+/usr/lib/systemd/user/strixd.service
+$ rpm2cpio strixd.rpm | cpio -t
+./usr/bin/strixd
+./usr/lib/systemd/user/strixd.service
+$ rpm -qip strixd.rpm | grep -E '^(Name|Version|Architecture|License)'
+Name         : strixd
+Version      : 0.1.0~test.1
+Architecture : x86_64
+License      : Apache-2.0
+$ sha256sum strixd.deb strixd.rpm
+2cf7a07897276f0931db53dea7c36f4f365a1b665af9e84b9c35f8676b79f21a  strixd.deb
+e0ba0faaeab7cd3ae3c8bdf32a7b800114292c7297016bcfb06f21797c1404e7  strixd.rpm
+```
+
+Extracted `data.tar.gz` to `/tmp/opencode/pkg-test`:
+`usr/bin/strixd` is mode `0755`, `strixd --help` exits 0 listing
+`serve, doctor, setup, models, runners, slots, routes, bench,
+help`, and `--version` prints `strixd 0.1.0`. The `amd64` config
+arch maps to `x86_64` in the `rpm` (expected `nfpm` translation).
+`ldd` on the binary shows only the base loader/libs
+(`linux-vdso`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`,
+`ld-linux`) — SQLite is bundled via `sqlx` and `reqwest` uses
+`rustls` native roots, so no `depends:` entries were invented.
+The binary is not stripped (15 MB); stripping is out of M12
+scope. (No `dpkg-deb` on this host; deb inspection used
+`ar` + Python `tarfile`, rpm used `rpm`/`rpm2cpio` which are
+present.)
+
+## M12 — `strixd.service` audit against CLI `serve` defaults
+
+`packaging/strixd.service` has `ExecStart=/usr/bin/strixd serve`
+(`Type=simple`, `Restart=on-failure`, user unit
+`/usr/lib/systemd/user/strixd.service`, `WantedBy=default.target`)
+— correct as shipped, no change. `serve`'s `--bind` defaults to
+`127.0.0.1:8080` (`crates/strixd-cli/src/main.rs:43`), and
+`run_serve` loads the config file (memory budget / tier store,
+refusing a corrupt config) plus env auth. **Gap recorded:**
+`StrixdConfig.bind_addr` defaults to the same loopback value and
+is validated on load, but `run_serve` binds the CLI `--bind`
+value only — a custom `bind_addr` in `config.toml` is currently
+ignored for the actual listener. The shipped unit is
+loopback-safe either way; fixing that precedence is a behavior
+change outside M12.
+
+## M12 — release workflow SHA provenance (`.github/workflows/release.yml`)
+
+Trigger: `push` tags `v*.*.*` plus `workflow_dispatch` with
+optional `tag` input (defaults to the workflow ref). Top-level
+`permissions: contents: read`; only the `publish` job escalates
+to `contents: write`. Build job (read-only) builds the WebUI
+(`bun install --frozen-lockfile`, `bun run build`) before
+`cargo build --release -p strixd-cli`, installs pinned `nfpm`
+2.49.2 with the sibling's `sha256sum -c` snippet, builds `.deb` +
+`.rpm` with `STRIXD_VERSION` = tag minus leading `v` (validated:
+no whitespace/`/`, version starts with a digit), stages the raw
+binary + packages + `SHA256SUMS.txt`, and uploads them as an
+artifact; publish job downloads and uses the preinstalled `gh`
+CLI (`gh release create`, rerun-safe `gh release upload
+--clobber`) exactly like `strixd-runners` nightly-build — no new
+release action is introduced. Rust: `rustup update stable`
+mirroring `ci.yml` (stable >= workspace MSRV `1.94`). Each pinned
+SHA below was verified with `gh api repos/<owner>/<repo>/commits/<tag>`:
+
+| Action | Pinned SHA | Source / verification |
+| --- | --- | --- |
+| `actions/checkout` | `3d3c42e5aac5ba805825da76410c181273ba90b1` `# v7.0.1` | Copied from `ci.yml`; `gh api repos/actions/checkout/commits/v7.0.1` -> same SHA |
+| `oven-sh/setup-bun` | `0c5077e51419868618aeaa5fe8019c62421857d6` | Copied verbatim from `ci.yml`. **Discrepancy:** `gh api repos/oven-sh/setup-bun/commits/0c5077...` shows that commit is the `release: v2.2.0` commit, while `commits/v2.0.2` resolves to `735343b6...`; `ci.yml`'s `# v2.0.2` label is stale. `release.yml` keeps `ci.yml`'s exact SHA but corrects the comment to `# v2.2.0`; `ci.yml` itself was not edited (out of M12 scope) |
+| `actions/upload-artifact` | `ea165f8d65b6e75b540449e92b4886f43607fa02` `# v4` | Copied from sibling `strixd-runners` `nightly-build.yml:287`; `gh api .../commits/v4` -> same SHA |
+| `actions/download-artifact` | `d3f86a106a0bac45b974a628896c90dbdf5c8093` `# v4` | Copied from sibling `nightly-build.yml:313`; `gh api .../commits/v4` -> same SHA |
+
+`actionlint .github/workflows/release.yml` and bare `actionlint`
+both exit 0 (`1.7.12`).
+
+## M12 — ADR audit (`docs/adr/0001..0004.md`)
+
+No stale paths or names were found, so no ADR text was edited;
+unimplemented or overstated claims are recorded here as gaps
+rather than edited away:
+
+- **0001 three-repo split + dual runtime — implemented (this repo
+  + siblings).** Three-repo split: sibling `strixd-runners`
+  (`runners.json`, nightly CI) and `strixd-recipes` (`recipes/`)
+  exist read-only next to this repo. Dual runtime:
+  `ExecutionMode::{Native,Container}` (`crates/strixd-core/src/lib.rs:52`),
+  `EngineAdapter` trait + `adapter_for`
+  (`crates/strixd-runtime/src/adapters.rs:114,614`), container
+  launch via `podman`/`docker run` and native argv spawn in
+  `supervisor.rs`. Hosted APT/RPM repository: implemented in the
+  sibling `strixd-runners` `nightly-build.yml` Pages publish
+  job — external to this repo, not verifiable here beyond
+  reading that workflow.
+- **0002 Rust core + embedded TS WebUI — implemented, with two
+  overstated consequences.** Rust `axum`/`tokio`/`sqlx`, React 19
+  + Vite + Tailwind v4 + TanStack Query via Bun
+  (`web/package.json`), `rust-embed` SPA
+  (`crates/strixd-gateway/src/lib.rs:42`); end users need no
+  Node/Bun at runtime. Gaps: (a) "single zero-runtime-dependency
+  Linux binary" overstates it — the binary dynamically links
+  glibc/`libm`/`libgcc_s` (see `ldd` above), so it needs a
+  glibc host, just no language runtime; (b) "blocking CI mode
+  (`DEAD_CODE_BLOCKING=true`)": the web `fallow` step in
+  `ci.yml` is blocking, but this repo's reusable
+  `code-quality.yml` / `dead-code-and-deps.yml` calls pass
+  `blocking: false`, and `cargo-fallow` runs only as an advisory
+  Lefthook check (`lefthook.yml:178`) — the always-blocking claim
+  for the Rust dead-code gates is not reflected in this repo.
+  The `rust-bun` fleet profile exists (`lefthook.yml:1`).
+- **0003 shared ROCm nightly layer — sibling-owned; partial in
+  this repo.** Building `rocm-nightly-gfx1151` from TheRock
+  tarballs and the GHCR/APT/RPM layers are `strixd-runners`
+  responsibilities. This repo only checks `/opt/strixd/rocm/current`
+  in `doctor` (`crates/strixd-sysfs/src/lib.rs:645`); `setup`
+  deliberately omits ROCm repository steps (M3 entry). "Packages
+  generated reproducibly via `nfpm` targeting Ubuntu 24.04 /
+  Debian 13 / Fedora 41+": partially — `packaging/nfpm.yaml` is
+  a generic deb/rpm manifest built on `ubuntu-24.04` runners,
+  with no per-distro pins.
+- **0004 budgeted multi-Slot LRU + split Tier Store — mostly
+  implemented, two gaps.** `SlotScheduler` LRU eviction with
+  pinning (`crates/strixd-runtime/src/scheduler.rs:93,147,491`),
+  split `TierStore { model_dir, nvme_tier_dir }`
+  (`crates/strixd-core/src/lib.rs:61`) with `ArtifactTier`
+  routing (`lib.rs:503`) and the `O_DIRECT` doctor probe,
+  SHA-256-verifying downloader (`tier_store.rs`/`downloader.rs`).
+  Gaps: (a) "**Memory Budget** (auto-detected)" — not
+  auto-detected: defaults are static (`110 GiB` max, `8 GiB`
+  reserve, `lib.rs:81-94`), overridable in `config.toml`;
+  (b) "reads `sysfs` counters to reconcile estimated vs. live
+  **Slot** footprints" — telemetry reads `mem_info_vram_used` /
+  `mem_info_gtt_used` (`strixd-sysfs/src/lib.rs:176-177`), but
+  scheduler budget accounting sums `estimated_ram_bytes` only
+  (`scheduler.rs:784,795`); live reconciliation is not
+  implemented.
+
+## M12 — GLOSSARY audit
+
+All eight canonical terms are implemented with matching types in
+`crates/strixd-core/src/lib.rs`; no renames, no edits:
+**Engine** (`enum Engine`, `:18`), **Runner** (`RunnerManifest`
+`:426`, `RunnerRelease` `:346`, SHA-256 validated when present),
+**Recipe** (`Recipe` `:580`, `strixd.recipe.v1`), **Slot**
+(`Slot` `:725`), **Route** (`Route` `:775`, `/v1/*` alias),
+**Channel** (`enum Channel` `:43`, `nightly|verified`),
+**Memory Budget** (`MemoryBudget` `:75`, `allocatable_bytes`),
+**Tier Store** (`TierStore` `:61`). Glossary wording matches the
+code (e.g. **Runner** publication/OCI indexing is the sibling
+`strixd-runners` side; **Tier Store** `model_dir` /
+`nvme_tier_dir` split matches `TierStoreManager`).
+
+## M12 — verification results
+
+```text
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) (exit 0)
+$ cargo test --workspace
+cargo test: 176 passed (14 suites)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok (exit 0)
+$ cargo machete
+cargo-machete didn't find any unused dependencies in this directory. Good job!
+$ (cd web && bun run lint)
+Checked 11 files in 36ms. No fixes applied.
+$ (cd web && bun test)
+ 27 pass
+ 0 fail
+ 99 expect() calls
+$ (cd web && bun run build)
+✓ 76 modules transformed.
+dist/assets/index-Cjc3MN0N.js   340.14 kB │ gzip: 100.07 kB
+✓ built in 516ms
+$ (cd web && fallow dead-code --no-cache)
+✓ No issues found (0.02s)
+$ actionlint .github/workflows/release.yml && actionlint
+(exit 0, no output)
+$ STRIXD_VERSION=0.1.0-test.1 nfpm pkg --config packaging/nfpm.yaml --packager deb --target /tmp/opencode/strixd.deb
+created package: /tmp/opencode/strixd.deb
+$ STRIXD_VERSION=0.1.0-test.1 nfpm pkg --config packaging/nfpm.yaml --packager rpm --target /tmp/opencode/strixd.rpm
+created package: /tmp/opencode/strixd.rpm
+$ /tmp/opencode/pkg-test/usr/bin/strixd --help
+(exit 0; lists serve, doctor, setup, models, runners, slots, routes, bench, help)
+$ git checkout HEAD -- web/dist/.gitkeep
+$ git status --short
+ M packaging/nfpm.yaml
+ M docs/NOTES.md
+?? .github/workflows/release.yml
+```
+
+(`.opencode/` is untracked harness state and was never staged;
+no `web/dist` output is tracked, `.gitkeep` restored. No commit
+was made for M12 — changes are left in the working tree for
+review.)
+
