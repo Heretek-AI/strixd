@@ -1,7 +1,10 @@
 name: strixd
 arch: amd64
 platform: linux
-version: "${STRIXD_VERSION:-0.1.0}"
+# nfpm 2.49.2 expands ${VAR} but not shell ${VAR:-default} syntax
+# (the latter sanitizes to 0.0.0~rc0 in deb). Callers MUST set
+# STRIXD_VERSION; the release workflow sets it from the tag.
+version: "${STRIXD_VERSION}"
 section: utils
 priority: optional
 maintainer: "Heretek-AI <maintainers@heretek-ai.org>"
