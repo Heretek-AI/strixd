@@ -51,6 +51,68 @@ impl TierStoreManager {
     /// A final component that already exists as a symlink is rejected
     /// outright, so a symlink planted in the root can never redirect a
     /// download outside the `Tier Store`.
+    /// Resolves an explicit literal file name inside the tier root.
+    ///
+    /// Unlike [`Self::resolve`], no source parsing happens: `@`,
+    /// percent sequences, and other source syntax in `file_name`
+    /// are preserved verbatim. The name must be a single plain
+    /// component (no separators, `.`/`..`, empty, trailing `.part`)
+    /// and containment/symlink checks match `resolve`.
+    pub fn resolve_literal(
+        &self,
+        tier: ArtifactTier,
+        file_name: &str,
+    ) -> Result<PathBuf, RuntimeError> {
+        let root = match tier {
+            ArtifactTier::ModelDir => self.store_config.model_dir.clone(),
+            ArtifactTier::NvmeTierDir => self
+                .store_config
+                .nvme_tier_dir
+                .clone()
+                .ok_or(RuntimeError::TierNotConfigured)?,
+        };
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains('\0')
+            || file_name.chars().any(char::is_control)
+        {
+            return Err(RuntimeError::PathEscape {
+                path: PathBuf::from(file_name),
+            });
+        }
+        #[allow(clippy::case_sensitive_file_extension_comparisons)]
+        if file_name.ends_with(".part") {
+            return Err(RuntimeError::PathEscape {
+                path: PathBuf::from(file_name),
+            });
+        }
+        std::fs::create_dir_all(&root)?;
+        lstat_existing_components(&root)?;
+        let canonical_root = std::fs::canonicalize(&root)?;
+        if !std::fs::metadata(&canonical_root)?.is_dir() {
+            return Err(RuntimeError::PathEscape {
+                path: canonical_root,
+            });
+        }
+        let dest = canonical_root.join(file_name);
+        let rel = dest
+            .strip_prefix(&canonical_root)
+            .map_err(|_| RuntimeError::PathEscape { path: dest.clone() })?;
+        ensure_contained_rel(rel, file_name, &dest)?;
+        match std::fs::symlink_metadata(&dest) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err(RuntimeError::SymlinkRejected { path: dest })
+            }
+            Ok(metadata) if !metadata.is_file() => Err(RuntimeError::PathEscape { path: dest }),
+            Ok(_) => Ok(dest),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(dest),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn resolve(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
         let root = match artifact.tier {
             ArtifactTier::ModelDir => self.store_config.model_dir.clone(),

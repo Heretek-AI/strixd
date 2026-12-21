@@ -665,6 +665,36 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Applies only the present fields to one prompt in a single
+    /// atomic UPDATE (fields are `COALESCE`d from the stored row in
+    /// SQL, so concurrent field edits cannot revert each other).
+    /// `created_at` is preserved from the stored row.
+    pub async fn merge_prompt_fields(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        system_prompt: Option<&str>,
+        updated_at: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE prompts SET \
+             title = COALESCE(?, title), \
+             body = COALESCE(?, body), \
+             system_prompt = COALESCE(?, system_prompt), \
+             updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(title)
+        .bind(body)
+        .bind(system_prompt)
+        .bind(updated_at)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Deletes one prompt by id; returns `true` if a row was removed.
     pub async fn delete_prompt(&self, id: &str) -> Result<bool, StoreError> {
         let result = sqlx::query("DELETE FROM prompts WHERE id = ?")

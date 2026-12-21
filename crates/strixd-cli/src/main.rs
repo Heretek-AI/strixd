@@ -271,28 +271,30 @@ fn estimate_tokens(text: &str) -> usize {
 fn extract_sse_content(raw: &str) -> String {
     let mut out = String::new();
     for line in raw.lines() {
-        let Some(payload) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if let Some(content) = value
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("delta"))
-            .and_then(|delta| delta.get("content"))
-            .and_then(Value::as_str)
-        {
-            out.push_str(content);
+        if let Some(content) = sse_line_content_delta(line) {
+            out.push_str(&content);
         }
     }
     out
+}
+
+/// Content delta carried by one SSE `data:` line, if any. Role-only
+/// and heartbeat events yield `None` (no content yet).
+fn sse_line_content_delta(line: &str) -> Option<String> {
+    let payload = line.strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(payload).ok()?;
+    value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("delta"))
+        .and_then(|delta| delta.get("content"))
+        .and_then(Value::as_str)
+        .filter(|content| !content.is_empty())
+        .map(str::to_string)
 }
 
 #[allow(clippy::cast_precision_loss)] // token counts are small; the cast is for tok/s display math
@@ -321,17 +323,29 @@ async fn run_bench(
         bail!("bench chat request failed ({status}): {text}");
     }
     let mut stream = response.bytes_stream();
-    let mut raw = String::new();
+    // Raw bytes accumulate across chunks (a multibyte character may
+    // split at a chunk boundary — per-chunk lossy decoding would
+    // corrupt it); decode once at the end. TTFT stamps when the
+    // first COMPLETE SSE line carrying nonempty delta content
+    // arrives (role-only/heartbeat events do not count).
+    let mut raw_bytes: Vec<u8> = Vec::new();
     let mut ttft_ms: Option<f64> = None;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if ttft_ms.is_none() && !chunk.is_empty() {
-            ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+        raw_bytes.extend_from_slice(&chunk);
+        if ttft_ms.is_none() {
+            let text_so_far = String::from_utf8_lossy(&raw_bytes);
+            if text_so_far
+                .lines()
+                .any(|line| sse_line_content_delta(line).is_some())
+            {
+                ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+            }
         }
-        raw.push_str(&String::from_utf8_lossy(&chunk));
     }
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ttft_ms = ttft_ms.unwrap_or(total_ms);
+    let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
     let output = extract_sse_content(&raw);
     let est_tokens = estimate_tokens(&output);
     let decode_secs = (total_ms - ttft_ms) / 1000.0;
@@ -665,6 +679,34 @@ mod tests {
         assert_eq!(extract_sse_content(raw), "hello");
         assert_eq!(extract_sse_content(""), "");
         assert_eq!(extract_sse_content("not json\n"), "");
+    }
+
+    #[test]
+    fn bench_ttft_waits_for_first_content_delta_and_utf8_survives_splits() {
+        // Role-only event first (no content), then content: TTFT must
+        // be measured at the content event, not the role event.
+        let role_only = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}";
+        assert!(sse_line_content_delta(role_only).is_none());
+        let content_line = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}";
+        assert_eq!(sse_line_content_delta(content_line).as_deref(), Some("hi"));
+        // Multibyte split across chunks decodes intact when bytes are
+        // accumulated before decoding (the bench loop's strategy).
+        let bytes = "héllo".as_bytes();
+        // é is 2 bytes (indices 1..3): split INSIDE it at byte 2.
+        let split = 2;
+        let mut joined: Vec<u8> = Vec::new();
+        joined.extend_from_slice(&bytes[..split]);
+        joined.extend_from_slice(&bytes[split..]);
+        assert_eq!(String::from_utf8_lossy(&joined), "héllo");
+        // Per-chunk lossy decoding WOULD corrupt the split char:
+        assert_ne!(
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&bytes[..split]),
+                String::from_utf8_lossy(&bytes[split..])
+            ),
+            "héllo"
+        );
     }
 
     #[test]
