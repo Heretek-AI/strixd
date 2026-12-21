@@ -1,0 +1,22 @@
+name: strixd
+arch: amd64
+platform: linux
+version: "${STRIXD_VERSION:-0.1.0}"
+section: utils
+priority: optional
+maintainer: "Heretek-AI <maintainers@heretek-ai.org>"
+description: |
+  Linux-native AI inference control plane, OpenAI/Anthropic gateway,
+  and embedded WebUI for AMD Strix Halo (gfx1151).
+homepage: "https://github.com/Heretek-AI/strixd"
+license: "Apache-2.0"
+
+contents:
+  - src: ./target/release/strixd
+    dst: /usr/bin/strixd
+    file_info:
+      mode: 0755
+  - src: ./packaging/strixd.service
+    dst: /usr/lib/systemd/user/strixd.service
+    file_info:
+      mode: 0644

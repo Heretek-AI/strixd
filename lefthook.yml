@@ -1,0 +1,257 @@
+# Standardized Lefthook v2 configuration — Profile: rust-bun (Rust Cargo + Bun/Biome/TypeScript + Fallow)
+# Managed by Heretek-AI/.github fleet-sync. Local overrides belong in lefthook-local.yml.
+#
+# Missing-tool policy (applies to every job in this profile):
+#   * When a tool is not installed, the job prints
+#     `WARN: <tool> not installed; skipping <check>` and that check is skipped, so a
+#     workstation without the full toolchain can still commit.
+#   * Export LEFTHOOK_STRICT=1 to turn every missing required tool into a hard failure.
+#     CI must set it, so a missing tool can never silently disable a gate.
+#   * An installed tool that fails always fails the job, except the checks explicitly
+#     documented below as advisory (fallow/cargo-fallow/cargo-machete/cargo-deny/qlty on pre-push).
+#     fallow-dead-code stays advisory unless FALLOW_BLOCKING=1 ratchets it to a hard gate.
+min_version: 2.2.4
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: no-local-paths
+      run: |
+        PATTERN='file:///(home|Users|root)/|/(home|Users)/[^/[:space:]"'"'"'`<>]+/(Projects|Documents|Desktop|Downloads|\.gemini|\.claude|\.codex|\.cursor)(/|[^A-Za-z0-9_-]|$)'
+        if git grep --cached -nIE "$PATTERN" -- {staged_files}; then
+          echo "ERROR: Machine-local paths found in staged files. Use repo-relative paths or owner/name."
+          exit 1
+        else
+          status=$?
+        fi
+        if [ "$status" -gt 1 ]; then
+          echo "ERROR: git grep failed with exit code $status while scanning staged files."
+          exit 1
+        fi
+
+    - name: gitleaks
+      run: |
+        if ! command -v gitleaks >/dev/null 2>&1; then
+          echo "WARN: gitleaks not installed; skipping secret scan."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        gitleaks protect --staged --redact --no-banner
+
+    - name: rust-fmt
+      glob: "*.rs"
+      run: |
+        if ! command -v cargo >/dev/null 2>&1; then
+          echo "WARN: cargo not installed; skipping cargo fmt --check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        cargo fmt --all -- --check
+
+    - name: toml-format
+      glob: "*.toml"
+      stage_fixed: true
+      run: |
+        if command -v tombi >/dev/null 2>&1; then
+          tombi format {staged_files}
+        elif command -v taplo >/dev/null 2>&1; then
+          taplo fmt {staged_files}
+        else
+          echo "WARN: neither tombi nor taplo is installed; skipping TOML format check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+
+    - name: biome-check
+      glob: "*.{js,ts,jsx,tsx,mjs,cjs,json,jsonc,css}"
+      stage_fixed: true
+      run: |
+        if command -v biome >/dev/null 2>&1; then
+          biome check --write --no-errors-on-unmatched {staged_files}
+        elif command -v bunx >/dev/null 2>&1; then
+          bunx --bun @biomejs/biome check --write --no-errors-on-unmatched {staged_files}
+        else
+          echo "WARN: biome/bunx not installed; skipping Biome check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+
+    - name: typos
+      run: |
+        if ! command -v typos >/dev/null 2>&1; then
+          echo "WARN: typos not installed; skipping source spell check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        typos {staged_files}
+
+    - name: markdown-rumdl
+      glob: "*.md"
+      stage_fixed: true
+      run: |
+        if ! command -v rumdl >/dev/null 2>&1; then
+          echo "WARN: rumdl not installed; skipping Markdown lint."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        rumdl check --fix {staged_files}
+
+    - name: agent-config-agnix
+      glob: "{AGENTS.md,CLAUDE.md,GEMINI.md,**/SKILL.md,.claude/settings*.json}"
+      run: |
+        if command -v agnix >/dev/null 2>&1; then
+          cmd="agnix"
+        elif command -v uvx >/dev/null 2>&1; then
+          cmd="uvx --no-build agnix@0.65.1"
+        else
+          echo "WARN: agnix/uvx not installed; skipping agent config lint."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        if [ "${AGNIX_BLOCKING:-0}" = "1" ]; then
+          $cmd {staged_files}
+        else
+          $cmd {staged_files} || echo "WARN: agnix reported agent-config findings (advisory)."
+        fi
+
+    - name: shellcheck
+      glob: "*.sh"
+      run: |
+        if command -v shellcheck >/dev/null 2>&1; then
+          shellcheck {staged_files}
+        else
+          echo "WARN: shellcheck not installed; falling back to bash -n (syntax only)."
+          for f in {staged_files}; do
+            bash -n "$f" || exit 1
+          done
+        fi
+
+    - name: workflow-audit
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: |
+        status=0
+        if command -v actionlint >/dev/null 2>&1; then
+          actionlint -ignore 'reusable workflow call.*not following the format' {staged_files} || status=1
+        else
+          echo "WARN: actionlint not installed; skipping workflow syntax validation."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then status=1; fi
+        fi
+        if command -v zizmor >/dev/null 2>&1; then
+          zizmor --format=plain {staged_files} || status=1
+        else
+          echo "WARN: zizmor not installed; skipping workflow security audit."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then status=1; fi
+        fi
+        if [ "$status" -ne 0 ]; then exit 1; fi
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: cargo-clippy-and-test
+      run: |
+        if ! command -v cargo >/dev/null 2>&1; then
+          echo "WARN: cargo not installed; skipping clippy and tests."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        cargo clippy --all-targets -- -D warnings
+        cargo test
+
+    - name: cargo-machete
+      run: |
+        if ! command -v cargo-machete >/dev/null 2>&1; then
+          echo "WARN: cargo-machete not installed; skipping unused crate check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        cargo machete || echo "WARN: cargo-machete reported unused Rust dependencies (advisory)."
+
+    - name: cargo-deny
+      run: |
+        if ! command -v cargo-deny >/dev/null 2>&1; then
+          echo "WARN: cargo-deny not installed; skipping Rust advisory/license check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        cargo deny check || echo "WARN: cargo-deny reported Rust dependency policy findings (advisory)."
+
+    - name: cargo-fallow
+      run: |
+        if ! command -v cargo-fallow >/dev/null 2>&1; then
+          echo "WARN: cargo-fallow not installed; skipping Rust dead-code/graph check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        if [ "${FALLOW_BLOCKING:-0}" = "1" ]; then
+          cargo fallow
+        else
+          cargo fallow || echo "WARN: cargo-fallow reported Rust codebase findings (advisory)."
+        fi
+
+    - name: web-typecheck-and-test
+      run: |
+        if ! command -v bun >/dev/null 2>&1; then
+          echo "WARN: bun not installed; skipping bun test."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        if [ -f web/package.json ]; then
+          (cd web && bun test)
+        elif [ -f package.json ]; then
+          bun test
+        fi
+
+    - name: fallow-health
+      run: |
+        if ! command -v fallow >/dev/null 2>&1; then
+          echo "WARN: fallow not installed; skipping JS/TS health check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        if [ -f web/package.json ]; then
+          (cd web && fallow health --score) || echo "WARN: fallow reported JS/TS health or dead-code findings (advisory)."
+        elif [ -f package.json ]; then
+          fallow health --score || echo "WARN: fallow reported JS/TS health or dead-code findings (advisory)."
+        fi
+
+    - name: fallow-dead-code
+      run: |
+        if ! command -v fallow >/dev/null 2>&1; then
+          echo "WARN: fallow not installed; skipping JS/TS dead-code check."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        run_fallow() {
+          if git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+            if [ "${FALLOW_BLOCKING:-0}" = "1" ]; then
+              fallow dead-code --no-cache --changed-since origin/main
+            else
+              fallow dead-code --no-cache --changed-since origin/main || echo "WARN: fallow reported dead-code findings (advisory)."
+            fi
+          else
+            echo "WARN: origin/main not found (shallow clone?); running full dead-code scan."
+            if [ "${FALLOW_BLOCKING:-0}" = "1" ]; then
+              fallow dead-code --no-cache
+            else
+              fallow dead-code --no-cache || echo "WARN: fallow reported dead-code findings (advisory)."
+            fi
+          fi
+        }
+        if [ -f web/package.json ]; then
+          (cd web && run_fallow)
+        elif [ -f package.json ]; then
+          run_fallow
+        fi
+
+    - name: qlty-check
+      run: |
+        if ! command -v qlty >/dev/null 2>&1; then
+          echo "WARN: qlty not installed; skipping Qlty lint."
+          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          exit 0
+        fi
+        if [ ! -f .qlty/qlty.toml ]; then
+          echo "WARN: .qlty/qlty.toml not found; skipping Qlty check (run qlty init)."
+          exit 0
+        fi
+        qlty check --no-progress || echo "WARN: qlty reported lint findings (advisory)."

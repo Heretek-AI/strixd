@@ -1,0 +1,12 @@
+/target
+/web/node_modules
+/web/dist/*
+!/web/dist/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+.scratch/
+lefthook-local.yml
+.claude/settings.local.json

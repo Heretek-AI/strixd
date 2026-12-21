@@ -1,0 +1,18 @@
+name: Code Quality
+
+concurrency:
+  group: code-quality-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  code-quality:
+    uses: Heretek-AI/.github/.github/workflows/code-quality.yml@16ffc80b90b1b55223a381d20325ddb61a0b6a81 # main
+    with:
+      blocking: false
