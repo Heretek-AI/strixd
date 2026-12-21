@@ -295,6 +295,12 @@ fn events_for_line(state: &mut StreamTranslateState, line: &[u8]) -> Vec<String>
     }
     match serde_json::from_str::<Value>(payload) {
         Ok(value) => state.translator.push_openai_chunk(&value),
+        Err(error) if trimmed.starts_with("data:") => {
+            state.translator.push_openai_chunk(&json!({"error": {
+                "type": "api_error",
+                "message": format!("malformed upstream data: {error}"),
+            }}))
+        }
         Err(_) => Vec::new(),
     }
 }
@@ -308,11 +314,38 @@ async fn pull_translated(
         return None;
     }
     loop {
+        // Terminal translator state ([DONE] seen or error event
+        // emitted) ends the body IMMEDIATELY without polling the
+        // upstream again — a kept-open upstream body must not pin
+        // the response (or its SlotGuard) until EOF.
+        if state.translator_done || state.translator.is_finished() {
+            return None;
+        }
         if let Some(pos) = state.buffer.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = state.buffer.drain(..=pos).collect();
             let events = events_for_line(&mut state, &line);
             if events.is_empty() {
                 continue;
+            }
+            return Some((Ok(Bytes::from(events.concat())), state));
+        }
+        if state.buffer.len() >= MAX_SSE_LINE_BYTES {
+            state.errored = true;
+            state.input_done = true;
+            let events = state.translator.push_openai_chunk(&json!({"error": {
+                "type": "api_error",
+                "message": format!(
+                    "upstream SSE line exceeds {MAX_SSE_LINE_BYTES} bytes without newline"
+                ),
+            }}));
+            if events.is_empty() {
+                return Some((
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "upstream SSE line too long",
+                    ))),
+                    state,
+                ));
             }
             return Some((Ok(Bytes::from(events.concat())), state));
         }
@@ -346,6 +379,12 @@ async fn pull_translated(
         }
     }
 }
+
+/// Maximum buffered bytes without a newline before the translated
+/// stream fails (an upstream trickling newline-less bytes must not
+/// grow the buffer without bound; the read-idle timeout only fires
+/// when the peer goes QUIET, not while it keeps sending).
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
 // --- Request translation: `Anthropic` -> `OpenAI` ------------------
 
@@ -571,6 +610,13 @@ fn copy_stream_fields(request: &Value, out: &mut Value) {
         && let Some(translated) = translate_tool_choice(choice)
     {
         out["tool_choice"] = translated;
+        if choice
+            .get("disable_parallel_tool_use")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            out["parallel_tool_calls"] = json!(false);
+        }
     }
 }
 
@@ -920,6 +966,30 @@ impl AnthropicStreamTranslator {
             let tool = self.tools.get(&tool_index)?;
             (tool.id.clone()?, tool.name.clone()?)
         };
+        // A tool block that was already opened and closed can never
+        // be restarted (Anthropic indices are single-use). Later
+        // fragments for it stay buffered and are flushed as deltas
+        // only if the block is still open (below); closed-block
+        // fragments are dropped into the buffer and emitted at
+        // finish() time is impossible (block stopped) — instead we
+        // NEVER close a tool block mid-stream except at finish():
+        // ensure_simple_block/close paths only close TEXT/THINKING
+        // blocks when switching kinds; tool-to-tool switches buffer.
+        if let Some(open) = &self.open_block
+            && open.kind == BlockKind::Tool(tool_index)
+        {
+            let index = open.index;
+            return Some(index);
+        }
+        if self
+            .open_block
+            .as_ref()
+            .is_some_and(|open| matches!(open.kind, BlockKind::Tool(_)))
+        {
+            // Another tool block is open: do not close/reopen it.
+            // Buffer this tool's fragments (caller handles via None).
+            return None;
+        }
         let index = {
             let tool = self.tools.get_mut(&tool_index)?;
             if let Some(index) = tool.anthropic_index {
@@ -931,11 +1001,6 @@ impl AnthropicStreamTranslator {
                 index
             }
         };
-        if let Some(open) = &self.open_block
-            && open.kind == BlockKind::Tool(tool_index)
-        {
-            return Some(index);
-        }
         self.close_open_block(events);
         events.push(sse(
             "content_block_start",
@@ -971,6 +1036,34 @@ impl AnthropicStreamTranslator {
             ));
         }
         Some(index)
+    }
+
+    /// Flushes tool blocks buffered behind the currently open tool
+    /// (interleaved parallel calls): closes in arrival order, opens
+    /// each remaining named tool once, emits its buffered args.
+    fn flush_buffered_tool_blocks(&mut self, events: &mut Vec<String>) {
+        let mut pending: Vec<usize> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| {
+                tool.anthropic_index.is_none()
+                    && tool.id.is_some()
+                    && tool.name.is_some()
+                    && !tool.pending_args.is_empty()
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        pending.sort_unstable();
+        for tool_index in pending {
+            // Force-open: temporarily clear the open-block guard by
+            // closing the current block first (single-use indices
+            // are preserved: each tool opens exactly once).
+            self.close_open_block(events);
+            if let Some(index) = self.ensure_tool_block(tool_index, events) {
+                let _ = index;
+                self.close_open_block(events);
+            }
+        }
     }
 
     fn push_reasoning_delta(&mut self, delta: &Value, events: &mut Vec<String>) {
@@ -1171,6 +1264,13 @@ impl AnthropicStreamTranslator {
     /// Translates an upstream `{"error": ...}` chunk into an
     /// Anthropic `error` SSE event and terminates the translation
     /// (no phantom `message_start`/`message_stop` success follows).
+    /// Whether translation has reached a terminal event (`error`
+    /// emitted or `finish()` completed).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.phase == Phase::Finished
+    }
+
     fn error_events(&mut self, error: &Value) -> Vec<String> {
         if self.phase == Phase::Finished {
             return Vec::new();
@@ -1204,6 +1304,7 @@ impl AnthropicStreamTranslator {
             return events;
         }
         self.emit_message_start(&mut events);
+        self.flush_buffered_tool_blocks(&mut events);
         self.close_open_block(&mut events);
         if self.phase == Phase::Streaming || self.phase == Phase::DeltaSent {
             let stop_reason = self.stop_reason.clone().unwrap_or_else(|| {
@@ -1218,7 +1319,10 @@ impl AnthropicStreamTranslator {
                 &json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason},
-                    "usage": {"output_tokens": self.output_tokens},
+                    "usage": {
+                        "input_tokens": self.input_tokens,
+                        "output_tokens": self.output_tokens,
+                    },
                 }),
             ));
         }
@@ -1471,6 +1575,7 @@ mod tests {
             .expect("message_delta");
         assert_eq!(delta["delta"]["stop_reason"], "tool_use");
         assert_eq!(delta["usage"]["output_tokens"], 5);
+        assert_eq!(delta["usage"]["input_tokens"], 10);
         // Every emitted string is a complete `SSE` frame.
         for event in &events {
             assert!(event.starts_with("event: "), "bad frame: {event}");
@@ -1601,5 +1706,56 @@ mod tests {
         let events = translator.push_openai_chunk(&chunk);
         assert_eq!(events.len(), 1);
         assert_eq!(translator.finish(), Vec::<String>::new());
+    }
+    #[test]
+    fn interleaved_parallel_tool_calls_open_each_block_once() {
+        // Tool 0 fragment, tool 1 fragment, tool 0 fragment again:
+        // each block must start exactly once, with complete args
+        // flushed in order at finish() (no 0,1,0 restarts).
+        let chunks = [
+            r#"{"id":"c6","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"fa","arguments":"{\"a\":"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"c6","model":"m","choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"fb","arguments":"{\"b\":"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"c6","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"c6","model":"m","choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ];
+        let mut translator = AnthropicStreamTranslator::new();
+        let mut events = Vec::new();
+        for raw in chunks {
+            let chunk: Value = serde_json::from_str(raw).expect("chunk json");
+            events.extend(translator.push_openai_chunk(&chunk));
+        }
+        events.extend(translator.finish());
+        let parsed = parse_events(&events);
+        let starts: Vec<&Value> = parsed
+            .iter()
+            .filter(|v| v["type"] == "content_block_start")
+            .collect();
+        assert_eq!(starts.len(), 2, "exactly one start per tool: {parsed:?}");
+        assert_eq!(starts[0]["index"], 0);
+        assert_eq!(starts[1]["index"], 1);
+        let joined_for = |index: u64| -> String {
+            parsed
+                .iter()
+                .filter(|v| {
+                    v["type"] == "content_block_delta"
+                        && v["index"].as_u64() == Some(index)
+                        && v["delta"]["type"] == "input_json_delta"
+                })
+                .filter_map(|v| v["delta"]["partial_json"].as_str())
+                .collect()
+        };
+        assert_eq!(joined_for(0), "{\"a\":1}");
+        assert_eq!(joined_for(1), "{\"b\":2}");
+    }
+
+    #[test]
+    fn disable_parallel_tool_use_maps_to_parallel_tool_calls_false() {
+        let request: Value = serde_json::from_str(
+            r#"{"model":"m","max_tokens":8,"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("request json");
+        let out = anthropic_request_to_openai(&request);
+        assert_eq!(out["tool_choice"], "auto");
+        assert_eq!(out["parallel_tool_calls"], false);
     }
 }
