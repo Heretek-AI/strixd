@@ -215,3 +215,22 @@ reproduced before fixing):
   now return `StoreError::InvalidBenchmarkMeasurement(field)` before
   executing; regression test `benchmark_rejects_nan_measurements`
   covers all three fields.
+
+## M2 — `strixd.recipe.v1` optional `revision` parity (sibling PR #8)
+
+Verified against the sibling branch
+`feat/issue-2-recipe-revision-required-fields` (PR #8):
+`schemas/recipe.schema.json` `$defs/revision` pattern
+`^(?!.*\.\.)(?!.*\.$)(?!.*\.lock$)[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$`,
+referenced by the top-level `Recipe.revision`, `artifacts[].revision`, and
+component (`overlays`/`drafter`/`vision`) `revision` properties; sibling
+`scripts/validate-recipes.py` `_valid_revision` additionally rejects
+whitespace/control characters.
+
+Rust mirror decision: `Recipe`, `RecipeArtifact`, and `RecipeComponent`
+each gain optional `revision: Option<String>` (`#[serde(default,
+skip_serializing_if = "Option::is_none")]`, beside `sha256`), validated in
+`validate()` when present with messages naming the field.
+`is_valid_revision` implements the pattern manually (component/character
+checks) — no `regex` dependency added. Absent `revision` still parses,
+mirroring pre-existing fixtures.

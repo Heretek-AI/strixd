@@ -180,6 +180,36 @@ fn is_sha256_hex_ci(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Checks whether `value` is a valid Hub `revision` name.
+///
+/// Mirrors `$defs/revision` in `recipe.schema.json` and `_valid_revision` in
+/// the sibling `validate-recipes.py`: `ASCII` grammar of one or more
+/// slash-separated components, each starting with an alphanumeric and
+/// continuing with alphanumerics, `.`, `_` or `-`; rejects empty values,
+/// whitespace or control characters, `..`, a trailing `.`, and a trailing
+/// `.lock`.
+fn is_valid_revision(value: &str) -> bool {
+    // Byte suffix, not a path extension: the schema bans exactly lowercase
+    // `.lock` at the end (`x.LOCK` stays valid), unlike file extensions.
+    if value.is_empty()
+        || value.contains("..")
+        || value.ends_with('.')
+        || value.as_bytes().ends_with(b".lock")
+    {
+        return false;
+    }
+    if value.chars().any(|ch| {
+        ch.is_whitespace() || u32::from(ch) < 32 || u32::from(ch) == 127 || !ch.is_ascii()
+    }) {
+        return false;
+    }
+    value.split('/').all(|component| {
+        let mut bytes = component.bytes();
+        matches!(bytes.next(), Some(byte) if byte.is_ascii_alphanumeric())
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    })
+}
+
 fn is_valid_https_url(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("https://") else {
         return false;
@@ -483,6 +513,8 @@ pub struct RecipeArtifact {
     pub tier: ArtifactTier,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }
 
@@ -493,6 +525,8 @@ pub struct RecipeComponent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<ArtifactTier>,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }
@@ -510,6 +544,13 @@ impl RecipeComponent {
         {
             return Err(validation(format!(
                 "{context}.sha256 must be 64 hex characters"
+            )));
+        }
+        if let Some(revision) = &self.revision
+            && !is_valid_revision(revision)
+        {
+            return Err(validation(format!(
+                "{context}.revision must be a valid Hub revision name"
             )));
         }
         Ok(())
@@ -542,6 +583,8 @@ pub struct Recipe {
     pub name: String,
     pub engine: Engine,
     pub context_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub memory: RecipeMemory,
@@ -612,6 +655,13 @@ impl Recipe {
                 self.id
             )));
         }
+        if let Some(revision) = &self.revision
+            && !is_valid_revision(revision)
+        {
+            return Err(validation(
+                "recipe revision must be a valid Hub revision name".to_string(),
+            ));
+        }
         if self.artifacts.is_empty() {
             return Err(validation("recipe artifacts must not be empty".to_string()));
         }
@@ -633,6 +683,13 @@ impl Recipe {
             {
                 return Err(validation(format!(
                     "{context}.sha256 must be 64 hex characters"
+                )));
+            }
+            if let Some(revision) = &artifact.revision
+                && !is_valid_revision(revision)
+            {
+                return Err(validation(format!(
+                    "{context}.revision must be a valid Hub revision name"
                 )));
             }
         }
@@ -888,6 +945,42 @@ source = "local://crucible-kv/qwen4-exl3"
         "0123456789abcdef".repeat(4)
     }
 
+    fn recipe_toml_with_all_revisions() -> String {
+        r#"
+schema = "strixd.recipe.v1"
+id = "libosmos/muse-glimmer-1.5"
+name = "Meta Muse-Glimmer-1.5-30B (libosmos)"
+engine = "libosmos"
+context_length = 1048576
+revision = "4.05bpw_h6_ng6"
+
+[memory]
+estimated_ram_gib = 23.1
+min_host_ram_gib = 32
+
+[drafter]
+tier = "model_dir"
+source = "hf://mrsirg97-rgb/osmos-packs/dflash2"
+revision = "drafter_v2"
+
+[vision]
+source = "hf://mrsirg97-rgb/osmos-packs/vit"
+revision = "vision.2026"
+
+[[overlays]]
+tier = "model_dir"
+source = "hf://mrsirg97-rgb/osmos-packs/q5k-dense"
+revision = "overlay-1"
+
+[[artifacts]]
+kind = "weights"
+tier = "model_dir"
+source = "hf://mrsirg97-rgb/osmos-packs/muse-glimmer-1.5"
+revision = "art/1.0"
+"#
+        .to_string()
+    }
+
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1121,6 +1214,113 @@ sha256 = "{sha}"
         assert!(recipe.drafter.is_some());
         assert!(recipe.vision.is_some());
         assert_eq!(recipe.artifacts[0].sha256.as_deref(), Some(sha.as_str()));
+    }
+
+    #[test]
+    fn recipe_parses_optional_revision_at_all_levels_and_round_trips() {
+        let recipe = Recipe::from_toml(&recipe_toml_with_all_revisions()).expect("valid revisions");
+        assert_eq!(recipe.revision.as_deref(), Some("4.05bpw_h6_ng6"));
+        assert_eq!(recipe.artifacts[0].revision.as_deref(), Some("art/1.0"));
+        assert_eq!(recipe.overlays[0].revision.as_deref(), Some("overlay-1"));
+        assert_eq!(
+            recipe.drafter.as_ref().and_then(|d| d.revision.as_deref()),
+            Some("drafter_v2")
+        );
+        assert_eq!(
+            recipe.vision.as_ref().and_then(|v| v.revision.as_deref()),
+            Some("vision.2026")
+        );
+        let serialized = toml::to_string(&recipe).expect("recipe serializes");
+        assert!(
+            serialized.contains("revision = \"4.05bpw_h6_ng6\""),
+            "serialized recipe missing top-level revision: {serialized}"
+        );
+        let reparsed = Recipe::from_toml(&serialized).expect("round-tripped recipe");
+        assert_eq!(reparsed, recipe);
+        // The schema ban is case-sensitive: only lowercase `.lock` is barred.
+        let upper = recipe_toml_with_all_revisions().replace("4.05bpw_h6_ng6", "x.LOCK");
+        let recipe = Recipe::from_toml(&upper).expect("uppercase LOCK revision");
+        assert_eq!(recipe.revision.as_deref(), Some("x.LOCK"));
+    }
+
+    #[test]
+    fn recipe_absent_revision_parses_as_none() {
+        let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        assert!(recipe.revision.is_none());
+        assert!(recipe.artifacts[0].revision.is_none());
+    }
+
+    #[test]
+    fn recipe_rejects_invalid_top_level_revision() {
+        // Values are TOML-escaped contents, so every case is structurally
+        // valid TOML that must reach `validate()` and fail there. The
+        // control-char case uses the TOML `\uXXXX` escape.
+        let invalid = [
+            "",
+            "has space",
+            "..",
+            "a..b",
+            "trailing.",
+            "x.lock",
+            "/leading-slash",
+            "trailing/",
+            "a//b",
+            "-leading-dash",
+            "ünïcode",
+            r"a\u0001b",
+        ];
+        for value in invalid {
+            let raw = LIBOSMOS_RECIPE_TOML.replace(
+                "context_length = 1048576",
+                &format!("context_length = 1048576\nrevision = \"{value}\""),
+            );
+            let err =
+                Recipe::from_toml(&raw).expect_err(&format!("revision {value:?} should fail"));
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "revision {value:?} should fail validation, got: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("recipe revision must be a valid Hub revision name"),
+                "revision {value:?} unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipe_rejects_invalid_artifact_and_component_revision() {
+        let artifact_raw = format!("{LIBOSMOS_RECIPE_TOML}revision = \"a..b\"\n");
+        let err =
+            Recipe::from_toml(&artifact_raw).expect_err("invalid artifact revision should fail");
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "artifact revision should fail validation, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("recipe artifacts[0].revision must be a valid Hub revision name"),
+            "unexpected error: {err}"
+        );
+
+        let valid = recipe_toml_with_all_revisions();
+        for (from, context) in [
+            ("drafter_v2", "recipe drafter.revision"),
+            ("overlay-1", "recipe overlays[0].revision"),
+            ("vision.2026", "recipe vision.revision"),
+        ] {
+            let raw = valid.replace(from, "..");
+            let err = Recipe::from_toml(&raw).expect_err("invalid component revision");
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "{context} should fail validation, got: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("{context} must be a valid Hub revision name")),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
