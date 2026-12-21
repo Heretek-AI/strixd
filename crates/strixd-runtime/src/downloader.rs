@@ -199,7 +199,7 @@ impl Downloader {
         if let (Some(rec), Some(exp)) = (record.as_mut(), expected.as_deref()) {
             rec.sha256 = Some(exp.to_string());
         }
-        let mut downloaded = existing_part_len(part)?;
+        let mut downloaded = existing_part_len(part).await?;
         if let Some(rec) = record.as_mut() {
             rec.downloaded_bytes = i64::try_from(downloaded).unwrap_or(i64::MAX);
         }
@@ -680,8 +680,8 @@ fn normalize_expected_sha256(
 /// Size of an existing `.part` file, rejecting symlinks and non-files.
 /// Uses `symlink_metadata` (never `exists()`): `NotFound` means a fresh
 /// download at offset zero.
-fn existing_part_len(part: &Path) -> Result<u64, RuntimeError> {
-    match std::fs::symlink_metadata(part) {
+async fn existing_part_len(part: &Path) -> Result<u64, RuntimeError> {
+    match tokio::fs::symlink_metadata(part).await {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(RuntimeError::SymlinkRejected {
             path: part.to_path_buf(),
         }),
@@ -808,7 +808,7 @@ async fn finalize_part(
     store: Option<&Store>,
     record: &mut Option<DownloadRecord>,
 ) -> Result<(), RuntimeError> {
-    match std::fs::symlink_metadata(dest) {
+    match tokio::fs::symlink_metadata(dest).await {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             persist_state(store, record, downloaded, total, "failed").await;
             return Err(RuntimeError::SymlinkRejected {
