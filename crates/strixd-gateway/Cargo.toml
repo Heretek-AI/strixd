@@ -20,6 +20,7 @@ sha2 = { workspace = true }
 strixd-core = { path = "../strixd-core" }
 strixd-runtime = { path = "../strixd-runtime" }
 strixd-store = { path = "../strixd-store" }
+strixd-sysfs = { path = "../strixd-sysfs" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

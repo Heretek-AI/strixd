@@ -1082,3 +1082,172 @@ shape, unknown-model `Anthropic` `404`, non-loopback auth on
 `/v1/messages`). The 20 pre-existing M7 gateway tests stay green
 unweakened.
 
+## M9 — management API, telemetry `SSE`, SPA fallback, CLI clients
+
+- **Endpoints (`crates/strixd-gateway/src/api.rs`, all under
+  `/api/v1`, JSON error envelope `{error:{message,type,code}}`,
+  `201` creates / `400` validation / `404` not found / `409`
+  duplicate route / `503` unconfigured):**
+  `GET /health` (`{status,service,version,embedded_ui}`, distinct
+  from the public `/healthz` probe, which is unchanged);
+  `GET /doctor` (verbatim `strixd_sysfs::doctor` report, `200`
+  even when checks fail); `GET /telemetry/stream` (`SSE`
+  `data: {TelemetrySnapshot JSON}` per tick, default interval
+  `2s`, never panics without an AMD card — all-`None` snapshot);
+  `GET /slots`, `POST /slots/{id}/pin {pinned}`,
+  `DELETE /slots/{id}` (unload), `GET /slots/{id}/logs`
+  (`{slot_id,lines}`); `GET /recipes`; `GET /runners`
+  (`503 runners_not_configured` until a registry URL is set via
+  `GatewayState::with_runners_url` / `STRIXD_RUNNERS_URL`;
+  `?engine=` filters by `Engine`, `?channel=nightly|verified`
+  keeps only entries with a release on that `Channel`, other
+  values `400`); `GET|POST /routes` + `GET /routes/{alias}`;
+  `GET|POST /downloads`; chats (`POST/GET/GET{id}/DELETE{id}`,
+  `GET|POST /chats/{id}/messages`); prompts
+  (`POST/GET/GET{id}/PUT{id}/DELETE{id}`, `PUT` is
+  fetch-merge-save where absent fields keep their values);
+  benchmarks (`POST/GET/GET{id}/DELETE{id}`, `report_json`
+  accepts a string or any `JSON` value, stored as compact text).
+- **Auth.** The M7 bind-aware middleware now also wraps
+  `/api/v1/*`: loopback open, non-loopback requires a bearer API
+  key (in-memory or store-backed) — and, as in M7, the UI token
+  is accepted as a bearer credential on the API too
+  (`presented_key_valid`); a dedicated UI-token scheme remains
+  an M10 refinement. `/healthz` and the SPA shell stay public.
+- **State additions.** `GatewayState` gains `config:
+  StrixdConfig`, `sysfs_roots: SysfsRoots {sys,dev,opt,
+  proc_status,group}` (real `/sys,/dev,/opt,/proc/self/status,
+  /etc/group` by default; builders `with_config`,
+  `with_sysfs_roots`, `with_telemetry_interval` — zero clamps to
+  `10ms` — and `with_runners_url`), plus shared
+  `Arc<Mutex<Vec<Route>>>` routes: axum clones state per request,
+  so a plain `Vec` snapshot would hide runtime route creations
+  from later requests (and from `/v1/models`, which now lists
+  runtime routes — covered by a test).
+- **In-memory routes caveat.** `POST /api/v1/routes` is runtime
+  state only: the M2 schema has no routes table, routes reset on
+  restart, and nothing is persisted. The handler also registers
+  the route with the `SlotBackend` (`add_route`, worker command
+  for `SchedulerBackend`) so a runtime route can actually proxy;
+  `Slot` pin/unload/logs likewise act on the live scheduler.
+- **Slot backend seam.** `SlotBackend` gains default-empty
+  `list_slots` / `pin_slot` (`Ok(false)` = unknown id) /
+  `unload_slot` / `slot_logs` (`GatewayError::SlotNotFound` =
+  `404`) / `recipes` / `add_route`, so `UnavailableBackend` and
+  existing mocks compile unchanged. `SchedulerBackend`
+  implements them as worker commands; its `Recipe` catalog is a
+  sorted snapshot taken at construction. Logs for
+  starter-owned `Slot`s are served by the new
+  `SlotControl::Logs` channel in `strixd-runtime`
+  (`SlotScheduler::logs_for`, bounded `recv_timeout` on the
+  scheduler worker thread — the same shape `Poll` already used;
+  still-starting slots yield `[]`).
+- **Downloads.** `POST /downloads {source, dest_path?, sha256?,
+  tier?, recipe_id?}` validates that `dest_path`, when present,
+  is a plain file name, resolves the destination through
+  `TierStoreManager` (`tier: model_dir` default,
+  `nvme_tier_dir` optional; `hf://` sources go through
+  `hf_resolve_url`), inserts a `pending` row, returns `201`
+  with that row, and spawns the downloader fire-and-forget with
+  the draft: the row is the source of truth (`downloading` ->
+  `complete`/`failed`, progress persisted by the downloader).
+  `GET /downloads` lists rows. No/still-absent store = `503
+  store_not_configured` on every store-backed endpoint.
+- **Store error mapping.** Benchmark `NaN` never reaches the
+  store over `JSON` (a raw `NaN` literal is invalid `JSON` and
+  fails body parsing with `400`; non-finite parsed values are
+  also rejected `400` in the handler, and the store's
+  `InvalidBenchmarkMeasurement` is mapped to `400` as a
+  backstop). Chat-message inserts go straight to the store so
+  the foreign key rejects orphans: mapped to `400
+  foreign_key_violation` (no existence pre-check).
+- **SPA fallback.** Unmatched `GET`s outside `/api/` and `/v1/`
+  serve the embedded `index.html`; `/assets/{*}` serves the
+  embedded file by extension MIME type or a JSON `404`;
+  `/api/v1/unknown` (and `/v1/unknown`) are JSON `404`, never
+  the index; non-`GET` SPA paths are `404`. `web/dist` is
+  embedded at compile time (`rust-embed`, already wired in M7):
+  the local dev build exists; CI's rust job does NOT build `web`
+  first (separate job/runner), so a fresh checkout embeds only
+  `.gitkeep` and serves the explicit 503 `embedded_ui_missing`
+  (the SPA test accepts either contract hermetically);
+  `.gitkeep` untouched and no `dist` output staged.
+- **CLI clients (`crates/strixd-cli`).** Global `--api-url`
+  (default `http://127.0.0.1:8080`) and `--token` (default:
+  first `STRIXD_API_KEYS` entry) apply to the new client
+  subcommands: `models` (`GET /v1/models`), `runners
+  [--channel] [--engine]`, `slots list|unload <id>|pin <id>
+  [--pinned|--unpinned]` (plain `pin <id>` pins; `--unpinned`
+  unpins; both flags together is an error), `routes
+  list|create --alias <a> --recipe <r>...`, and `bench <alias>
+  [--prompt] [--engine] [--max-tokens N]`. `bench` streams
+  `/v1/chat/completions`, measures time-to-first-token (first
+  non-empty chunk) and total time, prints both plus a token
+  estimate, then posts the benchmark record. Token counts use
+  the documented chars/4 heuristic (output chars / 4, ceil) —
+  figures are estimates, not tokenizer counts (a loopback smoke
+  run against a fake upstream printed the expected huge
+  loopback tok/s, which is arithmetically honest for `1.2ms`).
+  Errors exit `1` with the status and body.
+- **`serve` wiring.** `serve` now loads the config file
+  (refusing a corrupt config instead of silently defaulting),
+  opens the store at `$XDG_DATA_HOME/strixd/strixd.db` (or
+  `~/.local/share/strixd/strixd.db`), and builds a
+  `SchedulerBackend` from the configured `MemoryBudget` with
+  an empty `Recipe`/model-path catalog and no routes (runtime
+  routes are created via the API; catalog loading lands in a
+  later milestone). Registry URL from `STRIXD_RUNNERS_URL`.
+- **Dependencies.** No new crates: gateway gains only the
+  `strixd-sysfs` path dep (`publish = false` already set); CLI
+  gains workspace `reqwest`/`futures-util` and path deps on
+  `strixd-runtime`/`strixd-store` for `serve` wiring
+  (`cargo info reqwest@0.12.28` re-verified; the workspace pin is
+  unchanged, see the M4 entry). `Cargo.lock` diff is edge-only.
+  Synchronous `sysfs` reads in the `doctor`/telemetry handlers
+  are short reads kept off `spawn_blocking` for M9 simplicity
+  (documented in `api.rs`).
+
+## M9 — verification results
+
+```text
+$ cargo test -p strixd-gateway
+cargo test: 52 passed (5 suites)
+$ cargo test --workspace
+cargo test: 167 passed (14 suites)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+$ cargo machete
+cargo-machete didn't find any unused dependencies in this directory. Good job!
+$ cargo run -p strixd-cli -- --help
+Commands: serve, doctor, setup, models, runners, slots, routes, bench, help
+```
+
+New tests: 12 integration tests in `tests/api.rs` (health
+shape, doctor pass/fail temp fixtures, telemetry first `SSE`
+frame on a missing card aborting after one event, slots
+list/pin/unload/logs + recipes via `MockBackend` fixtures,
+runners `503` + `?engine=`/`?channel=` filters against a
+loopback manifest mock, routes create/list/get/duplicate-`409`
+with `/v1/models` visibility, downloads `503`-without-store and
+a store-backed kick-off reaching `complete` with the file on
+disk in the tier root, chats CRUD + FK `400` + cascade delete,
+prompts CRUD with fetch-merge `PUT`, benchmarks CRUD + raw
+`NaN` `400`, the SPA fallback matrix including a real embedded
+asset discovered from `web/dist/assets` at test time, and
+non-loopback API auth: no key `401`, wrong key `401`, API key
+and UI-token bearers `200`, loopback open), 1 runtime test
+(`logs_for` unknown/starter-owned), and 4 CLI unit tests
+(token resolution, chars/4 estimate, `SSE` content extraction,
+data-db path). `MockBackend` gained `with_slots` /
+`with_logs` / `with_recipes` builder fixtures on its existing
+constructors (no existing test constructions changed). Manual
+smoke against a live `serve` (temp `XDG` dirs): `/api/v1/health`
+`200`, `models`/`routes list|create`/`slots list` round-tripped,
+`runners` and `bench` (no loaded recipe) reported readable
+`503` errors with exit `1`, and `bench` against a fake upstream
+gateway printed metrics and posted its benchmark record.
+

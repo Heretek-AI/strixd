@@ -72,6 +72,10 @@ enum SlotControl {
     Stop { ack: std::sync::mpsc::Sender<bool> },
     /// Poll liveness via the owned supervisor; ack with result.
     Poll { ack: std::sync::mpsc::Sender<bool> },
+    /// Snapshot the supervisor log ring; ack with the lines.
+    Logs {
+        ack: std::sync::mpsc::Sender<Vec<String>>,
+    },
 }
 
 /// Outcome handed back by a detached starter thread. The
@@ -669,6 +673,41 @@ impl SlotScheduler {
         slots
     }
 
+    /// Snapshot of log lines retained for `slot_id`, oldest first.
+    ///
+    /// Locally-owned supervisors answer from their ring buffer.
+    /// Starter-owned Slots (the normal post-start shape: the
+    /// starter thread owns the supervisor for the Slot's whole
+    /// life) are queried over the `SlotControl::Logs` channel and
+    /// the reply is awaited with a bounded `recv_timeout` — the
+    /// same blocking-receive shape `managed_is_running` uses for
+    /// `Poll`, confined to the scheduler worker thread. Still-
+    /// starting Slots have no serving control loop yet and yield
+    /// an empty list. Returns `None` when no Slot has that id.
+    #[must_use]
+    pub fn logs_for(&self, slot_id: &str) -> Option<Vec<String>> {
+        let managed = self
+            .slots
+            .iter()
+            .find(|managed| managed.slot.id == slot_id)?;
+        if managed.pending {
+            return Some(Vec::new());
+        }
+        if let Some(supervisor) = &managed.supervisor {
+            return Some(supervisor.log_lines());
+        }
+        if let Some(control) = &managed.control {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<Vec<String>>();
+            if control.send(SlotControl::Logs { ack: ack_tx }).is_ok() {
+                let lines = ack_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap_or_default();
+                return Some(lines);
+            }
+        }
+        Some(Vec::new())
+    }
+
     /// Finalizes any pending starts whose detached starter task has
     /// finished (including after the original caller cancelled).
     /// Completed outcomes install their retained supervisor; failed
@@ -807,23 +846,39 @@ pub fn estimated_bytes(ram_gib: f64) -> Result<u64, RuntimeError> {
 
 /// Serves starter-thread controls until a Stop confirms exit or the
 /// channel closes. Runs on the starter's current-thread runtime.
+///
+/// The channel receive is bridged through `spawn_blocking`: a plain
+/// blocking `recv()` here would starve the current-thread runtime,
+/// so the supervisor's log pumps (tokio tasks on THIS runtime)
+/// could never run and post-start output would never be collected.
+/// With the blocking recv offloaded, pumps run between controls.
 async fn serve_slot_controls(
     supervisor: &mut SlotSupervisor,
     control_rx: std::sync::mpsc::Receiver<SlotControl>,
 ) {
+    let shared = Arc::new(std::sync::Mutex::new(control_rx));
     loop {
-        match control_rx.recv() {
-            Ok(SlotControl::Stop { ack }) => {
+        let shared_recv = Arc::clone(&shared);
+        let received = tokio::task::spawn_blocking(move || {
+            shared_recv.lock().expect("control receiver lock").recv()
+        })
+        .await;
+        let Ok(control) = received else { break };
+        let Ok(control) = control else { break };
+        match control {
+            SlotControl::Stop { ack } => {
                 let stopped = supervisor.stop().await.is_ok() && supervisor.exit_confirmed();
                 let _ = ack.send(stopped);
                 if stopped {
                     break;
                 }
             }
-            Ok(SlotControl::Poll { ack }) => {
+            SlotControl::Poll { ack } => {
                 let _ = ack.send(supervisor.is_running());
             }
-            Err(_) => break,
+            SlotControl::Logs { ack } => {
+                let _ = ack.send(supervisor.log_lines());
+            }
         }
     }
 }
@@ -1495,6 +1550,19 @@ mod tests {
         unload_all(&mut scheduler).await;
         keeper_server.abort();
         slow_server.abort();
+    }
+
+    #[tokio::test]
+    async fn logs_for_unknown_is_none_and_starter_owned_slot_answers() {
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        assert_eq!(scheduler.logs_for("missing"), None);
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        // `sleep 30` writes nothing: the starter-owned supervisor
+        // answers over the Logs control channel with an empty ring.
+        assert_eq!(scheduler.logs_for("a"), Some(Vec::new()));
+        unload_all(&mut scheduler).await;
+        server.abort();
     }
 
     #[test]

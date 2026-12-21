@@ -1,0 +1,969 @@
+//! Integration tests for the M9 management API (`/api/v1/*`),
+//! telemetry `SSE`, and the embedded SPA fallback.
+//!
+//! The gateway runs on an ephemeral loopback listener with a
+//! `MockBackend` (shared harness in `tests/common/`); store-backed
+//! tests use an in-memory `SQLite` store.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use strixd_core::{
+    ArtifactTier, Engine, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory, Slot, SlotState,
+    StrixdConfig, TierStore,
+};
+use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
+use strixd_store::Store;
+
+use common::{
+    Captured, FnResponder, MockBackend, loopback_state, spawn_gateway, spawn_mock, test_route,
+};
+
+fn sample_slot(id: &str, pinned: bool) -> Slot {
+    Slot {
+        id: id.to_string(),
+        recipe_id: "recipes/test".to_string(),
+        engine: Engine::LlamaCpp,
+        state: SlotState::Running,
+        pinned,
+        estimated_ram_bytes: 1024,
+        pid: Some(4242),
+        last_used_at_unix_ms: 1_700_000_000_000,
+    }
+}
+
+fn sample_recipe() -> Recipe {
+    Recipe {
+        schema: "strixd.recipe.v1".to_string(),
+        id: "recipes/test".to_string(),
+        name: "Test Recipe".to_string(),
+        engine: Engine::LlamaCpp,
+        context_length: 32_768,
+        revision: None,
+        sha256: None,
+        memory: RecipeMemory {
+            estimated_ram_gib: 1.0,
+            min_host_ram_gib: 32,
+        },
+        launch: RecipeLaunch::default(),
+        artifacts: vec![RecipeArtifact {
+            kind: "weights".to_string(),
+            tier: ArtifactTier::ModelDir,
+            source: "local://model.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        }],
+        overlays: Vec::new(),
+        drafter: None,
+        vision: None,
+    }
+}
+
+async fn store_state(
+    routes: Vec<strixd_core::Route>,
+    backend: Arc<dyn strixd_gateway::SlotBackend>,
+) -> GatewayState {
+    let store = Store::connect_memory().await.expect("memory store");
+    GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend,
+        Some(store),
+    )
+    .expect("valid store state")
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> (u16, Value) {
+    let response = client.get(url).send().await.expect("request");
+    let status = response.status().as_u16();
+    let body = response.json().await.expect("json body");
+    (status, body)
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let nonce = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "strixd-gateway-api-{tag}-{}-{nonce}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp root");
+        Self { path }
+    }
+
+    fn write(&self, relative: &str, content: &str) {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture parent");
+        }
+        std::fs::write(&path, content).expect("write fixture file");
+    }
+
+    fn mkdir(&self, relative: &str) {
+        std::fs::create_dir_all(self.path.join(relative)).expect("create fixture dir");
+    }
+
+    fn roots(&self) -> SysfsRoots {
+        SysfsRoots {
+            sys: self.path.join("sys"),
+            dev: self.path.join("dev"),
+            opt: self.path.join("opt"),
+            proc_status: self.path.join("proc/self/status"),
+            group: self.path.join("etc/group"),
+        }
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+const RUNNERS_MANIFEST: &str = r#"{
+  "schema": "strixd.runners.v1",
+  "rocm_base": {
+    "target": "gfx1151",
+    "source_index": "https://nightly.repo.amd.com/rocm/core/tarball/",
+    "channels": {"nightly": null, "verified": null}
+  },
+  "runners": [
+    {
+      "id": "libosmos-rocm-gfx1151",
+      "engine": "libosmos",
+      "upstream_repo": "mrsirg97-rgb/libosmos",
+      "configuration": "rocm-gfx1151",
+      "recipe_dir": "runners/libosmos",
+      "channels": {
+        "nightly": {"version": "1.0.0", "url": "https://example.invalid/libosmos.deb", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "verified": null
+      }
+    },
+    {
+      "id": "llama-cpp-rocm-gfx1151",
+      "engine": "llama-cpp",
+      "upstream_repo": "ggml-org/llama.cpp",
+      "configuration": "rocm-gfx1151",
+      "recipe_dir": "runners/llama-cpp",
+      "channels": {
+        "nightly": null,
+        "verified": {"version": "2.0.0", "url": "https://example.invalid/llama.deb", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      }
+    }
+  ]
+}"#;
+
+#[tokio::test]
+async fn health_endpoint_shape() {
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/health")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["service"], "strixd");
+    assert!(body["version"].as_str().is_some_and(|v| !v.is_empty()));
+    // The liveness probe stays distinct and public.
+    let (status, _) = get_json(&client, &format!("{base}/healthz")).await;
+    assert_eq!(status, 200);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn doctor_endpoint_pass_and_fail_fixtures() {
+    let root = TempRoot::new("doctor-pass");
+    root.write("sys/class/drm/card1/device/vendor", "0x1002\n");
+    root.write("sys/module/ttm/parameters/pages_limit", "29637704\n");
+    root.write("dev/kfd", "");
+    root.write("dev/dri/renderD128", "");
+    root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
+    root.write(
+        "etc/group",
+        "john:x:1000:\nrender:x:105:john\nvideo:x:39:john\n",
+    );
+    root.mkdir("opt/strixd/rocm/current");
+    root.write("nvme/probe.bin", "probe");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir: root.path.join("models"),
+            nvme_tier_dir: Some(root.path.join("nvme")),
+        },
+        ..StrixdConfig::default()
+    };
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    )
+    .with_sysfs_roots(root.roots())
+    .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/doctor")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true, "doctor body: {body}");
+    assert_eq!(body["amd_card"], "card1");
+    handle.abort();
+
+    // Empty fixture tree: every required check fails, endpoint
+    // still answers 200 with the report.
+    let empty = TempRoot::new("doctor-fail");
+    empty.mkdir("sys");
+    empty.mkdir("dev");
+    empty.mkdir("opt");
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    )
+    .with_sysfs_roots(empty.roots());
+    let (base, handle) = spawn_gateway(state).await;
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/doctor")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], false, "doctor body: {body}");
+    assert_eq!(body["amd_card"], Value::Null);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn telemetry_stream_first_event_and_missing_card() {
+    // No sysfs fixture at all: the snapshot must be all-None,
+    // never a panic, and the stream must still emit `SSE` data.
+    let root = TempRoot::new("telemetry");
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    )
+    .with_sysfs_roots(root.roots())
+    .with_telemetry_interval(Duration::from_millis(50));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{base}/api/v1/telemetry/stream"))
+        .send()
+        .await
+        .expect("telemetry request");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "got {content_type}"
+    );
+    let mut stream = response.bytes_stream();
+    let mut text = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !text.contains("\n\n") {
+            let chunk = stream.next().await.expect("telemetry chunk")?;
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        Ok::<(), reqwest::Error>(())
+    })
+    .await
+    .expect("first telemetry frame within timeout")
+    .expect("telemetry bytes");
+    let data_line = text
+        .lines()
+        .find(|line| line.starts_with("data: "))
+        .expect("data line");
+    let payload: Value = serde_json::from_str(data_line.strip_prefix("data: ").expect("prefix"))
+        .expect("snapshot json");
+    for field in [
+        "gpu_busy_percent",
+        "vram_used_bytes",
+        "gtt_used_bytes",
+        "edge_temp_millicelsius",
+        "sclk_mhz",
+    ] {
+        assert_eq!(payload[field], Value::Null, "field {field} in {payload}");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![
+                sample_slot("slot-1", false),
+                sample_slot("slot-2", false),
+            ])
+            .with_logs(vec!["boot".to_string(), "ready".to_string()])
+            .with_recipes(vec![sample_recipe()]),
+    );
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(status, 200);
+    let ids: Vec<&str> = body
+        .as_array()
+        .expect("slots array")
+        .iter()
+        .map(|slot| slot["id"].as_str().expect("slot id"))
+        .collect();
+    assert_eq!(ids, vec!["slot-1", "slot-2"]);
+
+    let response = client
+        .post(format!("{base}/api/v1/slots/slot-1/pin"))
+        .json(&json!({ "pinned": true }))
+        .send()
+        .await
+        .expect("pin request");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("pin json");
+    assert_eq!(body["pinned"], true);
+    let (_, slots) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    let pinned_slot = slots
+        .as_array()
+        .expect("slots array")
+        .iter()
+        .find(|slot| slot["id"] == "slot-1")
+        .expect("slot-1 listed");
+    assert_eq!(pinned_slot["pinned"], true);
+
+    let response = client
+        .post(format!("{base}/api/v1/slots/missing/pin"))
+        .json(&json!({ "pinned": true }))
+        .send()
+        .await
+        .expect("pin missing request");
+    assert_eq!(response.status().as_u16(), 404);
+
+    // Slot logs are an SSE stream: snapshot lines first, then
+    // keep-alive comments. Read a bounded prefix (the stream is
+    // open-ended by design) rather than the whole body.
+    let response = client
+        .get(format!("{base}/api/v1/slots/slot-1/logs"))
+        .send()
+        .await
+        .expect("logs request");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE log stream, got {content_type}"
+    );
+    let mut stream = response.bytes_stream();
+    let mut prefix = String::new();
+    while prefix.matches("data:").count() < 2 {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("log line within timeout")
+            .expect("log stream item")
+            .expect("log chunk");
+        prefix.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(prefix.contains("\"boot\""), "prefix: {prefix}");
+    assert!(prefix.contains("\"ready\""), "prefix: {prefix}");
+    drop(stream);
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/slots/missing/logs")).await;
+    assert_eq!(status, 404);
+
+    let response = client
+        .delete(format!("{base}/api/v1/slots/slot-2"))
+        .send()
+        .await
+        .expect("unload request");
+    assert_eq!(response.status().as_u16(), 200);
+    let (_, slots) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(slots.as_array().expect("slots array").len(), 1);
+    let response = client
+        .delete(format!("{base}/api/v1/slots/slot-2"))
+        .send()
+        .await
+        .expect("second unload request");
+    assert_eq!(response.status().as_u16(), 404);
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/recipes")).await;
+    assert_eq!(status, 200);
+    let recipes = body.as_array().expect("recipes array");
+    assert_eq!(recipes.len(), 1);
+    assert_eq!(recipes[0]["id"], "recipes/test");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn runners_unconfigured_503_and_engine_channel_filters() {
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/runners")).await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "runners_not_configured");
+    handle.abort();
+
+    let manifest_body = RUNNERS_MANIFEST.as_bytes().to_vec();
+    let mock = spawn_mock(FnResponder::new(
+        move |_request: &Captured, _parsed: &Value| {
+            (200_u16, "application/json", manifest_body.clone())
+        },
+    ))
+    .await;
+    let url = format!("http://127.0.0.1:{}/runners.json", mock.addr.port());
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    )
+    .with_runners_url(Some(url));
+    let (base, handle) = spawn_gateway(state).await;
+    let runner_ids = |body: &Value| -> Vec<String> {
+        body["runners"]
+            .as_array()
+            .expect("runners array")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("runner id").to_string())
+            .collect()
+    };
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/runners")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(runner_ids(&body).len(), 2);
+    let (status, body) =
+        get_json(&client, &format!("{base}/api/v1/runners?engine=llama-cpp")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        runner_ids(&body),
+        vec!["llama-cpp-rocm-gfx1151".to_string()]
+    );
+    let (status, body) =
+        get_json(&client, &format!("{base}/api/v1/runners?channel=verified")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        runner_ids(&body),
+        vec!["llama-cpp-rocm-gfx1151".to_string()]
+    );
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/runners?channel=bogus")).await;
+    assert_eq!(status, 400);
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/runners?engine=bogus")).await;
+    assert_eq!(status, 400);
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn routes_create_list_duplicate_and_models_shared_state() {
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_array().expect("routes array").len(), 1);
+
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "new-model", "recipe_ids": ["recipes/test"] }))
+        .send()
+        .await
+        .expect("create route");
+    assert_eq!(response.status().as_u16(), 201);
+    let body: Value = response.json().await.expect("route json");
+    assert_eq!(body["alias"], "new-model");
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/routes/new-model")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["recipe_ids"], json!(["recipes/test"]));
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/routes/missing")).await;
+    assert_eq!(status, 404);
+
+    // The shared in-memory routes are visible to `/v1/models`.
+    let (_, models) = get_json(&client, &format!("{base}/v1/models")).await;
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("model id"))
+        .collect();
+    assert!(ids.contains(&"new-model"), "models: {ids:?}");
+
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "new-model", "recipe_ids": ["recipes/test"] }))
+        .send()
+        .await
+        .expect("duplicate route");
+    assert_eq!(response.status().as_u16(), 409);
+    let body: Value = response.json().await.expect("dup json");
+    assert_eq!(body["error"]["code"], "route_exists");
+
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "empty-model", "recipe_ids": [] }))
+        .send()
+        .await
+        .expect("invalid route");
+    assert_eq!(response.status().as_u16(), 400);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn downloads_503_without_store_and_kickoff_completes_with_store() {
+    // No store: both verbs are `503` with the error envelope.
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/downloads")).await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "store_not_configured");
+    let response = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&json!({ "source": "https://example.invalid/model.gguf" }))
+        .send()
+        .await
+        .expect("post download without store");
+    assert_eq!(response.status().as_u16(), 503);
+    handle.abort();
+
+    // With a store: POST creates the pending row and kicks the
+    // downloader against a loopback mock; the row is the source
+    // of truth and reaches `complete` with the file on disk.
+    let payload = b"payload-bytes-for-download".to_vec();
+    let mock_payload = payload.clone();
+    let mock = spawn_mock(FnResponder::new(
+        move |_request: &Captured, _parsed: &Value| {
+            (200_u16, "application/octet-stream", mock_payload.clone())
+        },
+    ))
+    .await;
+    let root = TempRoot::new("downloads");
+    let model_dir = root.path.join("models");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir,
+            nvme_tier_dir: None,
+        },
+        ..StrixdConfig::default()
+    };
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend))
+        .await
+        .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let source = format!("http://127.0.0.1:{}/model.gguf", mock.addr.port());
+    let response = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&json!({ "source": source }))
+        .send()
+        .await
+        .expect("post download");
+    assert_eq!(response.status().as_u16(), 201);
+    let created: Value = response.json().await.expect("download json");
+    let download_id = created["id"].as_str().expect("download id").to_string();
+    assert!(
+        ["pending", "downloading", "complete"].contains(&created["state"].as_str().expect("state")),
+        "initial row: {created}"
+    );
+
+    let mut completed: Option<Value> = None;
+    for _ in 0..50 {
+        let (_, list) = get_json(&client, &format!("{base}/api/v1/downloads")).await;
+        if let Some(row) = list
+            .as_array()
+            .expect("downloads array")
+            .iter()
+            .find(|row| row["id"] == download_id)
+            && row["state"] == "complete"
+        {
+            completed = Some(row.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let completed = completed.expect("download reaches complete");
+    assert!(completed["downloaded_bytes"].as_i64().expect("bytes") > 0);
+    let dest = Path::new(completed["dest_path"].as_str().expect("dest path"));
+    let on_disk = std::fs::read(dest).expect("downloaded file on disk");
+    assert_eq!(on_disk, payload);
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn chats_crud_messages_and_foreign_key_400() {
+    // Store absent: store-backed endpoints are `503`.
+    let (base, handle) = spawn_gateway(loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/chats")).await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "store_not_configured");
+    handle.abort();
+
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend)).await;
+    let (base, handle) = spawn_gateway(state).await;
+
+    let response = client
+        .post(format!("{base}/api/v1/chats"))
+        .json(&json!({ "title": "Hello", "route_alias": "test-model" }))
+        .send()
+        .await
+        .expect("create chat");
+    assert_eq!(response.status().as_u16(), 201);
+    let chat: Value = response.json().await.expect("chat json");
+    let chat_id = chat["id"].as_str().expect("chat id").to_string();
+    assert_eq!(chat["title"], "Hello");
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/chats/{chat_id}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], chat_id);
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/chats")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_array().expect("chats array").len(), 1);
+
+    let response = client
+        .post(format!("{base}/api/v1/chats/{chat_id}/messages"))
+        .json(&json!({ "role": "user", "content": "hi" }))
+        .send()
+        .await
+        .expect("create message");
+    assert_eq!(response.status().as_u16(), 201);
+
+    // Foreign key: a message for a missing chat is `400`.
+    let response = client
+        .post(format!("{base}/api/v1/chats/no-such-chat/messages"))
+        .json(&json!({ "role": "user", "content": "orphan" }))
+        .send()
+        .await
+        .expect("orphan message");
+    assert_eq!(response.status().as_u16(), 400);
+    let body: Value = response.json().await.expect("fk json");
+    assert_eq!(body["error"]["code"], "foreign_key_violation");
+
+    let (status, body) =
+        get_json(&client, &format!("{base}/api/v1/chats/{chat_id}/messages")).await;
+    assert_eq!(status, 200);
+    let messages = body.as_array().expect("messages array");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["content"], "hi");
+
+    let response = client
+        .delete(format!("{base}/api/v1/chats/{chat_id}"))
+        .send()
+        .await
+        .expect("delete chat");
+    assert_eq!(response.status().as_u16(), 200);
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/chats/{chat_id}")).await;
+    assert_eq!(status, 404);
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/chats/{chat_id}/messages")).await;
+    assert_eq!(status, 404);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn prompts_crud_round_trip() {
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend)).await;
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/api/v1/prompts"))
+        .json(&json!({ "title": "Terse", "body": "Answer briefly.", "system_prompt": "Be terse." }))
+        .send()
+        .await
+        .expect("create prompt");
+    assert_eq!(response.status().as_u16(), 201);
+    let prompt: Value = response.json().await.expect("prompt json");
+    let prompt_id = prompt["id"].as_str().expect("prompt id").to_string();
+
+    let response = client
+        .put(format!("{base}/api/v1/prompts/{prompt_id}"))
+        .json(&json!({ "body": "Answer in detail." }))
+        .send()
+        .await
+        .expect("update prompt");
+    assert_eq!(response.status().as_u16(), 200);
+    let updated: Value = response.json().await.expect("updated json");
+    assert_eq!(updated["body"], "Answer in detail.");
+    assert_eq!(updated["title"], "Terse");
+    assert_eq!(updated["system_prompt"], "Be terse.");
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/prompts")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_array().expect("prompts array").len(), 1);
+
+    let response = client
+        .put(format!("{base}/api/v1/prompts/missing"))
+        .json(&json!({ "body": "x" }))
+        .send()
+        .await
+        .expect("update missing prompt");
+    assert_eq!(response.status().as_u16(), 404);
+
+    let response = client
+        .delete(format!("{base}/api/v1/prompts/{prompt_id}"))
+        .send()
+        .await
+        .expect("delete prompt");
+    assert_eq!(response.status().as_u16(), 200);
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/prompts/{prompt_id}")).await;
+    assert_eq!(status, 404);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn benchmarks_crud_and_nan_400() {
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend)).await;
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/api/v1/benchmarks"))
+        .json(&json!({
+            "engine": "llama-cpp",
+            "route": "test-model",
+            "ttft_ms": 12.5,
+            "decode_tok_s": 42.0,
+            "peak_gtt_bytes": 1_000_000,
+            "notes": "first run"
+        }))
+        .send()
+        .await
+        .expect("create benchmark");
+    assert_eq!(response.status().as_u16(), 201);
+    let benchmark: Value = response.json().await.expect("benchmark json");
+    let benchmark_id = benchmark["id"].as_str().expect("benchmark id").to_string();
+    assert_eq!(benchmark["engine"], "llama-cpp");
+
+    let (status, body) =
+        get_json(&client, &format!("{base}/api/v1/benchmarks/{benchmark_id}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["ttft_ms"], 12.5);
+
+    // A raw `NaN` literal is invalid JSON; the body parse fails
+    // with `400` before the store layer (which also rejects `NaN`
+    // measurements with a mapped `400`, covered in `strixd-store`).
+    let response = client
+        .post(format!("{base}/api/v1/benchmarks"))
+        .header("content-type", "application/json")
+        .body(r#"{"engine":"llama-cpp","ttft_ms":NaN}"#)
+        .send()
+        .await
+        .expect("NaN benchmark request");
+    assert_eq!(response.status().as_u16(), 400);
+
+    let response = client
+        .post(format!("{base}/api/v1/benchmarks"))
+        .json(&json!({ "engine": "llama-cpp", "peak_gtt_bytes": -1 }))
+        .send()
+        .await
+        .expect("negative peak benchmark");
+    assert_eq!(response.status().as_u16(), 400);
+
+    let response = client
+        .delete(format!("{base}/api/v1/benchmarks/{benchmark_id}"))
+        .send()
+        .await
+        .expect("delete benchmark");
+    assert_eq!(response.status().as_u16(), 200);
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/benchmarks/{benchmark_id}")).await;
+    assert_eq!(status, 404);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn spa_fallback_matrix() {
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let root_response = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .expect("root request");
+    // Hermetic in both environments: a CI rust-job checkout embeds
+    // only `web/dist/.gitkeep` (no web build ran there), so the
+    // contract is the explicit 503; a locally built dist serves 200.
+    let root_status = root_response.status().as_u16();
+    let root_type = root_response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let root_body = root_response.text().await.expect("root body");
+    if root_status == 503 {
+        let body: Value = serde_json::from_str(&root_body).expect("503 json");
+        assert_eq!(body["error"]["code"], "embedded_ui_missing");
+    } else {
+        assert_eq!(root_status, 200);
+        assert!(root_type.contains("text/html"), "got {root_type}");
+        assert!(
+            root_body.contains("<div id=\"root\"") || root_body.contains("<html"),
+            "index body: {root_body}"
+        );
+    }
+
+    let spa_response = client
+        .get(format!("{base}/some/spa/route"))
+        .send()
+        .await
+        .expect("spa route request");
+    assert_eq!(spa_response.status().as_u16(), root_status);
+    let spa_body = spa_response.text().await.expect("spa body");
+    assert_eq!(spa_body, root_body);
+
+    // A real embedded asset serves its bytes; a missing asset is
+    // a JSON `404`, never the index.
+    let assets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist/assets");
+    if let Ok(entries) = std::fs::read_dir(&assets_dir)
+        && let Some(entry) = entries.flatten().next()
+    {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let response = client
+            .get(format!("{base}/assets/{file_name}"))
+            .send()
+            .await
+            .expect("asset request");
+        assert_eq!(response.status().as_u16(), 200, "asset {file_name}");
+        let bytes = response.bytes().await.expect("asset bytes");
+        assert!(!bytes.is_empty());
+    }
+    let (status, body) = get_json(&client, &format!("{base}/assets/missing.js")).await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // API unknowns are JSON `404`, not the SPA.
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/unknown")).await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "not_found");
+    let (status, _) = get_json(&client, &format!("{base}/v1/unknown")).await;
+    assert_eq!(status, 404);
+
+    // Non-GET SPA paths do not fall back to the index.
+    let response = client
+        .post(format!("{base}/some/spa/route"))
+        .body("{}")
+        .send()
+        .await
+        .expect("post spa route");
+    assert_eq!(response.status().as_u16(), 404);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn api_auth_non_loopback_requires_bearer_loopback_open() {
+    let keys = api_keys_from_plaintext(&["secret".to_string()]);
+    let state = GatewayState::new(
+        vec![test_route("test-model")],
+        keys,
+        None,
+        "0.0.0.0:0".parse().expect("wildcard bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .send()
+        .await
+        .expect("no-key slots request");
+    assert_eq!(response.status().as_u16(), 401);
+
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .bearer_auth("wrong-key")
+        .send()
+        .await
+        .expect("wrong-key slots request");
+    assert_eq!(response.status().as_u16(), 401);
+
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .bearer_auth("secret")
+        .send()
+        .await
+        .expect("right-key slots request");
+    assert_eq!(response.status().as_u16(), 200);
+
+    // `/healthz` stays public even on a non-loopback bind.
+    let (status, _) = get_json(&client, &format!("{base}/healthz")).await;
+    assert_eq!(status, 200);
+    handle.abort();
+
+    // M9 simplification: the UI token is accepted as a bearer
+    // credential on the management API too.
+    let state = GatewayState::new(
+        vec![test_route("test-model")],
+        Vec::new(),
+        Some("ui-secret".to_string()),
+        "0.0.0.0:0".parse().expect("wildcard bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("ui-token state");
+    let (base, handle) = spawn_gateway(state).await;
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .expect("ui-token slots request");
+    assert_eq!(response.status().as_u16(), 200);
+    handle.abort();
+
+    // Loopback binds stay open without any credential (covered
+    // implicitly by every other test in this suite).
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(status, 200);
+    handle.abort();
+}

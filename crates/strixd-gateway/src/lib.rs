@@ -16,8 +16,12 @@
 //! Auth is bind-aware: loopback binds (`127.0.0.0/8`, `::1`) allow
 //! unauthenticated local use, while non-loopback binds refuse to
 //! start without at least one API key or UI token configured and
-//! require `Authorization: Bearer <key>` on `/v1/*`. `/healthz`
-//! stays public for liveness probes.
+//! require `Authorization: Bearer <key>` on `/v1/*` and on the
+//! M9 management API (`/api/v1/*`, see [`api`]). For M9 the UI
+//! token is also accepted as a bearer credential on the API
+//! (the same `presented_key_valid` check); a dedicated UI-token
+//! scheme is a possible M10 refinement. `/healthz` stays public
+//! for liveness probes.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,7 +43,7 @@ use rust_embed::Embed;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use strixd_core::{ApiKeyConfig, Engine, ExecutionMode, Recipe, Route};
+use strixd_core::{ApiKeyConfig, Engine, ExecutionMode, Recipe, Route, Slot, StrixdConfig};
 use strixd_runtime::{RuntimeError, SlotScheduler};
 use strixd_store::Store;
 use thiserror::Error;
@@ -47,10 +51,12 @@ use tokio::net::TcpListener;
 use tracing::warn;
 
 pub mod anthropic;
+pub mod api;
 
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
 };
+pub use api::SysfsRoots;
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -73,6 +79,9 @@ pub enum GatewayError {
     /// The `Slot` backend failed (scheduler, budget, health, spawn).
     #[error("slot backend error: {0}")]
     Backend(String),
+    /// No live `Slot` has the requested id (management-API `404`).
+    #[error("slot not found: {0}")]
+    SlotNotFound(String),
     /// The upstream `Engine` request failed at the transport layer.
     #[error(transparent)]
     Upstream(#[from] reqwest::Error),
@@ -122,6 +131,45 @@ pub trait SlotBackend: Send + Sync {
     fn unmark_in_use(&self, _alias: &str) -> BackendFuture<()> {
         Box::pin(async {})
     }
+
+    /// Snapshots of live `Slot`s (LRU order). Default: empty
+    /// (backends that cannot enumerate, e.g. [`UnavailableBackend`]).
+    fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
+        Box::pin(async move { Vec::new() })
+    }
+
+    /// Marks `slot_id` pinned or unpinned. Returns `Ok(false)`
+    /// when no live `Slot` has that id. Default: `Ok(false)`.
+    fn pin_slot(&self, _slot_id: &str, _pinned: bool) -> BackendFuture<Result<bool, GatewayError>> {
+        Box::pin(async move { Ok(false) })
+    }
+
+    /// Stops and removes `slot_id` (unload). Returns `Ok(false)`
+    /// when no live `Slot` has that id. Default: `Ok(false)`.
+    fn unload_slot(&self, _slot_id: &str) -> BackendFuture<Result<bool, GatewayError>> {
+        Box::pin(async move { Ok(false) })
+    }
+
+    /// Log lines retained for `slot_id`, oldest first. Returns
+    /// [`GatewayError::SlotNotFound`] for unknown ids. Default:
+    /// `SlotNotFound` (no slots known — consistent with pin/unload).
+    fn slot_logs(&self, slot_id: &str) -> BackendFuture<Result<Vec<String>, GatewayError>> {
+        let slot_id = slot_id.to_string();
+        Box::pin(async move { Err(GatewayError::SlotNotFound(slot_id)) })
+    }
+
+    /// All `Recipe`s this backend can load, sorted by id.
+    /// Default: empty.
+    fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
+        Box::pin(async move { Vec::new() })
+    }
+
+    /// Registers a runtime-created `Route` so later proxy requests
+    /// can resolve it. Default: no-op (mock backends resolve any
+    /// alias; the gateway state list is the registry there).
+    fn add_route(&self, _route: Route) -> BackendFuture<()> {
+        Box::pin(async {})
+    }
 }
 
 /// Backend that always fails: the default for a bare local gateway
@@ -161,6 +209,9 @@ impl SlotBackend for UnavailableBackend {
 pub struct SchedulerBackend {
     sender: Option<tokio::sync::mpsc::Sender<BackendCommand>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// Recipe snapshot (id-sorted) for the management API; the
+    /// worker owns the lookup map used for loading.
+    recipes_snapshot: Vec<Recipe>,
 }
 
 enum BackendCommand {
@@ -180,6 +231,25 @@ enum BackendCommand {
     },
     Touch {
         slot_id: String,
+    },
+    ListSlots {
+        reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
+    },
+    PinSlot {
+        slot_id: String,
+        pinned: bool,
+        reply: tokio::sync::oneshot::Sender<Result<bool, GatewayError>>,
+    },
+    UnloadSlot {
+        slot_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<bool, GatewayError>>,
+    },
+    SlotLogs {
+        slot_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<String>, GatewayError>>,
+    },
+    AddRoute {
+        route: Route,
     },
 }
 
@@ -227,6 +297,8 @@ impl SchedulerBackend {
         image: Option<String>,
     ) -> Self {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
+        let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
+        recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
         let handle = std::thread::Builder::new()
             .name("strixd-scheduler".to_string())
             .spawn(move || {
@@ -268,6 +340,7 @@ impl SchedulerBackend {
         Self {
             sender: Some(sender),
             handle: Some(handle),
+            recipes_snapshot,
         }
     }
 }
@@ -395,6 +468,43 @@ impl SchedulerWorker {
             }
             BackendCommand::Touch { slot_id } => {
                 self.scheduler.touch(&slot_id, now_unix_ms());
+            }
+            BackendCommand::ListSlots { reply } => {
+                let _ = reply.send(self.scheduler.list_slots());
+            }
+            BackendCommand::PinSlot {
+                slot_id,
+                pinned,
+                reply,
+            } => {
+                let result = match self.scheduler.pin(&slot_id, pinned) {
+                    Ok(()) => Ok(true),
+                    Err(RuntimeError::SlotNotFound { .. }) => Ok(false),
+                    Err(error) => Err(GatewayError::Backend(error.to_string())),
+                };
+                let _ = reply.send(result);
+            }
+            BackendCommand::UnloadSlot { slot_id, reply } => {
+                let result = self
+                    .scheduler
+                    .unload(&slot_id)
+                    .await
+                    .map_err(|error| GatewayError::Backend(error.to_string()));
+                let _ = reply.send(result);
+            }
+            BackendCommand::SlotLogs { slot_id, reply } => {
+                // `logs_for` blocks briefly on the starter-thread
+                // control channel (bounded `recv_timeout` inside the
+                // scheduler); the worker is the dedicated scheduler
+                // thread, so this never stalls gateway workers.
+                let result = match self.scheduler.logs_for(&slot_id) {
+                    Some(lines) => Ok(lines),
+                    None => Err(GatewayError::SlotNotFound(slot_id)),
+                };
+                let _ = reply.send(result);
+            }
+            BackendCommand::AddRoute { route } => {
+                self.routes.insert(route.alias.clone(), route);
             }
         }
     }
@@ -528,6 +638,102 @@ impl SlotBackend for SchedulerBackend {
         Box::pin(async move {
             if let Some(sender) = sender {
                 let _ = sender.send(BackendCommand::UnmarkInUse { slot_id }).await;
+            }
+        })
+    }
+
+    fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Vec::new();
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender
+                .send(BackendCommand::ListSlots { reply })
+                .await
+                .is_err()
+            {
+                return Vec::new();
+            }
+            response.await.unwrap_or_default()
+        })
+    }
+
+    fn pin_slot(&self, slot_id: &str, pinned: bool) -> BackendFuture<Result<bool, GatewayError>> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::PinSlot {
+                    slot_id,
+                    pinned,
+                    reply,
+                })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn unload_slot(&self, slot_id: &str) -> BackendFuture<Result<bool, GatewayError>> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::UnloadSlot { slot_id, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn slot_logs(&self, slot_id: &str) -> BackendFuture<Result<Vec<String>, GatewayError>> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::SlotLogs { slot_id, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
+        let recipes = self.recipes_snapshot.clone();
+        Box::pin(async move { recipes })
+    }
+
+    fn add_route(&self, route: Route) -> BackendFuture<()> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(BackendCommand::AddRoute { route }).await;
             }
         })
     }
@@ -672,14 +878,25 @@ pub fn parse_env_api_keys(value: Option<&str>) -> Vec<String> {
 }
 
 /// Shared gateway state: routes, credentials, backend, HTTP client.
+///
+/// `routes` is shared interior state (`Arc<Mutex<Vec<Route>>>`):
+/// axum clones `GatewayState` per request, so a plain `Vec` would
+/// snapshot at router build and `POST /api/v1/routes` mutations
+/// would be invisible to later requests. Runtime routes are
+/// in-memory only (the M2 schema has no routes table); they reset
+/// on restart. See `docs/NOTES.md` (M9).
 pub struct GatewayState {
-    routes: Vec<Route>,
+    routes: Arc<std::sync::Mutex<Vec<Route>>>,
     api_keys: Vec<ApiKeyConfig>,
     ui_token: Option<String>,
     bind: SocketAddr,
     backend: Arc<dyn SlotBackend>,
     client: reqwest::Client,
     store: Option<Store>,
+    config: StrixdConfig,
+    sysfs_roots: SysfsRoots,
+    telemetry_interval: Duration,
+    runners_url: Option<String>,
 }
 
 impl GatewayState {
@@ -751,21 +968,26 @@ impl GatewayState {
         // credentials in the SAME state the middleware enforces.
         validate_bind_auth(bind, &valid_keys, ui_token.as_deref())?;
         Ok(Self {
-            routes,
+            routes: Arc::new(std::sync::Mutex::new(routes)),
             api_keys: valid_keys,
             ui_token,
             bind,
             backend,
             client: upstream_client()?,
             store,
+            config: StrixdConfig::default(),
+            sysfs_roots: SysfsRoots::default(),
+            telemetry_interval: crate::api::DEFAULT_TELEMETRY_INTERVAL,
+            runners_url: None,
         })
     }
 
     /// Bare loopback gateway: no routes, no keys, no backend.
     ///
     /// Completions for any model answer `404` (no routes) and
-    /// `/v1/models` returns an empty list. M9 replaces this with
-    /// store-backed wiring.
+    /// `/v1/models` returns an empty list. Store-backed endpoints
+    /// answer `503` until a state is built with
+    /// [`Self::with_store`] (the CLI `serve` arm does this).
     #[must_use]
     pub fn default_local() -> Self {
         Self::new(
@@ -787,19 +1009,88 @@ impl GatewayState {
     #[must_use]
     pub fn clone_state(&self) -> Self {
         Self {
-            routes: self.routes.clone(),
+            routes: Arc::clone(&self.routes),
             api_keys: self.api_keys.clone(),
             ui_token: self.ui_token.clone(),
             bind: self.bind,
             backend: Arc::clone(&self.backend),
             client: self.client.clone(),
             store: self.store.clone(),
+            config: self.config.clone(),
+            sysfs_roots: self.sysfs_roots.clone(),
+            telemetry_interval: self.telemetry_interval,
+            runners_url: self.runners_url.clone(),
         }
     }
 
-    fn find_route(&self, alias: &str) -> Option<&Route> {
-        self.routes.iter().find(|route| route.alias == alias)
+    /// Sets the daemon config used by the management API
+    /// (`nvme_tier_dir` for `doctor`, `Tier Store` layout for
+    /// downloads). Builder for tests and the CLI `serve` arm.
+    #[must_use]
+    pub fn with_config(mut self, config: StrixdConfig) -> Self {
+        self.config = config;
+        self
     }
+
+    /// Sets the injectable `sysfs` roots (real `/sys`, `/dev`,
+    /// `/opt`, `/proc/self/status`, `/etc/group` by default;
+    /// tests inject temp fixtures).
+    #[must_use]
+    pub fn with_sysfs_roots(mut self, roots: SysfsRoots) -> Self {
+        self.sysfs_roots = roots;
+        self
+    }
+
+    /// Sets the telemetry SSE tick interval (default `2s`;
+    /// tests use `50ms`). A zero interval is clamped to `10ms`
+    /// so the stream can never busy-loop.
+    #[must_use]
+    pub fn with_telemetry_interval(mut self, interval: Duration) -> Self {
+        self.telemetry_interval = if interval.is_zero() {
+            Duration::from_millis(10)
+        } else {
+            interval
+        };
+        self
+    }
+
+    /// Sets the `runners.json` registry URL for
+    /// `GET /api/v1/runners` (`None` keeps the endpoint `503`).
+    /// Empty/whitespace URLs normalize to `None`.
+    #[must_use]
+    pub fn with_runners_url(mut self, url: Option<String>) -> Self {
+        self.runners_url = url.filter(|url| !url.trim().is_empty());
+        self
+    }
+
+    fn find_route(&self, alias: &str) -> Option<Route> {
+        self.routes_snapshot()
+            .into_iter()
+            .find(|route| route.alias == alias)
+    }
+
+    fn routes_snapshot(&self) -> Vec<Route> {
+        lock_routes(&self.routes).clone()
+    }
+
+    /// Inserts a runtime `Route`; returns `false` when the alias
+    /// already exists.
+    fn insert_route(&self, route: Route) -> bool {
+        let mut routes = lock_routes(&self.routes);
+        if routes.iter().any(|existing| existing.alias == route.alias) {
+            return false;
+        }
+        routes.push(route);
+        true
+    }
+}
+
+fn lock_routes(
+    routes: &Arc<std::sync::Mutex<Vec<Route>>>,
+) -> std::sync::MutexGuard<'_, Vec<Route>> {
+    routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Clone for GatewayState {
@@ -844,7 +1135,7 @@ struct ModelEntry {
 
 async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
     let data: Vec<ModelEntry> = state
-        .routes
+        .routes_snapshot()
         .iter()
         .map(|route| ModelEntry {
             id: route.alias.clone(),
@@ -1245,10 +1536,13 @@ pub fn build_router() -> Router {
 /// Builds the full gateway router for `state`.
 ///
 /// `/healthz` is always public. The auth middleware applies to
-/// `/v1/*` only: loopback binds pass through, non-loopback binds
-/// require a valid bearer key (in-memory or store-backed).
+/// `/v1/*` and to the management API (`/api/v1/*`, see [`api`]):
+/// loopback binds pass through, non-loopback binds require a
+/// valid bearer key (in-memory or store-backed) or the UI token
+/// presented as a bearer credential. Unmatched non-API `GET`s
+/// fall back to the embedded `WebUI` SPA (`index.html`).
 pub fn build_router_with_state(state: &GatewayState) -> Router {
-    let api = Router::new()
+    let v1 = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(proxy_completion))
         .route("/v1/responses", post(proxy_responses))
@@ -1258,7 +1552,11 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());
-    Router::new().route("/healthz", get(healthz)).merge(api)
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(v1)
+        .merge(api::router(state))
+        .fallback(api::spa_fallback)
 }
 
 /// Validates bind/auth, then binds and serves the gateway.
@@ -1285,8 +1583,9 @@ pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
 /// Loads environment bootstrap credentials.
 ///
 /// `STRIXD_API_KEYS` (comma-separated plaintext, hashed at load)
-/// and `STRIXD_UI_TOKEN` seed the in-memory key set for M7. Store-
-/// backed keys land in M9.
+/// and `STRIXD_UI_TOKEN` seed the in-memory key set. Store-backed
+/// keys are consulted additionally when the state carries a
+/// `Store` (see `store_key_valid`).
 #[must_use]
 pub fn env_gateway_config(bind: SocketAddr) -> GatewayConfig {
     let keys = parse_env_api_keys(std::env::var("STRIXD_API_KEYS").ok().as_deref());
@@ -1420,7 +1719,7 @@ mod tests {
     #[test]
     fn default_local_has_no_routes() {
         let state = GatewayState::default_local();
-        assert_eq!(state.routes.len(), 0);
+        assert_eq!(state.routes_snapshot().len(), 0);
         assert!(is_loopback_bind(&state.bind));
     }
 
