@@ -1964,6 +1964,7 @@ dependencies = [
  "strixd-store",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
