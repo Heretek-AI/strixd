@@ -17,3 +17,4 @@ strixd-core = { path = "../strixd-core" }
 strixd-store = { path = "../strixd-store" }
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true

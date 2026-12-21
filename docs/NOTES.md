@@ -498,6 +498,245 @@ Re-review found two remaining bypasses, both fixed at root cause:
   `total_bytes`; early-validation `failed` rows record the normalized
   expected `SHA-256`.
 
+
+## M5 — upstream flag verification method (clones + `gh api` raw docs)
+
+No flags were guessed. Method, with exact commands run from the
+`strixd` repository root:
+
+```text
+$ for spec in "libosmos mrsirg97-rgb/libosmos" "project-maya mw00/project-maya" \
+    "gufo gufo-org/gufo" "crucible-strix-halo jaedync/crucible-strix-halo" \
+    "llama-cpp ggml-org/llama.cpp"; do
+    set -- $spec
+    git clone --depth 1 --filter=blob:none --no-checkout \
+      "https://github.com/$2.git" ".scratch/upstream/$1"
+  done
+# each: "Cloning into '.scratch/upstream/<name>'..." exit:0
+$ git -C .scratch/upstream/<name> rev-parse HEAD
+libosmos            875c8b419a324120d6c482b061eb743516357aa6
+project-maya        51748ca0ee993e970e7dd15f06bbac624531e102
+gufo                b0d218f06290d3153ecb7489ce8482381d84e1a7
+crucible-strix-halo 12a28248af96fc811afbcb461d85715962815384
+llama-cpp           d106dbe71754139eb02cee17317ee915e8ffc0cd
+$ gh api "repos/<owner>/<repo>/readme" -H "Accept: application/vnd.github.raw+json"
+libosmos ok 521 / project-maya ok 636 / gufo ok 190 / crucible ok 104 / llama ok 103 (lines)
+```
+
+Selective checkout of the blob-filtered clones succeeded for
+`libosmos` and `project-maya` (exit 0) and timed out for `gufo`
+`src` after 180s (`subprocess.TimeoutExpired`), so `crucible` and
+`llama-cpp` trees were never checked out. All remaining evidence
+comes from the authenticated `gh api` raw fetches below
+(`contents/<path>` with `Accept: application/vnd.github.raw+json`
+and `search/code`), recorded per engine with upstream `file:line`.
+
+## M5 — verified engine flags (clone/`gh api` evidence)
+
+- **`libosmos`** (`osmos-api`): `README.md:127` `./bin/osmos-api
+  --config ~/Models/osmos/<pack>`; flag table `README.md:137-140`
+  `--config <dir|osmos.json>`, `--host` (default `127.0.0.1`),
+  `--port` (default `8091`), `--ctx <N|Nk|Nm>`; base URL
+  `README.md:112` `http://127.0.0.1:8091/v1`. Health:
+  `gh api .../contents/tools/api/route.c` shows `route.c:129
+  if (!strcmp(path, "/health"))` (`:210` also lists `GET /health,
+  GET /metrics`). Metrics: `tools/api/metrics.c:1-2`
+  “Prometheus text exposition (0.0.4) for GET/HEAD /metrics” with
+  `vllm:request_generation_tokens_sum` and
+  `vllm:request_decode_time_seconds_sum`. Adapter: `osmos-api
+  --config <model_path> --host <h> --port <p> --ctx <recipe
+  context_length>` — for this `Engine`, `model_path` is the pack
+  directory (or its `osmos.json`).
+- **`project-maya`** (`maya.sh` launcher): `docs/FLAGS.md:36-40`
+  the launcher (`./maya.sh`/`maya.py`) “launches the dashboard and
+  API server”, the HTTP server is `serve/server.py`, and the
+  engine binaries (`maya`, `maya-ds4`, …) speak only Maya’s stdio
+  `--serve` protocol — so there is no compiled HTTP server binary
+  to exec. Verified launcher flags: `docs/FLAGS.md:127-128`
+  `--host` (default `127.0.0.1`) and `--port` (default `8080`) are
+  start flags; `docs/FLAGS.md:78` `--model-dir DIR` “Use existing
+  local model files … Must be writable”; `docs/FLAGS.md:108`
+  `--context N`. Health: `docs/SETUP.md:277` “`/health` answers as
+  before” and `:292` “The dashboard and `/health` say `unloaded`”.
+  **Best-effort/unverified:** `--context` and `--model-dir` are
+  setup flags saved into `maya-<model>.json`
+  (`docs/FLAGS.md:37,108`: setup flags are ignored on an installed
+  -config start unless `--setup` is passed), so the adapter’s
+  one-shot `maya.sh --model-dir <parent> --host --port --context`
+  is the documented serving entry (`README.md:467`
+  `./maya.sh --setup --host 0.0.0.0 --api-key <secret>`) but exact
+  installed-model resolution was not verified against a compiled
+  Maya (README build is 20–40 minutes, `README.md:510`). The
+  sibling `runners/project-maya/` currently holds only
+  `nfpm.yaml`, so no packaged binary name exists upstream yet.
+  No verified `/metrics` format, so the adapter keeps the default
+  `parse_metrics` returning `None`.
+- **`gufo`** (`gufo`): `docs/server/README.md:8` `gufo serve
+  --port 8080 llm --model "$MODEL"`; `:113-115` (llama-swap
+  example) `gufo serve --host 127.0.0.1 --port ${PORT} llm --model
+  /path/to/model.gguf`; `docs/cli/serve.md:9,35-36` server options
+  precede the modality, `--host`/`-i` default `127.0.0.1`,
+  `--port`/`-p` default `8080`; `docs/cli/text.md:8-11`
+  `--model`/`-m` is “the GGUF file” and `--context`/`-c` is tokens
+  per request. Health/readiness: `docs/server/README.md:67-69`
+  every server answers `GET /health`, `GET /ready`, `GET
+  /v1/models`; `docs/server/operations.md:11-16` `/ready` returns
+  200 “once the model can serve” while all routes answer 503
+  during loading — the adapter therefore uses `/ready`. Metrics:
+  `docs/server/operations.md:71-76` `GET /metrics` serves the
+  Prometheus format and “exports llama-server’s `llamacpp:*`
+  families”. Container precedent: `README.md:106-112` upstream’s
+  own container wrapper uses `--network host`, `--device /dev/kfd
+  --device /dev/dri`, `-v ./models:/models`. **Discrepancy
+  recorded:** `docs/server/README.md:3,57` claims Gufo speaks
+  Anthropic Messages (`/v1/messages`), but the canonical M1/M8
+  roster (`supports_native_anthropic`) limits native Anthropic to
+  `project-maya` and `crucible-strix-halo`; the adapter follows
+  the roster (`supports_anthropic() == false`) pending an M8
+  revisit.
+- **`crucible-strix-halo`** (`crucible`): `docs/SERVER.md:5-6`
+  “binds to `127.0.0.1` by default, on port 8790 unless `--port`
+  selects another port. `--host ADDRESS` selects another bind
+  address”; `:24` `crucible serve "$CKPT" --ctx 32768`; `:141-147`
+  llama-swap launches `/path/to/crucible serve /path/to/checkpoint
+  --port ${PORT}` and polls `checkEndpoint` (default `/health`).
+  Health: `docs/SERVER.md:98-99` “Use `GET /health` to check
+  readiness … A ready server returns HTTP 200 with `status:
+  "ok"`”. Adapter passes the checkpoint path positionally (the
+  `README.md:37` `./crucible serve nemochonk` family-alias form
+  also exists upstream but is not used). Metrics: no `/metrics`
+  route found in `docs/SERVER.md` (`grep` no matches), so
+  `parse_metrics` keeps the default `None` — **unverified**
+  whether Crucible exposes metrics elsewhere.
+- **`llama-cpp`** (`llama-server`): `tools/server/README.md:101`
+  `-m, --model FNAME`; `:50` `-c, --ctx-size N`; `:199-200`
+  `--host` (default `127.0.0.1`), `--port` (default `9931` in this
+  doc; strixd always passes an explicit port); `:488`
+  `./llama-server -m models/7B/ggml-model.gguf -c 2048`. Health:
+  `:524-535` `GET /health` returns 503 while “Loading model” and
+  200 `{"status": "ok"}` when loaded. Metrics: `:1291-1296`
+  `/metrics` table including `llamacpp:predicted_tokens_seconds`
+  (“Average generation throughput in tokens/s”) and the
+  `tokens_predicted_total` / `tokens_predicted_seconds_total`
+  counters.
+
+## M5 — adapter, container, and supervisor decisions
+
+- `EngineAdapter` contract: `parse_metrics` returns decode
+  throughput (tokens/second) — the `llamacpp:predicted_tokens_seconds`
+  gauge for `llama-cpp`/`gufo` (falling back to the
+  tokens/seconds counter ratio), the `vllm:` counter ratio for
+  `libosmos`, and `None` for `project-maya`/`crucible-strix-halo`
+  (no verified format). `supports_anthropic()` defaults to
+  `supports_native_anthropic()` so the trait cannot drift from
+  the canonical roster.
+- Container networking: `--network=host` with the `Engine`’s own
+  `--host`/`--port` flags, `--device=/dev/kfd
+  --device=/dev/dri`, model parent mounted at `/models` (read-only generally; read-write for project-maya, whose `--model-dir` must be writable)
+  (inner path `/models/<file>`), optional `nvme_tier_dir` mounted read-only
+  read-only at `/nvme`, image then binary then engine args —
+  argv arrays only, never `sh -c`. Host networking follows
+  Gufo’s upstream container example (`README.md:106`) and avoids
+  loopback-bind/port-publish edge cases under rootless
+  `podman`; the tradeoff (shared host network namespace, weaker
+  isolation) is accepted for M5. Upstream `llama.cpp`’s own
+  Docker example (`tools/server/README.md:505`) instead publishes
+  `-p 8080:8080` with `--host 0.0.0.0` — a different, also valid
+  shape that strixd does not use. Gufo’s wrapper additionally
+  passes `--device /dev/accel/accel0` (`README.md:108`); the M5
+  spec’s `--device=/dev/kfd --device=/dev/dri` set is used
+  unchanged, and any accel-device need is left unverified here.
+- `SlotSupervisor` manages exactly one `Slot` (scheduler-owned
+  registries come in M6). Graceful stop sends `SIGTERM` via the
+  `kill` program (`["kill", "-TERM", pid]`), waits up to 5s,
+  escalates to `["kill", "-KILL", pid]`, and always `wait()`s so
+  no zombie or orphan remains — `tokio`’s `Child` has no signal
+  API and no `libc`/`nix` dependency is added for this. In
+  container mode the signal reaches the `podman`/`docker run`
+  client, which forwards termination to the container. Log
+  lines from both pipes go into a 500-line `Mutex<VecDeque>`
+  ring. `kill_on_drop(false)` is set, so dropping a supervisor
+  without `stop()` leaves the child running by design (callers
+  must stop explicitly). `Slot.pid` retains the last child pid
+  after stop/failure as diagnostics. Health failure kills and
+  reaps the child before returning `HealthTimeout`, with the
+  `Slot` left `Failed`.
+- Registry: `redirect_policy`, `validate_download_url`,
+  `sha256_hex`, and `to_hex` became `pub(crate)` in
+  `downloader.rs`; `RunnerRegistryClient` builds its own client
+  with the same 10s connect / 30s read timeouts and the shared
+  no-downgrade redirect policy (no `Downloader::client()`
+  accessor added). `select_release` takes an explicit
+  `configuration: Option<&str>`; `None` requires exactly one
+  entry for the `Engine` (`AmbiguousRunner` otherwise, matching
+  the duplicate `vulkan`/`rocm-gfx1151` entries in
+  `runners.json`). New `RuntimeError` variants:
+  `ChannelUnavailable`, `AmbiguousRunner`, `RunnerNotFound`,
+  `InvalidManifest`, `InvalidLaunch`, `HealthTimeout`. No new
+  dependencies (`reqwest`/`sha2`/`tokio` were already present).
+
+## M5 — CodeRabbit round-1 fixes (manual stacked-base review)
+
+Verified against live code/upstream during PR #19 closure:
+
+- **Absolute container binds.** Relative model parents (`weights/…`)
+  became Docker named volumes; `absolute_host_path` (current-dir join
+  + lexical `.`/`..` normalization) now absolutizes `/models` and
+  `/nvme` bind sources.
+- **`--entrypoint`.** The engine binary is passed via
+  `--entrypoint=<binary>` before the image (upstream llama.cpp rocm
+  image already sets `ENTRYPOINT ["/app/llama-server"]`; a trailing
+  binary arg would duplicate it).
+- **project-maya serving contract corrected.** Upstream treats a
+  non-empty `--model-dir` as a SETUP request (null-stdin prompts,
+  config rewrite, possible download/build). The adapter now starts
+  from the installed config only: `maya.sh --config <maya-<model>.json>
+  --host --port` (context lives in the config; setup flags are ignored
+  on an installed-config start). `model_path` for this Engine is the
+  config path.
+- **Registry redirect policy enforced for injected clients.**
+  `RunnerRegistryClient::new` now takes a `ClientBuilder` and installs
+  the shared no-downgrade redirect policy before building;
+  `with_client_unchecked` remains as a documented test seam.
+- **Supervisor bounds + checked termination.** Health polls are
+  bounded per-request (client 2s timeouts, fail-fast build) AND by
+  the caller's absolute deadline (`health_ok_bounded`); `kill`
+  invocations are timeout-bounded; TERM/KILL results are checked
+  with a native `Child::kill` fallback and child retention on
+  failure; child reaping is `wait_bounded` (5s); log pumps drain to
+  EOF (bounded 2s) before abort so exit diagnostics survive.
+- **Container termination targets the container.** The supervisor
+  retains the container `--name` + runtime program from the launch
+  command and terminates via `podman|docker stop|kill <name>`
+  (signalling only the `run` client does not stop the container).
+- **Docs.** Clone-loop `$spec` split fixed (`set -- $spec` before
+  `$1`/`$2`); model-mount docs state the project-maya read-write
+  exception.
+
+## M5 — verification results
+
+```text
+$ cargo test -p strixd-runtime
+cargo test: 37 passed (2 suites, 0.35s)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo test --workspace
+cargo test: 95 passed (11 suites)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+New tests cover command generation for all 5 `Engine`s in Native
+and Container modes (verified flags, `--device=/dev/kfd`, mounts,
+recipe `extra_args` last, no `sh`/`-c` token), registry channel
+selection/ambiguity/SHA-256 verification and manifest fetching
+against a loopback mock, and a live lifecycle test (`yes`/`sleep`
+children by argv plus a `tokio` health server on loopback:
+start → `Running` → log capture → graceful `Stopped` with the pid
+reaped, and health-timeout → `Failed` with no orphan).
+
 ## M4 — CodeRabbit round-1 fixes (destination lock, resume identity, rollback)
 
 Manual CodeRabbit review of PR #18 (7 threads, all verified):
@@ -525,3 +764,4 @@ Manual CodeRabbit review of PR #18 (7 threads, all verified):
 - **Publish vs persist.** `finalize_part` returns `published=true`
   only after rename; a completion-row failure after publication is
   `PublishPersistFailed`, never marked `failed` afterwards.
+

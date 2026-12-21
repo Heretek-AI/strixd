@@ -1,16 +1,28 @@
-//! Runtime support for `strixd`: `Tier Store` resolution and the
-//! resumable `SHA-256`-verified downloader.
+//! Runtime support for `strixd`: `Tier Store` resolution, the
+//! resumable `SHA-256`-verified downloader, the `Runner` registry
+//! client, per-`Engine` launch adapters, and the single-`Slot`
+//! supervisor.
 //!
 //! The downloader streams into a `.part` sibling of the destination
 //! inside the `Tier Store`, resumes with HTTP `Range` requests, and
 //! atomically renames the finished file into place.
 
+mod adapters;
 mod downloader;
 mod error;
+mod registry;
+mod supervisor;
 mod tier_store;
 
+pub use adapters::{
+    ContainerRuntime, CrucibleAdapter, EngineAdapter, GufoAdapter, LaunchCommand, LaunchRequest,
+    LibosmosAdapter, LlamaCppAdapter, ProjectMayaAdapter, adapter_for, crucible_adapter,
+    gufo_adapter, libosmos_adapter, llama_cpp_adapter, project_maya_adapter,
+};
 pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
 pub use error::RuntimeError;
+pub use registry::RunnerRegistryClient;
+pub use supervisor::{SlotLaunch, SlotSupervisor};
 pub use tier_store::{TierStoreManager, final_path, part_path};
 
 use strixd_core::Engine;
