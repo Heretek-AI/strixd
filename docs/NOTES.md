@@ -1251,3 +1251,110 @@ smoke against a live `serve` (temp `XDG` dirs): `/api/v1/health`
 `503` errors with exit `1`, and `bench` against a fake upstream
 gateway printed metrics and posted its benchmark record.
 
+## M10 — WebUI core views: API inventory, budget-bar and token decisions
+
+All field names below were read from the Rust structs, never guessed.
+Endpoints used (`crates/strixd-gateway/src/api.rs` router `74-88`):
+`GET /api/v1/doctor` (verbatim `DoctorReport`, handler `216-234`);
+`GET /api/v1/telemetry/stream` (`SSE` `data: {TelemetrySnapshot JSON}`
+per tick, `236-271`); `GET /api/v1/slots` (`273-275`),
+`POST /api/v1/slots/{id}/pin {pinned}` -> `{id,pinned}` (`277-292`),
+`DELETE /api/v1/slots/{id}` -> `{id,unloaded}` (`294-300`),
+`GET /api/v1/slots/{id}/logs` -> `{slot_id,lines}` (`302-307`);
+`GET /api/v1/recipes` (`309-311`); `GET /api/v1/runners` (`319-383`,
+`?channel=nightly|verified`, `?engine=`, `503 runners_not_configured`
+when no registry URL is set); `GET|POST /api/v1/routes`
+(`385-429`, request `{alias,recipe_ids}` at `400-403`, `201` on
+create, server validation/duplicate messages surfaced verbatim);
+`GET /api/v1/downloads` (`446-458`, row shape from `download_json`
+`431-444`: `id,recipe_id,source,dest_path,total_bytes,downloaded_bytes,
+sha256,state,created_at,updated_at`). Errors use the
+`{error:{message,type,code}}` envelope (`api_error`, `118-127`); the
+client throws `Error` with that `message`.
+Struct shapes: `DoctorReport{checks,ok,amd_card}` and
+`DoctorCheck{name,status,detail}` with `status` serialized
+`pass|warn|fail` (`crates/strixd-sysfs/src/lib.rs:210-255`);
+`TelemetrySnapshot` all-`Option` fields serialized as `null`
+(`gpu_busy_percent,vram_used_bytes,gtt_used_bytes,
+edge_temp_millicelsius,vram_total_bytes,gtt_total_bytes,
+junction_temp_millicelsius,sclk_mhz`, `strixd-sysfs/src/lib.rs:18`);
+`Slot{id,recipe_id,engine,state,pinned,estimated_ram_bytes,pid?,
+last_used_at_unix_ms}` with kebab-case `Engine` and snake_case
+`SlotState` (`crates/strixd-core/src/lib.rs:18,712,725`);
+`Recipe{...,memory{estimated_ram_gib,min_host_ram_gib},artifacts[]}`
+with `ArtifactTier` `model_dir|nvme_tier_dir`
+(`strixd-core/src/lib.rs:503,511,563,580`); `Route{alias,recipe_ids}`
+(`strixd-core/src/lib.rs:775`); `RunnerManifest{schema,rocm_base,
+runners[]}` entries `{id,engine,upstream_repo,configuration,
+recipe_dir,channels{nightly,verified}}`, releases
+`{version?,url?,sha256?}` or `null`
+(`strixd-core/src/lib.rs:346,414,426`).
+
+- **Memory Budget bar decision (no invented number).** Verified by
+  grep: `api.rs` exposes no budget/`allocatable` field and
+  `DoctorReport` has none either; `MemoryBudget` exists only in
+  config (`strixd-core/src/lib.rs:90-127`). The Dashboard therefore
+  shows the estimated total (`sum(Slot.estimated_ram_bytes)`) plus
+  Slot count and honest text that a used-versus-total bar is
+  unavailable until the API exposes the ceiling.
+- **Token storage decision.** The Routes & API view stores a bearer
+  token in `localStorage` under `strixd-token`; `web/src/api.ts`
+  attaches `Authorization: Bearer <token>` when present and stays
+  header-free otherwise (loopback binds are open). `EventSource`
+  cannot set headers, so telemetry needs a loopback bind — stated
+  in the UI. Save/clear helpers are used by that view only.
+- **Runners native/container note.** `RunnerEntry` carries no
+  execution-mode field, so the view makes no native/container
+  claim per entry and says so; the Channel toggle filters both
+  server-side (`?channel=`) and client-side by release presence
+  (`filterRunnersByChannel`, unit-tested). UI labels use only the
+  GLOSSARY terms (Engine, Runner, Recipe, Slot, Route, Channel,
+  Memory Budget, Tier Store).
+- **Logs auto-scroll.** Implemented as a callback `ref` that scrolls
+  to the bottom on each commit when the auto-scroll checkbox is on
+  (default on): Biome's `useExhaustiveDependencies` rejects a
+  `useEffect` whose only trigger is the `lines` value it does not
+  read, and the callback ref needs no dependency list.
+- **Fallow unused-type fix.** Eight exported types with no external
+  consumers (`DoctorCheck`, `DoctorSeverity`, `SlotLogs`, `Recipe`,
+  `Route`, `RunnerRelease`, `RunnerChannels`, `RunnerManifest`) had
+  their `export` keyword removed instead of any `.fallowrc.json`
+  change; views infer those shapes from the client return types.
+  Pure helpers (`formatBytes`, `percentUsed`, `doctorSeverity`,
+  `failingChecks`, `filterRunnersByChannel`, `parseRecipeIds`,
+  `totalEstimatedBytes`, `hasActiveDownloads`, `formatTemp`,
+  `shortDigest`) are all used by views and unit-tested in
+  `App.test.tsx` (11 tests); `formatMemoryGiB` stays exported from
+  `App.tsx` for the pre-existing test.
+
+## M10 — verification results
+
+```text
+$ (cd web && bun run lint)
+$ bunx --bun @biomejs/biome check .
+Checked 11 files in 18ms. No fixes applied.
+$ (cd web && bun test)
+ 11 pass
+ 0 fail
+ 37 expect() calls
+$ (cd web && bun run build)
+✓ 76 modules transformed.
+dist/index.html                   0.47 kB │ gzip:  0.32 kB
+dist/assets/index-DuV7L1bu.css   12.71 kB │ gzip:  3.56 kB
+dist/assets/index-Byy10cL6.js   294.80 kB │ gzip: 89.47 kB
+✓ built in 475ms
+$ (cd web && fallow dead-code --no-cache)
+✓ No issues found (0.01s)
+$ cargo test --workspace
+test result: ok. (all suites; exit 0)
+$ git checkout HEAD -- web/dist/.gitkeep
+$ git status --short
+ M web/src/App.test.tsx
+ M web/src/App.tsx
+?? web/src/api.ts
+?? web/src/views.tsx
+```
+
+(`.opencode/` is untracked harness state and was never staged; no
+`web/dist` changes are tracked. Rust sources untouched.)
+
