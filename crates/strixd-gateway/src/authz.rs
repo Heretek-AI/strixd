@@ -126,18 +126,6 @@ pub struct RouteClassEntry {
     pub class: RouteClass,
 }
 
-impl RouteClassEntry {
-    /// Compact table constructor (keeps `ROUTE_CLASSES` rows to
-    /// one line each).
-    const fn new(method: Option<Method>, pattern: &'static str, class: RouteClass) -> Self {
-        Self {
-            method,
-            pattern,
-            class,
-        }
-    }
-}
-
 /// Static route-class table (S-08), consulted in order: the
 /// first entry whose method and pattern match wins.
 ///
@@ -153,150 +141,161 @@ impl RouteClassEntry {
 ///
 /// Anything matching nothing classifies as `ManagementWrite`
 /// (see [`classify_route`]).
-pub static ROUTE_CLASSES: &[RouteClassEntry] = &[
-    // -- Public -------------------------------------------------
-    RouteClassEntry::new(Some(Method::GET), "/healthz", RouteClass::Public),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/auth/status", RouteClass::Public),
-    // -- Inference (`/v1/*`) ------------------------------------
-    RouteClassEntry::new(Some(Method::GET), "/v1/models", RouteClass::Inference),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/v1/chat/completions",
-        RouteClass::Inference,
-    ),
-    RouteClassEntry::new(Some(Method::POST), "/v1/responses", RouteClass::Inference),
-    RouteClassEntry::new(Some(Method::POST), "/v1/messages", RouteClass::Inference),
-    // -- Management reads (GET `/api/v1/*`) ----------------------
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/health", RouteClass::Management),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/doctor", RouteClass::Management),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/telemetry/stream",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/slots", RouteClass::Management),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/slots/{id}/logs",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/recipes", RouteClass::Management),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/runners", RouteClass::Management),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/routes", RouteClass::Management),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/routes/{alias}",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/downloads",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/chats", RouteClass::Management),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/chats/{id}",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/chats/{id}/messages",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(Some(Method::GET), "/api/v1/prompts", RouteClass::Management),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/prompts/{id}",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/benchmarks",
-        RouteClass::Management,
-    ),
-    RouteClassEntry::new(
-        Some(Method::GET),
-        "/api/v1/benchmarks/{id}",
-        RouteClass::Management,
-    ),
-    // -- Management writes (mutating `/api/v1/*`) ----------------
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/slots/{id}/pin",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::DELETE),
-        "/api/v1/slots/{id}",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/routes",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/downloads",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/chats",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::PUT),
-        "/api/v1/chats/{id}",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::DELETE),
-        "/api/v1/chats/{id}",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/chats/{id}/messages",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/prompts",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::PUT),
-        "/api/v1/prompts/{id}",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::DELETE),
-        "/api/v1/prompts/{id}",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/benchmarks/gate-report",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::POST),
-        "/api/v1/benchmarks",
-        RouteClass::ManagementWrite,
-    ),
-    RouteClassEntry::new(
-        Some(Method::DELETE),
-        "/api/v1/benchmarks/{id}",
-        RouteClass::ManagementWrite,
-    ),
-    // -- Prefix deny-by-default (unknown / wrong-method API) -----
-    RouteClassEntry::new(None, "/api/v1/{*path}", RouteClass::ManagementWrite),
-    RouteClassEntry::new(None, "/v1/{*path}", RouteClass::ManagementWrite),
-    // -- SPA fallback (public, GET only; handler unchanged) -------
-    RouteClassEntry::new(Some(Method::GET), "/{*path}", RouteClass::Public),
+/// Method discriminator for [`ROUTE_RUNS`] (`Method` itself
+/// is not `Copy`, so runs store this tag and
+/// [`build_route_classes`] maps it back per row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodTag {
+    Any,
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+impl MethodTag {
+    fn method(self) -> Option<Method> {
+        match self {
+            Self::Any => None,
+            Self::Get => Some(Method::GET),
+            Self::Post => Some(Method::POST),
+            Self::Put => Some(Method::PUT),
+            Self::Delete => Some(Method::DELETE),
+        }
+    }
+}
+
+/// One `(method, class)` run of pattern literals in table
+/// order. Grouped so `ROUTE_CLASSES` stays token-lean
+/// (Sonar duplication) without changing any entry or order —
+/// first-match classification depends on that order.
+struct RouteRun {
+    method: MethodTag,
+    class: RouteClass,
+    patterns: &'static [&'static str],
+}
+
+/// Grouped runs in exact table order: specific entries, then
+/// prefix deny-by-default entries, then the SPA fallback last.
+static ROUTE_RUNS: &[RouteRun] = &[
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Public,
+        patterns: &["/healthz", "/api/v1/auth/status"],
+    },
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Inference,
+        patterns: &["/v1/models"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::Inference,
+        patterns: &["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    },
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Management,
+        patterns: &[
+            "/api/v1/health",
+            "/api/v1/doctor",
+            "/api/v1/telemetry/stream",
+            "/api/v1/slots",
+            "/api/v1/slots/{id}/logs",
+            "/api/v1/recipes",
+            "/api/v1/runners",
+            "/api/v1/routes",
+            "/api/v1/routes/{alias}",
+            "/api/v1/downloads",
+            "/api/v1/chats",
+            "/api/v1/chats/{id}",
+            "/api/v1/chats/{id}/messages",
+            "/api/v1/prompts",
+            "/api/v1/prompts/{id}",
+            "/api/v1/benchmarks",
+            "/api/v1/benchmarks/{id}",
+        ],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/slots/{id}/pin"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/slots/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/routes", "/api/v1/downloads", "/api/v1/chats"],
+    },
+    RouteRun {
+        method: MethodTag::Put,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/chats/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/chats/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/chats/{id}/messages", "/api/v1/prompts"],
+    },
+    RouteRun {
+        method: MethodTag::Put,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/prompts/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/prompts/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/benchmarks/gate-report", "/api/v1/benchmarks"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/benchmarks/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Any,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/{*path}", "/v1/{*path}"],
+    },
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Public,
+        patterns: &["/{*path}"],
+    },
 ];
+
+fn build_route_classes() -> Vec<RouteClassEntry> {
+    let mut out = Vec::with_capacity(40);
+    for run in ROUTE_RUNS {
+        for pattern in run.patterns {
+            out.push(RouteClassEntry {
+                method: run.method.method(),
+                pattern,
+                class: run.class,
+            });
+        }
+    }
+    out
+}
+
+/// The route-class table (S-08), built once from
+/// [`ROUTE_RUNS`] preserving run/row order exactly.
+pub static ROUTE_CLASSES: std::sync::LazyLock<Vec<RouteClassEntry>> =
+    std::sync::LazyLock::new(build_route_classes);
 
 fn method_matches(entry_method: Option<&Method>, request_method: &Method) -> bool {
     match entry_method {
@@ -340,7 +339,7 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 /// mirroring Hal0's unclassified→admin rule.
 #[must_use]
 pub fn classify_route(method: &Method, path: &str) -> RouteClass {
-    for entry in ROUTE_CLASSES {
+    for entry in ROUTE_CLASSES.iter() {
         if method_matches(entry.method.as_ref(), method) && path_matches(entry.pattern, path) {
             return entry.class;
         }
@@ -622,7 +621,7 @@ mod tests {
     #[test]
     fn no_duplicate_method_pattern_classification() {
         let mut seen: BTreeMap<(String, &'static str), RouteClass> = BTreeMap::new();
-        for entry in ROUTE_CLASSES {
+        for entry in ROUTE_CLASSES.iter() {
             let method = entry
                 .method
                 .as_ref()
@@ -741,7 +740,7 @@ mod tests {
                  add a ROUTE_CLASSES row in authz.rs (S-08 ratchet)"
             );
         }
-        for entry in ROUTE_CLASSES {
+        for entry in ROUTE_CLASSES.iter() {
             let Some(method) = &entry.method else {
                 continue;
             };
@@ -758,7 +757,7 @@ mod tests {
         }
         // Ordering guard: prefix-deny rows precede the SPA
         // catch-all, and the catch-all is last.
-        let last = ROUTE_CLASSES.last().expect("table is non-empty");
+        let last = ROUTE_CLASSES.iter().last().expect("table is non-empty");
         assert_eq!(last.pattern, "/{*path}");
         assert_eq!(last.class, RouteClass::Public);
     }
