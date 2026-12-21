@@ -36,6 +36,8 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a signalled child to exit.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Bound for draining log pumps to EOF after child exit.
+const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A launch: the `Slot` record to update, the command to spawn, and
 /// the health-wait parameters.
@@ -82,6 +84,10 @@ pub struct SlotSupervisor {
     client: reqwest::Client,
     child: Option<Child>,
     slot: Option<Slot>,
+    /// Container identity (`--name`) in container mode; retained so
+    /// termination targets the container, not just the run client.
+    container_name: Option<String>,
+    container_runtime: Option<String>,
     logs: Arc<Mutex<VecDeque<String>>>,
     pump_tasks: Vec<JoinHandle<()>>,
 }
@@ -93,9 +99,9 @@ impl SlotSupervisor {
     pub fn new(adapter: Box<dyn EngineAdapter>) -> Self {
         Self {
             adapter,
-            // Bounded per-poll: an accept-and-stall peer must never
-            // wedge health polling past its deadline (the loop checks
-            // the deadline only BETWEEN polls).
+            // Bounded per-poll (2s): an accept-and-stall peer must
+            // not wedge health polling past its deadline. Fail fast
+            // on build error rather than falling back unbounded.
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .connect_timeout(Duration::from_secs(2))
@@ -103,6 +109,8 @@ impl SlotSupervisor {
                 .expect("health client build (bounded timeouts are required)"),
             child: None,
             slot: None,
+            container_name: None,
+            container_runtime: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             pump_tasks: Vec::new(),
         }
@@ -142,11 +150,15 @@ impl SlotSupervisor {
     }
 
     /// Polls `url` until it returns a success status or `timeout`
-    /// elapses. Returns whether a success was observed.
+    /// elapses. Returns whether a success was observed. One absolute
+    /// deadline bounds every pending request AND poll sleep.
     pub async fn wait_health(&self, url: &str, timeout: Duration, interval: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.health_ok(url).await {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if self.health_ok_bounded(url, remaining).await {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -179,6 +191,9 @@ impl SlotSupervisor {
         self.abort_pumps().await;
         lock_logs(&self.logs).clear();
 
+        self.container_name
+            .clone_from(&launch.command.container_name);
+        self.container_runtime = Some(launch.command.program.clone());
         let mut slot = launch.slot;
         slot.state = SlotState::Starting;
         slot.pid = None;
@@ -222,16 +237,20 @@ impl SlotSupervisor {
                     launch.health_url
                 );
                 self.child = None;
-                self.abort_pumps().await;
+                self.drain_pumps().await;
                 self.set_state(SlotState::Failed);
                 return Err(RuntimeError::InvalidLaunch(detail));
             }
-            if self.health_ok(&launch.health_url).await {
+            let remaining = launch
+                .health_timeout
+                .checked_sub(started.elapsed())
+                .unwrap_or(Duration::ZERO);
+            if self.health_ok_bounded(&launch.health_url, remaining).await {
                 break;
             }
             if started.elapsed() >= launch.health_timeout {
                 self.kill_and_reap().await;
-                self.abort_pumps().await;
+                self.drain_pumps().await;
                 self.set_state(SlotState::Failed);
                 return Err(RuntimeError::HealthTimeout {
                     url: launch.health_url.clone(),
@@ -259,9 +278,12 @@ impl SlotSupervisor {
             return Ok(());
         }
         self.set_state(SlotState::Stopping);
-        let pid = self.child.as_ref().and_then(Child::id);
-        if let Some(pid) = pid {
-            send_signal(pid, "-TERM").await;
+        if let Some(mut child) = self.child.take() {
+            let termed = self.terminate_child(&mut child, "-TERM").await;
+            self.child = Some(child);
+            if !termed {
+                warn_termination_failed("-TERM");
+            }
             let deadline = Instant::now() + STOP_GRACE;
             while self.poll_child().is_none() && Instant::now() < deadline {
                 tokio::time::sleep(EXIT_POLL_INTERVAL).await;
@@ -272,17 +294,23 @@ impl SlotSupervisor {
         } else if let Some(mut child) = self.child.take() {
             let _ = wait_bounded(&mut child).await;
         }
-        self.abort_pumps().await;
+        self.drain_pumps().await;
         self.set_state(SlotState::Stopped);
         Ok(())
     }
 
-    async fn health_ok(&self, url: &str) -> bool {
-        self.client
-            .get(url)
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
+    /// One health poll bounded by `budget` (in addition to the
+    /// client's own 2s timeouts): the caller's absolute deadline is
+    /// enforced even while a request is pending.
+    async fn health_ok_bounded(&self, url: &str, budget: Duration) -> bool {
+        let poll = async {
+            self.client
+                .get(url)
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+        };
+        tokio::time::timeout(budget, poll).await.unwrap_or(false)
     }
 
     /// `try_wait` without state changes; reaps the child on exit.
@@ -304,13 +332,62 @@ impl SlotSupervisor {
 
     async fn kill_and_reap(&mut self) {
         if let Some(mut child) = self.child.take() {
-            if let Some(pid) = child.id() {
-                send_signal(pid, "-KILL").await;
+            let terminated = self.terminate_child(&mut child, "-KILL").await;
+            if !terminated {
+                // Retention: put the child back so callers can retry
+                // termination instead of waiting on a live process.
+                self.child = Some(child);
+                return;
             }
             // SIGKILLed child should exit promptly; bound the reap
             // anyway (uninterruptible-sleep children must not hang
             // shutdown forever — a leaked zombie beats a hung Drop).
             let _ = wait_bounded(&mut child).await;
+        }
+    }
+
+    /// Terminates `child` with `signal`, VERIFYING the operation:
+    /// first the `kill` program, then the native `Child::kill`
+    /// fallback; container mode targets the container itself via
+    /// `podman/docker stop|kill` (signalling only the run client
+    /// does not stop the container).
+    async fn terminate_child(&self, child: &mut Child, signal: &str) -> bool {
+        if let Some(name) = self.container_name().map(str::to_string) {
+            let runtime = self
+                .container_runtime
+                .clone()
+                .unwrap_or_else(|| "podman".to_string());
+            return container_terminate(&runtime, &name, signal).await;
+        }
+        if let Some(pid) = child.id()
+            && send_signal(pid, signal).await
+        {
+            return true;
+        }
+        child.kill().await.is_ok()
+    }
+
+    fn container_name(&self) -> Option<&str> {
+        self.container_name.as_deref()
+    }
+
+    /// Lets pumps drain to EOF (bounded), then aborts stragglers.
+    /// Called AFTER child exit so short-lived diagnostics flushed
+    /// just before exit are retained, not discarded by abort.
+    async fn drain_pumps(&mut self) {
+        let drain = async {
+            for handle in self.pump_tasks.drain(..) {
+                let _ = handle.await;
+            }
+        };
+        if tokio::time::timeout(PUMP_DRAIN_TIMEOUT, drain)
+            .await
+            .is_err()
+        {
+            // Timeout: remaining handles were moved into the future
+            // and dropped with it (detached); abort is moot. Pumps
+            // only append to the ring, so detaching is safe.
+            tracing::warn!("log pump drain timed out; detaching pumps");
         }
     }
 
@@ -356,6 +433,29 @@ async fn wait_bounded(child: &mut Child) -> bool {
     tokio::time::timeout(REAP_TIMEOUT, child.wait())
         .await
         .is_ok_and(|result| result.is_ok())
+}
+
+fn warn_termination_failed(signal: &str) {
+    tracing::warn!(
+        signal,
+        "checked termination failed; escalating/falling back"
+    );
+}
+
+/// Terminates a container by name via the runtime CLI
+/// (`podman|docker stop|kill`), bounded. Signalling only the
+/// `run` client does NOT stop the container.
+async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
+    let verb = if signal == "-KILL" { "kill" } else { "stop" };
+    let run = Command::new(runtime)
+        .args([verb, name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .is_ok_and(|result| result.is_ok_and(|status| status.success()))
 }
 
 /// Sends `signal` (e.g. `-TERM`) to `pid` via the `kill` program.
@@ -410,6 +510,7 @@ mod tests {
             env: Vec::new(),
             mode: ExecutionMode::Native,
             container_image: None,
+            container_name: None,
         }
     }
 

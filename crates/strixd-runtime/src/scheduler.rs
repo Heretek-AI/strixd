@@ -449,6 +449,7 @@ mod tests {
                 env: Vec::new(),
                 mode: req.mode,
                 container_image: req.container_image.clone(),
+                container_name: None,
             })
         }
     }

@@ -7,9 +7,11 @@
 //! native mode execs the server binary directly, and container mode
 //! execs `podman`/`docker run ... <image> <binary> <args...>` with
 //! `--network=host`, `--device=/dev/kfd`, `--device=/dev/dri`, the
-//! model directory mounted read-only at `/models`, and (when
-//! configured) the `NVMe` tier directory mounted read-only at
-//! `/nvme`. Host networking is the documented upstream pattern for
+//! model directory mounted at `/models` (read-only generally;
+//! read-write for `project-maya`, whose model directory must be
+//! writable), and (when configured) the `NVMe` tier directory
+//! mounted read-only at `/nvme`. Host networking is the documented
+//! upstream pattern for
 //! `gufo` and keeps health checks trivial; the tradeoff is that the
 //! container shares the host network namespace.
 
@@ -103,6 +105,9 @@ pub struct LaunchCommand {
     pub mode: ExecutionMode,
     /// Container image when `mode` is `Container`.
     pub container_image: Option<String>,
+    /// Container `--name` when `mode` is `Container` (retained by
+    /// the supervisor for container-targeted termination).
+    pub container_name: Option<String>,
 }
 
 /// Builds launch commands and health URLs for one `Engine`.
@@ -197,6 +202,34 @@ fn host_model_dir(req: &LaunchRequest) -> &Path {
     }
 }
 
+/// Absolutizes a host path for container binds: a relative source
+/// (`weights/model.gguf`) would be interpreted by Docker/Podman as a
+/// NAMED VOLUME, not a host directory. Joins the current directory
+/// and lexically normalizes `.`/`..` without touching the filesystem.
+fn absolute_host_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
 fn container_model_path(req: &LaunchRequest) -> Result<String, RuntimeError> {
     let file_name = req.model_path.file_name().ok_or_else(|| {
         RuntimeError::InvalidLaunch(format!(
@@ -222,6 +255,7 @@ fn finish(
             env: req.env.clone(),
             mode: ExecutionMode::Native,
             container_image: None,
+            container_name: None,
         }),
         ExecutionMode::Container => {
             let image = req.container_image.clone().ok_or_else(|| {
@@ -247,21 +281,34 @@ fn finish(
                 // read-only for the other Engines; mount rw when the
                 // launched Engine is project-maya.
                 if req.recipe.engine == Engine::ProjectMaya {
-                    format!("{}:/models:rw", host_model_dir(req).display())
+                    format!(
+                        "{}:/models:rw",
+                        absolute_host_path(host_model_dir(req)).display()
+                    )
                 } else {
-                    format!("{}:/models:ro", host_model_dir(req).display())
+                    format!(
+                        "{}:/models:ro",
+                        absolute_host_path(host_model_dir(req)).display()
+                    )
                 },
             ];
             if let Some(nvme_dir) = &req.nvme_tier_dir {
                 args.push("-v".to_string());
-                args.push(format!("{}:/nvme:ro", nvme_dir.display()));
+                args.push(format!(
+                    "{}:/nvme:ro",
+                    absolute_host_path(nvme_dir).display()
+                ));
             }
             for (key, value) in &req.env {
                 args.push("-e".to_string());
                 args.push(format!("{key}={value}"));
             }
+            // --entrypoint (not a trailing binary arg): images such
+            // as llama.cpp's rocm target already set ENTRYPOINT to
+            // the server binary, so a trailing binary would arrive
+            // as a stray positional argument.
+            args.push(format!("--entrypoint={binary}"));
             args.push(image.clone());
-            args.push(binary.to_string());
             args.extend(engine_args);
             Ok(LaunchCommand {
                 program: req.container_runtime.program().to_string(),
@@ -269,6 +316,7 @@ fn finish(
                 env: req.env.clone(),
                 mode: ExecutionMode::Container,
                 container_image: Some(image),
+                container_name: Some(req.slot_name.clone()),
             })
         }
     }
@@ -413,19 +461,32 @@ fn build_libosmos_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, Ru
 /// `docs/NOTES.md`).
 #[allow(clippy::unnecessary_wraps)] // Infallible; uniform fn-pointer shape.
 fn build_project_maya_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
-    let model_dir = match req.mode {
-        ExecutionMode::Native => host_model_dir(req).display().to_string(),
-        ExecutionMode::Container => "/models".to_string(),
+    let _ = ctx; // context lives in the installed config (setup flags ignored on start)
+    // Installed-config start ONLY: upstream treats a non-empty
+    // `--model-dir` as a SETUP request (prompts on null stdin,
+    // rewrites maya-<model>.json, can download/build) — never pass
+    // it for serving. `model_path` for this Engine IS the
+    // `maya-<model>.json` config path (native) or its in-container
+    // counterpart under /models (container).
+    let config = match req.mode {
+        ExecutionMode::Native => model_arg(req)?,
+        ExecutionMode::Container => {
+            let file_name = req.model_path.file_name().ok_or_else(|| {
+                RuntimeError::InvalidLaunch(format!(
+                    "model path has no file name: {}",
+                    req.model_path.display()
+                ))
+            })?;
+            format!("/models/{}", file_name.to_string_lossy())
+        }
     };
     Ok(vec![
-        "--model-dir".to_string(),
-        model_dir,
+        "--config".to_string(),
+        config,
         "--host".to_string(),
         req.host.clone(),
         "--port".to_string(),
         req.port.to_string(),
-        "--context".to_string(),
-        ctx.to_string(),
     ])
 }
 
@@ -643,8 +704,8 @@ mod tests {
             "-v",
             models_mount,
             "/host/nvme:/nvme:ro",
+            &format!("--entrypoint={binary}"),
             "example.test/runner:1",
-            binary,
         ] {
             assert!(
                 command.args.iter().any(|arg| arg == expected),
@@ -662,7 +723,11 @@ mod tests {
             .iter()
             .position(|arg| arg == "example.test/runner:1")
             .expect("image present");
-        assert_eq!(command.args[image_at + 1], binary);
+        assert_eq!(
+            command.args[image_at - 1],
+            format!("--entrypoint={binary}"),
+            "binary must be passed via --entrypoint before the image"
+        );
     }
 
     #[test]
@@ -748,14 +813,12 @@ mod tests {
         assert_eq!(
             native.args,
             [
-                "--model-dir",
-                "/host/tier",
+                "--config",
+                "/host/tier/test-model.gguf",
                 "--host",
                 "127.0.0.1",
                 "--port",
                 "8811",
-                "--context",
-                "32768",
                 "--extra-test",
             ]
         );
@@ -764,7 +827,7 @@ mod tests {
         let container = project_maya_adapter()
             .build_command(&request(Engine::ProjectMaya, ExecutionMode::Container))
             .expect("container maya");
-        assert_container(&container, "maya.sh", "/models");
+        assert_container(&container, "maya.sh", "/models/test-model.gguf");
         assert_no_shell(&container);
     }
 

@@ -508,6 +508,7 @@ No flags were guessed. Method, with exact commands run from the
 $ for spec in "libosmos mrsirg97-rgb/libosmos" "project-maya mw00/project-maya" \
     "gufo gufo-org/gufo" "crucible-strix-halo jaedync/crucible-strix-halo" \
     "llama-cpp ggml-org/llama.cpp"; do
+    set -- $spec
     git clone --depth 1 --filter=blob:none --no-checkout \
       "https://github.com/$2.git" ".scratch/upstream/$1"
   done
@@ -631,8 +632,8 @@ and `search/code`), recorded per engine with upstream `file:line`.
   the canonical roster.
 - Container networking: `--network=host` with the `Engine`’s own
   `--host`/`--port` flags, `--device=/dev/kfd
-  --device=/dev/dri`, model parent mounted read-only at `/models`
-  (inner path `/models/<file>`), optional `nvme_tier_dir` mounted
+  --device=/dev/dri`, model parent mounted at `/models` (read-only generally; read-write for project-maya, whose `--model-dir` must be writable)
+  (inner path `/models/<file>`), optional `nvme_tier_dir` mounted read-only
   read-only at `/nvme`, image then binary then engine args —
   argv arrays only, never `sh -c`. Host networking follows
   Gufo’s upstream container example (`README.md:106`) and avoids
@@ -673,6 +674,44 @@ and `search/code`), recorded per engine with upstream `file:line`.
   `ChannelUnavailable`, `AmbiguousRunner`, `RunnerNotFound`,
   `InvalidManifest`, `InvalidLaunch`, `HealthTimeout`. No new
   dependencies (`reqwest`/`sha2`/`tokio` were already present).
+
+## M5 — CodeRabbit round-1 fixes (manual stacked-base review)
+
+Verified against live code/upstream during PR #19 closure:
+
+- **Absolute container binds.** Relative model parents (`weights/…`)
+  became Docker named volumes; `absolute_host_path` (current-dir join
+  + lexical `.`/`..` normalization) now absolutizes `/models` and
+  `/nvme` bind sources.
+- **`--entrypoint`.** The engine binary is passed via
+  `--entrypoint=<binary>` before the image (upstream llama.cpp rocm
+  image already sets `ENTRYPOINT ["/app/llama-server"]`; a trailing
+  binary arg would duplicate it).
+- **project-maya serving contract corrected.** Upstream treats a
+  non-empty `--model-dir` as a SETUP request (null-stdin prompts,
+  config rewrite, possible download/build). The adapter now starts
+  from the installed config only: `maya.sh --config <maya-<model>.json>
+  --host --port` (context lives in the config; setup flags are ignored
+  on an installed-config start). `model_path` for this Engine is the
+  config path.
+- **Registry redirect policy enforced for injected clients.**
+  `RunnerRegistryClient::new` now takes a `ClientBuilder` and installs
+  the shared no-downgrade redirect policy before building;
+  `with_client_unchecked` remains as a documented test seam.
+- **Supervisor bounds + checked termination.** Health polls are
+  bounded per-request (client 2s timeouts, fail-fast build) AND by
+  the caller's absolute deadline (`health_ok_bounded`); `kill`
+  invocations are timeout-bounded; TERM/KILL results are checked
+  with a native `Child::kill` fallback and child retention on
+  failure; child reaping is `wait_bounded` (5s); log pumps drain to
+  EOF (bounded 2s) before abort so exit diagnostics survive.
+- **Container termination targets the container.** The supervisor
+  retains the container `--name` + runtime program from the launch
+  command and terminates via `podman|docker stop|kill <name>`
+  (signalling only the `run` client does not stop the container).
+- **Docs.** Clone-loop `$spec` split fixed (`set -- $spec` before
+  `$1`/`$2`); model-mount docs state the project-maya read-write
+  exception.
 
 ## M5 — verification results
 
