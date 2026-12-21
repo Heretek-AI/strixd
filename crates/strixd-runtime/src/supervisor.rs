@@ -365,7 +365,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use crate::adapters::{LaunchCommand, LlamaCppAdapter};
+    use crate::adapters::{LaunchCommand, llama_cpp_adapter};
 
     fn slot() -> Slot {
         Slot {
@@ -432,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_start_captures_logs_and_stops_gracefully() {
         let (health_url, server) = spawn_health_server().await;
-        let mut supervisor = SlotSupervisor::new(Box::new(LlamaCppAdapter));
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
         // `yes` is a coreutils binary spawned by argv (no shell); it
         // prints `y` lines until stopped, exercising the log pump.
         let launch = SlotLaunch::new(slot(), command("yes", &[]), health_url)
@@ -482,7 +482,7 @@ mod tests {
     async fn sleep_child_reaches_running_via_sleep_argv() {
         // `sleep 30` by argv (not a shell) held by the health server.
         let (health_url, server) = spawn_health_server().await;
-        let mut supervisor = SlotSupervisor::new(Box::new(LlamaCppAdapter));
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
         let launch = SlotLaunch::new(slot(), command("sleep", &["30"]), health_url)
             .with_health(Duration::from_secs(5), Duration::from_millis(25));
         supervisor.start(launch).await.expect("start sleep");
@@ -495,7 +495,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_failure_kills_child_and_marks_failed() {
-        let mut supervisor = SlotSupervisor::new(Box::new(LlamaCppAdapter));
+        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
         let launch = SlotLaunch::new(slot(), command("sleep", &["30"]), closed_health_url())
             .with_health(Duration::from_millis(300), Duration::from_millis(25));
         let error = supervisor
@@ -519,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn wait_health_reports_false_on_timeout() {
         let (health_url, server) = spawn_health_server().await;
-        let supervisor = SlotSupervisor::new(Box::new(LlamaCppAdapter));
+        let supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
         assert!(
             supervisor
                 .wait_health(

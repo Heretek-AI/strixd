@@ -339,197 +339,208 @@ fn llamacpp_throughput(sample: &str) -> Option<f64> {
         })
 }
 
-/// `libosmos` adapter: `osmos-api --config <pack> --host --port --ctx`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LibosmosAdapter;
+/// One concrete `Engine` adapter parameterization.
+///
+/// All five Engines share the trait plumbing (host/port flags,
+/// model argument, container wrapping in `finish`); only the binary
+/// name, health path, metrics parser, and the engine-specific argv
+/// shape differ. Each adapter is a thin struct delegating to the
+/// `build_*_args` free function for its Engine (see `docs/NOTES.md`
+/// M5 for the verified upstream flags behind each shape).
+#[derive(Debug, Clone, Copy)]
+pub struct EngineSpec {
+    engine: Engine,
+    binary: &'static str,
+    health_path: &'static str,
+    build_args: fn(&LaunchRequest, &str) -> Result<Vec<String>, RuntimeError>,
+    parse_metrics: fn(&str) -> Option<f64>,
+}
 
-impl EngineAdapter for LibosmosAdapter {
+impl EngineAdapter for EngineSpec {
     fn engine(&self) -> Engine {
-        Engine::Libosmos
+        self.engine
     }
 
     fn binary_name(&self) -> &'static str {
-        "osmos-api"
+        self.binary
     }
 
     fn health_url(&self, host: &str, port: u16) -> String {
-        health_url_for(host, port, "/health")
+        health_url_for(host, port, self.health_path)
     }
 
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        let ctx = validate_request(self.engine(), req)?;
-        let args = vec![
-            "--config".to_string(),
-            model_arg(req)?,
-            "--host".to_string(),
-            req.host.clone(),
-            "--port".to_string(),
-            req.port.to_string(),
-            "--ctx".to_string(),
-            ctx,
-        ];
-        finish(self.binary_name(), args, req)
+        let ctx = validate_request(self.engine, req)?;
+        let args = (self.build_args)(req, &ctx)?;
+        finish(self.binary, args, req)
     }
 
     fn parse_metrics(&self, sample: &str) -> Option<f64> {
-        throughput_ratio(
-            sample,
-            "vllm:request_generation_tokens_sum",
-            "vllm:request_decode_time_seconds_sum",
-        )
+        (self.parse_metrics)(sample)
     }
 }
 
-/// `project-maya` adapter: the documented HTTP entry point is the
-/// `maya.sh` launcher (the engine binaries themselves speak a stdio
-/// `--serve` protocol only). `--model-dir` is the verified flag for
-/// existing local model folders and `--context` is a setup flag
-/// saved into the model config, so this adapter is best-effort
-/// from the upstream README/`docs/FLAGS.md` (see `docs/NOTES.md`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ProjectMayaAdapter;
+fn no_metrics(_sample: &str) -> Option<f64> {
+    None
+}
 
-impl EngineAdapter for ProjectMayaAdapter {
-    fn engine(&self) -> Engine {
-        Engine::ProjectMaya
-    }
+fn libosmos_metrics(sample: &str) -> Option<f64> {
+    throughput_ratio(
+        sample,
+        "vllm:request_generation_tokens_sum",
+        "vllm:request_decode_time_seconds_sum",
+    )
+}
 
-    fn binary_name(&self) -> &'static str {
-        "maya.sh"
-    }
+/// `libosmos`: `osmos-api --config <pack> --host --port --ctx`.
+fn build_libosmos_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
+    Ok(vec![
+        "--config".to_string(),
+        model_arg(req)?,
+        "--host".to_string(),
+        req.host.clone(),
+        "--port".to_string(),
+        req.port.to_string(),
+        "--ctx".to_string(),
+        ctx.to_string(),
+    ])
+}
 
-    fn health_url(&self, host: &str, port: u16) -> String {
-        health_url_for(host, port, "/health")
-    }
+/// `project-maya`: the documented HTTP entry point is the `maya.sh`
+/// launcher (engine binaries speak stdio `--serve` only);
+/// `--model-dir`/`--context` are setup flags saved into the model
+/// config, so this shape is best-effort from upstream docs (see
+/// `docs/NOTES.md`).
+#[allow(clippy::unnecessary_wraps)] // Infallible; uniform fn-pointer shape.
+fn build_project_maya_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
+    let model_dir = match req.mode {
+        ExecutionMode::Native => host_model_dir(req).display().to_string(),
+        ExecutionMode::Container => "/models".to_string(),
+    };
+    Ok(vec![
+        "--model-dir".to_string(),
+        model_dir,
+        "--host".to_string(),
+        req.host.clone(),
+        "--port".to_string(),
+        req.port.to_string(),
+        "--context".to_string(),
+        ctx.to_string(),
+    ])
+}
 
-    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        let ctx = validate_request(self.engine(), req)?;
-        let model_dir = match req.mode {
-            ExecutionMode::Native => host_model_dir(req).display().to_string(),
-            ExecutionMode::Container => "/models".to_string(),
-        };
-        let args = vec![
-            "--model-dir".to_string(),
-            model_dir,
-            "--host".to_string(),
-            req.host.clone(),
-            "--port".to_string(),
-            req.port.to_string(),
-            "--context".to_string(),
-            ctx,
-        ];
-        finish(self.binary_name(), args, req)
+/// `gufo`: `gufo serve --host --port llm --model <gguf> --context`.
+fn build_gufo_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
+    Ok(vec![
+        "serve".to_string(),
+        "--host".to_string(),
+        req.host.clone(),
+        "--port".to_string(),
+        req.port.to_string(),
+        "llm".to_string(),
+        "--model".to_string(),
+        model_arg(req)?,
+        "--context".to_string(),
+        ctx.to_string(),
+    ])
+}
+
+/// `crucible-strix-halo`: `crucible serve <checkpoint> --host --port --ctx`.
+fn build_crucible_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
+    Ok(vec![
+        "serve".to_string(),
+        model_arg(req)?,
+        "--host".to_string(),
+        req.host.clone(),
+        "--port".to_string(),
+        req.port.to_string(),
+        "--ctx".to_string(),
+        ctx.to_string(),
+    ])
+}
+
+/// `llama-cpp`: `llama-server --model <gguf> --host --port --ctx-size`.
+fn build_llama_cpp_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
+    Ok(vec![
+        "--model".to_string(),
+        model_arg(req)?,
+        "--host".to_string(),
+        req.host.clone(),
+        "--port".to_string(),
+        req.port.to_string(),
+        "--ctx-size".to_string(),
+        ctx.to_string(),
+    ])
+}
+
+/// Public adapter type for `libosmos` (`osmos-api`).
+pub type LibosmosAdapter = EngineSpec;
+/// Public adapter type for `project-maya` (`maya.sh`).
+pub type ProjectMayaAdapter = EngineSpec;
+/// Public adapter type for `gufo`.
+pub type GufoAdapter = EngineSpec;
+/// Public adapter type for `crucible-strix-halo`.
+pub type CrucibleAdapter = EngineSpec;
+/// Public adapter type for `llama-cpp` (`llama-server`).
+pub type LlamaCppAdapter = EngineSpec;
+
+/// Constructor for [`LibosmosAdapter`].
+#[must_use]
+pub const fn libosmos_adapter() -> LibosmosAdapter {
+    EngineSpec {
+        engine: Engine::Libosmos,
+        binary: "osmos-api",
+        health_path: "/health",
+        build_args: build_libosmos_args,
+        parse_metrics: libosmos_metrics,
     }
 }
 
-/// `gufo` adapter: `gufo serve --host --port llm --model <gguf> --context`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GufoAdapter;
-
-impl EngineAdapter for GufoAdapter {
-    fn engine(&self) -> Engine {
-        Engine::Gufo
-    }
-
-    fn binary_name(&self) -> &'static str {
-        "gufo"
-    }
-
-    fn health_url(&self, host: &str, port: u16) -> String {
-        health_url_for(host, port, "/ready")
-    }
-
-    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        let ctx = validate_request(self.engine(), req)?;
-        let args = vec![
-            "serve".to_string(),
-            "--host".to_string(),
-            req.host.clone(),
-            "--port".to_string(),
-            req.port.to_string(),
-            "llm".to_string(),
-            "--model".to_string(),
-            model_arg(req)?,
-            "--context".to_string(),
-            ctx,
-        ];
-        finish(self.binary_name(), args, req)
-    }
-
-    fn parse_metrics(&self, sample: &str) -> Option<f64> {
-        llamacpp_throughput(sample)
+/// Constructor for [`ProjectMayaAdapter`].
+#[must_use]
+pub const fn project_maya_adapter() -> ProjectMayaAdapter {
+    EngineSpec {
+        engine: Engine::ProjectMaya,
+        binary: "maya.sh",
+        health_path: "/health",
+        build_args: build_project_maya_args,
+        parse_metrics: no_metrics,
     }
 }
 
-/// `crucible-strix-halo` adapter:
-/// `crucible serve <checkpoint> --host --port --ctx`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CrucibleAdapter;
-
-impl EngineAdapter for CrucibleAdapter {
-    fn engine(&self) -> Engine {
-        Engine::CrucibleStrixHalo
-    }
-
-    fn binary_name(&self) -> &'static str {
-        "crucible"
-    }
-
-    fn health_url(&self, host: &str, port: u16) -> String {
-        health_url_for(host, port, "/health")
-    }
-
-    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        let ctx = validate_request(self.engine(), req)?;
-        let args = vec![
-            "serve".to_string(),
-            model_arg(req)?,
-            "--host".to_string(),
-            req.host.clone(),
-            "--port".to_string(),
-            req.port.to_string(),
-            "--ctx".to_string(),
-            ctx,
-        ];
-        finish(self.binary_name(), args, req)
+/// Constructor for [`GufoAdapter`].
+#[must_use]
+pub const fn gufo_adapter() -> GufoAdapter {
+    EngineSpec {
+        engine: Engine::Gufo,
+        binary: "gufo",
+        health_path: "/ready",
+        build_args: build_gufo_args,
+        parse_metrics: llamacpp_throughput,
     }
 }
 
-/// `llama-cpp` adapter:
-/// `llama-server --model <gguf> --host --port --ctx-size`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LlamaCppAdapter;
-
-impl EngineAdapter for LlamaCppAdapter {
-    fn engine(&self) -> Engine {
-        Engine::LlamaCpp
+/// Constructor for [`CrucibleAdapter`].
+#[must_use]
+pub const fn crucible_adapter() -> CrucibleAdapter {
+    EngineSpec {
+        engine: Engine::CrucibleStrixHalo,
+        binary: "crucible",
+        health_path: "/health",
+        build_args: build_crucible_args,
+        parse_metrics: no_metrics,
     }
+}
 
-    fn binary_name(&self) -> &'static str {
-        "llama-server"
-    }
-
-    fn health_url(&self, host: &str, port: u16) -> String {
-        health_url_for(host, port, "/health")
-    }
-
-    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        let ctx = validate_request(self.engine(), req)?;
-        let args = vec![
-            "--model".to_string(),
-            model_arg(req)?,
-            "--host".to_string(),
-            req.host.clone(),
-            "--port".to_string(),
-            req.port.to_string(),
-            "--ctx-size".to_string(),
-            ctx,
-        ];
-        finish(self.binary_name(), args, req)
-    }
-
-    fn parse_metrics(&self, sample: &str) -> Option<f64> {
-        llamacpp_throughput(sample)
+/// Constructor for [`LlamaCppAdapter`].
+#[must_use]
+pub const fn llama_cpp_adapter() -> LlamaCppAdapter {
+    EngineSpec {
+        engine: Engine::LlamaCpp,
+        binary: "llama-server",
+        health_path: "/health",
+        build_args: build_llama_cpp_args,
+        parse_metrics: llamacpp_throughput,
     }
 }
 
@@ -537,11 +548,11 @@ impl EngineAdapter for LlamaCppAdapter {
 #[must_use]
 pub fn adapter_for(engine: Engine) -> Box<dyn EngineAdapter> {
     match engine {
-        Engine::Libosmos => Box::new(LibosmosAdapter),
-        Engine::ProjectMaya => Box::new(ProjectMayaAdapter),
-        Engine::Gufo => Box::new(GufoAdapter),
-        Engine::CrucibleStrixHalo => Box::new(CrucibleAdapter),
-        Engine::LlamaCpp => Box::new(LlamaCppAdapter),
+        Engine::Libosmos => Box::new(libosmos_adapter()),
+        Engine::ProjectMaya => Box::new(project_maya_adapter()),
+        Engine::Gufo => Box::new(gufo_adapter()),
+        Engine::CrucibleStrixHalo => Box::new(crucible_adapter()),
+        Engine::LlamaCpp => Box::new(llama_cpp_adapter()),
     }
 }
 
@@ -677,30 +688,30 @@ mod tests {
     #[test]
     fn health_urls_match_verified_paths() {
         assert_eq!(
-            LibosmosAdapter.health_url("127.0.0.1", 8091),
+            libosmos_adapter().health_url("127.0.0.1", 8091),
             "http://127.0.0.1:8091/health"
         );
         assert_eq!(
-            ProjectMayaAdapter.health_url("127.0.0.1", 8080),
+            project_maya_adapter().health_url("127.0.0.1", 8080),
             "http://127.0.0.1:8080/health"
         );
         assert_eq!(
-            GufoAdapter.health_url("127.0.0.1", 8080),
+            gufo_adapter().health_url("127.0.0.1", 8080),
             "http://127.0.0.1:8080/ready"
         );
         assert_eq!(
-            CrucibleAdapter.health_url("127.0.0.1", 8790),
+            crucible_adapter().health_url("127.0.0.1", 8790),
             "http://127.0.0.1:8790/health"
         );
         assert_eq!(
-            LlamaCppAdapter.health_url("::1", 8080),
+            llama_cpp_adapter().health_url("::1", 8080),
             "http://[::1]:8080/health"
         );
     }
 
     #[test]
     fn libosmos_native_and_container_commands() {
-        let native = LibosmosAdapter
+        let native = libosmos_adapter()
             .build_command(&request(Engine::Libosmos, ExecutionMode::Native))
             .expect("native libosmos");
         assert_eq!(native.program, "osmos-api");
@@ -721,7 +732,7 @@ mod tests {
         );
         assert_no_shell(&native);
 
-        let container = LibosmosAdapter
+        let container = libosmos_adapter()
             .build_command(&request(Engine::Libosmos, ExecutionMode::Container))
             .expect("container libosmos");
         assert_container(&container, "osmos-api", "/models/test-model.gguf");
@@ -730,7 +741,7 @@ mod tests {
 
     #[test]
     fn project_maya_native_and_container_commands() {
-        let native = ProjectMayaAdapter
+        let native = project_maya_adapter()
             .build_command(&request(Engine::ProjectMaya, ExecutionMode::Native))
             .expect("native maya");
         assert_eq!(native.program, "maya.sh");
@@ -750,7 +761,7 @@ mod tests {
         );
         assert_no_shell(&native);
 
-        let container = ProjectMayaAdapter
+        let container = project_maya_adapter()
             .build_command(&request(Engine::ProjectMaya, ExecutionMode::Container))
             .expect("container maya");
         assert_container(&container, "maya.sh", "/models");
@@ -759,7 +770,7 @@ mod tests {
 
     #[test]
     fn gufo_native_and_container_commands() {
-        let native = GufoAdapter
+        let native = gufo_adapter()
             .build_command(&request(Engine::Gufo, ExecutionMode::Native))
             .expect("native gufo");
         assert_eq!(native.program, "gufo");
@@ -781,7 +792,7 @@ mod tests {
         );
         assert_no_shell(&native);
 
-        let container = GufoAdapter
+        let container = gufo_adapter()
             .build_command(&request(Engine::Gufo, ExecutionMode::Container))
             .expect("container gufo");
         assert_container(&container, "gufo", "/models/test-model.gguf");
@@ -790,7 +801,7 @@ mod tests {
 
     #[test]
     fn crucible_native_and_container_commands() {
-        let native = CrucibleAdapter
+        let native = crucible_adapter()
             .build_command(&request(Engine::CrucibleStrixHalo, ExecutionMode::Native))
             .expect("native crucible");
         assert_eq!(native.program, "crucible");
@@ -810,7 +821,7 @@ mod tests {
         );
         assert_no_shell(&native);
 
-        let container = CrucibleAdapter
+        let container = crucible_adapter()
             .build_command(&request(
                 Engine::CrucibleStrixHalo,
                 ExecutionMode::Container,
@@ -822,7 +833,7 @@ mod tests {
 
     #[test]
     fn llama_cpp_native_and_container_commands() {
-        let native = LlamaCppAdapter
+        let native = llama_cpp_adapter()
             .build_command(&request(Engine::LlamaCpp, ExecutionMode::Native))
             .expect("native llama");
         assert_eq!(native.program, "llama-server");
@@ -844,7 +855,7 @@ mod tests {
 
         let mut docker_req = request(Engine::LlamaCpp, ExecutionMode::Container);
         docker_req.container_runtime = ContainerRuntime::Docker;
-        let container = LlamaCppAdapter
+        let container = llama_cpp_adapter()
             .build_command(&docker_req)
             .expect("docker llama");
         assert_eq!(container.program, "docker");
@@ -857,7 +868,7 @@ mod tests {
     fn container_without_image_and_engine_mismatch_are_rejected() {
         let mut req = request(Engine::LlamaCpp, ExecutionMode::Container);
         req.container_image = None;
-        let error = LlamaCppAdapter
+        let error = llama_cpp_adapter()
             .build_command(&req)
             .expect_err("container without image must fail");
         assert!(
@@ -866,7 +877,7 @@ mod tests {
         );
 
         let mismatched = request(Engine::Gufo, ExecutionMode::Native);
-        let error = LlamaCppAdapter
+        let error = llama_cpp_adapter()
             .build_command(&mismatched)
             .expect_err("engine mismatch must fail");
         assert!(
@@ -879,23 +890,26 @@ mod tests {
     fn parse_metrics_uses_verified_prometheus_formats() {
         let llama_sample = "# TYPE llamacpp:predicted_tokens_seconds gauge\n\
             llamacpp:predicted_tokens_seconds 42.5\n";
-        assert_eq!(LlamaCppAdapter.parse_metrics(llama_sample), Some(42.5));
-        assert_eq!(GufoAdapter.parse_metrics(llama_sample), Some(42.5));
+        assert_eq!(llama_cpp_adapter().parse_metrics(llama_sample), Some(42.5));
+        assert_eq!(gufo_adapter().parse_metrics(llama_sample), Some(42.5));
 
         let llama_ratio = "llamacpp:tokens_predicted_total 1000\n\
             llamacpp:tokens_predicted_seconds_total 20\n";
-        assert_eq!(LlamaCppAdapter.parse_metrics(llama_ratio), Some(50.0));
+        assert_eq!(llama_cpp_adapter().parse_metrics(llama_ratio), Some(50.0));
 
         let libosmos_sample = "vllm:request_generation_tokens_sum{model_name=\"m\"} 900\n\
             vllm:request_decode_time_seconds_sum{model_name=\"m\"} 30.000000\n";
-        assert_eq!(LibosmosAdapter.parse_metrics(libosmos_sample), Some(30.0));
+        assert_eq!(
+            libosmos_adapter().parse_metrics(libosmos_sample),
+            Some(30.0)
+        );
 
         // No verified /metrics format upstream for these two engines.
-        assert_eq!(ProjectMayaAdapter.parse_metrics(llama_sample), None);
-        assert_eq!(CrucibleAdapter.parse_metrics(llama_sample), None);
-        assert_eq!(LlamaCppAdapter.parse_metrics("not metrics"), None);
+        assert_eq!(project_maya_adapter().parse_metrics(llama_sample), None);
+        assert_eq!(crucible_adapter().parse_metrics(llama_sample), None);
+        assert_eq!(llama_cpp_adapter().parse_metrics("not metrics"), None);
         assert_eq!(
-            LlamaCppAdapter.parse_metrics("llamacpp:predicted_tokens_seconds NaN\n"),
+            llama_cpp_adapter().parse_metrics("llamacpp:predicted_tokens_seconds NaN\n"),
             None
         );
     }
