@@ -450,6 +450,39 @@ impl AuditSpec {
     }
 }
 
+/// The two audit extensions every mutating handler extracts,
+/// packed so [`audited`] stays within argument limits.
+struct AuditCtx(
+    Option<Extension<crate::authz::ActorInfo>>,
+    Option<Extension<crate::RequestId>>,
+);
+
+/// Builds the [`AuditSpec`] from `ctx` and runs [`with_audit`]
+/// (the shared shape of all 14 mutating handlers).
+async fn audited<Fut>(
+    state: GatewayState,
+    ctx: AuditCtx,
+    action: &'static str,
+    target: String,
+    before: Option<Value>,
+    map_after: impl FnOnce(&mut Value),
+    fut: Fut,
+) -> Response
+where
+    Fut: std::future::Future<Output = Response>,
+{
+    let AuditCtx(actor, request_id) = ctx;
+    let spec = AuditSpec::from_extensions(
+        &state,
+        actor.as_ref(),
+        request_id.as_ref(),
+        action,
+        &target,
+        before,
+    );
+    with_audit(&state, spec, map_after, fut).await
+}
+
 /// Runs one management mutation and records its durable audit row
 /// afterwards (S-12; the Hal0 `record_action` precedent: outcome
 /// recorded AFTER the body runs, ok and error alike, then the
@@ -804,18 +837,12 @@ async fn pin_slot(
     body: Bytes,
 ) -> Response {
     let before = slot_snapshot_value(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "slot.pin",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         pin_slot_inner(state, id, body),
     )
@@ -841,16 +868,16 @@ async fn unload_slot(
     Path(id): Path<String>,
 ) -> Response {
     let before = slot_snapshot_value(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "slot.unload",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(&state.clone(), spec, |_| {}, unload_slot_inner(state, id)).await
+        |_| {},
+        unload_slot_inner(state, id),
+    )
+    .await
 }
 
 async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
@@ -1188,18 +1215,12 @@ async fn create_route(
     body: Bytes,
 ) -> Response {
     let target = peek_body_string(&body, "alias");
-    let audit_target = target.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "route.create",
-        &audit_target,
+        target.clone(),
         None,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         create_route_inner(state, body),
     )
@@ -1528,18 +1549,12 @@ async fn create_download(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let audit_target = String::new();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "download.create",
-        &audit_target,
+        String::new(),
         None,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         create_download_inner(state, body),
     )
@@ -1761,16 +1776,16 @@ async fn create_chat(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let audit_target = String::new();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "chat.create",
-        &audit_target,
+        String::new(),
         None,
-    );
-    with_audit(&state.clone(), spec, |_| {}, create_chat_inner(state, body)).await
+        |_| {},
+        create_chat_inner(state, body),
+    )
+    .await
 }
 
 async fn create_chat_inner(state: GatewayState, body: Bytes) -> Response {
@@ -1833,18 +1848,12 @@ async fn update_chat(
     body: Bytes,
 ) -> Response {
     let before = existing_chat_value(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "chat.update",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         update_chat_inner(state, id, body),
     )
@@ -1887,16 +1896,16 @@ async fn delete_chat(
     Path(id): Path<String>,
 ) -> Response {
     let before = existing_chat_value(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "chat.delete",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(&state.clone(), spec, |_| {}, delete_chat_inner(state, id)).await
+        |_| {},
+        delete_chat_inner(state, id),
+    )
+    .await
 }
 
 async fn delete_chat_inner(state: GatewayState, id: String) -> Response {
@@ -1946,18 +1955,12 @@ async fn create_message(
 ) -> Response {
     // Data minimization (S-12): the message `content` is user
     // content — the audit snapshot keeps metadata only.
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "chat_message.create",
-        &audit_target,
+        id.clone(),
         None,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |value| strip_snapshot_keys(value, &["content"]),
         create_message_inner(state, id, body),
     )
@@ -2022,18 +2025,12 @@ async fn create_prompt(
 ) -> Response {
     // Data minimization (S-12): prompt `body`/`system_prompt` are
     // user content — the audit snapshot keeps metadata only.
-    let audit_target = String::new();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "prompt.create",
-        &audit_target,
+        String::new(),
         None,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |value| strip_snapshot_keys(value, &["body", "system_prompt"]),
         create_prompt_inner(state, body),
     )
@@ -2095,18 +2092,12 @@ async fn update_prompt(
     body: Bytes,
 ) -> Response {
     let before = existing_prompt_metadata(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "prompt.update",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |value| strip_snapshot_keys(value, &["body", "system_prompt"]),
         update_prompt_inner(state, id, body),
     )
@@ -2162,16 +2153,16 @@ async fn delete_prompt(
     Path(id): Path<String>,
 ) -> Response {
     let before = existing_prompt_metadata(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "prompt.delete",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(&state.clone(), spec, |_| {}, delete_prompt_inner(state, id)).await
+        |_| {},
+        delete_prompt_inner(state, id),
+    )
+    .await
 }
 
 async fn delete_prompt_inner(state: GatewayState, id: String) -> Response {
@@ -2221,18 +2212,12 @@ async fn create_benchmark(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let audit_target = String::new();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "benchmark.create",
-        &audit_target,
+        String::new(),
         None,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         create_benchmark_inner(state, body),
     )
@@ -2320,18 +2305,12 @@ async fn delete_benchmark(
     Path(id): Path<String>,
 ) -> Response {
     let before = existing_benchmark_value(&state, &id).await;
-    let audit_target = id.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "benchmark.delete",
-        &audit_target,
+        id.clone(),
         before,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         delete_benchmark_inner(state, id),
     )
@@ -2470,18 +2449,12 @@ async fn create_gate_report(
     body: Bytes,
 ) -> Response {
     let target = peek_body_string(&body, "runner_id");
-    let audit_target = target.clone();
-    let spec = AuditSpec::from_extensions(
-        &state,
-        actor.as_ref(),
-        request_id.as_ref(),
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
         "gate_report.create",
-        &audit_target,
+        target.clone(),
         None,
-    );
-    with_audit(
-        &state.clone(),
-        spec,
         |_| {},
         create_gate_report_inner(state, body),
     )
