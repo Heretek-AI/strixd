@@ -106,3 +106,112 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 That test loaded `strixd-runners/runners.json` (asserting 8 runners) and all
 five `strixd-recipes/recipes/*/*.toml` files (asserting each parsed `id`
 matches its path) via `RunnerManifest::from_json` and `Recipe::from_toml`.
+
+## M2 — `sqlx` / `uuid` API verification
+
+Verified before adding dependencies (no guessed flags or APIs):
+
+```text
+$ cargo search sqlx
+sqlx = "0.9.1"                          # The Rust SQL Toolkit...
+$ cargo search uuid
+uuid = "1.29.3"                   # A library to generate and parse UUIDs.
+$ cargo info sqlx@0.9.1
+version: 0.9.1
+license: MIT OR Apache-2.0
+rust-version: 1.94.0
+$ grep -n "runtime-tokio\|^sqlite \|^uuid =\|^migrate =" ~/.cargo/registry/src/*/sqlx-0.9.1/Cargo.toml
+runtime-tokio = [
+sqlite = [
+migrate = [
+uuid = [
+```
+
+So `sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio",
+"migrate", "uuid"] }` exists as written (the `sqlite` feature bundles the
+C `SQLite` amalgamation via `libsqlite3-sys`, so no system library or TLS
+feature is needed offline). `uuid = { version = "1", features = ["v4"] }`
+resolves to `1.29.3` in `Cargo.lock`. `sqlx::migrate!("./migrations")`,
+`SqliteConnectOptions::journal_mode(SqliteJournalMode::Wal)`,
+`.foreign_keys(true)`, and `SqlitePoolOptions::connect_with` were checked
+in the local registry sources for `sqlx 0.9.1` / `sqlx-sqlite 0.9.1`
+before use. Queries use the runtime `query` / `query_as` APIs (no
+compile-time `query!` macros, so no `DATABASE_URL` is needed at build).
+
+Discovery while compiling: `sqlx-sqlite` implements `Decode` but not
+`Encode` for `u64` (first build failed with `the trait bound
+'u64: sqlx::Encode<'_, Sqlite>' is not satisfied`), because `SQLite`
+`INTEGER` is signed 64-bit. Byte-count record fields therefore use `i64`
+(non-negative `CHECK` constraints in `0001_init.sql`); `u32` pids still
+encode directly.
+
+## M2 — store design decisions
+
+- No `strixd-core` dependency: `strixd-store` defines its own record
+  structs (`SlotRecord`, `DownloadRecord`, `ApiKeyRecord`, `ChatRecord`,
+  `ChatMessageRecord`, `PromptRecord`, `BenchmarkRecord`) mirroring the
+  tables, so persistence does not force domain-type changes. Callers in
+  later milestones map explicitly. `publish = false` was added to
+  `strixd-store` anyway as an internal crate (IMPLEMENTATION_PROMPT
+  Section 7, gotcha 2), so a future internal path dependency cannot break
+  `cargo deny` wildcard rules.
+- `0001_init.sql` uses `CREATE TABLE IF NOT EXISTS`: the `sqlx` migrator
+  already records applied versions and runs each migration once, so this
+  is belt-and-braces for manual reuse, not the versioning mechanism.
+- Pool init runs `PRAGMA foreign_keys=ON` and `PRAGMA
+  journal_mode=WAL`, and also sets both via `SqliteConnectOptions` so
+  every pooled connection inherits them. On `sqlite::memory:` the `WAL`
+  pragma returns `memory` and is not an error (covered by a test); on a
+  file database it returns `wal` (also tested, with
+  `PRAGMA foreign_keys` returning `1`).
+- `chat_messages.chat_id` is a real foreign key to `chats(id)` with
+  `ON DELETE CASCADE`: inserting a message for a missing chat fails, and
+  deleting a chat removes its messages (both tested).
+- `api_keys.key_hash` stores only the `SHA-256` hex digest, mirroring
+  `ApiKeyConfig`; `get_api_key_by_hash` supports later auth lookups.
+- `Store::connect(&Path)` creates the file if missing, `connect_memory()`
+  uses `sqlite::memory:` with a single-connection pool (each pooled
+  connection would otherwise see a different in-memory database), and
+  `connect_url(&str)` covers both shapes.
+
+## M2 — review fixes: MSRV, pool expiry, memory-URL decoding, `NaN` benchmarks
+
+Verified against live sources during PR #15 review (all four findings
+reproduced before fixing):
+
+- **MSRV raised 1.88 → 1.94 (intentional, docs updated together).**
+  `sqlx 0.9.1` declares `rust-version = "1.94.0"` (`cargo info
+  sqlx@0.9.1`), conflicting with the workspace `rust-version = "1.88"`.
+  Downgrading to `sqlx 0.8.6` is not viable: it pins
+  `libsqlite3-sys = "=0.30.1"` exactly (see
+  `~/.cargo/registry/src/*/sqlx-sqlite-0.8.6/Cargo.toml`), which
+  `cargo deny check advisories` flags as RUSTSEC-2026-0459
+  (CVE-2026-119375, bundled SQLite < 3.54.0) — even with the
+  `sqlite-unbundled` feature, which still resolves 0.30.1. `sqlx 0.9.1`
+  allows `libsqlite3-sys >=0.30.1, <0.41.0`; lockfile pins 0.40.0
+  (patched). `uuid 1.29.3` needs Rust 1.89, subsumed by 1.94. CI
+  installs stable, so no workflow change was needed. Updated
+  `Cargo.toml` `rust-version` and `docs/IMPLEMENTATION_PROMPT.md`
+  Section 3 together.
+- **Memory pools never expire.** `sqlx-core` pool defaults are
+  `idle_timeout = 600s`, `max_lifetime = 1800s`
+  (`~/.cargo/registry/src/*/sqlx-core-0.9.1/src/pool/options.rs:161-162`),
+  which can reap the sole `sqlite::memory:` connection and discard the
+  database. `connect_memory()` and the memory branch of
+  `connect_url()` now set `.idle_timeout(None).max_lifetime(None)`;
+  regression test `memory_store_connection_never_expires` asserts
+  `Store::is_memory()` plus record retention.
+- **Memory-URL detection decodes query params.** `sqlx-sqlite` parses
+  `mode` via `url::form_urlencoded` (see `options/parse.rs`), so
+  `mode=%6demory` is `memory`. The substring check missed that and
+  picked 5 connections (each private-cache connection a separate DB).
+  `is_memory_url()` now decodes with the `url` crate (workspace dep);
+  test `connect_url_detects_memory_after_decoding` covers plain,
+  encoded, and `:memory:` URLs.
+- **`NaN` benchmark measurements rejected.** `SQLite` stores `NaN` as
+  `NULL` in the nullable `REAL` columns, while `insert_benchmark`
+  returned the original record (`Some(NaN)`), so the returned value
+  differed from a later read. `insert_benchmark`/`update_benchmark`
+  now return `StoreError::InvalidBenchmarkMeasurement(field)` before
+  executing; regression test `benchmark_rejects_nan_measurements`
+  covers all three fields.

@@ -1,11 +1,32 @@
-use thiserror::Error;
+//! `SQLite` persistence for `strixd` runtime state.
+//!
+//! The `Store` owns a `SQLite` connection pool opened in `WAL` journal
+//! mode with foreign-key enforcement enabled. Embedded migrations create
+//! the `Slot`, download, API key, chat, prompt, and benchmark tables used
+//! by later milestones. Timestamps are Unix epoch milliseconds unless a
+//! column name says otherwise.
 
-/// SQLite persistence layer for runtime state, downloads, chat history,
-/// prompt library, and benchmark runs. Implemented in Milestone M2.
+use std::path::Path;
+use std::str::FromStr;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Embedded migrations from `./migrations`, applied on every connect.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Errors returned by the `Store`.
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("store not initialized")]
     Uninitialized,
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] sqlx::Error),
+    #[error("migration failed: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("invalid benchmark measurement: {0} must not be NaN")]
+    InvalidBenchmarkMeasurement(&'static str),
 }
 
 #[must_use]
@@ -13,12 +34,1322 @@ pub const fn schema_version() -> u32 {
     1
 }
 
+/// New random text id (`uuid` v4) for a record primary key.
+#[must_use]
+pub fn new_record_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// One persisted `Slot`: a supervised `Engine` serving a `Recipe`.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct SlotRecord {
+    pub id: String,
+    pub recipe_id: String,
+    pub engine: String,
+    pub state: String,
+    pub pinned: bool,
+    pub estimated_ram_bytes: i64,
+    pub pid: Option<u32>,
+    pub last_used_at_unix_ms: i64,
+    pub created_at: i64,
+}
+
+/// One persisted download into the `Tier Store`.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct DownloadRecord {
+    pub id: String,
+    pub recipe_id: Option<String>,
+    pub source: String,
+    pub dest_path: String,
+    pub total_bytes: Option<i64>,
+    pub downloaded_bytes: i64,
+    pub sha256: Option<String>,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One persisted API key. `key_hash` is a `SHA-256` hex digest, never the
+/// plaintext bearer key.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub label: String,
+    pub key_hash: String,
+    pub created_at_unix_ms: Option<i64>,
+    pub disabled: bool,
+}
+
+/// One persisted chat conversation bound to a `Route` or a `Recipe`.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ChatRecord {
+    pub id: String,
+    pub title: String,
+    pub route_alias: Option<String>,
+    pub recipe_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One message inside a [`ChatRecord`]; deleted with its chat.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ChatMessageRecord {
+    pub id: String,
+    pub chat_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+/// One reusable prompt-library entry.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct PromptRecord {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub system_prompt: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One persisted benchmark run for a `Recipe` or `Route`.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct BenchmarkRecord {
+    pub id: String,
+    pub recipe_id: Option<String>,
+    pub route: Option<String>,
+    pub engine: String,
+    pub ttft_ms: Option<f64>,
+    pub prefill_tok_s: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    pub peak_gtt_bytes: Option<i64>,
+    pub peak_vram_bytes: Option<i64>,
+    pub created_at: i64,
+    pub notes: Option<String>,
+    pub report_json: Option<String>,
+}
+
+/// `SQLite` store backed by a pooled `WAL` database.
+#[derive(Debug, Clone)]
+pub struct Store {
+    pool: SqlitePool,
+    /// Whether the database is in-memory `SQLite` (tracked separately
+    /// from pool settings; see `is_memory_url`).
+    in_memory: bool,
+}
+
+impl Store {
+    /// The underlying connection pool.
+    #[must_use]
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Opens (creating if missing) the `SQLite` file at `path`, enables
+    /// `WAL` plus foreign-key enforcement, and runs embedded migrations.
+    pub async fn connect(path: &Path) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await?;
+        Self::init(pool, false).await
+    }
+
+    /// Opens an in-memory `SQLite` database (`sqlite::memory:`) with a
+    /// single-connection pool, then runs embedded migrations. `WAL` is a
+    /// no-op for in-memory databases and is handled gracefully. Idle and
+    /// lifetime expiry are disabled so pool maintenance cannot reap the
+    /// sole connection (which would discard the database), and
+    /// `test_before_acquire(false)` ensures a cancelled `acquire` cannot
+    /// drop it either (per `sqlx` pool docs).
+    pub async fn connect_memory() -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .test_before_acquire(false)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(options)
+            .await?;
+        Self::init(pool, true).await
+    }
+
+    /// Opens the `SQLite` database at `url` (for example
+    /// `sqlite:data.db` or `sqlite::memory:`), enables `WAL` plus
+    /// foreign-key enforcement, and runs embedded migrations. Memory
+    /// databases are detected after decoding query parameters (matching
+    /// `sqlx` parsing) and get a single non-expiring connection.
+    pub async fn connect_url(url: &str) -> Result<Self, StoreError> {
+        let is_memory = is_memory_url(url);
+        let options = SqliteConnectOptions::from_str(url)?
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .create_if_missing(true);
+        let pool_options = if is_memory {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .test_before_acquire(false)
+                .idle_timeout(None)
+                .max_lifetime(None)
+        } else {
+            SqlitePoolOptions::new().max_connections(5)
+        };
+        let pool = pool_options.connect_with(options).await?;
+        Self::init(pool, is_memory).await
+    }
+
+    /// Whether the underlying database is in-memory `SQLite`.
+    #[must_use]
+    pub const fn is_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    async fn init(pool: SqlitePool, in_memory: bool) -> Result<Self, StoreError> {
+        sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+        // On a file database this switches (or confirms) `WAL` mode; on an
+        // in-memory database it returns `memory` and is not an error.
+        let _journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+            .fetch_one(&pool)
+            .await?;
+        MIGRATOR.run(&pool).await?;
+        Ok(Self { pool, in_memory })
+    }
+
+    /// Re-runs embedded migrations. Already-applied migrations are skipped
+    /// by the migrator's own bookkeeping table.
+    pub async fn run_migrations(&self) -> Result<(), StoreError> {
+        MIGRATOR.run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Inserts a `Slot` record and returns it.
+    pub async fn insert_slot(&self, record: &SlotRecord) -> Result<SlotRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO slots (id, recipe_id, engine, state, pinned, \
+             estimated_ram_bytes, pid, last_used_at_unix_ms, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.recipe_id)
+        .bind(&record.engine)
+        .bind(&record.state)
+        .bind(record.pinned)
+        .bind(record.estimated_ram_bytes)
+        .bind(record.pid)
+        .bind(record.last_used_at_unix_ms)
+        .bind(record.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one `Slot` by id, if present.
+    pub async fn get_slot(&self, id: &str) -> Result<Option<SlotRecord>, StoreError> {
+        let record = sqlx::query_as::<_, SlotRecord>(
+            "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
+             pid, last_used_at_unix_ms, created_at FROM slots WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all `Slot` records oldest-first.
+    pub async fn list_slots(&self) -> Result<Vec<SlotRecord>, StoreError> {
+        let records = sqlx::query_as::<_, SlotRecord>(
+            "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
+             pid, last_used_at_unix_ms, created_at FROM slots \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one `Slot` record; returns `true` if a row matched.
+    pub async fn update_slot(&self, record: &SlotRecord) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE slots SET recipe_id = ?, engine = ?, state = ?, pinned = ?, \
+             estimated_ram_bytes = ?, pid = ?, last_used_at_unix_ms = ?, \
+             created_at = ? WHERE id = ?",
+        )
+        .bind(&record.recipe_id)
+        .bind(&record.engine)
+        .bind(&record.state)
+        .bind(record.pinned)
+        .bind(record.estimated_ram_bytes)
+        .bind(record.pid)
+        .bind(record.last_used_at_unix_ms)
+        .bind(record.created_at)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one `Slot` by id; returns `true` if a row was removed.
+    pub async fn delete_slot(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM slots WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts a download record and returns it.
+    pub async fn insert_download(
+        &self,
+        record: &DownloadRecord,
+    ) -> Result<DownloadRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO downloads (id, recipe_id, source, dest_path, total_bytes, \
+             downloaded_bytes, sha256, state, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.recipe_id)
+        .bind(&record.source)
+        .bind(&record.dest_path)
+        .bind(record.total_bytes)
+        .bind(record.downloaded_bytes)
+        .bind(&record.sha256)
+        .bind(&record.state)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one download by id, if present.
+    pub async fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>, StoreError> {
+        let record = sqlx::query_as::<_, DownloadRecord>(
+            "SELECT id, recipe_id, source, dest_path, total_bytes, \
+             downloaded_bytes, sha256, state, created_at, updated_at \
+             FROM downloads WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all download records oldest-first.
+    pub async fn list_downloads(&self) -> Result<Vec<DownloadRecord>, StoreError> {
+        let records = sqlx::query_as::<_, DownloadRecord>(
+            "SELECT id, recipe_id, source, dest_path, total_bytes, \
+             downloaded_bytes, sha256, state, created_at, updated_at \
+             FROM downloads ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one download record; returns `true` if a row matched.
+    pub async fn update_download(&self, record: &DownloadRecord) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE downloads SET recipe_id = ?, source = ?, dest_path = ?, \
+             total_bytes = ?, downloaded_bytes = ?, sha256 = ?, state = ?, \
+             created_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&record.recipe_id)
+        .bind(&record.source)
+        .bind(&record.dest_path)
+        .bind(record.total_bytes)
+        .bind(record.downloaded_bytes)
+        .bind(&record.sha256)
+        .bind(&record.state)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one download by id; returns `true` if a row was removed.
+    pub async fn delete_download(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM downloads WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts an API key record (hash only) and returns it.
+    pub async fn insert_api_key(&self, record: &ApiKeyRecord) -> Result<ApiKeyRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO api_keys (id, label, key_hash, created_at_unix_ms, disabled) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.label)
+        .bind(&record.key_hash)
+        .bind(record.created_at_unix_ms)
+        .bind(record.disabled)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one API key by id, if present.
+    pub async fn get_api_key(&self, id: &str) -> Result<Option<ApiKeyRecord>, StoreError> {
+        let record = sqlx::query_as::<_, ApiKeyRecord>(
+            "SELECT id, label, key_hash, created_at_unix_ms, disabled \
+             FROM api_keys WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Fetches one API key by its `SHA-256` hex digest, if present.
+    pub async fn get_api_key_by_hash(
+        &self,
+        key_hash: &str,
+    ) -> Result<Option<ApiKeyRecord>, StoreError> {
+        let record = sqlx::query_as::<_, ApiKeyRecord>(
+            "SELECT id, label, key_hash, created_at_unix_ms, disabled \
+             FROM api_keys WHERE key_hash = ?",
+        )
+        .bind(key_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all API key records oldest-first.
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRecord>, StoreError> {
+        let records = sqlx::query_as::<_, ApiKeyRecord>(
+            "SELECT id, label, key_hash, created_at_unix_ms, disabled \
+             FROM api_keys ORDER BY created_at_unix_ms ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one API key record; returns `true` if a row matched.
+    pub async fn update_api_key(&self, record: &ApiKeyRecord) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE api_keys SET label = ?, key_hash = ?, \
+             created_at_unix_ms = ?, disabled = ? WHERE id = ?",
+        )
+        .bind(&record.label)
+        .bind(&record.key_hash)
+        .bind(record.created_at_unix_ms)
+        .bind(record.disabled)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one API key by id; returns `true` if a row was removed.
+    pub async fn delete_api_key(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM api_keys WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts a chat record and returns it.
+    pub async fn insert_chat(&self, record: &ChatRecord) -> Result<ChatRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO chats (id, title, route_alias, recipe_id, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.title)
+        .bind(&record.route_alias)
+        .bind(&record.recipe_id)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one chat by id, if present.
+    pub async fn get_chat(&self, id: &str) -> Result<Option<ChatRecord>, StoreError> {
+        let record = sqlx::query_as::<_, ChatRecord>(
+            "SELECT id, title, route_alias, recipe_id, created_at, updated_at \
+             FROM chats WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all chat records oldest-first.
+    pub async fn list_chats(&self) -> Result<Vec<ChatRecord>, StoreError> {
+        let records = sqlx::query_as::<_, ChatRecord>(
+            "SELECT id, title, route_alias, recipe_id, created_at, updated_at \
+             FROM chats ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one chat record; returns `true` if a row matched.
+    pub async fn update_chat(&self, record: &ChatRecord) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE chats SET title = ?, route_alias = ?, recipe_id = ?, \
+             created_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&record.title)
+        .bind(&record.route_alias)
+        .bind(&record.recipe_id)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one chat by id (cascading to its messages); returns `true`
+    /// if a row was removed.
+    pub async fn delete_chat(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM chats WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts one chat message and returns it. Fails when `chat_id` does
+    /// not reference an existing chat.
+    pub async fn insert_chat_message(
+        &self,
+        record: &ChatMessageRecord,
+    ) -> Result<ChatMessageRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO chat_messages (id, chat_id, role, content, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.chat_id)
+        .bind(&record.role)
+        .bind(&record.content)
+        .bind(record.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one chat message by id, if present.
+    pub async fn get_chat_message(
+        &self,
+        id: &str,
+    ) -> Result<Option<ChatMessageRecord>, StoreError> {
+        let record = sqlx::query_as::<_, ChatMessageRecord>(
+            "SELECT id, chat_id, role, content, created_at \
+             FROM chat_messages WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists the messages of one chat oldest-first.
+    pub async fn list_chat_messages(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<ChatMessageRecord>, StoreError> {
+        let records = sqlx::query_as::<_, ChatMessageRecord>(
+            "SELECT id, chat_id, role, content, created_at \
+             FROM chat_messages WHERE chat_id = ? \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(chat_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one chat message; returns `true` if a row matched.
+    pub async fn update_chat_message(
+        &self,
+        record: &ChatMessageRecord,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE chat_messages SET chat_id = ?, role = ?, content = ?, \
+             created_at = ? WHERE id = ?",
+        )
+        .bind(&record.chat_id)
+        .bind(&record.role)
+        .bind(&record.content)
+        .bind(record.created_at)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one chat message by id; returns `true` if a row was removed.
+    pub async fn delete_chat_message(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM chat_messages WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts a prompt record and returns it.
+    pub async fn insert_prompt(&self, record: &PromptRecord) -> Result<PromptRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO prompts (id, title, body, system_prompt, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.title)
+        .bind(&record.body)
+        .bind(&record.system_prompt)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one prompt by id, if present.
+    pub async fn get_prompt(&self, id: &str) -> Result<Option<PromptRecord>, StoreError> {
+        let record = sqlx::query_as::<_, PromptRecord>(
+            "SELECT id, title, body, system_prompt, created_at, updated_at \
+             FROM prompts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all prompt records oldest-first.
+    pub async fn list_prompts(&self) -> Result<Vec<PromptRecord>, StoreError> {
+        let records = sqlx::query_as::<_, PromptRecord>(
+            "SELECT id, title, body, system_prompt, created_at, updated_at \
+             FROM prompts ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one prompt record; returns `true` if a row matched.
+    pub async fn update_prompt(&self, record: &PromptRecord) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE prompts SET title = ?, body = ?, system_prompt = ?, \
+             created_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&record.title)
+        .bind(&record.body)
+        .bind(&record.system_prompt)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one prompt by id; returns `true` if a row was removed.
+    pub async fn delete_prompt(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM prompts WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts a benchmark record and returns it. `NaN` measurements are
+    /// rejected because `SQLite` stores them as `NULL`, which would make
+    /// the returned record differ from a later read.
+    pub async fn insert_benchmark(
+        &self,
+        record: &BenchmarkRecord,
+    ) -> Result<BenchmarkRecord, StoreError> {
+        validate_benchmark_measurements(record)?;
+        sqlx::query(
+            "INSERT INTO benchmarks (id, recipe_id, route, engine, ttft_ms, \
+             prefill_tok_s, decode_tok_s, peak_gtt_bytes, peak_vram_bytes, \
+             created_at, notes, report_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.recipe_id)
+        .bind(&record.route)
+        .bind(&record.engine)
+        .bind(record.ttft_ms)
+        .bind(record.prefill_tok_s)
+        .bind(record.decode_tok_s)
+        .bind(record.peak_gtt_bytes)
+        .bind(record.peak_vram_bytes)
+        .bind(record.created_at)
+        .bind(&record.notes)
+        .bind(&record.report_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(record.clone())
+    }
+
+    /// Fetches one benchmark by id, if present.
+    pub async fn get_benchmark(&self, id: &str) -> Result<Option<BenchmarkRecord>, StoreError> {
+        let record = sqlx::query_as::<_, BenchmarkRecord>(
+            "SELECT id, recipe_id, route, engine, ttft_ms, prefill_tok_s, \
+             decode_tok_s, peak_gtt_bytes, peak_vram_bytes, created_at, \
+             notes, report_json FROM benchmarks WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all benchmark records oldest-first.
+    pub async fn list_benchmarks(&self) -> Result<Vec<BenchmarkRecord>, StoreError> {
+        let records = sqlx::query_as::<_, BenchmarkRecord>(
+            "SELECT id, recipe_id, route, engine, ttft_ms, prefill_tok_s, \
+             decode_tok_s, peak_gtt_bytes, peak_vram_bytes, created_at, \
+             notes, report_json FROM benchmarks \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Updates one benchmark record; returns `true` if a row matched.
+    pub async fn update_benchmark(&self, record: &BenchmarkRecord) -> Result<bool, StoreError> {
+        validate_benchmark_measurements(record)?;
+        let result = sqlx::query(
+            "UPDATE benchmarks SET recipe_id = ?, route = ?, engine = ?, \
+             ttft_ms = ?, prefill_tok_s = ?, decode_tok_s = ?, \
+             peak_gtt_bytes = ?, peak_vram_bytes = ?, created_at = ?, \
+             notes = ?, report_json = ? WHERE id = ?",
+        )
+        .bind(&record.recipe_id)
+        .bind(&record.route)
+        .bind(&record.engine)
+        .bind(record.ttft_ms)
+        .bind(record.prefill_tok_s)
+        .bind(record.decode_tok_s)
+        .bind(record.peak_gtt_bytes)
+        .bind(record.peak_vram_bytes)
+        .bind(record.created_at)
+        .bind(&record.notes)
+        .bind(&record.report_json)
+        .bind(&record.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes one benchmark by id; returns `true` if a row was removed.
+    pub async fn delete_benchmark(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM benchmarks WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+/// Whether `url` names an in-memory `SQLite` database, decoding query
+/// parameters the same way `sqlx` does (`%6demory` counts as `memory`).
+fn is_memory_url(url: &str) -> bool {
+    // Mirrors `sqlx-sqlite` parsing: the database component must equal
+    // the exact `:memory:` sentinel (a file named `backup:memory:.db`
+    // is not memory), or the decoded query must carry `mode=memory`.
+    let (database, query) = match url.split_once('?') {
+        Some((database, query)) => (database, Some(query)),
+        None => (url, None),
+    };
+    let database = database
+        .trim_start_matches("sqlite://")
+        .trim_start_matches("sqlite:");
+    if database == ":memory:" {
+        return true;
+    }
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "mode" && value == "memory")
+    })
+}
+
+fn validate_benchmark_measurements(record: &BenchmarkRecord) -> Result<(), StoreError> {
+    for (field, value) in [
+        ("ttft_ms", record.ttft_ms),
+        ("prefill_tok_s", record.prefill_tok_s),
+        ("decode_tok_s", record.decode_tok_s),
+    ] {
+        if value.is_some_and(f64::is_nan) {
+            return Err(StoreError::InvalidBenchmarkMeasurement(field));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_sha256() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    fn sample_slot() -> SlotRecord {
+        SlotRecord {
+            id: "slot-1".to_string(),
+            recipe_id: "libosmos/muse-glimmer-1.5".to_string(),
+            engine: "libosmos".to_string(),
+            state: "running".to_string(),
+            pinned: true,
+            estimated_ram_bytes: 24 * 1024 * 1024 * 1024,
+            pid: Some(4242),
+            last_used_at_unix_ms: 1_700_000_100_000,
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    fn sample_download() -> DownloadRecord {
+        DownloadRecord {
+            id: "download-1".to_string(),
+            recipe_id: Some("libosmos/muse-glimmer-1.5".to_string()),
+            source: "hf://example/model".to_string(),
+            dest_path: "/models/model.gguf".to_string(),
+            total_bytes: Some(10_000),
+            downloaded_bytes: 4_096,
+            sha256: Some(sample_sha256()),
+            state: "downloading".to_string(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_020_000,
+        }
+    }
+
+    fn sample_api_key() -> ApiKeyRecord {
+        ApiKeyRecord {
+            id: "key-1".to_string(),
+            label: "Laptop".to_string(),
+            key_hash: sample_sha256(),
+            created_at_unix_ms: Some(1_700_000_000_000),
+            disabled: false,
+        }
+    }
+
+    fn sample_chat() -> ChatRecord {
+        ChatRecord {
+            id: "chat-1".to_string(),
+            title: "Hello".to_string(),
+            route_alias: Some("strixd/default".to_string()),
+            recipe_id: Some("libosmos/muse-glimmer-1.5".to_string()),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_030_000,
+        }
+    }
+
+    fn sample_message() -> ChatMessageRecord {
+        ChatMessageRecord {
+            id: "msg-1".to_string(),
+            chat_id: "chat-1".to_string(),
+            role: "user".to_string(),
+            content: "ping".to_string(),
+            created_at: 1_700_000_040_000,
+        }
+    }
+
+    fn sample_prompt() -> PromptRecord {
+        PromptRecord {
+            id: "prompt-1".to_string(),
+            title: "Concise".to_string(),
+            body: "Answer briefly.".to_string(),
+            system_prompt: Some("You are terse.".to_string()),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_050_000,
+        }
+    }
+
+    fn sample_benchmark() -> BenchmarkRecord {
+        BenchmarkRecord {
+            id: "bench-1".to_string(),
+            recipe_id: Some("libosmos/muse-glimmer-1.5".to_string()),
+            route: Some("strixd/default".to_string()),
+            engine: "libosmos".to_string(),
+            ttft_ms: Some(125.5),
+            prefill_tok_s: Some(2048.5),
+            decode_tok_s: Some(42.25),
+            peak_gtt_bytes: Some(20_000_000_000),
+            peak_vram_bytes: Some(1_000_000_000),
+            created_at: 1_700_000_000_000,
+            notes: Some("first run".to_string()),
+            report_json: Some(r#"{"ttft_ms":125.5}"#.to_string()),
+        }
+    }
+
     #[test]
     fn initial_schema_version_is_one() {
         assert_eq!(schema_version(), 1);
+    }
+
+    #[test]
+    fn new_record_ids_are_unique_nonempty() {
+        let first = new_record_id();
+        let second = new_record_id();
+        assert_ne!(first, "");
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn migration_creates_all_tables() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(store.pool())
+                .await
+                .expect("list tables");
+        for table in [
+            "slots",
+            "downloads",
+            "api_keys",
+            "chats",
+            "chat_messages",
+            "prompts",
+            "benchmarks",
+        ] {
+            assert!(names.iter().any(|name| name == table), "missing {table}");
+        }
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(store.pool())
+            .await
+            .expect("journal mode");
+        assert_eq!(journal_mode, "memory");
+        store.run_migrations().await.expect("migrations idempotent");
+    }
+
+    #[tokio::test]
+    async fn slot_crud_round_trip() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let slot = sample_slot();
+        assert_eq!(store.insert_slot(&slot).await.expect("insert slot"), slot);
+        assert_eq!(
+            store.get_slot("slot-1").await.expect("get slot"),
+            Some(slot.clone())
+        );
+        assert_eq!(
+            store.list_slots().await.expect("list slots"),
+            vec![slot.clone()]
+        );
+
+        let mut updated = slot.clone();
+        updated.state = "idle".to_string();
+        updated.pinned = false;
+        updated.pid = None;
+        assert!(store.update_slot(&updated).await.expect("update slot"));
+        assert_eq!(
+            store.get_slot("slot-1").await.expect("get updated slot"),
+            Some(updated)
+        );
+
+        assert!(store.delete_slot("slot-1").await.expect("delete slot"));
+        assert_eq!(store.get_slot("slot-1").await.expect("get deleted"), None);
+        assert!(
+            !store
+                .delete_slot("slot-1")
+                .await
+                .expect("delete missing slot")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_crud_round_trip() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let download = sample_download();
+        store
+            .insert_download(&download)
+            .await
+            .expect("insert download");
+        assert_eq!(
+            store
+                .get_download("download-1")
+                .await
+                .expect("get download"),
+            Some(download.clone())
+        );
+        assert_eq!(
+            store.list_downloads().await.expect("list downloads"),
+            vec![download.clone()]
+        );
+
+        let mut updated = download.clone();
+        updated.downloaded_bytes = 10_000;
+        updated.state = "complete".to_string();
+        updated.updated_at = 1_700_000_060_000;
+        assert!(
+            store
+                .update_download(&updated)
+                .await
+                .expect("update download")
+        );
+        assert_eq!(
+            store
+                .get_download("download-1")
+                .await
+                .expect("get updated download"),
+            Some(updated)
+        );
+        assert!(
+            store
+                .delete_download("download-1")
+                .await
+                .expect("delete download")
+        );
+        assert_eq!(store.list_downloads().await.expect("list empty"), vec![]);
+    }
+
+    #[tokio::test]
+    async fn api_key_crud_stores_hash_only() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let api_key = sample_api_key();
+        store
+            .insert_api_key(&api_key)
+            .await
+            .expect("insert api key");
+        let fetched = store
+            .get_api_key("key-1")
+            .await
+            .expect("get api key")
+            .expect("api key present");
+        assert_eq!(fetched, api_key);
+        assert_eq!(fetched.key_hash, sample_sha256());
+        assert_ne!(fetched.key_hash, "plaintext-secret");
+        assert_eq!(
+            store
+                .get_api_key_by_hash(&sample_sha256())
+                .await
+                .expect("get api key by hash"),
+            Some(api_key.clone())
+        );
+        assert_eq!(
+            store.list_api_keys().await.expect("list api keys"),
+            vec![api_key.clone()]
+        );
+
+        let mut updated = api_key;
+        updated.disabled = true;
+        updated.label = "Laptop (retired)".to_string();
+        assert!(
+            store
+                .update_api_key(&updated)
+                .await
+                .expect("update api key")
+        );
+        assert_eq!(
+            store.get_api_key("key-1").await.expect("get updated key"),
+            Some(updated)
+        );
+        assert!(store.delete_api_key("key-1").await.expect("delete api key"));
+        assert_eq!(store.get_api_key("key-1").await.expect("get deleted"), None);
+    }
+
+    #[tokio::test]
+    async fn chat_messages_crud_fk_rejection_and_cascade() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let chat = sample_chat();
+        store.insert_chat(&chat).await.expect("insert chat");
+        assert_eq!(
+            store.get_chat("chat-1").await.expect("get chat"),
+            Some(chat.clone())
+        );
+        assert_eq!(
+            store.list_chats().await.expect("list chats"),
+            vec![chat.clone()]
+        );
+
+        let mut updated_chat = chat.clone();
+        updated_chat.title = "Hello again".to_string();
+        updated_chat.updated_at = 1_700_000_070_000;
+        assert!(store.update_chat(&updated_chat).await.expect("update chat"));
+
+        let message = sample_message();
+        store
+            .insert_chat_message(&message)
+            .await
+            .expect("insert message");
+        assert_eq!(
+            store.get_chat_message("msg-1").await.expect("get message"),
+            Some(message.clone())
+        );
+        assert_eq!(
+            store
+                .list_chat_messages("chat-1")
+                .await
+                .expect("list messages"),
+            vec![message.clone()]
+        );
+
+        let mut updated_message = message;
+        updated_message.content = "edited".to_string();
+        assert!(
+            store
+                .update_chat_message(&updated_message)
+                .await
+                .expect("update message")
+        );
+        assert_eq!(
+            store
+                .get_chat_message("msg-1")
+                .await
+                .expect("get updated message"),
+            Some(updated_message)
+        );
+
+        let mut orphan = sample_message();
+        orphan.id = "msg-orphan".to_string();
+        orphan.chat_id = "no-such-chat".to_string();
+        assert!(
+            store.insert_chat_message(&orphan).await.is_err(),
+            "message with unknown chat_id must be rejected"
+        );
+
+        assert!(store.delete_chat("chat-1").await.expect("delete chat"));
+        assert!(
+            store
+                .list_chat_messages("chat-1")
+                .await
+                .expect("list cascaded messages")
+                .is_empty(),
+            "deleting a chat must cascade to its messages"
+        );
+        assert_eq!(
+            store.get_chat_message("msg-1").await.expect("get cascaded"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_crud_round_trip() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let prompt = sample_prompt();
+        store.insert_prompt(&prompt).await.expect("insert prompt");
+        assert_eq!(
+            store.get_prompt("prompt-1").await.expect("get prompt"),
+            Some(prompt.clone())
+        );
+        assert_eq!(
+            store.list_prompts().await.expect("list prompts"),
+            vec![prompt.clone()]
+        );
+
+        let mut updated = prompt;
+        updated.body = "Answer in detail.".to_string();
+        updated.updated_at = 1_700_000_080_000;
+        assert!(store.update_prompt(&updated).await.expect("update prompt"));
+        assert_eq!(
+            store
+                .get_prompt("prompt-1")
+                .await
+                .expect("get updated prompt"),
+            Some(updated)
+        );
+        assert!(
+            store
+                .delete_prompt("prompt-1")
+                .await
+                .expect("delete prompt")
+        );
+        assert_eq!(store.list_prompts().await.expect("list empty"), vec![]);
+    }
+
+    #[tokio::test]
+    async fn benchmark_crud_round_trip() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let benchmark = sample_benchmark();
+        store
+            .insert_benchmark(&benchmark)
+            .await
+            .expect("insert benchmark");
+        assert_eq!(
+            store.get_benchmark("bench-1").await.expect("get benchmark"),
+            Some(benchmark.clone())
+        );
+        assert_eq!(
+            store.list_benchmarks().await.expect("list benchmarks"),
+            vec![benchmark.clone()]
+        );
+
+        let mut updated = benchmark;
+        updated.notes = Some("second run".to_string());
+        updated.decode_tok_s = Some(43.5);
+        assert!(
+            store
+                .update_benchmark(&updated)
+                .await
+                .expect("update benchmark")
+        );
+        assert_eq!(
+            store
+                .get_benchmark("bench-1")
+                .await
+                .expect("get updated benchmark"),
+            Some(updated)
+        );
+        assert!(
+            store
+                .delete_benchmark("bench-1")
+                .await
+                .expect("delete benchmark")
+        );
+        assert_eq!(
+            store.get_benchmark("bench-1").await.expect("get deleted"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn file_database_uses_wal_and_foreign_keys() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("strixd-store-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("strixd.db");
+        let store = Store::connect(&path).await.expect("file store");
+
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(store.pool())
+            .await
+            .expect("journal mode");
+        assert_eq!(journal_mode, "wal");
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(store.pool())
+            .await
+            .expect("foreign keys pragma");
+        assert_eq!(foreign_keys, 1);
+
+        store
+            .insert_slot(&sample_slot())
+            .await
+            .expect("insert slot");
+        assert_eq!(store.list_slots().await.expect("list slots").len(), 1);
+
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_url_detection_matches_sqlx_parsing() {
+        assert!(is_memory_url("sqlite::memory:"));
+        assert!(is_memory_url("sqlite://:memory:"));
+        assert!(is_memory_url(
+            "sqlite:review-private?mode=memory&cache=private"
+        ));
+        assert!(is_memory_url(
+            "sqlite:review-private?mode=%6demory&cache=private"
+        ));
+        // A file whose name merely contains the sentinel is a file.
+        assert!(!is_memory_url("sqlite:backup:memory:.db"));
+        assert!(!is_memory_url("sqlite:data.db"));
+        assert!(!is_memory_url("sqlite://data.db?mode=ro"));
+        assert!(!is_memory_url("sqlite:///data.db"));
+        // sqlx trims sqlite:// then sqlite: (parse.rs FromStr), so the
+        // double-scheme form is memory; ///:memory: is a file path.
+        assert!(is_memory_url("sqlite://sqlite::memory:?cache=private"));
+        assert!(!is_memory_url("sqlite:///:memory:"));
+    }
+
+    fn assert_memory_pool(store: &Store) {
+        let options = store.pool().options();
+        assert_eq!(options.get_max_connections(), 1);
+        assert!(options.get_idle_timeout().is_none(), "idle expiry off");
+        assert!(options.get_max_lifetime().is_none(), "lifetime expiry off");
+        assert!(!options.get_test_before_acquire(), "no acquire ping");
+    }
+
+    #[tokio::test]
+    async fn memory_store_connection_never_expires() {
+        let store = Store::connect_memory().await.expect("memory store");
+        assert!(store.is_memory(), "memory pool must not expire");
+        assert_memory_pool(&store);
+        store
+            .insert_slot(&sample_slot())
+            .await
+            .expect("insert slot");
+        // Records survive pool maintenance boundaries because the sole
+        // connection has no idle/lifetime expiry.
+        assert_eq!(
+            store.get_slot("slot-1").await.expect("get slot"),
+            Some(sample_slot())
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_url_detects_memory_after_decoding() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite:review-private?mode=memory&cache=private",
+            "sqlite:review-private?mode=%6demory&cache=private",
+        ] {
+            let store = Store::connect_url(url).await.expect("connect url");
+            assert!(store.is_memory(), "expected memory pool for {url}");
+            assert_memory_pool(&store);
+            store
+                .insert_slot(&sample_slot())
+                .await
+                .expect("insert slot");
+            assert_eq!(
+                store.get_slot("slot-1").await.expect("get slot"),
+                Some(sample_slot())
+            );
+        }
+        let file_store = Store::connect_url("sqlite::memory:?cache=private")
+            .await
+            .expect("connect memory url");
+        assert!(file_store.is_memory());
+    }
+
+    #[tokio::test]
+    async fn benchmark_rejects_nan_measurements() {
+        let store = Store::connect_memory().await.expect("memory store");
+        for field in ["ttft_ms", "prefill_tok_s", "decode_tok_s"] {
+            let mut record = sample_benchmark();
+            match field {
+                "ttft_ms" => record.ttft_ms = Some(f64::NAN),
+                "prefill_tok_s" => record.prefill_tok_s = Some(f64::NAN),
+                _ => record.decode_tok_s = Some(f64::NAN),
+            }
+            let err = store
+                .insert_benchmark(&record)
+                .await
+                .expect_err("NaN must be rejected");
+            assert!(
+                err.to_string().contains(field),
+                "error must name {field}: {err}"
+            );
+            assert!(
+                store
+                    .update_benchmark(&record)
+                    .await
+                    .expect_err("NaN update must be rejected")
+                    .to_string()
+                    .contains(field)
+            );
+        }
+        assert!(
+            store.list_benchmarks().await.expect("list").is_empty(),
+            "no NaN row may be persisted"
+        );
     }
 }
