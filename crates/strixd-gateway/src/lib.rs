@@ -81,6 +81,18 @@ pub enum GatewayError {
     /// The `Slot` backend failed (scheduler, budget, health, spawn).
     #[error("slot backend error: {0}")]
     Backend(String),
+    /// Load refused by the crash-loop breaker (S-03): maps to `503`
+    /// with a `Retry-After` header (seconds, always `> 0`).
+    #[error(
+        "slot {slot_id} is crash-looping after repeated load failures; \
+         retry after {retry_after_secs}s"
+    )]
+    CrashLooping {
+        /// Identifier of the throttled `Slot`.
+        slot_id: String,
+        /// Seconds until the next attempt may be made.
+        retry_after_secs: u64,
+    },
     /// No live `Slot` has the requested id (management-API `404`).
     #[error("slot not found: {0}")]
     SlotNotFound(String),
@@ -97,8 +109,28 @@ pub enum GatewayError {
 
 impl From<RuntimeError> for GatewayError {
     fn from(error: RuntimeError) -> Self {
-        Self::Backend(error.to_string())
+        // S-03: preserve the breaker refusal structurally so the
+        // proxy can emit `503` + `Retry-After`; every other runtime
+        // failure keeps the historical backend-string shape.
+        match error {
+            RuntimeError::CrashLooping {
+                slot_id,
+                retry_after_secs,
+            } => Self::CrashLooping {
+                slot_id,
+                retry_after_secs,
+            },
+            other => Self::Backend(other.to_string()),
+        }
     }
+}
+
+/// Sanitized `Retry-After` seconds for a crash-loop refusal: the
+/// scheduler always reports `> 0`, but the gateway never emits `0`
+/// while a refusal is in force (S-03).
+fn crash_loop_retry_after_header(retry_after_secs: u64) -> HeaderValue {
+    let seconds = retry_after_secs.max(1);
+    HeaderValue::from_str(&seconds.to_string()).unwrap_or_else(|_| HeaderValue::from_static("1"))
 }
 
 /// Where a loaded `Slot`'s `Engine` answers HTTP requests.
@@ -789,7 +821,7 @@ impl SchedulerWorker {
                 let result = match self.scheduler.pin(&slot_id, pinned) {
                     Ok(()) => Ok(true),
                     Err(RuntimeError::SlotNotFound { .. }) => Ok(false),
-                    Err(error) => Err(GatewayError::Backend(error.to_string())),
+                    Err(error) => Err(GatewayError::from(error)),
                 };
                 if result.as_ref().is_ok_and(|found| *found) {
                     self.persist_pin_best_effort(&slot_id, pinned).await;
@@ -801,7 +833,7 @@ impl SchedulerWorker {
                     .scheduler
                     .unload(&slot_id)
                     .await
-                    .map_err(|error| GatewayError::Backend(error.to_string()));
+                    .map_err(GatewayError::from);
                 // Delete the row when the live Slot was removed
                 // (`Ok(true)`, unchanged). For `Ok(false)` (the
                 // scheduler holds no such Slot — already pruned,
@@ -1644,6 +1676,32 @@ fn model_not_found(alias: &str) -> Response {
 }
 
 fn backend_unavailable(error: &GatewayError) -> Response {
+    // S-03: a crash-loop refusal is still `503`, but carries the
+    // breaker's `Retry-After` (seconds, `> 0`) so clients back off
+    // instead of retrying at request cadence. This refusal is
+    // generated before any upstream call, so it cannot clobber (or
+    // be clobbered by) upstream error forwarding (e.g. a `429`
+    // from the `Engine`, which still forwards verbatim).
+    if let GatewayError::CrashLooping {
+        slot_id,
+        retry_after_secs,
+    } = error
+    {
+        let mut response = openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!(
+                "slot {slot_id} unavailable: crash-looping after repeated load failures; \
+                 retry after {retry_after_secs}s"
+            ),
+            "server_error",
+            "slot_crash_looping",
+        );
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            crash_loop_retry_after_header(*retry_after_secs),
+        );
+        return response;
+    }
     openai_error(
         StatusCode::SERVICE_UNAVAILABLE,
         &format!("backend unavailable: {error}"),
@@ -2235,6 +2293,53 @@ mod tests {
             store.get_slot("fake-model").await.expect("get slot"),
             Some(record)
         );
+    }
+
+    #[test]
+    fn runtime_crash_looping_maps_to_typed_gateway_error() {
+        // S-03: the typed refusal survives the runtime→gateway
+        // conversion (the scheduler worker's `?` uses it); other
+        // runtime failures keep the backend-string shape.
+        let mapped = GatewayError::from(RuntimeError::CrashLooping {
+            slot_id: "fake-model".to_string(),
+            retry_after_secs: 42,
+        });
+        assert!(
+            matches!(&mapped, GatewayError::CrashLooping { slot_id, retry_after_secs }
+                if slot_id == "fake-model" && *retry_after_secs == 42),
+            "got {mapped:?}"
+        );
+
+        let other = GatewayError::from(RuntimeError::HealthTimeout {
+            url: "http://127.0.0.1:1/health".to_string(),
+            timeout_secs: 300,
+        });
+        assert!(
+            matches!(&other, GatewayError::Backend(message) if message.contains("timed out")),
+            "got {other:?}"
+        );
+    }
+
+    #[test]
+    fn crash_looping_response_is_503_with_positive_retry_after() {
+        // S-03 gateway mapping: `503` + `Retry-After`, sanitized to
+        // at least 1 even if a zero ever arrives.
+        for (given, expected) in [(42_u64, "42"), (0_u64, "1")] {
+            let error = GatewayError::CrashLooping {
+                slot_id: "fake-model".to_string(),
+                retry_after_secs: given,
+            };
+            let response = backend_unavailable(&error);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(expected),
+                "given={given}"
+            );
+        }
     }
 
     #[test]

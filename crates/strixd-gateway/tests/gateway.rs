@@ -327,6 +327,51 @@ async fn backend_failure_returns_503() {
 }
 
 #[tokio::test]
+async fn crash_looping_returns_503_with_retry_after_header() {
+    // S-03 acceptance: a crash-loop refusal maps to `503` with a
+    // `Retry-After` header (seconds, > 0) and a slot-crash-looping
+    // error body — generated before any upstream call, so upstream
+    // error forwarding (429) is untouched.
+    let backend = Arc::new(MockBackend::crash_looping("test-model", 42));
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(response.status().as_u16(), 503);
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .expect("Retry-After header must be present")
+        .to_string();
+    let retry_after_secs: u64 = retry_after.parse().expect("Retry-After must be seconds");
+    assert!(
+        retry_after_secs > 0,
+        "Retry-After must be > 0, got {retry_after}"
+    );
+    assert_eq!(retry_after_secs, 42);
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["error"]["code"], "slot_crash_looping");
+    assert_eq!(body["error"]["type"], "server_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("test-model")),
+        "message should name the slot: {body}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn responses_proxies_passthrough() {
     let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
     let backend = backend_for(&mock, Engine::LlamaCpp);

@@ -2249,3 +2249,116 @@ guarantee covers the lexical `..` supplied via
 root — changing that would be a deliberate, separately
 reviewed decision.
 
+## S-03 — crash-loop breaker: constants, classification, and semantics
+
+Policy adapted from Hal0 (`slots/manager.py`
+`_check_crash_loop_gate`/`_crash_loop_remaining_s`, `SlotCrashLooping`
+in `slots/state.py`: exponential backoff, park after consecutive
+failures, one half-open trial after a cool-down, operator reset,
+`503` + `Retry-After`). Numbers are **not** Hal0's (base 5s / cap
+300s / park after 5 / park cap 3600s → half-open): strixd's default
+load already burns up to a 300s health wait (300s timeout / 1s
+interval, `SlotLaunch::new`), so a half-open trial is expensive
+worker time and fast failures (spawn error / early exit) need real
+request-cadence throttling. Chosen constants (scheduler.rs):
+
+- **Base backoff 30s** after the 1st consecutive failure: 10% of one
+  health window; instant crash loops spawn at most ~2/min, while a
+  transient fault (port still bound, GPU initializing) still
+  half-opens automatically within a minute.
+- **Exponential ×2, cap 300s**: 30s → 60s → 120s → 240s → (park).
+  The cap equals one health-timeout window; waiting longer adds
+  little information and delays recovery.
+- **Park after 5 consecutive failures**: cumulative backoff ≥450s
+  plus attempt burn (worst case 5×300s health waits) before humans
+  are required — persistent misconfiguration parks instead of
+  repeatedly burning the single scheduler worker in 300s waits.
+- **Parked is terminal until reset (deliberate deviation from
+  Hal0's parked half-open):** no automatic trial at any future
+  clock; `pin`/`unload` is the explicit “cause fixed” signal. Each
+  trial can cost 300s of worker time, so auto-trials from a parked
+  state are not worth it in v1. The `retry_after_secs` reported
+  while parked is the 300s cap as a recheck hint (clients re-ask
+  after it and are refused again until reset) — **not** an
+  auto-recovery promise; `> 0` in backoff and in park alike, as
+  required. Half-open applies to the pre-park backoff phase only.
+
+Classification is by **phase, not variant**: only a failure from an
+actual spawn attempt (starter outcome: spawn `Io`, early child
+exit, `HealthTimeout`, `TerminationUnconfirmed`, starter-thread
+death) increments the counter. Preflight refusals never count and
+keep surfacing their own errors — `InvalidLaunch` from slot-id/now
+validation, the RAM estimate (`check_budget`), launch-command
+build/validation (`build_validated_launch`), plus
+`BudgetExceeded` and `InsufficientHostRam`. (The supervisor's
+early-exit-before-health error is also spelled `InvalidLaunch`,
+but it is post-spawn — a real crash loop — so it counts; the
+phase, not the variant name, decides.) The gate sits after
+`check_budget` but **before any adapter build**: an in-backoff
+retry with a would-be-invalid recipe therefore surfaces its
+preflight error (no mixed-case masking for the budget/estimate
+family), costs zero builds, and a refused retry never
+increments the counter.
+
+State lives in a `HashMap<slot_id, CrashLoopState>` on the
+scheduler, **outside** the live-`Slot` map (a confirmed-cleanup
+failure leaves no live `Slot`), keyed by the stable slot id the
+gateway derives injectively from the route alias
+(`slot_id_for_alias`). In-memory v1 only: never persisted to the
+S-01 `slots` rows (`failure_reason` untouched); a daemon restart
+starts with a clear breaker. Timestamps are the caller-supplied
+`now_ms` of the spawning `ensure_loaded` call (stored per pending
+record so detached completions in `reconcile_pending` stamp the
+same clock) — tests advance a synthetic clock, never sleep out a
+backoff. Half-open singularity is structural: scheduler methods
+take `&mut self`, the gateway worker processes backend commands
+one at a time on its dedicated thread, and a trial's pending
+reservation absorbs reattachers (`await_existing_pending`).
+
+Resets: a successful start clears the counter; `pin` (either
+value) and `unload` clear it as operator intent. Because a
+backing-off/parked id has **no live `Slot`**, `pin` on a
+breaker-only id now succeeds (clears the record, `Ok`) instead of
+`SlotNotFound`, and `unload` on a breaker-only id returns
+`Ok(true)` (unknown ids still `Ok(false)`/`SlotNotFound`), so the
+existing gateway pin/unload endpoints reset a parked slot with
+`200` unchanged. A failed `unload` stop propagates and keeps the
+breaker. Known v1 limitation (pre-existing shape): a
+retained-child `Failed` reservation is returned by the existing
+live-slot path until `unload` — the breaker records its failure,
+but the gate is only consulted when no live/reserved `Slot`
+exists.
+
+Gateway: `RuntimeError::CrashLooping{slot_id, retry_after_secs}`
+converts structurally to `GatewayError::CrashLooping` (other
+runtime errors keep the `Backend(String)` shape), and both the
+OpenAI proxy and `/v1/messages` map it to `503` +
+`Retry-After: <secs>` (sanitized to ≥1) — OpenAI body
+`code: "slot_crash_looping"`, Anthropic envelope preserved. The
+refusal is generated in `ensure_loaded` **before** any upstream
+call, and `proxy_to_upstream` is untouched, so upstream error
+forwarding (status/body, e.g. `429`) cannot clobber it and it
+cannot clobber them. (Pre-existing behavior stands: upstream
+response headers other than content-type are not forwarded.)
+
+Tests (deterministic synthetic clocks; short health timeouts on
+the closed port 1, existing pattern): always-health-timeout fake —
+attempt 1 spawns, immediate retry `CrashLooping` with
+`retry_after_s=29` and zero additional builds (counting factory),
+half-open at +30s spawns exactly once more and re-backs-off
+(`59s`); park after 5 refuses even at +10⁷ms until `unload` (and,
+in a twin test, `pin`) resets; success-after-failure clears
+(proven via kill-child, no pin/unload: next failure restarts at
+base `29s`, not `59s`); spawn-`Io` failure counts; repeated
+preflight `InvalidLaunch` (estimate + build-command),
+`BudgetExceeded`, and `InsufficientHostRam` never trip the
+breaker and a valid load then spawns immediately. The pre-S-03
+`health_timeout_retains_no_slot_and_retry_succeeds` test now
+advances its synthetic clock past the base backoff for the
+half-open retry (its assertions are otherwise unchanged).
+Gateway: `MockBackend::crash_looping` drives `503` +
+`Retry-After` through the real router on both
+`/v1/chat/completions` and `/v1/messages`, plus unit tests for
+the typed `RuntimeError → GatewayError` conversion and the
+zero-clamp.
+

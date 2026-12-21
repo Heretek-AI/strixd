@@ -31,7 +31,23 @@
 //! transitions stamp wall-clock time into the supervisor's own copy,
 //! so after a successful start the scheduler overwrites
 //! `last_used_at_unix_ms` with the caller-supplied `now_ms`.
+//!
+//! Crash-loop breaker (S-03): consecutive spawn/health load failures
+//! for a `Slot` id (held in [`SlotScheduler::crash_loops`], outside
+//! the live-`Slot` map because a failed load leaves no live `Slot`)
+//! throttle later loads with exponential backoff, park the id after
+//! [`CRASH_LOOP_PARK_AFTER`] consecutive failures, and grant exactly
+//! one half-open trial after a backoff expires. Only failures of an
+//! actual spawn attempt feed the counter — preflight refusals
+//! ([`RuntimeError::InvalidLaunch`] from launch validation,
+//! [`RuntimeError::BudgetExceeded`],
+//! [`RuntimeError::InsufficientHostRam`]) never do. A successful
+//! start clears the counter; `pin`/`unload` reset it as operator
+//! intent. State is in-memory only (v1; never persisted — a restart
+//! starts with a clear breaker). See `docs/NOTES.md` (S-03) for the
+//! chosen constants and rationale.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +66,40 @@ use crate::supervisor::{SlotLaunch, SlotSupervisor};
 /// `Arc::new(|engine| crate::adapter_for(engine))`; tests pass a
 /// factory returning a fake adapter.
 pub type AdapterFactory = Arc<dyn Fn(Engine) -> Box<dyn EngineAdapter> + Send + Sync>;
+
+/// Base crash-loop backoff after the first consecutive load failure
+/// (S-03): 30s — 10% of one default 300s health window, long enough
+/// that fast spawn/early-exit crash loops cannot spawn at request
+/// cadence, short enough that a transient fault half-opens within a
+/// minute. See `docs/NOTES.md` (S-03).
+const CRASH_LOOP_BASE_BACKOFF_MS: i64 = 30_000;
+/// Cap for the exponential crash-loop backoff (S-03): 300s, exactly
+/// one default health-timeout window.
+const CRASH_LOOP_MAX_BACKOFF_MS: i64 = 300_000;
+/// Consecutive spawn/health failures after which a `Slot` id is
+/// parked (S-03): no automatic retry until operator reset
+/// (`pin`/`unload`). Backoff sequence before parking:
+/// 30s, 60s, 120s, 240s, then park on the 5th failure.
+const CRASH_LOOP_PARK_AFTER: u32 = 5;
+/// `retry_after_secs` reported while parked (S-03): the backoff cap
+/// as a recheck hint. Parking is terminal until reset (unlike the
+/// backoff phase it never half-opens on its own), so this is NOT an
+/// auto-recovery promise — it bounds how long clients should wait
+/// before re-asking (and being refused again, or succeeding once an
+/// operator reset the breaker).
+const CRASH_LOOP_PARKED_RETRY_AFTER_SECS: u64 = 300;
+
+/// Per-`Slot` crash-loop breaker state (S-03), keyed by slot id
+/// outside the live-`Slot` map: a failed confirmed-cleanup load
+/// leaves no live `Slot` to hang the counter on.
+#[derive(Debug, Clone, Copy)]
+struct CrashLoopState {
+    /// Consecutive spawn/health load failures since last success
+    /// or operator reset.
+    failures: u32,
+    /// Caller-supplied `now_ms` of the most recent failure.
+    last_failure_ms: i64,
+}
 
 /// One loaded `Slot` plus the supervisor running its child process.
 struct ManagedSlot {
@@ -73,6 +123,11 @@ struct ManagedSlot {
     control: Option<std::sync::mpsc::Sender<SlotControl>>,
     /// In-flight requests currently served by this Slot.
     users: u32,
+    /// Caller-supplied `now_ms` of the `ensure_loaded` call that
+    /// spawned this record (S-03): the detached-completion paths
+    /// (`reconcile_pending`) have no caller clock of their own, so
+    /// breaker stamps reuse the spawning call's `now_ms`.
+    started_at_ms: i64,
 }
 
 /// Commands understood by a starter-owned Slot thread.
@@ -114,6 +169,11 @@ pub struct SlotScheduler {
     /// `Some(gib)` refuses loads whose recipe minimum exceeds
     /// it; `None` (unknown) skips enforcement.
     host_ram_gib: Option<u64>,
+    /// Crash-loop breaker state per slot id (S-03), in-memory only.
+    /// Keyed by the same stable slot id `ensure_loaded` receives
+    /// (the gateway derives it injectively from the route alias),
+    /// so retries for one alias share one counter.
+    crash_loops: HashMap<String, CrashLoopState>,
 }
 
 impl SlotScheduler {
@@ -158,6 +218,7 @@ impl SlotScheduler {
             slots: Vec::new(),
             live_pool_bytes: live_pool_bytes.filter(|value| *value > 0),
             host_ram_gib: host_ram_gib.filter(|value| *value > 0),
+            crash_loops: HashMap::new(),
         }
     }
 
@@ -225,6 +286,22 @@ impl SlotScheduler {
     /// and reaped the child; the failed `Slot` is not retained and
     /// the error is propagated.
     ///
+    /// Crash-loop breaker (S-03): an actual spawn/health failure
+    /// (spawn `Io`, early child exit, `HealthTimeout`, unconfirmed
+    /// termination) increments the slot id's consecutive-failure
+    /// counter; later calls inside the exponential backoff — or at
+    /// any time once parked after [`CRASH_LOOP_PARK_AFTER`]
+    /// consecutive failures — return
+    /// [`RuntimeError::CrashLooping`] with zero adapter builds and
+    /// zero spawns. After a backoff expires exactly one half-open
+    /// trial spawn is permitted (the `&mut self` scheduler and the
+    /// single-threaded gateway worker serialize loads, and the
+    /// pending reservation absorbs concurrent reattachers). A
+    /// successful start clears the counter. The gate runs after
+    /// `check_budget` (so `BudgetExceeded`/`InsufficientHostRam`/
+    /// estimate-`InvalidLaunch` still surface their own errors and
+    /// never count) but before any adapter build.
+    ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::InvalidLaunch`] for a blank `slot_id`,
@@ -235,7 +312,9 @@ impl SlotScheduler {
     /// [`RuntimeError::InsufficientHostRam`] — before any adapter
     /// build or eviction — when a host RAM snapshot was injected
     /// and `recipe.memory.min_host_ram_gib` exceeds it, naming
-    /// both numbers; and the supervisor's spawn/health errors
+    /// both numbers; [`RuntimeError::CrashLooping`] when the
+    /// breaker refuses the attempt before any build/spawn; and the
+    /// supervisor's spawn/health errors
     /// (`Io`, `HealthTimeout`) unchanged.
     #[allow(clippy::too_many_arguments)] // Flat launch parameters mandated by the M6 API.
     pub async fn ensure_loaded(
@@ -276,6 +355,11 @@ impl SlotScheduler {
         }
 
         let need = self.check_budget(recipe)?;
+        // Crash-loop gate (S-03): after the budget preflight (its
+        // errors surface unchanged and never count) but before any
+        // adapter build, so a refused retry costs zero builds and
+        // zero spawns.
+        self.crash_loop_gate(slot_id, now_ms)?;
         let allocatable = self.allocatable();
 
         // Build and validate the launch before evicting anything, so
@@ -337,6 +421,57 @@ impl SlotScheduler {
             });
         }
         Ok(need)
+    }
+
+    /// Crash-loop gate (S-03): refuses `slot_id` while its breaker
+    /// is in backoff (or parked), permitting exactly one half-open
+    /// trial once a backoff has expired. `now_ms` is the caller's
+    /// clock, so tests advance time deterministically instead of
+    /// sleeping.
+    fn crash_loop_gate(&self, slot_id: &str, now_ms: i64) -> Result<(), RuntimeError> {
+        let Some(state) = self.crash_loops.get(slot_id) else {
+            return Ok(());
+        };
+        if state.failures >= CRASH_LOOP_PARK_AFTER {
+            return Err(RuntimeError::CrashLooping {
+                slot_id: slot_id.to_string(),
+                retry_after_secs: CRASH_LOOP_PARKED_RETRY_AFTER_SECS,
+            });
+        }
+        let retry_at_ms = state
+            .last_failure_ms
+            .saturating_add(crash_loop_backoff_ms(state.failures));
+        let remaining_ms = retry_at_ms.saturating_sub(now_ms);
+        if remaining_ms <= 0 {
+            // Half-open: this ONE attempt proceeds. Loads are
+            // serialized (`&mut self`; the gateway worker processes
+            // commands one at a time on its own thread), and the
+            // pending reservation it registers absorbs any
+            // reattacher — a concurrent caller cannot slip in a
+            // second trial.
+            return Ok(());
+        }
+        Err(RuntimeError::CrashLooping {
+            slot_id: slot_id.to_string(),
+            // Ceil to whole seconds, never 0 while backing off.
+            retry_after_secs: u64::try_from((remaining_ms + 999) / 1_000)
+                .unwrap_or(1)
+                .max(1),
+        })
+    }
+
+    /// Records one spawn/health load failure for `slot_id` (S-03),
+    /// stamped with the spawning call's `now_ms`.
+    fn record_crash_loop_failure(&mut self, slot_id: &str, failure_ms: i64) {
+        let state = self
+            .crash_loops
+            .entry(slot_id.to_string())
+            .or_insert(CrashLoopState {
+                failures: 0,
+                last_failure_ms: failure_ms,
+            });
+        state.failures = state.failures.saturating_add(1);
+        state.last_failure_ms = failure_ms;
     }
 
     /// Builds + validates the launch command and provisional Slot
@@ -433,6 +568,9 @@ impl SlotScheduler {
             completion: Some(done_rx),
             control: Some(control_tx),
             users: 0,
+            // The provisional Slot's `last_used_at_unix_ms` is the
+            // spawning call's `now_ms` (set in `build_validated_launch`).
+            started_at_ms: fallback.last_used_at_unix_ms,
         });
         // Detached starter owns the real supervisor on a dedicated
         // current-thread runtime thread (the supervisor is `!Send`:
@@ -530,7 +668,11 @@ impl SlotScheduler {
             .await;
         let Ok(outcome) = outcome else {
             // Starter thread died without sending (panic): no
-            // child handle survived; drop the reservation.
+            // child handle survived; drop the reservation. This is
+            // a post-spawn failure, so it feeds the breaker (S-03).
+            let failed_slot_id = self.slots[index].slot.id.clone();
+            let started_at_ms = self.slots[index].started_at_ms;
+            self.record_crash_loop_failure(&failed_slot_id, started_at_ms);
             self.slots.remove(index);
             return Err(RuntimeError::InvalidLaunch(
                 "slot start task terminated without outcome".to_string(),
@@ -540,6 +682,8 @@ impl SlotScheduler {
         self.slots[index].pending = false;
         match outcome.result {
             Ok(()) => {
+                // Success clears the breaker (S-03).
+                self.crash_loops.remove(&outcome.slot.id);
                 let mut slot = outcome.slot;
                 slot.state = SlotState::Running;
                 slot.pinned = false;
@@ -549,6 +693,12 @@ impl SlotScheduler {
                 Ok(())
             }
             Err(error) => {
+                // Post-spawn failure (spawn/health/early-exit):
+                // feed the breaker (S-03). Preflight errors never
+                // reach this path — they return before spawn.
+                let failed_slot_id = outcome.slot.id.clone();
+                let started_at_ms = self.slots[index].started_at_ms;
+                self.record_crash_loop_failure(&failed_slot_id, started_at_ms);
                 // Retained-child failures keep the Failed reservation
                 // (starter thread owns the child; unload() routes a
                 // Stop control there). Confirmed-cleanup failures
@@ -572,20 +722,31 @@ impl SlotScheduler {
 
     /// Marks `slot_id` pinned (never evicted) or unpinned.
     ///
+    /// Operator reset (S-03): pinning (either value) also clears the
+    /// slot id's crash-loop breaker — the operator presumably fixed
+    /// the cause, so the next load runs unthrottled. A parked or
+    /// backing-off id has no live `Slot`, so a pin that clears a
+    /// breaker record succeeds (`Ok`) even with no live `Slot`.
+    ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::SlotNotFound`] when no live `Slot`
-    /// has that id.
+    /// has that id and no breaker record exists for it.
     pub fn pin(&mut self, slot_id: &str, pinned: bool) -> Result<(), RuntimeError> {
         self.prune_dead();
+        let reset = self.crash_loops.remove(slot_id).is_some();
         let Some(managed) = self
             .slots
             .iter_mut()
             .find(|managed| managed.slot.id == slot_id)
         else {
-            return Err(RuntimeError::SlotNotFound {
-                slot_id: slot_id.to_string(),
-            });
+            return if reset {
+                Ok(())
+            } else {
+                Err(RuntimeError::SlotNotFound {
+                    slot_id: slot_id.to_string(),
+                })
+            };
         };
         managed.slot.pinned = pinned;
         Ok(())
@@ -735,10 +896,17 @@ impl SlotScheduler {
             .iter()
             .position(|managed| managed.slot.id == slot_id)
         else {
-            return Ok(false);
+            // No live `Slot`: an unload that clears a breaker
+            // record (S-03 operator reset for a backing-off/parked
+            // id, which has no live `Slot`) reports `Ok(true)`;
+            // a truly unknown id stays `Ok(false)`.
+            return Ok(self.crash_loops.remove(slot_id).is_some());
         };
         self.stop_managed(index).await?;
         self.slots.remove(index);
+        // Confirmed stop: clear the breaker (S-03). A failed stop
+        // propagates above and keeps both record and breaker.
+        self.crash_loops.remove(slot_id);
         Ok(true)
     }
 
@@ -815,6 +983,11 @@ impl SlotScheduler {
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         // Starter thread died without sending: drop
                         // reservation (no supervisor handle survived).
+                        // Post-spawn failure: feed the breaker (S-03),
+                        // stamped with the spawning call's `now_ms`.
+                        let failed_slot_id = self.slots[index].slot.id.clone();
+                        let started_at_ms = self.slots[index].started_at_ms;
+                        self.record_crash_loop_failure(&failed_slot_id, started_at_ms);
                         self.slots.remove(index);
                         continue;
                     }
@@ -826,6 +999,9 @@ impl SlotScheduler {
             self.slots[index].pending = false;
             match outcome.result {
                 Ok(()) => {
+                    // Success clears the breaker (S-03), including a
+                    // detached start whose caller was cancelled.
+                    self.crash_loops.remove(&outcome.slot.id);
                     let mut slot = outcome.slot;
                     if slot.state != SlotState::Running {
                         slot.state = SlotState::Running;
@@ -834,6 +1010,11 @@ impl SlotScheduler {
                     self.slots[index].supervisor = None;
                 }
                 Err(error) => {
+                    // Post-spawn failure feeds the breaker (S-03),
+                    // stamped with the spawning call's `now_ms`.
+                    let failed_slot_id = outcome.slot.id.clone();
+                    let started_at_ms = self.slots[index].started_at_ms;
+                    self.record_crash_loop_failure(&failed_slot_id, started_at_ms);
                     if matches!(error, RuntimeError::TerminationUnconfirmed { .. }) {
                         let mut failed = outcome.slot;
                         failed.state = SlotState::Failed;
@@ -897,6 +1078,25 @@ impl SlotScheduler {
             })
             .map(|(index, _)| index)
     }
+}
+
+/// Exponential crash-loop backoff (S-03) in milliseconds after
+/// `failures` consecutive failures:
+/// `min(BASE * 2^(failures-1), MAX)`. Zero failures back off by 0.
+/// Parked ids (`failures >= CRASH_LOOP_PARK_AFTER`) return the cap
+/// for completeness; the gate refuses them outright regardless.
+fn crash_loop_backoff_ms(failures: u32) -> i64 {
+    if failures == 0 {
+        return 0;
+    }
+    let mut backoff = CRASH_LOOP_BASE_BACKOFF_MS;
+    for _ in 1..failures {
+        backoff = backoff.saturating_mul(2).min(CRASH_LOOP_MAX_BACKOFF_MS);
+        if backoff >= CRASH_LOOP_MAX_BACKOFF_MS {
+            break;
+        }
+    }
+    backoff.min(CRASH_LOOP_MAX_BACKOFF_MS)
 }
 
 /// Converts an estimated-RAM figure in `GiB` (`1024^3` bytes) to
@@ -1045,6 +1245,108 @@ mod tests {
             builds.fetch_add(1, Ordering::SeqCst);
             Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>
         })
+    }
+
+    /// Adapter whose `build_command` always fails preflight
+    /// (`InvalidLaunch` before any spawn — S-03 must not count it).
+    struct FailBuildAdapter {
+        engine: Engine,
+    }
+
+    impl EngineAdapter for FailBuildAdapter {
+        fn engine(&self) -> Engine {
+            self.engine
+        }
+
+        fn binary_name(&self) -> &'static str {
+            "sleep"
+        }
+
+        fn health_url(&self, host: &str, port: u16) -> String {
+            format!("http://{host}:{port}/health")
+        }
+
+        fn build_command(
+            &self,
+            _req: &LaunchRequest,
+        ) -> Result<crate::LaunchCommand, RuntimeError> {
+            Err(RuntimeError::InvalidLaunch(
+                "injected preflight build failure".to_string(),
+            ))
+        }
+    }
+
+    /// Adapter whose command names a nonexistent program, so the
+    /// supervisor's spawn fails (`Io`) before any health wait.
+    struct NoSpawnAdapter {
+        engine: Engine,
+    }
+
+    impl EngineAdapter for NoSpawnAdapter {
+        fn engine(&self) -> Engine {
+            self.engine
+        }
+
+        fn binary_name(&self) -> &'static str {
+            "sleep"
+        }
+
+        fn health_url(&self, host: &str, port: u16) -> String {
+            format!("http://{host}:{port}/health")
+        }
+
+        fn build_command(&self, req: &LaunchRequest) -> Result<crate::LaunchCommand, RuntimeError> {
+            Ok(crate::LaunchCommand {
+                program: "/nonexistent/strixd-no-such-engine".to_string(),
+                args: Vec::new(),
+                env: Vec::new(),
+                mode: req.mode,
+                container_image: req.container_image.clone(),
+                container_name: None,
+            })
+        }
+    }
+
+    /// Asserts `error` is `CrashLooping` for `slot_id` and returns
+    /// its `retry_after_secs`.
+    fn crash_looping_retry_after(error: &RuntimeError, slot_id: &str) -> u64 {
+        match error {
+            RuntimeError::CrashLooping {
+                slot_id: got,
+                retry_after_secs,
+            } => {
+                assert_eq!(got, slot_id, "CrashLooping must name the slot");
+                *retry_after_secs
+            }
+            other => panic!("expected CrashLooping for {slot_id}, got {other:?}"),
+        }
+    }
+
+    /// Drives a slot to parked (5 consecutive health failures,
+    /// advancing the synthetic clock past each backoff:
+    /// +0s/+30s/+90s/+210s/+450s) and returns the last failure's
+    /// `now_ms`. Every attempt uses the closed port 1 (no health
+    /// server) with a short health timeout.
+    async fn drive_to_parked(scheduler: &mut SlotScheduler, slot_id: &str, t0: i64) -> i64 {
+        let mut last = t0;
+        for offset_ms in [0_i64, 30_000, 90_000, 210_000, 450_000] {
+            last = t0 + offset_ms;
+            let error = load_result(
+                scheduler,
+                slot_id,
+                10.0,
+                last,
+                1,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("closed health port must fail the load");
+            assert!(
+                matches!(error, RuntimeError::HealthTimeout { .. }),
+                "attempt at {last} got {error:?}"
+            );
+        }
+        last
     }
 
     fn recipe_with_min(slot_id: &str, estimated_ram_gib: f64, min_host_ram_gib: u64) -> Recipe {
@@ -1688,7 +1990,11 @@ mod tests {
         assert_eq!(scheduler.list_slots().len(), 0);
         assert_eq!(scheduler.used_bytes(), 0);
 
-        let slot = load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
+        // S-03: the health failure feeds the crash-loop breaker, so
+        // an immediate retry at +1s would be refused `CrashLooping`;
+        // advance the synthetic clock past the 30s base backoff for
+        // the single half-open trial, which succeeds here.
+        let slot = load_ok(&mut scheduler, "a", 10.0, 1000 + 31_000, port).await;
         assert!(slot.pid.is_some());
         assert_eq!(scheduler.list_slots().len(), 1);
 
@@ -1893,6 +2199,426 @@ mod tests {
         assert_eq!(scheduler.logs_for("a"), Some(Vec::new()));
         unload_all(&mut scheduler).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn crash_loop_backoff_blocks_with_zero_builds_then_half_open_fails_longer() {
+        // S-03 acceptance: attempt 1 spawns and health-times-out; an
+        // immediate retry is refused `CrashLooping` (retry_after>0)
+        // with zero additional builds/spawns; advancing past the
+        // backoff permits exactly one half-open spawn, whose failure
+        // re-backs-off for longer.
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let t0 = 1_700_000_000_000_i64;
+
+        let error = load_result(&mut scheduler, "a", 10.0, t0, 1, Duration::from_millis(200))
+            .await
+            .expect_err("closed health port must fail");
+        assert!(
+            matches!(error, RuntimeError::HealthTimeout { .. }),
+            "attempt 1 must be the real health failure, got {error:?}"
+        );
+        let builds_after_first = builds.load(Ordering::SeqCst);
+        assert!(builds_after_first > 0, "attempt 1 must have built/spawned");
+
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t0 + 1_000,
+            1,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("in-backoff retry must be refused");
+        let retry_after = crash_looping_retry_after(&error, "a");
+        assert_eq!(retry_after, 29, "30s base backoff minus 1s elapsed");
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_after_first,
+            "in-backoff refusal must cause zero additional builds/spawns"
+        );
+
+        // Half-open at exactly the retry instant: one real spawn.
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t0 + 30_000,
+            1,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("half-open trial must really attempt (health failure)");
+        assert!(
+            matches!(error, RuntimeError::HealthTimeout { .. }),
+            "half-open must spawn, got {error:?}"
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_after_first * 2,
+            "half-open must be exactly one more spawn attempt"
+        );
+
+        // Failing the half-open trial backs off longer (60s level).
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t0 + 31_000,
+            1,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("post-half-open retry must be refused again");
+        let retry_after = crash_looping_retry_after(&error, "a");
+        assert_eq!(retry_after, 59, "second failure backs off 60s, 1s elapsed");
+        assert!(retry_after > 29, "backoff must grow after a failed trial");
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_after_first * 2,
+            "refused retry must not build/spawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_loop_parks_after_n_failures_until_unload_resets() {
+        // S-03 acceptance: N consecutive failures park the slot —
+        // no spawn even long after the normal backoff cap — until
+        // an unload reset, after which the next attempt spawns.
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let t0 = 1_700_000_000_000_i64;
+        let last_failure = drive_to_parked(&mut scheduler, "a", t0).await;
+        let builds_at_park = builds.load(Ordering::SeqCst);
+        assert_eq!(
+            scheduler.list_slots().len(),
+            0,
+            "parked slot has no live Slot"
+        );
+
+        for probe_now in [last_failure + 300_000, last_failure + 10_000_000] {
+            let error = load_result(
+                &mut scheduler,
+                "a",
+                10.0,
+                probe_now,
+                1,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("parked slot must refuse loads");
+            assert_eq!(
+                crash_looping_retry_after(&error, "a"),
+                CRASH_LOOP_PARKED_RETRY_AFTER_SECS,
+                "parked retry_after must stay > 0"
+            );
+            assert_eq!(
+                builds.load(Ordering::SeqCst),
+                builds_at_park,
+                "parked refusal must not build/spawn"
+            );
+        }
+
+        // Unload resets the breaker (operator intent) even though
+        // no live Slot exists, and reports the reset.
+        assert!(
+            scheduler.unload("a").await.expect("unload parked"),
+            "unload of a breaker-only slot must report true"
+        );
+        assert!(
+            !scheduler.unload("a").await.expect("second unload"),
+            "second unload (no slot, no breaker) must report false"
+        );
+
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            last_failure + 10_000_000,
+            1,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("post-reset attempt must really spawn (health failure)");
+        assert!(
+            matches!(error, RuntimeError::HealthTimeout { .. }),
+            "post-reset attempt must spawn, got {error:?}"
+        );
+        assert!(
+            builds.load(Ordering::SeqCst) > builds_at_park,
+            "post-reset attempt must build/spawn again"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_loop_park_resets_via_pin_on_breaker_only_slot() {
+        // S-03 acceptance: pin resets a parked breaker. The parked
+        // slot has no live Slot, so pin must still succeed (clearing
+        // the breaker record) instead of `SlotNotFound`.
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let t0 = 1_700_000_000_000_i64;
+        let last_failure = drive_to_parked(&mut scheduler, "a", t0).await;
+        let builds_at_park = builds.load(Ordering::SeqCst);
+
+        scheduler
+            .pin("a", true)
+            .expect("pin must reset a parked breaker-only slot");
+        assert_eq!(scheduler.list_slots().len(), 0);
+
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            last_failure + 1_000,
+            1,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("post-pin attempt must really spawn (health failure)");
+        assert!(
+            matches!(error, RuntimeError::HealthTimeout { .. }),
+            "post-pin attempt must spawn, got {error:?}"
+        );
+        assert!(
+            builds.load(Ordering::SeqCst) > builds_at_park,
+            "post-pin attempt must build/spawn again"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_loop_success_clears_counter_so_next_failure_starts_at_base() {
+        // S-03 acceptance: a success after failures clears the
+        // counter, so the NEXT failure (after the loaded child is
+        // killed — no pin/unload involved) backs off from the base
+        // again, not from the pre-success level.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let t0 = 1_700_000_000_000_i64;
+
+        let error = load_result(&mut scheduler, "a", 10.0, t0, 1, Duration::from_millis(200))
+            .await
+            .expect_err("first load must health-time-out");
+        assert!(matches!(error, RuntimeError::HealthTimeout { .. }));
+
+        let slot = load_ok(&mut scheduler, "a", 10.0, t0 + 31_000, port).await;
+        let pid = slot.pid.expect("half-open success pid");
+
+        // Kill the child (no pin/unload): prune removes the corpse,
+        // leaving success-clearing — not a reset — as the only
+        // reason the next failure restarts at base.
+        let status = tokio::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .await
+            .expect("kill child");
+        assert!(status.success());
+
+        let t1 = t0 + 40_000;
+        let error = load_result(&mut scheduler, "a", 10.0, t1, 1, Duration::from_millis(200))
+            .await
+            .expect_err("post-kill closed-port load must health-time-out");
+        assert!(
+            matches!(error, RuntimeError::HealthTimeout { .. }),
+            "got {error:?}"
+        );
+
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t1 + 1_000,
+            1,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("retry inside the fresh backoff must be refused");
+        assert_eq!(
+            crash_looping_retry_after(&error, "a"),
+            29,
+            "success must have cleared the counter: base 30s minus 1s, not 59s"
+        );
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preflight_failures_never_trip_crash_loop_breaker() {
+        // S-03 acceptance: preflight-invalid failures
+        // (`InvalidLaunch` estimate, `BudgetExceeded`,
+        // `InsufficientHostRam`; build-command `InvalidLaunch` has
+        // its own test below) never count — repeated attempts
+        // keep returning their own error, never `CrashLooping`,
+        // and a later valid load spawns immediately.
+        let (port, server) = spawn_health_server().await;
+        let t0 = 1_700_000_000_000_i64;
+
+        // InvalidLaunch (NaN estimate) + BudgetExceeded, repeated
+        // past the park threshold on one scheduler.
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let bad_ram = recipe("bad-ram", f64::NAN);
+        for i in 0..6 {
+            let error = load_recipe_result(
+                &mut scheduler,
+                "bad-ram",
+                &bad_ram,
+                t0 + i * 1_000,
+                port,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("NaN estimate must fail preflight");
+            assert!(
+                matches!(error, RuntimeError::InvalidLaunch(_)),
+                "attempt {i} must stay InvalidLaunch, got {error:?}"
+            );
+        }
+        for i in 0..3 {
+            let error = load_result(
+                &mut scheduler,
+                "huge",
+                31.0,
+                t0 + i * 1_000,
+                port,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("over-budget load must fail preflight");
+            assert!(
+                matches!(error, RuntimeError::BudgetExceeded { .. }),
+                "attempt {i} must stay BudgetExceeded, got {error:?}"
+            );
+        }
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            0,
+            "estimate/budget preflight refusals happen before any adapter build"
+        );
+
+        // The same slot id loads immediately afterwards: the
+        // breaker was never tripped.
+        load_ok(&mut scheduler, "bad-ram", 10.0, t0 + 10_000, port).await;
+        unload_all(&mut scheduler).await;
+
+        // InsufficientHostRam, repeated, on a host-aware scheduler.
+        let mut host_scheduler = SlotScheduler::with_host_memory(
+            budget(100 * GIB),
+            fake_factory(),
+            Some(64 * GIB),
+            Some(64),
+        );
+        let big = recipe_with_min("big", 10.0, 128);
+        for i in 0..3 {
+            let error = load_recipe_result(
+                &mut host_scheduler,
+                "big",
+                &big,
+                t0 + i * 1_000,
+                port,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("128 GiB minimum must be refused on a 64 GiB host");
+            assert!(
+                matches!(error, RuntimeError::InsufficientHostRam { .. }),
+                "attempt {i} must stay InsufficientHostRam, got {error:?}"
+            );
+        }
+        let fits = recipe_with_min("big", 10.0, 32);
+        load_recipe_result(
+            &mut host_scheduler,
+            "big",
+            &fits,
+            t0 + 10_000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("valid load after preflight refusals must spawn");
+        unload_all(&mut host_scheduler).await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preflight_build_failure_never_trips_crash_loop_breaker() {
+        // S-03: `InvalidLaunch` from `build_command` is still
+        // preflight (the starter/spawn never runs), so repeating it
+        // past the park threshold keeps returning `InvalidLaunch`.
+        let t0 = 1_700_000_000_000_i64;
+        let mut build_scheduler = SlotScheduler::new(
+            budget(30 * GIB),
+            Arc::new(|engine| Box::new(FailBuildAdapter { engine }) as Box<dyn EngineAdapter>),
+        );
+        for i in 0..6 {
+            let error = load_result(
+                &mut build_scheduler,
+                "bad-build",
+                10.0,
+                t0 + i * 1_000,
+                1,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("failing build_command must fail preflight");
+            assert!(
+                matches!(error, RuntimeError::InvalidLaunch(_)),
+                "attempt {i} must stay InvalidLaunch, got {error:?}"
+            );
+        }
+        assert_eq!(build_scheduler.list_slots().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_feeds_crash_loop_breaker() {
+        // S-03: a spawn failure (`Io`, nonexistent program) counts
+        // exactly like a health failure — the next attempt inside
+        // the backoff is refused without building.
+        let builds = Arc::new(AtomicU64::new(0));
+        let counting_builds = Arc::clone(&builds);
+        let mut scheduler = SlotScheduler::new(
+            budget(30 * GIB),
+            Arc::new(move |engine| {
+                counting_builds.fetch_add(1, Ordering::SeqCst);
+                Box::new(NoSpawnAdapter { engine }) as Box<dyn EngineAdapter>
+            }),
+        );
+        let t0 = 1_700_000_000_000_i64;
+
+        let error = load_result(&mut scheduler, "a", 10.0, t0, 1, Duration::from_secs(5))
+            .await
+            .expect_err("nonexistent program must fail to spawn");
+        assert!(
+            matches!(error, RuntimeError::Io(_)),
+            "attempt 1 must be the real spawn failure, got {error:?}"
+        );
+        let builds_after_first = builds.load(Ordering::SeqCst);
+        assert!(builds_after_first > 0);
+
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t0 + 1_000,
+            1,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("in-backoff retry must be refused");
+        assert_eq!(crash_looping_retry_after(&error, "a"), 29);
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_after_first,
+            "in-backoff refusal must not build/spawn"
+        );
     }
 
     #[test]

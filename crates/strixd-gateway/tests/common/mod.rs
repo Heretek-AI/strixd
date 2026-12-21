@@ -201,6 +201,9 @@ impl MockUpstream {
 pub struct MockBackend {
     target: Option<UpstreamTarget>,
     error: Option<String>,
+    /// When set, `ensure_loaded` refuses with a typed crash-loop
+    /// error (S-03) instead of a backend string.
+    crash_looping: Option<(String, u64)>,
     /// Live-slot fixtures; interior mutex so pin/unload through
     /// the backend trait are visible to later list calls.
     slots: Arc<Mutex<Vec<Slot>>>,
@@ -224,6 +227,7 @@ impl MockBackend {
                 engine,
             }),
             error: None,
+            crash_looping: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -236,6 +240,7 @@ impl MockBackend {
         Self {
             target: Some(UpstreamTarget { base_url, engine }),
             error: None,
+            crash_looping: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -248,6 +253,23 @@ impl MockBackend {
         Self {
             target: None,
             error: Some(error.to_string()),
+            crash_looping: None,
+            slots: Arc::new(Mutex::new(Vec::new())),
+            logs: Vec::new(),
+            recipes: Vec::new(),
+            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            add_gate: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Backend whose loads are refused by the crash-loop breaker
+    /// (S-03): `ensure_loaded` returns the typed `CrashLooping`
+    /// error for `slot_id` with the given `retry_after_secs`.
+    pub fn crash_looping(slot_id: &str, retry_after_secs: u64) -> Self {
+        Self {
+            target: None,
+            error: None,
+            crash_looping: Some((slot_id.to_string(), retry_after_secs)),
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -260,6 +282,7 @@ impl MockBackend {
         Self {
             target: None,
             error: None,
+            crash_looping: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -313,7 +336,14 @@ impl SlotBackend for MockBackend {
     ) -> BackendFuture<Result<UpstreamTarget, strixd_gateway::GatewayError>> {
         let target = self.target.clone();
         let error = self.error.clone();
+        let crash_looping = self.crash_looping.clone();
         Box::pin(async move {
+            if let Some((slot_id, retry_after_secs)) = crash_looping {
+                return Err(strixd_gateway::GatewayError::CrashLooping {
+                    slot_id,
+                    retry_after_secs,
+                });
+            }
             if let Some(error) = error {
                 return Err(strixd_gateway::GatewayError::Backend(error));
             }

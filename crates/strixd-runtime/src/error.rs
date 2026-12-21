@@ -100,6 +100,17 @@ pub enum RuntimeError {
         /// `strixd_sysfs::host_ram_gib_from_bytes`).
         host_ram_gib: u64,
     },
+    #[error(
+        "slot {slot_id} is crash-looping after repeated load failures; \
+         retry after {retry_after_secs}s"
+    )]
+    CrashLooping {
+        /// Identifier of the `Slot` whose loads are being throttled.
+        slot_id: String,
+        /// Seconds until the next spawn attempt may be made (`> 0`
+        /// while the breaker is in backoff or parked; S-03).
+        retry_after_secs: u64,
+    },
     #[error("child termination unconfirmed for slot {slot_id}: {detail}")]
     TerminationUnconfirmed {
         /// Slot whose child could not be confirmed stopped.
