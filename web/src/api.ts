@@ -334,51 +334,6 @@ type ApiKind =
 /// kind + encoded path segments below — never from a caller-supplied
 /// path string — so request forgery via tainted input cannot occur
 /// (segments are `encodeURIComponent`-escaped path components).
-function endpointPath(kind: ApiKind, segments: string[]): string {
-  switch (kind) {
-    case "doctor":
-      return "/api/v1/doctor";
-    case "slots":
-      return "/api/v1/slots";
-    case "recipes":
-      return "/api/v1/recipes";
-    case "routes":
-      return "/api/v1/routes";
-    case "downloads":
-    case "downloadCreate":
-      return "/api/v1/downloads";
-    case "chats":
-    case "chatCreate":
-      return "/api/v1/chats";
-    case "prompts":
-    case "promptCreate":
-      return "/api/v1/prompts";
-    case "benchmarks":
-    case "benchmarkCreate":
-      return "/api/v1/benchmarks";
-    case "gateReport":
-      return "/api/v1/benchmarks/gate-report";
-    case "slotPin":
-      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`;
-    case "slotUnload":
-      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`;
-    case "slotLogs":
-      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`;
-    case "chatGet":
-    case "chatUpdate":
-    case "chatDelete":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
-    case "chatMessages":
-    case "chatMessageCreate":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`;
-    case "promptGet":
-    case "promptUpdate":
-    case "promptDelete":
-      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
-    case "runners":
-      return runnersPath(segments);
-  }
-}
 
 /// Builds the runners query here via `URLSearchParams`
 /// (percent-encoded), never by interpolating a raw caller string.
@@ -397,8 +352,6 @@ function runnersPath(segments: string[]): string {
 }
 
 async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit): Promise<T> {
-  const path = endpointPath(kind, segments);
-  assertSameOriginPath(path);
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -407,7 +360,55 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
   if (token !== null && token.trim().length > 0) {
     headers.Authorization = `Bearer ${token.trim()}`;
   }
-  const response = await fetch(path, { ...init, headers });
+  const options: RequestInit = { ...init, headers };
+  // Per-kind literal dispatch: every branch fetches a string literal
+  // (parameterized only by encodeURIComponent'd segments), so no
+  // caller-supplied path string ever reaches `fetch` as data.
+  const response = await (async (): Promise<Response> => {
+    switch (kind) {
+      case "doctor":
+        return fetch("/api/v1/doctor", options);
+      case "slots":
+        return fetch("/api/v1/slots", options);
+      case "slotPin":
+        return fetch(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`, options);
+      case "slotUnload":
+        return fetch(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`, options);
+      case "slotLogs":
+        return fetch(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`, options);
+      case "recipes":
+        return fetch("/api/v1/recipes", options);
+      case "runners":
+        return fetch(runnersPath(segments), options);
+      case "routes":
+        return fetch("/api/v1/routes", options);
+      case "downloads":
+      case "downloadCreate":
+        return fetch("/api/v1/downloads", options);
+      case "chats":
+      case "chatCreate":
+        return fetch("/api/v1/chats", options);
+      case "chatGet":
+      case "chatUpdate":
+      case "chatDelete":
+        return fetch(`/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`, options);
+      case "chatMessages":
+      case "chatMessageCreate":
+        return fetch(`/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`, options);
+      case "prompts":
+      case "promptCreate":
+        return fetch("/api/v1/prompts", options);
+      case "promptGet":
+      case "promptUpdate":
+      case "promptDelete":
+        return fetch(`/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`, options);
+      case "benchmarks":
+      case "benchmarkCreate":
+        return fetch("/api/v1/benchmarks", options);
+      case "gateReport":
+        return fetch("/api/v1/benchmarks/gate-report", options);
+    }
+  })();
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     let body: unknown = null;
