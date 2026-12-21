@@ -101,6 +101,17 @@ pub trait SlotBackend: Send + Sync {
 
     /// Records use of the `Slot` behind `alias` (LRU touch).
     fn touch(&self, alias: &str) -> BackendFuture<()>;
+
+    /// Marks `alias`'s Slot in-use (eviction-protected) for one
+    /// in-flight request. Default: no-op `true` (mock backends).
+    fn mark_in_use(&self, _alias: &str) -> BackendFuture<bool> {
+        Box::pin(async move { true })
+    }
+
+    /// Releases one in-flight mark from [`Self::mark_in_use`].
+    fn unmark_in_use(&self, _alias: &str) -> BackendFuture<()> {
+        Box::pin(async {})
+    }
 }
 
 /// Backend that always fails: the default for a bare local gateway
@@ -143,6 +154,13 @@ pub struct SchedulerBackend {
 }
 
 enum BackendCommand {
+    MarkInUse {
+        slot_id: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    UnmarkInUse {
+        slot_id: String,
+    },
     Shutdown {
         ack: tokio::sync::oneshot::Sender<()>,
     },
@@ -314,18 +332,28 @@ struct SchedulerWorker {
 }
 
 impl SchedulerWorker {
-    fn port_for(&mut self, alias: &str) -> u16 {
+    /// Allocates a free port for `alias`, scanning sequentially
+    /// from the cursor and SKIPPING ports already assigned to other
+    /// aliases. Returns `None` on exhaustion (never wraps onto a
+    /// live engine's port).
+    fn port_for(&mut self, alias: &str) -> Option<u16> {
         if let Some(port) = self.ports.get(alias) {
-            return *port;
+            return Some(*port);
         }
-        let port = self.next_port;
-        self.next_port = self
-            .next_port
-            .checked_add(1)
-            .filter(|candidate| *candidate <= LAST_SLOT_PORT)
-            .unwrap_or(FIRST_SLOT_PORT);
-        self.ports.insert(alias.to_string(), port);
-        port
+        let span = LAST_SLOT_PORT - FIRST_SLOT_PORT + 1;
+        for offset in 0..span {
+            let candidate = FIRST_SLOT_PORT + ((self.next_port - FIRST_SLOT_PORT + offset) % span);
+            if !self.ports.values().any(|assigned| *assigned == candidate) {
+                self.ports.insert(alias.to_string(), candidate);
+                self.next_port = if candidate >= LAST_SLOT_PORT {
+                    FIRST_SLOT_PORT
+                } else {
+                    candidate + 1
+                };
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     async fn shutdown_all(&mut self) {
@@ -342,6 +370,12 @@ impl SchedulerWorker {
 
     async fn handle(&mut self, command: BackendCommand) {
         match command {
+            BackendCommand::MarkInUse { slot_id, reply } => {
+                let _ = reply.send(self.scheduler.mark_in_use(&slot_id));
+            }
+            BackendCommand::UnmarkInUse { slot_id } => {
+                self.scheduler.unmark_in_use(&slot_id);
+            }
             BackendCommand::Shutdown { ack } => {
                 let _ = ack.send(());
             }
@@ -371,7 +405,9 @@ impl SchedulerWorker {
         let model_path = self.model_paths.get(&recipe_id).cloned().ok_or_else(|| {
             GatewayError::Backend(format!("no model path for recipe {recipe_id}"))
         })?;
-        let port = self.port_for(alias);
+        let port = self.port_for(alias).ok_or_else(|| {
+            GatewayError::Backend("slot port range exhausted (19000-19999)".to_string())
+        })?;
         let slot_id = slot_id_for_alias(alias);
         let slot = self
             .scheduler
@@ -400,17 +436,22 @@ pub const FIRST_SLOT_PORT: u16 = 19_000;
 /// Last port in the sequential `Slot` allocator range.
 pub const LAST_SLOT_PORT: u16 = 19_999;
 
+/// Injective alias-to-slot-id mapping: port-safe characters pass
+/// through; everything else is percent-escaped (`%XX` uppercase hex)
+/// so distinct aliases (`a/b` vs `a-b` vs `a%2Db`) never collide.
+/// `-`, `_`, `.` pass through (they are unambiguous passthroughs:
+/// only `%` itself is escaped, keeping the encoding reversible).
 fn slot_id_for_alias(alias: &str) -> String {
-    alias
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(alias.len());
+    for byte in alias.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 fn now_unix_ms() -> i64 {
@@ -448,6 +489,35 @@ impl SlotBackend for SchedulerBackend {
         Box::pin(async move {
             if let Some(sender) = sender {
                 let _ = sender.send(BackendCommand::Touch { slot_id }).await;
+            }
+        })
+    }
+
+    fn mark_in_use(&self, alias: &str) -> BackendFuture<bool> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id_for_alias(alias);
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return false;
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender
+                .send(BackendCommand::MarkInUse { slot_id, reply })
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            response.await.unwrap_or(false)
+        })
+    }
+
+    fn unmark_in_use(&self, alias: &str) -> BackendFuture<()> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id_for_alias(alias);
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(BackendCommand::UnmarkInUse { slot_id }).await;
             }
         })
     }
@@ -882,6 +952,47 @@ async fn proxy_responses(
     proxy_with_model(&state, &headers, body, "/v1/responses").await
 }
 
+/// Request-scoped eviction protection: marks the target Slot in-use
+/// on creation and releases exactly once when dropped (response body
+/// completion, error, or cancellation detaches the stream). The
+/// release fires an async unmark via a spawned task since `Drop`
+/// cannot await.
+struct SlotGuard {
+    backend: Arc<dyn SlotBackend>,
+    alias: String,
+    released: bool,
+}
+
+impl SlotGuard {
+    async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
+        backend.touch(alias).await;
+        let _marked = backend.mark_in_use(alias).await;
+        Self {
+            backend,
+            alias: alias.to_string(),
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let backend = Arc::clone(&self.backend);
+        let alias = self.alias.clone();
+        tokio::spawn(async move {
+            backend.unmark_in_use(&alias).await;
+        });
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 async fn proxy_with_model(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -899,8 +1010,35 @@ async fn proxy_with_model(
         Ok(target) => target,
         Err(error) => return backend_unavailable(&error),
     };
-    state.backend.touch(&model).await;
-    proxy_to_upstream(state, &target, path, body, stream, headers).await
+    let guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
+    proxy_to_upstream_guarded(state, &target, path, body, stream, headers, guard).await
+}
+
+/// Proxy variant that holds `guard` inside the streaming body: the
+/// guard drops (releasing the mark) only when the stream completes,
+/// errors, or is cancelled — never at header time. Non-streaming
+/// bodies complete inside `proxy_to_upstream` before returning, so
+/// their guard drops with the response future.
+async fn proxy_to_upstream_guarded(
+    state: &GatewayState,
+    target: &UpstreamTarget,
+    path: &str,
+    body: axum::body::Bytes,
+    stream: bool,
+    headers: &HeaderMap,
+    guard: SlotGuard,
+) -> Response {
+    let response = proxy_to_upstream(state, target, path, body, stream, headers).await;
+    let (parts, body) = response.into_parts();
+    // Hold the guard in the stream map closure's capture: it drops
+    // when the stream finishes, errors, or is cancelled.
+    let data_stream = body.into_data_stream().map(
+        move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
+            let _held = &guard;
+            item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(data_stream))
 }
 
 async fn proxy_to_upstream(
@@ -1226,9 +1364,14 @@ mod tests {
 
     #[test]
     fn slot_id_sanitizes_alias() {
+        // Injective: `/` and space percent-escape (never both `-`),
+        // so distinct aliases can never collide onto one Slot.
         assert_eq!(
             slot_id_for_alias("strixd/muse glimmer"),
-            "strixd-muse-glimmer"
+            "strixd%2Fmuse%20glimmer"
         );
+        assert_ne!(slot_id_for_alias("a/b"), slot_id_for_alias("a-b"));
+        assert_ne!(slot_id_for_alias("a/b"), slot_id_for_alias("a%2Fb"));
+        assert_eq!(slot_id_for_alias("plain-name_1.5"), "plain-name_1.5");
     }
 }
