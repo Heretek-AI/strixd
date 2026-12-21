@@ -411,9 +411,10 @@ async fn slot_load_succeeds_when_store_write_fails_and_persists_when_healthy() {
         .find(|slot| slot.id == "fake-model")
         .and_then(|slot| slot.pid)
         .expect("failed-store slot pid");
-    let _ = std::process::Command::new("kill")
+    let _ = tokio::process::Command::new("kill")
         .args(["-KILL", &child_pid.to_string()])
-        .status();
+        .status()
+        .await;
     std::mem::forget(dead_backend);
 
     // Healthy store: the load persists a Running row, pin mirrors
@@ -779,9 +780,10 @@ async fn container_mode_launch_carries_configured_image() {
         .find(|slot| slot.id == "container-model")
         .and_then(|slot| slot.pid)
         .expect("live slot pid");
-    let _ = std::process::Command::new("kill")
+    let _ = tokio::process::Command::new("kill")
         .args(["-KILL", &child_pid.to_string()])
-        .status();
+        .status()
+        .await;
     let commands = recorded.lock().expect("recorded lock");
     assert_eq!(commands.len(), 1);
     assert_eq!(
