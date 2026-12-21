@@ -335,7 +335,6 @@ type ApiKind =
 /// path string — so request forgery via tainted input cannot occur
 /// (segments are `encodeURIComponent`-escaped path components).
 function endpointPath(kind: ApiKind, segments: string[]): string {
-  const seg = segments[0] ?? "";
   switch (kind) {
     case "doctor":
       return "/api/v1/doctor";
@@ -360,22 +359,22 @@ function endpointPath(kind: ApiKind, segments: string[]): string {
     case "gateReport":
       return "/api/v1/benchmarks/gate-report";
     case "slotPin":
-      return `/api/v1/slots/${encodeURIComponent(seg)}/pin`;
+      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`;
     case "slotUnload":
-      return `/api/v1/slots/${encodeURIComponent(seg)}`;
+      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`;
     case "slotLogs":
-      return `/api/v1/slots/${encodeURIComponent(seg)}/logs`;
+      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`;
     case "chatGet":
     case "chatUpdate":
     case "chatDelete":
-      return `/api/v1/chats/${encodeURIComponent(seg)}`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
     case "chatMessages":
     case "chatMessageCreate":
-      return `/api/v1/chats/${encodeURIComponent(seg)}/messages`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`;
     case "promptGet":
     case "promptUpdate":
     case "promptDelete":
-      return `/api/v1/prompts/${encodeURIComponent(seg)}`;
+      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
     case "runners":
       return runnersPath(segments);
   }
