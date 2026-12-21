@@ -3150,3 +3150,68 @@ Decisions:
   (`invalid recipe_ids`, validate) are converted above.
   Acceptance field: `POST /api/v1/prompts` missing `title`
   ⇒ `details.fields[0].loc == ["title"]`.
+
+## S-35 (issue #15) — `RunnerEntry.supports` core mirror + build-floor refusal
+
+Typed mirror of the sibling `strixd-runners` publication-gate
+`supports{}` (branch `feat/issue-15-supports-publication-gate`,
+PR #24). The publication gate itself stays runners-side CI
+(`scripts/check-publication-gate.py`); core only parses,
+validates, and refuses a positively below-floor selection.
+
+- **Shape (bit-compatible with sibling `runners.json`):**
+  `RunnerSupports { draft_kinds: Vec<String>, min_build:
+  Option<u64> }` (field order `draft_kinds`, then `min_build`;
+  `min_build` skipped when `None`). `RunnerEntry.supports` is
+  `Option<RunnerSupports>`, defaulted and skipped when `None`,
+  serialized **between `recipe_dir` and `channels`** to match the
+  sibling field order exactly (the brief said "after channels";
+  the sibling-verified order won — flagged for Depth-0).
+  Back-compat: absent ⇒ `None` (all pre-S-35 entries; sibling
+  `runners.json` today carries `supports` on exactly the two
+  llama entries, 6 entries total — executed parse check, §
+  below); present-but-empty `{}` ⇒ `Some(default)`. No
+  `deny_unknown_fields` on the manifest family (sibling gate
+  owns unknown-key rejection publisher-side); `RunnerEntry`
+  never had the attribute, so sibling `supports` parsed by
+  being ignored before this slice.
+- **Validation** (`RunnerSupports::validate`, mirroring
+  `RunnerRelease::validate`, called from
+  `RunnerManifest::validate`): `min_build == Some(0)` rejected
+  naming `runners[<id>].supports.min_build`; every
+  `draft_kinds` entry must satisfy `!is_blank_or_whitespace`,
+  rejected naming `runners[<id>].supports.draft_kinds[<i>]`
+  **without echoing the offending value**. Sibling-only rules
+  (draft-kind uniqueness, unknown `supports` keys) are
+  deliberately not duplicated core-side — the gate owns them.
+- **Parse rule (Depth-0 ruling — supersedes the brief's
+  fail-closed suggestion for unparseable versions):** the
+  sibling `BUILD_RE = (?<![A-Za-z0-9])b(\d+)(?![A-Za-z0-9])` +
+  `_floor_errors`, mirrored regex-free in
+  `registry::version_build_number` (leftmost `b` at
+  start-or-non-alphanumeric boundary, ASCII digit run, then
+  end-or-non-alphanumeric). `select_release` refuses
+  (`RuntimeError::RunnerBuildBelowFloor { runner_id, required,
+  actual }`, naming entry + both builds) **only** when the
+  pattern matches and the parsed build is `< min_build`.
+  No match (date `2026.1`, semver `v1.2.3`, `HEAD`-sha, glued
+  `xb123`/`b123x`, missing `version`) ⇒ floor passes, never
+  refuses — identical outcome to the sibling gate. A matched
+  digit run overflowing `u64` counts as satisfying the floor
+  (overflow-as-above-floor, matching the sibling's
+  arbitrary-precision compare). Floor is evaluated only after
+  the single entry is picked and its release is populated;
+  `null` channel ⇒ `ChannelUnavailable` unchanged, floor never
+  evaluated. ASCII-digit restriction vs Python `\d` (which also
+  matches Unicode decimal digits) is accepted: release
+  versions are ASCII in practice.
+- **No `RunnerEntry` literals existed** to update (every
+  construction site parses JSON; grep-verified) — the new field
+  is compile-transparent workspace-wide.
+- **Executed sibling check (throwaway, removed after run):**
+  `origin/feat/issue-15-supports-publication-gate:runners.json`
+  through `RunnerManifest::from_json` ⇒ `entries=6,
+  supports_present=2` (`llama-cpp-rocm-gfx1151`,
+  `llama-cpp-vulkan`, each `{draft_kinds: [], min_build: null}`
+  ⇒ `Some` with `min_build: None`). Committed parser tests use
+  inline JSON in that exact shape.
