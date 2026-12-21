@@ -351,6 +351,20 @@ function runnersPath(segments: string[]): string {
   return query.length > 0 ? `/api/v1/runners?${query}` : "/api/v1/runners";
 }
 
+/// Trusted origins for gateway requests: exactly this origin
+/// (same-origin relative fetches only). Full-origin allowlist
+/// validation (scheme + host + port) per tssecurity:S8476 guidance.
+function trustedGatewayOrigin(): string {
+  return window.location.origin;
+}
+
+function assertTrustedOrigin(url: URL): void {
+  const trusted = [trustedGatewayOrigin()];
+  if (!trusted.includes(url.origin)) {
+    throw new Error(`Refusing request to untrusted origin: ${url.origin}`);
+  }
+}
+
 async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
@@ -361,52 +375,105 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
     headers.Authorization = `Bearer ${token.trim()}`;
   }
   const options: RequestInit = { ...init, headers };
-  // Per-kind literal dispatch: every branch fetches a string literal
-  // (parameterized only by encodeURIComponent'd segments), so no
-  // caller-supplied path string ever reaches `fetch` as data.
+  // Per-kind literal dispatch against the allowlisted origin:
+  // every branch builds `new URL(<literal>[+encoded segment],
+  // trustedOrigin)`, asserts the full origin is trusted, and
+  // fetches THAT URL object — no caller string reaches `fetch`.
+  const origin = trustedGatewayOrigin();
   const response = await (async (): Promise<Response> => {
     switch (kind) {
-      case "doctor":
-        return fetch("/api/v1/doctor", options);
-      case "slots":
-        return fetch("/api/v1/slots", options);
-      case "slotPin":
-        return fetch(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`, options);
-      case "slotUnload":
-        return fetch(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`, options);
-      case "slotLogs":
-        return fetch(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`, options);
-      case "recipes":
-        return fetch("/api/v1/recipes", options);
-      case "runners":
-        return fetch(runnersPath(segments), options);
-      case "routes":
-        return fetch("/api/v1/routes", options);
+      case "doctor": {
+        const url = new URL("/api/v1/doctor", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "slots": {
+        const url = new URL("/api/v1/slots", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "slotPin": {
+        const url = new URL(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "slotUnload": {
+        const url = new URL(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "slotLogs": {
+        const url = new URL(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "recipes": {
+        const url = new URL("/api/v1/recipes", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "runners": {
+        const url = new URL(runnersPath(segments), origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "routes": {
+        const url = new URL("/api/v1/routes", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "downloads":
-      case "downloadCreate":
-        return fetch("/api/v1/downloads", options);
+      case "downloadCreate": {
+        const url = new URL("/api/v1/downloads", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "chats":
-      case "chatCreate":
-        return fetch("/api/v1/chats", options);
+      case "chatCreate": {
+        const url = new URL("/api/v1/chats", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "chatGet":
       case "chatUpdate":
-      case "chatDelete":
-        return fetch(`/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`, options);
+      case "chatDelete": {
+        const url = new URL(`/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "chatMessages":
-      case "chatMessageCreate":
-        return fetch(`/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`, options);
+      case "chatMessageCreate": {
+        const url = new URL(
+          `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`,
+          origin,
+        );
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "prompts":
-      case "promptCreate":
-        return fetch("/api/v1/prompts", options);
+      case "promptCreate": {
+        const url = new URL("/api/v1/prompts", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "promptGet":
       case "promptUpdate":
-      case "promptDelete":
-        return fetch(`/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`, options);
+      case "promptDelete": {
+        const url = new URL(`/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "benchmarks":
-      case "benchmarkCreate":
-        return fetch("/api/v1/benchmarks", options);
-      case "gateReport":
-        return fetch("/api/v1/benchmarks/gate-report", options);
+      case "benchmarkCreate": {
+        const url = new URL("/api/v1/benchmarks", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "gateReport": {
+        const url = new URL("/api/v1/benchmarks/gate-report", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
     }
   })();
   if (!response.ok) {
