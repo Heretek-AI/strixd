@@ -3118,8 +3118,13 @@ Decisions:
   `anthropic_meta` is deliberately untouched per spec).
   Handlers now take raw `Bytes` + `parse_json_body` instead of
   axum's `Json<T>` extractor (whose rejection has no such
-  shape), and every management request struct gained
-  `#[serde(deny_unknown_fields)]` (mirroring `strixd-core`).
+  shape), and every management JSON-body request struct
+  gained `#[serde(deny_unknown_fields)]` (mirroring
+  `strixd-core`). Documented exception: `RunnersQuery` (the
+  one `GET` query struct) stays permissive — axum's `Query`
+  rejection for an unknown key would be a plain-text `400`
+  bypassing the management envelope, so unknown query keys
+  remain ignored.
   Mapping (never any submitted VALUE; the raw serde text is
   used only to extract a field NAME for three shapes):
 

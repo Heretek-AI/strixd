@@ -133,20 +133,6 @@ pub(crate) fn api_error(status: StatusCode, message: &str, kind: &str, code: &st
     (status, Json(body)).into_response()
 }
 
-/// Plain management `400` without `details` (S-10): retained
-/// for non-validation messages; validation failures use
-/// [`bad_request_detailed`]. Currently every former call site
-/// is a validation failure, hence `dead_code` allowance.
-#[allow(dead_code)]
-fn bad_request(message: &str) -> Response {
-    api_error(
-        StatusCode::BAD_REQUEST,
-        message,
-        "invalid_request_error",
-        "invalid_request",
-    )
-}
-
 /// One `details.fields[]` entry of the management error envelope
 /// (S-10): where the failure lives (`loc`, empty for
 /// body-level failures), a human-readable `msg`, and a stable
@@ -215,8 +201,15 @@ fn bad_request_body(message: &str) -> Response {
 /// caller sent — never a submitted VALUE). Returns `None` for
 /// anything else; the raw error text is never emitted.
 fn serde_field_name(message: &str, prefix: &str) -> Option<String> {
+    // Take the text between the opening backtick and the closing
+    // one that precedes ", expected ..." / " at line ...": a
+    // crafted unknown-field key containing a backtick therefore
+    // truncates at its last segment boundary rather than
+    // leaking into the expected-fields list — and never panics.
     let rest = message.strip_prefix(prefix)?;
-    let name = rest.strip_prefix('`')?.split('`').next()?;
+    let rest = rest.split(" at line ").next()?;
+    let rest = rest.split(", expected ").next()?;
+    let name = rest.strip_prefix('`')?.strip_suffix('`')?;
     (!name.is_empty()).then(|| name.to_string())
 }
 

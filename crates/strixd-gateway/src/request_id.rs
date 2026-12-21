@@ -45,7 +45,7 @@
 //! Handlers and future audit writers read the id from request
 //! extensions exactly as:
 //!
-//! ```ignore
+//! ```text
 //! use axum::extract::Extension;
 //! use strixd_gateway::RequestId;
 //! async fn handler(Extension(request_id): Extension<RequestId>) { /* request_id.as_str() */ }
