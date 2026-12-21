@@ -754,6 +754,90 @@ impl RecipeMemory {
     }
 }
 
+/// Universal managed-flag set screened in `Recipe::validate`
+/// (S-07): the union of the per-`Engine` owned-flag tables the
+/// runtime adapters declare (see `docs/NOTES.md`, S-07 entry, for
+/// the per-`Engine` provenance). Core has no adapter, so save-time
+/// screening uses this engine-agnostic union; the launching
+/// `Engine`'s adapter re-screens per-`Engine` at launch and is
+/// authoritative. A runtime test pins this set to the union of the
+/// adapter tables so the two cannot drift.
+pub const UNIVERSAL_MANAGED_FLAGS: &[&str] = &[
+    "--host",
+    "--port",
+    "--config",
+    "--ctx",
+    "--ctx-size",
+    "--model",
+    "--context",
+    "-i",
+    "-p",
+    "-m",
+    "-c",
+];
+
+/// Returns the declared managed spelling that `token` sets, if any
+/// (S-07 matching rules, shared by save-time and launch screening).
+///
+/// Matching is case-sensitive (no case folding: `--Port` never
+/// matches `--port`). Long flags (`--name`) compare the name before
+/// any `=` with `_` folded to `-` on BOTH the declared and the user
+/// spelling (`--ctx_size` matches `--ctx-size`); the name must match
+/// exactly (`--ports` is not `--port`). Short flags compare the
+/// first letter after `-`: `-p`, `-p=8080`, and the attached-value
+/// form `-p8080` all match a declared `-p`, and letters after the
+/// first are never treated as separate bundled shorts (every owned
+/// short here takes a value, so a parser consumes the rest of the
+/// token as that value anyway). Malformed tokens (`=x`, bare `-`,
+/// `--=x`) match nothing and pass through untouched.
+#[must_use]
+pub fn managed_flag_for_token<'a>(token: &str, managed_flags: &[&'a str]) -> Option<&'a str> {
+    if let Some(long) = token.strip_prefix("--") {
+        let name = long.split('=').next()?;
+        if name.is_empty() {
+            return None;
+        }
+        let folded = name.replace('_', "-");
+        return managed_flags.iter().copied().find(|declared| {
+            declared
+                .strip_prefix("--")
+                .is_some_and(|declared_name| declared_name.replace('_', "-") == folded)
+        });
+    }
+    if token.len() > 1 && token.starts_with('-') {
+        let first = token[1..].chars().next()?;
+        return managed_flags.iter().copied().find(|declared| {
+            declared.len() == 2 && declared.starts_with('-') && declared[1..].starts_with(first)
+        });
+    }
+    None
+}
+
+/// Returns `(declared_flag, offending_token)` for the first token
+/// in `extra_args` that sets a flag from `managed_flags` (S-07).
+///
+/// Screening is a per-token scan with no value consumption: a bare
+/// `--port` matches even when the next token was meant as its
+/// value, and a `--port`-looking token still matches when it
+/// follows another flag. Screening stops at a bare `--`
+/// terminator: tokens after it are positional in the `Engine`'s
+/// own parsing too, so they pass through untouched.
+#[must_use]
+pub fn first_managed_flag_offense<'a, 'b>(
+    extra_args: &'b [String],
+    managed_flags: &[&'a str],
+) -> Option<(&'a str, &'b str)> {
+    for token in extra_args {
+        if token == "--" {
+            break;
+        }
+        if let Some(flag) = managed_flag_for_token(token, managed_flags) {
+            return Some((flag, token.as_str()));
+        }
+    }
+    None
+}
+
 /// Launch flags handed to the `Engine` serving a `Recipe`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -833,6 +917,18 @@ impl Recipe {
                     self.id
                 )));
             }
+        }
+        // S-07 save-time screen: `extra_args` may not set any flag
+        // in the universal managed set (the union of the adapters'
+        // owned-flag tables) in any spelling. The launching
+        // `Engine`'s adapter re-screens per-`Engine` at launch.
+        if let Some((flag, token)) =
+            first_managed_flag_offense(&self.launch.extra_args, UNIVERSAL_MANAGED_FLAGS)
+        {
+            return Err(validation(format!(
+                "recipe {} launch.extra_args may not set managed flag {flag} (from {token:?}): {flag} is in the universal managed set owned by strixd Engine adapters (screened at save here and per-Engine at launch); remove it from launch.extra_args",
+                self.id
+            )));
         }
         if let Some(sha256) = &self.sha256
             && !is_sha256_hex_ci(sha256)
@@ -1666,6 +1762,107 @@ revision = "art/1.0"
         assert_eq!(recipe.launch.sentinel, None);
         let serialized = serde_json::to_string(&recipe.launch).expect("serialize launch");
         assert!(!serialized.contains("sentinel"), "got {serialized}");
+    }
+
+    #[test]
+    fn recipe_validate_rejects_universal_managed_flags_in_extra_args() {
+        // S-07 save-time screen: every universal managed flag, in
+        // every spelling, is rejected naming the declared flag and
+        // the universal owner.
+        let base = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        for (extra_args, declared) in [
+            (vec!["--host"], "--host"),
+            (vec!["--port=9999"], "--port"),
+            (vec!["--ctx_size=4096"], "--ctx-size"),
+            (vec!["--config=/tmp/pack"], "--config"),
+            (vec!["--ctx", "4096"], "--ctx"),
+            (vec!["--model", "/tmp/m.gguf"], "--model"),
+            (vec!["--context=4096"], "--context"),
+            (vec!["-i"], "-i"),
+            (vec!["-p8080"], "-p"),
+            (vec!["-m=/tmp/m.gguf"], "-m"),
+            (vec!["-c4096"], "-c"),
+        ] {
+            let mut recipe = base.clone();
+            recipe.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
+            let err = recipe
+                .validate()
+                .expect_err("managed flag must be rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains(declared) && message.contains("universal managed set"),
+                "extra_args {extra_args:?} must name {declared} + universal owner, got {message}"
+            );
+            assert!(
+                matches!(err, CoreError::Validation(_)),
+                "managed-flag rejection must be Validation, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipe_validate_passes_non_managed_and_post_terminator_extra_args() {
+        // S-07: non-owned flags (the sibling catalog's are among
+        // them), near-miss names, case variants, malformed tokens,
+        // and anything after a bare `--` pass the save-time screen.
+        let base = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        for extra_args in [
+            vec!["--speculative"],
+            vec!["--dflash2"],
+            vec!["--flash-attn", "on"],
+            vec!["--ports"],
+            vec!["--Port=9999"],
+            vec!["=x", "-", "--=x"],
+            vec!["--", "--port", "-p8080"],
+        ] {
+            let mut recipe = base.clone();
+            recipe.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
+            recipe
+                .validate()
+                .unwrap_or_else(|err| panic!("extra_args {extra_args:?} must pass, got {err}"));
+        }
+    }
+
+    #[test]
+    fn managed_flag_matching_rules_are_token_exact() {
+        // S-07 matcher (shared with launch screening): exact name
+        // after `=` split and `_`/`-` folding, case-sensitive,
+        // first-letter shorts, no prefix matches.
+        let managed: &[&str] = &["--port", "--ctx-size", "-p", "-c"];
+        for (token, declared) in [
+            ("--port", "--port"),
+            ("--port=8080", "--port"),
+            ("--ctx_size=4096", "--ctx-size"),
+            ("-p", "-p"),
+            ("-p=8080", "-p"),
+            ("-p8080", "-p"),
+            ("-c4096", "-c"),
+        ] {
+            assert_eq!(
+                managed_flag_for_token(token, managed),
+                Some(declared),
+                "token {token:?}"
+            );
+        }
+        for token in [
+            "--ports", "--Port", "--=x", "-", "=x", "port", "-1", "---port",
+        ] {
+            assert_eq!(
+                managed_flag_for_token(token, managed),
+                None,
+                "token {token:?} must not match"
+            );
+        }
+        let args: Vec<String> = ["--", "--port"].iter().map(ToString::to_string).collect();
+        assert_eq!(first_managed_flag_offense(&args, managed), None);
+        let args: Vec<String> = ["--other", "-p8080"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            first_managed_flag_offense(&args, managed),
+            Some(("-p", "-p8080"))
+        );
     }
 
     #[test]
