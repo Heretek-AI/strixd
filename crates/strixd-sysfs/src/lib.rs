@@ -206,6 +206,240 @@ impl TelemetryReader {
     }
 }
 
+/// Bytes in one gibibyte (`1024^3`).
+pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Finite `cgroup` v2 limits are below this bound; `memory.max`
+/// values at or above it are the kernel's unlimited sentinel
+/// (mirrors Hal0's `_CGROUP_UNLIMITED_BYTES = 2**60`).
+const CGROUP_UNLIMITED_BYTES: u64 = 1 << 60;
+
+/// Host unified-memory counters read live from `/proc` + `sysfs`
+/// (S-02). Every field is best-effort: a missing, unreadable, or
+/// garbage counter is `None` (**unknown**), never `Some(0)` and
+/// never a default presented as fact.
+///
+/// `gtt_total_bytes` / `vram_total_bytes` are carried for doctor
+/// and telemetry diagnosis only. On `UMA` hosts (Strix Halo) they
+/// overlap host RAM — the `GTT` window and any `VRAM` carve-out
+/// are views of the same system memory — so they are **never summed
+/// with RAM and never folded into** [`HostMemory::live_pool_bytes`]
+/// or [`HostMemory::host_ram_gib`]; doing so would double-count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMemory {
+    /// `MemTotal` from `/proc/meminfo`, in bytes (inside an `LXC`
+    /// guest `lxcfs` reports the guest limit here).
+    pub mem_total_bytes: Option<u64>,
+    /// Tightest finite `cgroup` v2 `memory.max` on this process's
+    /// chain, in bytes. `None` means no finite limit was found
+    /// (`max`, missing, unreadable, and sentinel values alike).
+    pub cgroup_limit_bytes: Option<u64>,
+    /// `mem_info_gtt_total` from the AMD card, when present.
+    pub gtt_total_bytes: Option<u64>,
+    /// `mem_info_vram_total` from the AMD card, when present.
+    pub vram_total_bytes: Option<u64>,
+}
+
+impl HostMemory {
+    /// Host RAM in bytes: `MemTotal`. Deliberately **not**
+    /// `cgroup`-capped — `min_host_ram_gib` is a host-size
+    /// requirement, while a tighter `cgroup` limit is enforced
+    /// separately through [`HostMemory::live_pool_bytes`]. `None`
+    /// when `MemTotal` is unknown (never inferred from
+    /// `GTT`/`VRAM` counters).
+    #[must_use]
+    pub fn host_ram_bytes(&self) -> Option<u64> {
+        self.mem_total_bytes.filter(|value| *value > 0)
+    }
+
+    /// Host RAM in whole `GiB` for `min_host_ram_gib` comparisons;
+    /// see [`host_ram_gib_from_bytes`] for the rounding rule.
+    #[must_use]
+    pub fn host_ram_gib(&self) -> Option<u64> {
+        self.host_ram_bytes().map(host_ram_gib_from_bytes)
+    }
+
+    /// Conservative effective pool: `min(MemTotal, finite cgroup
+    /// limit)`, whichever of the two are known. `None` only when
+    /// both are unknown. `GTT`/`VRAM` totals never contribute
+    /// (see the type docs — the `UMA` double-count trap).
+    #[must_use]
+    pub fn live_pool_bytes(&self) -> Option<u64> {
+        let finite_cgroup = self
+            .cgroup_limit_bytes
+            .filter(|value| *value > 0 && *value < CGROUP_UNLIMITED_BYTES);
+        match (self.host_ram_bytes(), finite_cgroup) {
+            (Some(mem_total), Some(cgroup)) => Some(mem_total.min(cgroup)),
+            (Some(mem_total), None) => Some(mem_total),
+            (None, Some(cgroup)) => Some(cgroup),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Whole-`GiB` host size for `min_host_ram_gib` comparisons.
+///
+/// `MemTotal` excludes kernel/firmware carve-outs, so a marketed
+/// 64 `GiB` host reports ~62.5 `GiB`; comparing against the raw
+/// floor would refuse recipes written for that host size. A byte
+/// count within 8% below a power-of-two `GiB` boundary
+/// (4…1024 `GiB`) therefore reads as that marketed size. Any
+/// other size rounds to the nearest `GiB` (halves round up).
+/// This conversion is used **only** for the integer
+/// `min_host_ram_gib` check — the live-pool ceiling always uses
+/// exact bytes.
+#[must_use]
+pub fn host_ram_gib_from_bytes(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    for marketed_gib in [4_u64, 8, 16, 32, 64, 128, 256, 512, 1024] {
+        let marketed_bytes = marketed_gib * GIB_BYTES;
+        let threshold = marketed_bytes - (marketed_bytes * 8 / 100);
+        if bytes < marketed_bytes && bytes >= threshold {
+            return marketed_gib;
+        }
+    }
+    bytes.saturating_add(GIB_BYTES / 2) / GIB_BYTES
+}
+
+/// Parse `MemTotal` (in `kB`, `1024` bytes each) from
+/// `/proc/meminfo` content into bytes.
+#[must_use]
+pub fn parse_meminfo_mem_total_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            if kib == 0 {
+                return None;
+            }
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Parse one `cgroup` v2 `memory.max` file body: `"max"` (and
+/// empty, garbage, and `>= 2^60` sentinel values) mean no finite
+/// limit and yield `None`; a positive decimal yields its bytes.
+#[must_use]
+pub fn parse_cgroup_memory_max(content: &str) -> Option<u64> {
+    let text = content.trim();
+    if text.is_empty() || text == "max" {
+        return None;
+    }
+    let value: u64 = text.parse().ok()?;
+    if value == 0 || value >= CGROUP_UNLIMITED_BYTES {
+        return None;
+    }
+    Some(value)
+}
+
+/// The v2 (`0::`) cgroup path from `/proc/self/cgroup` content.
+fn parse_v2_cgroup_path(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (hierarchy, controllers, path) = (parts.next(), parts.next(), parts.next());
+        if hierarchy == Some("0") && controllers == Some("") {
+            return path.map(ToOwned::to_owned);
+        }
+    }
+    None
+}
+
+/// Tightest finite `cgroup` v2 `memory.max` on this process's
+/// chain under `cgroup_root` (normally `/sys/fs/cgroup`).
+///
+/// Walks from the process's own cgroup (read from
+/// `proc_cgroup`, normally `/proc/self/cgroup`) up to the root,
+/// because a limit often sits on a slice rather than the leaf.
+/// Missing files are skipped (the root cgroup may expose no
+/// `memory.max` at all). `.`/`..`/empty path components are
+/// dropped, so a path read from `/proc` can never point outside
+/// `cgroup_root`. With no readable v2 listing only the root
+/// file is read. `None` means nothing on the chain limits
+/// memory. Never panics.
+#[must_use]
+pub fn cgroup_limit_bytes(cgroup_root: &Path, proc_cgroup: &Path) -> Option<u64> {
+    let cgroup_path = fs::read_to_string(proc_cgroup)
+        .ok()
+        .and_then(|content| parse_v2_cgroup_path(&content))
+        .unwrap_or_default();
+    let parts: Vec<&str> = cgroup_path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect();
+    let mut tightest: Option<u64> = None;
+    for depth in (0..=parts.len()).rev() {
+        let mut dir = cgroup_root.to_path_buf();
+        for part in &parts[..depth] {
+            dir.push(part);
+        }
+        if let Ok(content) = fs::read_to_string(dir.join("memory.max"))
+            && let Some(value) = parse_cgroup_memory_max(&content)
+        {
+            tightest = Some(tightest.map_or(value, |current| current.min(value)));
+        }
+    }
+    tightest
+}
+
+/// Read [`HostMemory`] from `sys_root` (normally `/sys`, for the
+/// `cgroup` tree at `fs/cgroup` and the AMD card) and `proc_root`
+/// (normally `/proc`, for `meminfo` and `self/cgroup`). Tests
+/// inject fixture trees. Best-effort per counter; never panics,
+/// including on a non-AMD host (the `GTT`/`VRAM` fields are then
+/// `None` while `MemTotal` still reads).
+#[must_use]
+pub fn read_host_memory(sys_root: &Path, proc_root: &Path) -> HostMemory {
+    let mem_total_bytes = fs::read_to_string(proc_root.join("meminfo"))
+        .ok()
+        .and_then(|content| parse_meminfo_mem_total_bytes(&content));
+    let cgroup_limit = cgroup_limit_bytes(
+        &sys_root.join("fs").join("cgroup"),
+        &proc_root.join("self").join("cgroup"),
+    );
+    let telemetry = read_telemetry(sys_root);
+    HostMemory {
+        mem_total_bytes: mem_total_bytes.filter(|value| *value > 0),
+        cgroup_limit_bytes: cgroup_limit,
+        gtt_total_bytes: telemetry.gtt_total_bytes.filter(|value| *value > 0),
+        vram_total_bytes: telemetry.vram_total_bytes.filter(|value| *value > 0),
+    }
+}
+
+/// Injectable host-memory reader bound to `sysfs`/`proc` roots.
+///
+/// `HostMemoryReader::live()` reads the real host; tests pass
+/// fixture directories instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMemoryReader {
+    pub sys_root: PathBuf,
+    pub proc_root: PathBuf,
+}
+
+impl HostMemoryReader {
+    #[must_use]
+    pub fn new(sys_root: impl Into<PathBuf>, proc_root: impl Into<PathBuf>) -> Self {
+        Self {
+            sys_root: sys_root.into(),
+            proc_root: proc_root.into(),
+        }
+    }
+
+    /// Reader for the live host (`/sys` + `/proc`).
+    #[must_use]
+    pub fn live() -> Self {
+        Self::new("/sys", "/proc")
+    }
+
+    /// Read the current [`HostMemory`] from the configured roots.
+    #[must_use]
+    pub fn read(&self) -> HostMemory {
+        read_host_memory(&self.sys_root, &self.proc_root)
+    }
+}
+
 /// Outcome of a single doctor check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -370,6 +604,60 @@ fn check_ttm_pages_limit(sys_root: &Path) -> DoctorCheck {
                 format!("{} is not a numeric pages_limit value", path.display()),
             ),
         },
+    }
+}
+
+/// S-02 minimal doctor check: the host-memory counters behind
+/// the effective `Memory Budget` ceiling. The full doctor shape
+/// is a later issue (S-18); this check only surfaces
+/// known-vs-unknown. Unknown (`Warn`, never `Fail`) means the
+/// configured ceiling stands unchanged and `min_host_ram_gib`
+/// enforcement is skipped — never a silent 0. Roots are derived
+/// from the existing doctor arguments (`sys_root` carries
+/// `fs/cgroup`; `proc_root` is the grandparent of
+/// `proc_status`, normally `/proc` from `/proc/self/status`),
+/// so [`doctor`]'s signature is unchanged.
+fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
+    let proc_root = proc_status
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| proc_status.to_path_buf(), Path::to_path_buf);
+    let host = read_host_memory(sys_root, &proc_root);
+    match host.host_ram_gib() {
+        Some(host_gib) => {
+            let pool_bytes = host.live_pool_bytes().unwrap_or(0);
+            let pool_note = match host.cgroup_limit_bytes {
+                Some(cgroup) if cgroup < host.host_ram_bytes().unwrap_or(u64::MAX) => {
+                    ", cgroup-capped"
+                }
+                _ => "",
+            };
+            let pool_gib = format!(
+                "{}.{}",
+                pool_bytes / GIB_BYTES,
+                (pool_bytes % GIB_BYTES) * 10 / GIB_BYTES
+            );
+            check(
+                "host_memory",
+                DoctorStatus::Pass,
+                format!(
+                    "host RAM {host_gib} GiB (MemTotal), live pool {pool_bytes} bytes \
+                     ({pool_gib} GiB){pool_note}, gtt_total={} vram_total={}",
+                    host.gtt_total_bytes
+                        .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                    host.vram_total_bytes
+                        .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                ),
+            )
+        }
+        None => check(
+            "host_memory",
+            DoctorStatus::Warn,
+            "host memory counters unknown (MemTotal missing or unreadable); \
+             configured Memory Budget ceiling stands unchanged (never treated as 0) \
+             and min_host_ram_gib enforcement is skipped"
+                .to_owned(),
+        ),
     }
 }
 
@@ -636,6 +924,7 @@ pub fn doctor(
     let checks = vec![
         amd_check,
         check_ttm_pages_limit(sys_root),
+        check_host_memory(sys_root, proc_status),
         check_present("dev_kfd", &dev_root.join("kfd"), "/dev/kfd exists"),
         check_render_devices(dev_root),
         check_user_groups(proc_status, group_path),
@@ -917,6 +1206,10 @@ mod tests {
         root.write("dev/dri/renderD128", "");
         root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
         root.write(
+            "proc/meminfo",
+            "MemTotal:       67108864 kB\nMemAvailable:   33554432 kB\n",
+        );
+        root.write(
             "etc/group",
             "john:x:1000:\nrender:x:105:john\nvideo:x:39:john\n",
         );
@@ -968,7 +1261,7 @@ mod tests {
         let report = run_doctor(&fixture);
         assert_eq!(report.amd_card.as_deref(), Some("card1"));
         assert!(report.ok, "checks: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 8);
+        assert_eq!(report.checks.len(), 9);
         for entry in &report.checks {
             assert_eq!(
                 entry.status,
@@ -1135,6 +1428,145 @@ mod tests {
             user_group_names(&root.path.join("status2"), &root.path.join("group2")),
             Some(vec!["video".to_owned(), "render".to_owned()])
         );
+    }
+
+    fn write_meminfo(root: &TestRoot, host_gib: u64) {
+        let kib = host_gib * 1024 * 1024;
+        root.write(
+            "proc/meminfo",
+            &format!("MemTotal:       {kib} kB\nMemAvailable:   {} kB\n", kib / 2),
+        );
+    }
+
+    #[test]
+    fn host_memory_fixture_hosts_track_without_summing_gpu_counters() {
+        // S-02 acceptance: fixture hosts 32/64/128 GiB ceiling
+        // tracks the host. The AMD fixture carries vram_total
+        // 64 GiB + gtt_total 32 GiB on every host; summing any of
+        // those with RAM would double-count on UMA, so the live
+        // pool is exactly MemTotal on each fixture.
+        for host_gib in [32_u64, 64, 128] {
+            let root = TestRoot::new(&format!("hostmem-{host_gib}"));
+            write_amd_card(&root, "sys/", "card1");
+            write_meminfo(&root, host_gib);
+            let host = HostMemoryReader::new(root.path.join("sys"), root.path.join("proc")).read();
+            let host_bytes = host_gib * GIB_BYTES;
+            assert_eq!(host.mem_total_bytes, Some(host_bytes), "{host_gib} GiB");
+            assert_eq!(host.host_ram_bytes(), Some(host_bytes));
+            assert_eq!(host.host_ram_gib(), Some(host_gib));
+            assert_eq!(host.live_pool_bytes(), Some(host_bytes));
+            assert_eq!(host.gtt_total_bytes, Some(34_359_738_368));
+            assert_eq!(host.vram_total_bytes, Some(68_719_476_736));
+            assert_eq!(host.cgroup_limit_bytes, None);
+        }
+    }
+
+    #[test]
+    fn host_memory_cgroup_chain_caps_pool_but_not_host_ram() {
+        let root = TestRoot::new("hostmem-cgroup");
+        write_meminfo(&root, 64);
+        root.write(
+            "proc/self/cgroup",
+            "0::/user.slice/user-1000.slice/test.service\n",
+        );
+        root.write("sys/fs/cgroup/memory.max", "max\n");
+        root.write(
+            "sys/fs/cgroup/user.slice/memory.max",
+            &format!("{}\n", 48 * GIB_BYTES),
+        );
+        root.write(
+            "sys/fs/cgroup/user.slice/user-1000.slice/test.service/memory.max",
+            "max\n",
+        );
+        let host = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+        assert_eq!(host.cgroup_limit_bytes, Some(48 * GIB_BYTES));
+        assert_eq!(host.live_pool_bytes(), Some(48 * GIB_BYTES));
+        // Host size for min_host_ram_gib stays the physical host.
+        assert_eq!(host.host_ram_gib(), Some(64));
+
+        // `..` components in the /proc path can never escape the
+        // cgroup root: the trap file two levels up is ignored.
+        root.write("proc/self/cgroup", "0::/../../etc/evil\n");
+        root.write("etc/evil/memory.max", &format!("{GIB_BYTES}\n"));
+        let trapped = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+        assert_eq!(trapped.cgroup_limit_bytes, None);
+    }
+
+    #[test]
+    fn host_memory_missing_and_garbage_counters_are_unknown_never_zero() {
+        let root = TestRoot::new("hostmem-missing");
+        let host = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+        assert_eq!(host, HostMemory::default());
+        assert_eq!(host.live_pool_bytes(), None);
+        assert_eq!(host.host_ram_gib(), None);
+
+        for garbage in ["MemTotal:       lots kB\n", "MemTotal:       0 kB\n", ""] {
+            root.write("proc/meminfo", garbage);
+            let host = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+            assert_eq!(host.mem_total_bytes, None, "garbage {garbage:?}");
+            assert_eq!(host.live_pool_bytes(), None);
+        }
+
+        // Non-AMD host: no card counters, MemTotal still reads.
+        write_meminfo(&root, 32);
+        let host = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+        assert_eq!(host.gtt_total_bytes, None);
+        assert_eq!(host.vram_total_bytes, None);
+        assert_eq!(host.live_pool_bytes(), Some(32 * GIB_BYTES));
+    }
+
+    #[test]
+    fn parses_meminfo_and_cgroup_max_values() {
+        assert_eq!(
+            parse_meminfo_mem_total_bytes("MemTotal:       67108864 kB\nMemFree: 1 kB\n"),
+            Some(64 * GIB_BYTES)
+        );
+        assert_eq!(parse_meminfo_mem_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_cgroup_memory_max("max\n"), None);
+        assert_eq!(parse_cgroup_memory_max(""), None);
+        assert_eq!(parse_cgroup_memory_max("garbage\n"), None);
+        assert_eq!(parse_cgroup_memory_max("-5\n"), None);
+        assert_eq!(parse_cgroup_memory_max("0\n"), None);
+        assert_eq!(
+            parse_cgroup_memory_max("1152921504606846976\n"),
+            None,
+            "2^60 is the unlimited sentinel, not a limit"
+        );
+        assert_eq!(
+            parse_cgroup_memory_max(&format!("{}\n", 48 * GIB_BYTES)),
+            Some(48 * GIB_BYTES)
+        );
+    }
+
+    #[test]
+    fn host_ram_gib_marketed_snap_and_nearest_rounding() {
+        assert_eq!(host_ram_gib_from_bytes(64 * GIB_BYTES), 64);
+        // This host class: 65519320 kB MemTotal reads ~62.48 GiB
+        // for a marketed 64 GiB host and must snap up to 64.
+        assert_eq!(host_ram_gib_from_bytes(65_519_320 * 1024), 64);
+        assert_eq!(host_ram_gib_from_bytes(56 * GIB_BYTES), 56);
+        assert_eq!(host_ram_gib_from_bytes(100 * GIB_BYTES), 100);
+        assert_eq!(host_ram_gib_from_bytes(33 * GIB_BYTES), 33);
+        assert_eq!(host_ram_gib_from_bytes(0), 0);
+    }
+
+    #[test]
+    fn doctor_warns_host_memory_when_counters_missing_but_stays_ok() {
+        let fixture = pass_fixture();
+        assert_eq!(
+            check_named(&run_doctor(&fixture), "host_memory").status,
+            DoctorStatus::Pass
+        );
+        fs::remove_file(fixture.root.path.join("proc/meminfo")).expect("remove meminfo fixture");
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert!(
+            entry.detail.contains("unknown"),
+            "detail must say unknown: {}",
+            entry.detail
+        );
+        assert!(report.ok, "a Warn must not fail the report");
     }
 
     #[test]

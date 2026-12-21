@@ -2116,3 +2116,93 @@ from the sibling branch (via `git archive` to gitignored
 representative (`flash-next-exl3-4.05bpw`). Web `RecipeMemory`
 gains additive `source?`/`measured_on?`.
 
+## S-02 (issue #28) — host-derived `Memory Budget` ceiling + `min_host_ram_gib` enforcement
+
+Verified live on this host before designing (2026-12-21):
+`/proc/self/cgroup` is `0::/user.slice/user-1000.slice/
+user@1000.service/app.slice/ptyxis-spawn-*.scope` (cgroup v2);
+every `memory.max` on that chain reads `max` and
+`/sys/fs/cgroup/memory.max` does not exist at all;
+`/proc/meminfo` `MemTotal` is 65519320 kB (~62.48 GiB); the
+`DRM` card is NVIDIA (`device/vendor` = `0x10de`), so
+`GTT`/`VRAM` counters are absent here — the host-memory read
+must (and does) degrade to `None` there without panicking.
+
+Decisions:
+
+- **Live pool (UMA-safe):**
+  `live_pool = min(MemTotal, tightest finite cgroup v2
+  memory.max on the process chain)`, `None` only when both are
+  unknown. `sysfs` `mem_info_gtt_total`/`vram_total` are read
+  into `HostMemory` for doctor/telemetry but **never summed
+  with RAM and never folded into the pool or host-RAM figures**:
+  on Strix Halo the `GTT` window and any `VRAM` carve-out are
+  overlapping views of the same system memory (Hal0's
+  `_derive_unified_memory_mb` reaches the same conclusion:
+  "Summing ram_mb + vram_mb would double-count"). Fixture
+  hosts pin this: an AMD fixture with `vram_total` 64 GiB +
+  `gtt_total` 32 GiB on a 32/64/128 GiB `MemTotal` still yields
+  a live pool of exactly `MemTotal`.
+- **Cgroup chain reader** (adapting Hal0
+  `_chain_limit_bytes`): walk leaf→root reading `memory.max`
+  at each level (limits usually sit on a slice, not the leaf);
+  missing files are skipped; `.`/`..`/empty components of the
+  `/proc/self/cgroup` path are dropped so the path can never
+  escape the cgroup root; `"max"`, empty, garbage, `0`, and
+  `>= 2^60` sentinel values all mean "no finite limit". A
+  missing v2 listing falls back to the root file only. v2
+  only — no v1 `memory.limit_in_bytes` chain (the host is v2;
+  recorded here as an explicit non-goal/seam).
+- **Host RAM for `min_host_ram_gib`:** `MemTotal` bytes —
+  deliberately **not** cgroup-capped, since the minimum is a
+  host-size requirement and a tighter cgroup is enforced via
+  the live-pool cap instead. Integer `GiB` conversion
+  (`host_ram_gib_from_bytes`) snaps a value within 8% below a
+  power-of-two GiB boundary up to that marketed size
+  (65519320 kB ≈ 62.48 GiB → 64): `MemTotal` excludes
+  kernel/firmware carve-outs, so a raw floor would refuse
+  recipes written for the marketed host size. Everything else
+  rounds to nearest GiB. The snap is used **only** for the
+  integer minimum check; the budget ceiling always uses exact
+  pool bytes.
+- **Missing counter = unknown:** both-pool-unknown yields
+  `None` end-to-end — core `allocatable_capped(None)` returns
+  the configured allocatable unchanged, the scheduler skips
+  host enforcement, and doctor reports `Warn`. `Some(0)` is
+  sanitized to `None` at the sysfs/scheduler boundaries;
+  parsers reject zero counters outright. Never 0, never a
+  default dressed as a measurement.
+- **Scheduler injection shape:** snapshot primitives at
+  construction via `SlotScheduler::with_host_memory(budget,
+  factory, live_pool_bytes, host_ram_gib)`; `SlotScheduler::new`
+  keeps its exact signature (both `None`) so every existing
+  direct construction is untouched. Runtime stays sysfs-free
+  (no new dependency): the gateway worker extracts the two
+  primitives from one `HostMemory` in the new
+  `SchedulerBackend::with_mode_and_store_and_host_memory`
+  (existing `with_mode_and_store` delegates with `None`), and
+  the CLI's `build_scheduler_backend` performs the single
+  `HostMemoryReader::live()` read at boot and logs the
+  resulting ceiling inputs (warn when unknown). Host RAM is a
+  boot-time constant, so a snapshot — not a per-load probe —
+  is the honest shape and also makes fixture tests exact.
+- **Enforcement point:** `RuntimeError::InsufficientHostRam
+  {recipe_id, min_host_ram_gib, host_ram_gib}` (both numbers in
+  the variant and the message), raised at the top of
+  `check_budget` — which `ensure_loaded` calls before
+  `build_validated_launch` — so refusal is pre-launch-build
+  with provably zero adapter builds and zero evictions
+  (asserted with a counting factory + a live slot present).
+  The gateway surfaces it unchanged via
+  `GatewayError::Backend(error.to_string())`.
+- **Doctor (minimal S-02 slice only):** one `host_memory`
+  check — `Pass` when `MemTotal` is known (detail reports
+  host GiB, live-pool bytes, cgroup-cap note, and the raw
+  `GTT`/`VRAM` totals or `unknown`), `Warn` when unknown
+  (`Warn` never fails `DoctorReport.ok`). It is derived from
+  the existing `doctor()` roots (`sys_root/fs/cgroup`,
+  grandparent of `proc_status`), so `doctor()`'s signature is
+  unchanged for the CLI and gateway callers. The full doctor
+  shape is S-18 (later issue); `check_host_memory` +
+  `HostMemory` are the seam it extends.
+

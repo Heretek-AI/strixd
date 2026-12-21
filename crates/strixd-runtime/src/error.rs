@@ -78,10 +78,27 @@ pub enum RuntimeError {
     BudgetExceeded {
         /// Estimated unified-RAM bytes the new `Slot` would need.
         needed_bytes: u64,
-        /// `MemoryBudget::allocatable_bytes()` for the host.
+        /// Effective allocatable ceiling for the host:
+        /// `MemoryBudget::allocatable_bytes()` capped by the live
+        /// host pool when known (S-02).
         allocatable_bytes: u64,
         /// Estimated bytes accounted to live `Slots` when rejected.
         used_bytes: u64,
+    },
+    #[error(
+        "insufficient host RAM for recipe {recipe_id}: requires at least \
+         {min_host_ram_gib} GiB host RAM (min_host_ram_gib), host has \
+         {host_ram_gib} GiB (host_ram_gib)"
+    )]
+    InsufficientHostRam {
+        /// `Recipe` id whose `memory.min_host_ram_gib` was not met.
+        recipe_id: String,
+        /// `Recipe.memory.min_host_ram_gib` — the required host size.
+        min_host_ram_gib: u64,
+        /// Host RAM in `GiB` as injected at scheduler construction
+        /// (the marketed-size conversion of `MemTotal`; see
+        /// `strixd_sysfs::host_ram_gib_from_bytes`).
+        host_ram_gib: u64,
     },
     #[error("child termination unconfirmed for slot {slot_id}: {detail}")]
     TerminationUnconfirmed {

@@ -498,6 +498,10 @@ fn catalog_maps(
 /// Builds the scheduler backend from daemon config: the
 /// configured `Memory Budget`, `execution_mode`, and default
 /// `Channel` are honored (previously `Native` was hardcoded).
+/// The live host memory is read once here (S-02) and injected
+/// into the scheduler worker: the effective ceiling is capped
+/// at the live pool and `min_host_ram_gib` is enforced. Unknown
+/// counters warn and leave the configured ceiling unchanged.
 fn build_scheduler_backend(
     config: &StrixdConfig,
     routes: Vec<Route>,
@@ -505,7 +509,25 @@ fn build_scheduler_backend(
     model_paths: HashMap<String, PathBuf>,
     store: Option<Store>,
 ) -> SchedulerBackend {
-    SchedulerBackend::with_mode_and_store(
+    let host_memory = strixd_sysfs::HostMemoryReader::live().read();
+    match (host_memory.live_pool_bytes(), host_memory.host_ram_gib()) {
+        (Some(pool_bytes), Some(host_gib)) => {
+            info!(
+                host_ram_gib = host_gib,
+                live_pool_bytes = pool_bytes,
+                configured_allocatable_bytes = config.memory_budget.allocatable_bytes(),
+                "host memory read for the Memory Budget ceiling (S-02)"
+            );
+        }
+        _ => {
+            warn!(
+                "host memory counters unknown (MemTotal/cgroup unreadable); \
+                 configured Memory Budget ceiling stands unchanged and \
+                 min_host_ram_gib enforcement is skipped"
+            );
+        }
+    }
+    SchedulerBackend::with_mode_and_store_and_host_memory(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
@@ -515,6 +537,7 @@ fn build_scheduler_backend(
         config.container_image.clone(),
         config.default_channel,
         store,
+        Some(host_memory),
     )
 }
 

@@ -104,6 +104,32 @@ impl MemoryBudget {
     pub const fn allocatable_bytes(self) -> u64 {
         self.max_bytes.saturating_sub(self.reserve_bytes)
     }
+
+    /// Effective ceiling: the configured allocatable bytes capped by
+    /// the live host pool when known (S-02).
+    ///
+    /// `None` (the live pool is unknown — e.g. the host counters
+    /// could not be read) leaves the operator's configured ceiling
+    /// unchanged; unknown is never treated as zero. `Some(pool)`
+    /// yields `min(allocatable_bytes(), pool)`, so a host smaller
+    /// than the configuration (or a tighter `cgroup` limit) lowers
+    /// the ceiling but a larger host never raises it above the
+    /// configured [`MemoryBudget`]. Callers must pass `None` for an
+    /// unknown pool, never `Some(0)` as a stand-in for unknown.
+    #[must_use]
+    pub const fn allocatable_capped(self, live_pool_bytes: Option<u64>) -> u64 {
+        match live_pool_bytes {
+            None => self.allocatable_bytes(),
+            Some(pool) => {
+                let allocatable = self.allocatable_bytes();
+                if pool < allocatable {
+                    pool
+                } else {
+                    allocatable
+                }
+            }
+        }
+    }
 }
 
 fn default_bind_addr() -> String {
@@ -1253,6 +1279,39 @@ revision = "art/1.0"
             reserve_bytes: 16,
         };
         assert_eq!(underflow.allocatable_bytes(), 0);
+    }
+
+    #[test]
+    fn memory_budget_allocatable_capped_tracks_live_pool() {
+        // Configured ceiling 110 - 8 = 102 GiB (the static default).
+        let budget = MemoryBudget {
+            max_bytes: 110 * 1024 * 1024 * 1024,
+            reserve_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        let allocatable = budget.allocatable_bytes();
+        assert_eq!(allocatable, 102 * 1024 * 1024 * 1024);
+
+        // Unknown pool: operator ceiling stands unchanged (never 0).
+        assert_eq!(budget.allocatable_capped(None), allocatable);
+
+        // Fixture hosts smaller than the configuration cap it.
+        for host_gib in [32_u64, 64] {
+            let pool = host_gib * 1024 * 1024 * 1024;
+            assert_eq!(
+                budget.allocatable_capped(Some(pool)),
+                pool,
+                "{host_gib} GiB host must cap the ceiling"
+            );
+        }
+
+        // A host larger than the configuration never raises the
+        // configured ceiling.
+        let pool_128 = 128 * 1024 * 1024 * 1024;
+        assert_eq!(budget.allocatable_capped(Some(pool_128)), allocatable);
+
+        // `Some(0)` is a literal zero pool, not "unknown" — callers
+        // pass `None` for unknown (see the method docs).
+        assert_eq!(budget.allocatable_capped(Some(0)), 0);
     }
 
     #[test]

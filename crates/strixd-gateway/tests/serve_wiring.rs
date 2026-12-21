@@ -865,6 +865,65 @@ async fn container_mode_launch_carries_configured_image() {
     drop(backend);
 }
 
+/// S-02 end-to-end through the gateway worker: a `Recipe` with
+/// `min_host_ram_gib = 128` on an injected 64 `GiB` host is
+/// refused by the scheduler before any adapter build, and the
+/// refusal names both numbers. The injected snapshot carries
+/// `GTT`/`VRAM` totals that must not be summed into host RAM.
+#[tokio::test]
+async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut recipe = fake_recipe();
+    recipe.memory.min_host_ram_gib = 128;
+    let mut recipes = HashMap::new();
+    recipes.insert(recipe.id.clone(), recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    let gib = 1024 * 1024 * 1024_u64;
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory(
+        MemoryBudget {
+            max_bytes: 100 * gib,
+            reserve_bytes: 0,
+        },
+        recording_factory(Arc::clone(&recorded)),
+        vec![Route {
+            alias: "big-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        None,
+        Some(strixd_sysfs::HostMemory {
+            mem_total_bytes: Some(64 * gib),
+            cgroup_limit_bytes: None,
+            gtt_total_bytes: Some(32 * gib),
+            vram_total_bytes: Some(64 * gib),
+        }),
+    );
+    let error = backend
+        .ensure_loaded("big-model")
+        .await
+        .expect_err("128 GiB minimum must be refused on a 64 GiB host");
+    let message = error.to_string();
+    assert!(
+        message.contains("128") && message.contains("64"),
+        "refusal must name both numbers: {message}"
+    );
+    assert!(
+        recorded.lock().expect("recorded lock").is_empty(),
+        "refusal must happen before any adapter build"
+    );
+    assert!(
+        backend.list_slots().await.is_empty(),
+        "refusal must not leave a slot behind"
+    );
+    drop(backend);
+}
+
 /// Pin persistence (`CodeRabbit` #93 findings 4+7): a pin whose
 /// load-time row write was lost is persisted from the live
 /// snapshot on pin; and a stored pin survives a reload (fresh
