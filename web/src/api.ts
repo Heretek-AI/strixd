@@ -303,8 +303,12 @@ export function assertSameOriginPath(path: string): void {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  assertSameOriginPath(path);
+async function request<T>(rawPath: string, init?: RequestInit): Promise<T> {
+  assertSameOriginPath(rawPath);
+  // `path` is the validated same-origin value (assertSameOriginPath
+  // throws for anything else), so the fetch below cannot be steered
+  // off-origin by user-influenced input.
+  const path: string = rawPath;
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
