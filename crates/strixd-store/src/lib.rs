@@ -778,9 +778,8 @@ fn is_memory_url(url: &str) -> bool {
         None => (url, None),
     };
     let database = database
-        .strip_prefix("sqlite:")
-        .unwrap_or(database)
-        .trim_start_matches('/');
+        .trim_start_matches("sqlite://")
+        .trim_start_matches("sqlite:");
     if database == ":memory:" {
         return true;
     }
@@ -1265,16 +1264,25 @@ mod tests {
         assert!(!is_memory_url("sqlite:data.db"));
         assert!(!is_memory_url("sqlite://data.db?mode=ro"));
         assert!(!is_memory_url("sqlite:///data.db"));
+        // sqlx trims sqlite:// then sqlite: (parse.rs FromStr), so the
+        // double-scheme form is memory; ///:memory: is a file path.
+        assert!(is_memory_url("sqlite://sqlite::memory:?cache=private"));
+        assert!(!is_memory_url("sqlite:///:memory:"));
+    }
+
+    fn assert_memory_pool(store: &Store) {
+        let options = store.pool().options();
+        assert_eq!(options.get_max_connections(), 1);
+        assert!(options.get_idle_timeout().is_none(), "idle expiry off");
+        assert!(options.get_max_lifetime().is_none(), "lifetime expiry off");
+        assert!(!options.get_test_before_acquire(), "no acquire ping");
     }
 
     #[tokio::test]
     async fn memory_store_connection_never_expires() {
         let store = Store::connect_memory().await.expect("memory store");
         assert!(store.is_memory(), "memory pool must not expire");
-        assert!(
-            !store.pool().options().get_test_before_acquire(),
-            "cancelled acquire must not drop the sole connection"
-        );
+        assert_memory_pool(&store);
         store
             .insert_slot(&sample_slot())
             .await
@@ -1296,11 +1304,7 @@ mod tests {
         ] {
             let store = Store::connect_url(url).await.expect("connect url");
             assert!(store.is_memory(), "expected memory pool for {url}");
-            assert_eq!(
-                store.pool().options().get_max_connections(),
-                1,
-                "single connection for {url}"
-            );
+            assert_memory_pool(&store);
             store
                 .insert_slot(&sample_slot())
                 .await
