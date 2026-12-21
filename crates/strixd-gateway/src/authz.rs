@@ -126,6 +126,18 @@ pub struct RouteClassEntry {
     pub class: RouteClass,
 }
 
+impl RouteClassEntry {
+    /// Compact table constructor (keeps `ROUTE_CLASSES` rows to
+    /// one line each).
+    const fn new(method: Option<Method>, pattern: &'static str, class: RouteClass) -> Self {
+        Self {
+            method,
+            pattern,
+            class,
+        }
+    }
+}
+
 /// Static route-class table (S-08), consulted in order: the
 /// first entry whose method and pattern match wins.
 ///
@@ -143,211 +155,147 @@ pub struct RouteClassEntry {
 /// (see [`classify_route`]).
 pub static ROUTE_CLASSES: &[RouteClassEntry] = &[
     // -- Public -------------------------------------------------
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/healthz",
-        class: RouteClass::Public,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/auth/status",
-        class: RouteClass::Public,
-    },
+    RouteClassEntry::new(Some(Method::GET), "/healthz", RouteClass::Public),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/auth/status", RouteClass::Public),
     // -- Inference (`/v1/*`) ------------------------------------
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/v1/models",
-        class: RouteClass::Inference,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/v1/chat/completions",
-        class: RouteClass::Inference,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/v1/responses",
-        class: RouteClass::Inference,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/v1/messages",
-        class: RouteClass::Inference,
-    },
+    RouteClassEntry::new(Some(Method::GET), "/v1/models", RouteClass::Inference),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/v1/chat/completions",
+        RouteClass::Inference,
+    ),
+    RouteClassEntry::new(Some(Method::POST), "/v1/responses", RouteClass::Inference),
+    RouteClassEntry::new(Some(Method::POST), "/v1/messages", RouteClass::Inference),
     // -- Management reads (GET `/api/v1/*`) ----------------------
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/health",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/doctor",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/telemetry/stream",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/slots",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/slots/{id}/logs",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/recipes",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/runners",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/routes",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/routes/{alias}",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/downloads",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/chats",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/chats/{id}",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/chats/{id}/messages",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/prompts",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/prompts/{id}",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/benchmarks",
-        class: RouteClass::Management,
-    },
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/api/v1/benchmarks/{id}",
-        class: RouteClass::Management,
-    },
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/health", RouteClass::Management),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/doctor", RouteClass::Management),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/telemetry/stream",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/slots", RouteClass::Management),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/slots/{id}/logs",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/recipes", RouteClass::Management),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/runners", RouteClass::Management),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/routes", RouteClass::Management),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/routes/{alias}",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/downloads",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/chats", RouteClass::Management),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/chats/{id}",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/chats/{id}/messages",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(Some(Method::GET), "/api/v1/prompts", RouteClass::Management),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/prompts/{id}",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/benchmarks",
+        RouteClass::Management,
+    ),
+    RouteClassEntry::new(
+        Some(Method::GET),
+        "/api/v1/benchmarks/{id}",
+        RouteClass::Management,
+    ),
     // -- Management writes (mutating `/api/v1/*`) ----------------
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/slots/{id}/pin",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::DELETE),
-        pattern: "/api/v1/slots/{id}",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/routes",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/downloads",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/chats",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::PUT),
-        pattern: "/api/v1/chats/{id}",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::DELETE),
-        pattern: "/api/v1/chats/{id}",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/chats/{id}/messages",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/prompts",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::PUT),
-        pattern: "/api/v1/prompts/{id}",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::DELETE),
-        pattern: "/api/v1/prompts/{id}",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/benchmarks/gate-report",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::POST),
-        pattern: "/api/v1/benchmarks",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: Some(Method::DELETE),
-        pattern: "/api/v1/benchmarks/{id}",
-        class: RouteClass::ManagementWrite,
-    },
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/slots/{id}/pin",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::DELETE),
+        "/api/v1/slots/{id}",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/routes",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/downloads",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/chats",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::PUT),
+        "/api/v1/chats/{id}",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::DELETE),
+        "/api/v1/chats/{id}",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/chats/{id}/messages",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/prompts",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::PUT),
+        "/api/v1/prompts/{id}",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::DELETE),
+        "/api/v1/prompts/{id}",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/benchmarks/gate-report",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::POST),
+        "/api/v1/benchmarks",
+        RouteClass::ManagementWrite,
+    ),
+    RouteClassEntry::new(
+        Some(Method::DELETE),
+        "/api/v1/benchmarks/{id}",
+        RouteClass::ManagementWrite,
+    ),
     // -- Prefix deny-by-default (unknown / wrong-method API) -----
-    RouteClassEntry {
-        method: None,
-        pattern: "/api/v1/{*path}",
-        class: RouteClass::ManagementWrite,
-    },
-    RouteClassEntry {
-        method: None,
-        pattern: "/v1/{*path}",
-        class: RouteClass::ManagementWrite,
-    },
+    RouteClassEntry::new(None, "/api/v1/{*path}", RouteClass::ManagementWrite),
+    RouteClassEntry::new(None, "/v1/{*path}", RouteClass::ManagementWrite),
     // -- SPA fallback (public, GET only; handler unchanged) -------
-    RouteClassEntry {
-        method: Some(Method::GET),
-        pattern: "/{*path}",
-        class: RouteClass::Public,
-    },
+    RouteClassEntry::new(Some(Method::GET), "/{*path}", RouteClass::Public),
 ];
 
 fn method_matches(entry_method: Option<&Method>, request_method: &Method) -> bool {
