@@ -372,6 +372,12 @@ describe("SseDeltaParser", () => {
     expect(parser.flush()).toBe("");
   });
 
+  test("throws on explicit error payload after content", () => {
+    const parser = new SseDeltaParser();
+    expect(parser.push('data: {"choices":[{"delta":{"content":"hi"}}]}\n')).toBe("hi");
+    expect(() => parser.push('data: {"error":{"message":"boom"}}\n')).toThrow("boom");
+  });
+
   test("handles CRLF line endings", () => {
     const parser = new SseDeltaParser();
     expect(parser.push('data: {"choices":[{"delta":{"content":"x"}}]}\r\n')).toBe("x");

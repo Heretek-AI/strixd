@@ -795,9 +795,10 @@ struct UpdateChatRequest {
     recipe_id: Option<String>,
 }
 
-/// Partial update of a chat (`PUT`): only present fields change;
-/// fetch-merge-save so omitted fields survive. Used by the `WebUI`
-/// to persist Route picker changes for existing chats.
+/// Partial update of a chat (`PUT`): only present fields change,
+/// in one atomic merge UPDATE (no read-modify-write window where
+/// concurrent field edits could revert each other). Used by the
+/// `WebUI` to persist Route picker changes for existing chats.
 async fn update_chat(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
@@ -807,23 +808,21 @@ async fn update_chat(
         Ok(store) => store,
         Err(response) => return response,
     };
-    let mut record = match store.get_chat(&id).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return not_found(&format!("chat {id} not found")),
-        Err(error) => return store_failure(&error),
-    };
-    if let Some(title) = request.title {
-        record.title = title;
-    }
-    if let Some(route_alias) = request.route_alias {
-        record.route_alias = Some(route_alias);
-    }
-    if let Some(recipe_id) = request.recipe_id {
-        record.recipe_id = Some(recipe_id);
-    }
-    record.updated_at = now_ms();
-    match store.update_chat(&record).await {
-        Ok(true) => Json(chat_json(&record)).into_response(),
+    match store
+        .merge_chat_fields(
+            &id,
+            request.title.as_deref(),
+            request.route_alias.as_deref(),
+            request.recipe_id.as_deref(),
+            now_ms(),
+        )
+        .await
+    {
+        Ok(true) => match store.get_chat(&id).await {
+            Ok(Some(record)) => Json(chat_json(&record)).into_response(),
+            Ok(None) => not_found(&format!("chat {id} not found")),
+            Err(error) => store_failure(&error),
+        },
         Ok(false) => not_found(&format!("chat {id} not found")),
         Err(error) => store_failure(&error),
     }

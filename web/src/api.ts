@@ -856,7 +856,17 @@ function deltaFromSseLine(line: string): string {
   try {
     value = JSON.parse(payload) as unknown;
   } catch {
+    // Malformed data lines are ignored (resilient to partial or
+    // non-JSON frames); explicit error payloads below still fail.
     return "";
+  }
+  if (
+    isRecord(value) &&
+    isRecord(value.error) &&
+    typeof value.error.message === "string" &&
+    value.error.message.length > 0
+  ) {
+    throw new Error(value.error.message);
   }
   if (!isRecord(value) || !Array.isArray(value.choices)) {
     return "";
@@ -1087,11 +1097,11 @@ async function readJsonCompletion(
   response: Response,
   onDelta: (delta: string) => void,
 ): Promise<string> {
-  let value: unknown = null;
+  let value: unknown;
   try {
     value = (await response.json()) as unknown;
   } catch {
-    value = null;
+    throw new Error("Engine returned a response that is not valid JSON.");
   }
   const content = completionContentFromJson(value);
   if (content.length > 0) {
@@ -1103,9 +1113,9 @@ async function readJsonCompletion(
 async function readStreamedCompletion(
   response: Response,
   payload: CompletionRequest,
-  signal: AbortSignal | undefined,
-  onDelta: (delta: string) => void,
+  options: StreamChatOptions,
 ): Promise<string> {
+  const { signal, onDelta } = options;
   const body = response.body;
   if (body === null) {
     return readJsonCompletion(response, onDelta);
@@ -1134,6 +1144,7 @@ async function readStreamedCompletion(
     }
     // Nothing was streamed yet: fall back to a non-stream
     // request so an Engine that cannot stream still answers.
+    options.onFallback?.();
     const fallback = await postChatCompletion({ ...payload, stream: false }, signal);
     if (!fallback.ok) {
       throw await responseError(fallback);
@@ -1152,11 +1163,21 @@ async function readStreamedCompletion(
 /// the stream fails before any content arrives, it falls back
 /// to one non-stream request; a mid-stream failure after
 /// content, or an abort, propagates instead.
+interface StreamChatOptions {
+  signal?: AbortSignal;
+  onDelta: (delta: string) => void;
+  /// Fired when the stream failed pre-content and the non-stream
+  /// fallback request is about to start (callers resetting timers
+  /// should restart their clock here so TTFT excludes the failed
+  /// attempt).
+  onFallback?: () => void;
+}
+
 export async function streamChatCompletion(
   payload: CompletionRequest,
-  signal: AbortSignal | undefined,
-  onDelta: (delta: string) => void,
+  options: StreamChatOptions,
 ): Promise<string> {
+  const { signal, onDelta } = options;
   const response = await postChatCompletion({ ...payload, stream: true }, signal);
   if (!response.ok) {
     throw await responseError(response);
@@ -1165,5 +1186,5 @@ export async function streamChatCompletion(
   if (response.body === null || contentType.includes("application/json")) {
     return readJsonCompletion(response, onDelta);
   }
-  return readStreamedCompletion(response, payload, signal, onDelta);
+  return readStreamedCompletion(response, payload, options);
 }

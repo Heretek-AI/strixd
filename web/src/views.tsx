@@ -44,6 +44,7 @@ import {
   saveToken,
   shortDigest,
   streamChatCompletion,
+  streamTelemetry,
   summarizeBenchmark,
   type TelemetrySnapshot,
   updateChat,
@@ -1003,8 +1004,7 @@ async function performChatSend(params: {
   }
   return streamChatCompletion(
     { model: params.routeAlias, messages: history },
-    params.signal,
-    params.onDelta,
+    { signal: params.signal, onDelta: params.onDelta },
   );
 }
 
@@ -1027,6 +1027,36 @@ async function finishChatSend(params: {
   return null;
 }
 
+/// Existing chats may only send/export once BOTH detail and history
+/// loaded successfully — unresolved history is never an empty thread.
+function chatHistoryReady(input: {
+  selected: boolean;
+  messagesPresent: boolean;
+  messagesPending: boolean;
+  messagesFailed: boolean;
+  detailPresent: boolean;
+  detailPending: boolean;
+  detailFailed: boolean;
+}): boolean {
+  return (
+    !input.selected ||
+    (input.messagesPresent &&
+      !input.messagesPending &&
+      !input.messagesFailed &&
+      input.detailPresent &&
+      !input.detailPending &&
+      !input.detailFailed)
+  );
+}
+
+function pickFirstChatId(chats: ChatRecord[]): string {
+  return chats[0]?.id ?? "";
+}
+
+function pickFirstRouteAlias(routes: Array<{ alias: string }>): string {
+  return routes[0]?.alias ?? "";
+}
+
 export function ChatView({
   pendingPrompt,
   onConsumePendingPrompt,
@@ -1047,6 +1077,7 @@ export function ChatView({
   const [chatError, setChatError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const generationRef = useRef(0);
   const appliedPromptRef = useRef<string | null>(null);
   // Navigating away mid-generation aborts the stream so no further
   // saves/setState land on this unmounted view.
@@ -1055,9 +1086,9 @@ export function ChatView({
   }, []);
 
   const chats = chatsQuery.data ?? [];
-  const firstChatId = chats.length > 0 ? chats[0].id : "";
+  const firstChatId = pickFirstChatId(chats);
   const routes = routesQuery.data ?? [];
-  const firstRouteAlias = routes.length > 0 ? routes[0].alias : "";
+  const firstRouteAlias = pickFirstRouteAlias(routes);
   const chatDetailQuery = useQuery({
     queryKey: ["chat", selectedChatId],
     queryFn: () => getChat(selectedChatId),
@@ -1089,6 +1120,7 @@ export function ChatView({
   }, [detailRouteAlias]);
 
   async function onRouteChange(nextAlias: string) {
+    const previousAlias = routeAlias;
     setRouteAlias(nextAlias);
     if (selectedChatId.length > 0 && nextAlias.length > 0) {
       try {
@@ -1096,6 +1128,7 @@ export function ChatView({
         await queryClient.invalidateQueries({ queryKey: ["chat", selectedChatId] });
         await queryClient.invalidateQueries({ queryKey: ["chats"] });
       } catch (error) {
+        setRouteAlias(previousAlias);
         setChatError(errorMessage(error));
       }
     }
@@ -1113,6 +1146,15 @@ export function ChatView({
     chatDetailQuery.data ?? chats.find((chat) => chat.id === selectedChatId) ?? null;
   const messages: ChatMessageRecord[] = messagesQuery.data ?? [];
   const prompts = promptsQuery.data ?? [];
+  const historyReady = chatHistoryReady({
+    selected: selectedChatId.length > 0,
+    messagesPresent: messagesQuery.data !== undefined,
+    messagesPending: messagesQuery.isPending,
+    messagesFailed: messagesQuery.isError,
+    detailPresent: chatDetailQuery.data !== undefined,
+    detailPending: chatDetailQuery.isPending,
+    detailFailed: chatDetailQuery.isError,
+  });
 
   async function invalidateChat(chatId: string) {
     await queryClient.invalidateQueries({ queryKey: ["chat-messages", chatId] });
@@ -1154,10 +1196,16 @@ export function ChatView({
     if (content.length === 0 || sending) {
       return;
     }
+    if (!historyReady) {
+      setChatError("Chat history is still loading — wait for it to finish before sending.");
+      return;
+    }
     if (routeAlias.trim().length === 0) {
       setChatError("Select a Route before sending.");
       return;
     }
+    const generation = ++generationRef.current;
+    const submittedDraft = draft;
     setChatError(null);
     setSending(true);
     setStreamingText("");
@@ -1174,9 +1222,19 @@ export function ChatView({
         signal: controller.signal,
         onChatCreated: (chatId) => {
           activeChatId = chatId;
-          setSelectedChatId(chatId);
+          // Scoped: only adopt the new chat if this generation is
+          // still the selected one (no stale switch mid-send).
+          if (generationRef.current === generation) {
+            setSelectedChatId(chatId);
+          }
         },
-        onDelta: (delta) => setStreamingText((previous) => previous + delta),
+        onDelta: (delta) => {
+          // Scoped: deltas from a superseded generation (user
+          // switched chats mid-stream) never paint into this thread.
+          if (generationRef.current === generation) {
+            setStreamingText((previous) => previous + delta);
+          }
+        },
       });
       const finishError = await finishChatSend({
         chatId: activeChatId,
@@ -1187,16 +1245,20 @@ export function ChatView({
         setChatError(finishError);
         return;
       }
-      setDraft("");
+      // Clear only the submitted revision: text typed during the
+      // generation (a newer draft) survives.
+      setDraft((current) => (current === submittedDraft ? "" : current));
       setStreamingText("");
     } catch (error) {
       setChatError(chatSendError(error, controller.signal.aborted));
     } finally {
-      setSending(false);
-      abortRef.current = null;
+      // Send lock releases ONLY after history sync completes, so a
+      // retry can never race stale cache into a duplicate POST.
       if (activeChatId.length > 0) {
         await invalidateChat(activeChatId);
       }
+      setSending(false);
+      abortRef.current = null;
     }
   }
 
@@ -1239,6 +1301,7 @@ export function ChatView({
           confirmDeleteId={confirmDeleteId}
           onNewChat={onNewChat}
           onSelectChat={(id) => {
+            generationRef.current += 1;
             setSelectedChatId(id);
             setStreamingText("");
             setChatError(null);
@@ -1284,7 +1347,7 @@ export function ChatView({
             <div className="flex gap-2">
               <button
                 type="button"
-                disabled={currentChat === null}
+                disabled={currentChat === null || !historyReady}
                 onClick={onExportMarkdown}
                 className="rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
               >
@@ -1292,7 +1355,7 @@ export function ChatView({
               </button>
               <button
                 type="button"
-                disabled={currentChat === null}
+                disabled={currentChat === null || !historyReady}
                 onClick={onExportJson}
                 className="rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
               >
@@ -1329,6 +1392,7 @@ export function ChatView({
             <label className="block text-sm">
               <span className="text-zinc-400">Message</span>
               <textarea
+                disabled={sending}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 rows={3}
@@ -1339,7 +1403,7 @@ export function ChatView({
             <div className="mt-3 flex gap-2">
               <button
                 type="submit"
-                disabled={sending || draft.trim().length === 0}
+                disabled={sending || draft.trim().length === 0 || !historyReady}
                 className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
               >
                 {sending ? "Sending…" : "Send"}
@@ -1389,6 +1453,8 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
       await queryClient.invalidateQueries({ queryKey: ["prompts"] });
     },
   });
+
+  const savingPrompt = saveMutation.isPending;
 
   function resetForm() {
     setEditingId(null);
@@ -1477,6 +1543,7 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
               </button>
               <button
                 type="button"
+                disabled={savingPrompt}
                 onClick={() => onEdit(prompt.id)}
                 className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
               >
@@ -1520,6 +1587,7 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
           <label className="block text-sm">
             <span className="text-zinc-400">Title</span>
             <input
+              disabled={savingPrompt}
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder="Terse answers"
@@ -1529,6 +1597,7 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
           <label className="block text-sm">
             <span className="text-zinc-400">Body</span>
             <textarea
+              disabled={savingPrompt}
               value={body}
               onChange={(event) => setBody(event.target.value)}
               rows={3}
@@ -1539,6 +1608,7 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
           <label className="block text-sm">
             <span className="text-zinc-400">System prompt (optional)</span>
             <textarea
+              disabled={savingPrompt}
               value={systemPrompt}
               onChange={(event) => setSystemPrompt(event.target.value)}
               rows={2}
@@ -1572,6 +1642,7 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
           {editingId !== null ? (
             <button
               type="button"
+              disabled={savingPrompt}
               onClick={resetForm}
               className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
             >
@@ -1613,24 +1684,24 @@ function startTelemetryPeakTracker(
 ): TelemetryPeakTracker {
   let peakGtt: number | null = null;
   let peakVram: number | null = null;
-  const source = new EventSource("/api/v1/telemetry/stream");
-  source.onmessage = (event) => {
-    try {
-      const snapshot = JSON.parse(event.data) as TelemetrySnapshot;
-      if (snapshot.gtt_used_bytes !== null) {
-        peakGtt = Math.max(peakGtt ?? 0, snapshot.gtt_used_bytes);
-      }
-      if (snapshot.vram_used_bytes !== null) {
-        peakVram = Math.max(peakVram ?? 0, snapshot.vram_used_bytes);
-      }
-      onPeaks({ gtt: peakGtt, vram: peakVram });
-    } catch {
-      // Ignore a malformed telemetry frame; peaks keep the last good maxima.
+  // Authenticated fetch streaming (same transport as Dashboard):
+  // EventSource cannot send the bearer header, so on non-loopback
+  // binds telemetry would 401 and peaks would stay null.
+  const controller = new AbortController();
+  void streamTelemetry(controller.signal, (snapshot: TelemetrySnapshot) => {
+    if (snapshot.gtt_used_bytes !== null) {
+      peakGtt = Math.max(peakGtt ?? 0, snapshot.gtt_used_bytes);
     }
-  };
+    if (snapshot.vram_used_bytes !== null) {
+      peakVram = Math.max(peakVram ?? 0, snapshot.vram_used_bytes);
+    }
+    onPeaks({ gtt: peakGtt, vram: peakVram });
+  }).catch(() => {
+    // Stream ended/aborted/failed: peaks keep last good maxima.
+  });
   return {
     peaks: () => ({ gtt: peakGtt, vram: peakVram }),
-    close: () => source.close(),
+    close: () => controller.abort(),
   };
 }
 
@@ -1687,6 +1758,7 @@ async function executeBenchmarkStream(
   input: BenchmarkRunInput,
   signal: AbortSignal,
   onDelta: (delta: string) => void,
+  onFallback: () => void,
 ): Promise<{ text: string; failure: string | null }> {
   let accumulated = "";
   try {
@@ -1696,16 +1768,52 @@ async function executeBenchmarkStream(
         messages: [{ role: "user", content: input.prompt }],
         max_tokens: input.maxTokens,
       },
-      signal,
-      (delta) => {
-        accumulated += delta;
-        onDelta(delta);
+      {
+        signal,
+        onDelta: (delta) => {
+          accumulated += delta;
+          onDelta(delta);
+        },
+        onFallback,
       },
     );
     return { text, failure: null };
   } catch (error) {
     return { text: accumulated, failure: errorMessage(error) };
   }
+}
+
+/// Empty completed output is a failed run, never a success.
+function benchmarkFailure(text: string, failure: string | null): string | null {
+  if (failure === null && text.trim().length === 0) {
+    return "no output received";
+  }
+  return failure;
+}
+
+function benchmarkEngine(engine: string): string {
+  return engine.trim().length > 0 ? engine.trim() : "unknown";
+}
+
+/// Last-run metrics are seeded only by successful runs.
+function benchmarkLastMetrics(
+  input: BenchmarkRunInput,
+  timing: BenchmarkTiming,
+  peaks: { gtt: number | null; vram: number | null },
+  failure: string | null,
+): LastRunMetrics | null {
+  if (failure !== null) {
+    return null;
+  }
+  return {
+    engine: benchmarkEngine(input.engine),
+    route: input.route,
+    ttft_ms: timing.ttftMs,
+    decode_tok_s: timing.decodeTokS,
+    est_tokens: timing.estTokens,
+    peak_gtt_bytes: peaks.gtt,
+    peak_vram_bytes: peaks.vram,
+  };
 }
 
 function useBenchmarkRun() {
@@ -1748,20 +1856,30 @@ function useBenchmarkRun() {
     trackerRef.current = tracker;
     const controller = new AbortController();
     abortRef.current = controller;
-    const startedAtMs = performance.now();
+    let startedAtMs = performance.now();
     let firstTokenAtMs: number | null = null;
     let text = "";
     let failure: string | null = null;
-    const streamed = await executeBenchmarkStream(input, controller.signal, (delta) => {
-      if (firstTokenAtMs === null) {
-        firstTokenAtMs = performance.now();
-      }
-      if (mountedRef.current) {
-        setOutputText((previous) => previous + delta);
-      }
-    });
+    const streamed = await executeBenchmarkStream(
+      input,
+      controller.signal,
+      (delta) => {
+        if (firstTokenAtMs === null) {
+          firstTokenAtMs = performance.now();
+        }
+        if (mountedRef.current) {
+          setOutputText((previous) => previous + delta);
+        }
+      },
+      () => {
+        // Fallback to non-stream: restart the clock so TTFT/decode
+        // describe only the successful generation.
+        startedAtMs = performance.now();
+        firstTokenAtMs = null;
+      },
+    );
     text = streamed.text;
-    failure = streamed.failure;
+    failure = benchmarkFailure(text, streamed.failure);
     const timing = summarizeBenchmark({
       startedAtMs,
       firstTokenAtMs,
@@ -1778,17 +1896,10 @@ function useBenchmarkRun() {
     }
     setSummary(timing);
     setLivePeaks(peaks);
-    const engine = input.engine.trim().length > 0 ? input.engine.trim() : "unknown";
-    if (failure === null) {
-      setLastMetrics({
-        engine,
-        route: input.route,
-        ttft_ms: timing.ttftMs,
-        decode_tok_s: timing.decodeTokS,
-        est_tokens: timing.estTokens,
-        peak_gtt_bytes: peaks.gtt,
-        peak_vram_bytes: peaks.vram,
-      });
+    const engine = benchmarkEngine(input.engine);
+    const lastMetrics = benchmarkLastMetrics(input, timing, peaks, failure);
+    if (lastMetrics !== null) {
+      setLastMetrics(lastMetrics);
     }
     const saveError = await saveBenchmarkRun({
       engine,
