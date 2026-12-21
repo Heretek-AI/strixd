@@ -234,3 +234,94 @@ skip_serializing_if = "Option::is_none")]`, beside `sha256`), validated in
 `is_valid_revision` implements the pattern manually (component/character
 checks) — no `regex` dependency added. Absent `revision` still parses,
 mirroring pre-existing fixtures.
+
+## M3 — `O_DIRECT` flag and probe-shape verification
+
+Verified on the dev host before coding (no guessed constants):
+
+```text
+$ python3 -c "import os; print(hex(os.O_DIRECT)); print(os.O_DIRECT)"
+0x4000
+16384
+$ python3 -c "..."   # temp regular file + temp dir opened with os.O_DIRECT
+O_DIRECTORY_FILE_DIRECT_OK b'x'
+dir_direct_err OSError [Errno 22] Invalid argument: '/tmp/...'
+DIR_PLAIN_OK
+```
+
+So on Linux x86_64 `O_DIRECT` is `040000` octal = 16384, which the
+`strixd-sysfs` probe passes via `OpenOptionsExt::custom_flags(16384)`
+(no `libc` dependency added). Opening a directory with `O_DIRECT` fails
+with `EINVAL` on this kernel, so `doctor` never opens the configured
+`nvme_tier_dir` itself: it opens (read-only, open-only — no read, no
+allocation) the first existing regular file inside the directory in
+sorted order. `doctor` creates no files in production paths. An empty
+directory, a missing/not-a-directory `nvme_tier_dir`, an unconfigured
+`nvme_tier_dir` (`None`), or any probe `open` error (including
+`EINVAL`/`EPERM`) is a `Warn`, never a `Fail`; only a successful
+`O_DIRECT` open is a `Pass`. Limitation: an open-only probe proves the
+filesystem accepts the flag at open time; it does not prove aligned
+`O_DIRECT` reads succeed.
+
+## M3 — sysfs telemetry, doctor, and setup-plan decisions
+
+- AMD discovery scans `<sys_root>/class/drm/card*` (all-digit suffixes
+  only, so `card1-DP-1` connectors are ignored), sorts deterministically,
+  and returns the first card whose `device/vendor` is `0x1002`; the index
+  is never hardcoded. All attribute reads are best-effort: missing,
+  unreadable, or garbage files yield `None`, never a panic, and every
+  existence check uses `fs::metadata` (no `exists()` calls). New
+  `TelemetrySnapshot` fields (`vram_total_bytes`, `gtt_total_bytes`,
+  `junction_temp_millicelsius`, `sclk_mhz`) keep the pre-existing fields
+  and the `parse_sysfs_u64` test untouched. Temperatures come from the
+  `hwmon*` subdirectories' `temp*_label`/`temp*_input` pairs (`edge` /
+  `junction`, millicelsius); `sclk_mhz` parses only the `*`-marked
+  `pp_dpm_sclk` line. Public entry points: `discover_amd_card(root)`,
+  `read_telemetry(root)`, and `TelemetryReader { root }` (injectable
+  root, default `/sys` at the CLI).
+- Doctor severities: `amd_gpu_card`, `dev_kfd`, `dev_dri_render`, and
+  `rocm_current` are `Fail` when missing; `ttm_pages_limit` is `Fail`
+  when missing/non-numeric and `Warn` when numeric but below the
+  expected 29637704 (`libosmos` requirement); `user_groups`,
+  `container_runtime`, and `o_direct_nvme_tier_dir` are `Pass`/`Warn`.
+  `DoctorReport.ok` is `true` exactly when no check is `Fail`. The
+  `podman`/`docker` probe walks the injected `PATH` dirs and requires a
+  regular file with an execute bit (`fs::metadata` + Unix mode bits);
+  doctor spawns no subprocesses and is strictly read-only.
+- Setup plan (pure builder, exact argv arrays, never `sh -c`):
+  `["tee", "/etc/modprobe.d/strixd-ttm.conf"]` with stdin
+  `options ttm pages_limit=29637704`, then `["modprobe", "ttm"]`, then
+  `["usermod", "-aG", "render,video", "<user>"]` (user injected from
+  `$USER` by the CLI; empty becomes the `<user>` placeholder). The CLI
+  prints the plan before anything runs; `--apply` executes the same
+  argv arrays via `tokio::process::Command` with piped stdin where the
+  plan carries one. **Omitted with reason:** the `ROCm` APT/RPM
+  repository steps from the milestone sketch are deliberately not
+  planned — no distribution, repository URL, key, or package-manager
+  flags were verified locally in M3, and inventing them would violate
+  the never-guess-flags rule. They belong in a later milestone once
+  verified against a real distribution.
+- Dev-host doctor run (non-AMD host: `card1` vendor is `0x10de`,
+  `pages_limit` is `0`, no `/dev/kfd`, no `/opt/strixd/rocm/current`):
+  `cargo run -p strixd-cli -- doctor --json` exited 0 with valid JSON
+  (`ok=false`, `amd_card=null`, 8 checks) — checked additionally with
+  `./target/debug/strixd doctor --json | python3 -m json.tool`.
+  `cargo run -p strixd-cli -- setup` printed the 3-command dry-run
+  (including stdin content) and exited 0 without executing anything.
+
+## M3 — verification results
+
+```text
+$ cargo test -p strixd-sysfs
+cargo test: 15 passed (2 suites, 0.01s)
+$ cargo test --workspace
+cargo test: 59 passed (11 suites, 0.06s)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+$ cargo run -p strixd-cli -- --help
+Commands: serve, doctor, setup, help
+```
