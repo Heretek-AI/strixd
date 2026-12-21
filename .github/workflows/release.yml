@@ -74,7 +74,7 @@ jobs:
       - name: Install web dependencies and build embedded WebUI
         working-directory: web
         run: |
-          bun install --frozen-lockfile
+          bun install --frozen-lockfile --ignore-scripts
           bun run build
 
       - name: Build release binary
