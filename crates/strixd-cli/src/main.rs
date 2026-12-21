@@ -459,7 +459,7 @@ async fn run_serve(bind: &str) -> Result<()> {
         anyhow::anyhow!("cannot determine data directory: set XDG_DATA_HOME or HOME")
     })?;
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
             anyhow::anyhow!("failed to create data dir {}: {error}", parent.display())
         })?;
     }
