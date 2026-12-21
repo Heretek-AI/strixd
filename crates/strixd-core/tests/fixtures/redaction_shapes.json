@@ -39,7 +39,15 @@
     { "input": "HF_TOKEN=abcpart1;other=plainvalue", "expected": "HF_TOKEN=***REDACTED***" },
     { "input": "xeyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345 done", "expected": "x***REDACTED*** done" },
     { "input": "prefixhf_0123456789abcdefghij0123456789 end", "expected": "prefix***REDACTED*** end" },
-    { "input": "hal0ak_0123456789abcdefghij0123456789", "expected": "***REDACTED***" }
+    { "input": "hal0ak_0123456789abcdefghij0123456789", "expected": "***REDACTED***" },
+    { "input": "HF_TOKEN=abc;client_id=0123456789abcdef", "expected": "HF_TOKEN=***REDACTED***;client_id=***REDACTED***" },
+    { "input": "HF_TOKEN=abc;Bearer toksecret123", "expected": "HF_TOKEN=***REDACTED***;Bearer ***REDACTED***" },
+    { "input": "HF_TOKEN=abc;--api-key zzzsecret999", "expected": "HF_TOKEN=***REDACTED***;--api-key ***REDACTED***" },
+    { "input": "HF_TOKEN=abc;other_token=zzzsecret999", "expected": "HF_TOKEN=***REDACTED***;other_token=***REDACTED***" },
+    { "input": "\\\"HF_TOKEN\\\": \\\"jsonescsecret\\\"", "expected": "\\\"HF_TOKEN\\\": \\\"***REDACTED***\\\"" },
+    { "input": "\\\"password\\\": \\\"pwsecret99\\\"", "expected": "\\\"password\\\": \\\"***REDACTED***\\\"" },
+    { "input": "\\\"HF_TOKEN\\\"=escnamesecret9", "expected": "\\\"HF_TOKEN\\\"=***REDACTED***" },
+    { "input": "\\\"tokenizer\\\": \\\"model/tokenizer.json\\\"", "expected": "\\\"tokenizer\\\": \\\"model/tokenizer.json\\\"" }
   ],
   "configs": [
     {

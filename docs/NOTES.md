@@ -3232,7 +3232,7 @@ below. Exported for S-12's audit dump (`redact_config`,
 |---|---|
 | `SENSITIVE_KEY_RE` (:49-65) | key-NAME contains `secret/token/password/pass/salt/api?key/access?key/private?key/encryption?key`, `==key`, or ends `_key` (ci) ⇒ value → `{value:"***REDACTED***",set:<non-null/non-empty>}`, whole subtree |
 | `is_token_count[_key]` (:1533-1542) | `*tokens` key with NUMBER/`null` value passes (`max_tokens:4096`); string/list/object still redacted |
-| `LOG_SECRET_RE` + shape rules (:126-152,:916-975) | prefix-preserved masking: `Authorization:` (known scheme kept; raw 8+ masked), bare `Bearer`, long `client_id=` (16+), URL userinfo password (colon-less 16+ whole), secret `--flag`, secret `NAME[=:]value` incl. `*_KEY=`/`KEY=` + quoted/escaped-quoted values, known prefixes whole-masked ≥20 body (`hf_ sk- gh*_ github_pat_ xox*- hal0ak_`), `AKIA`+16, JWT `eyJ…` (segments ≤1024 scan-capped); packed `;`/`,` tails fail closed (#2529 core); glued prefixes/JWT mask from prefix start |
+| `LOG_SECRET_RE` + shape rules (:126-152,:916-975) | prefix-preserved masking: `Authorization:` (known scheme kept; raw 8+ masked), bare `Bearer`, long `client_id=` (16+), URL userinfo password (colon-less 16+ whole), secret `--flag`, secret `NAME[=:]value` incl. `*_KEY=`/`KEY=`, quoted/escaped-quoted values and plain/escaped quote-wrapped names, known prefixes whole-masked ≥20 body (`hf_ sk- gh*_ github_pat_ xox*- hal0ak_`), `AKIA`+16, JWT `eyJ…` (segments ≤1024 scan-capped); packed `;`/`,` tails fail closed (#2529 core, packed heads re-recognize `MASK` values so pass-2 is stable); glued prefixes/JWT mask from prefix start |
 
 **Choke-points (gateway `api.rs`/`lib.rs`):** slot-logs SSE lines
 redacted on READ (`log_line_payload` — engine stdout);
@@ -3266,7 +3266,7 @@ hyphen run; regression tests pin `--token-x-`×20000).
 `tests/fixtures/redaction_shapes.json` could NOT be read in this
 environment — a local secret-scan hook blocks the file (fake
 secrets trip it) and was not bypassed. Strixd's corpus
-(`crates/strixd-core/tests/fixtures/redaction_shapes.json`, 40 log
+(`crates/strixd-core/tests/fixtures/redaction_shapes.json`, 48 log
 cases + 8 config cases) is therefore AUTHORED from the Hal0
 source patterns cited above, one+ case per pattern family, with
 idempotency asserted on inputs and outputs — an adapted subset,

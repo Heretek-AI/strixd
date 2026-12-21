@@ -403,21 +403,31 @@ fn starts_secret_head(bytes: &[u8], pos: usize) -> bool {
     }
     if ci_at(bytes, start, b"authorization") {
         let mut cursor = start + b"authorization".len();
-        if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
-            cursor += 1;
+        if let Some((content_start, _, _)) = quote_opener(bytes, cursor) {
+            cursor = content_start;
         }
         cursor = skip_hspace(bytes, cursor);
         return bytes.get(cursor) == Some(&b':');
     }
     if ci_at(bytes, start, b"client_id") && bytes.get(start + 9) == Some(&b'=') {
-        let mut end = start + 10;
+        // Already-masked value (idempotency): `*` is not a token
+        // char, so the length gate below cannot re-recognize pass-1
+        // output — treat a leading MASK as a secret head too (same
+        // special-case as the Bearer branch above).
+        let value_start = start + 10;
+        if bytes.len() >= value_start + MASK.len()
+            && &bytes[value_start..value_start + MASK.len()] == MASK.as_bytes()
+        {
+            return true;
+        }
+        let mut end = value_start;
         while end < bytes.len()
-            && end < start + 10 + 16
+            && end < value_start + 16
             && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
         {
             end += 1;
         }
-        if end >= start + 10 + 16 {
+        if end >= value_start + 16 {
             return true;
         }
     }
@@ -460,8 +470,10 @@ fn starts_secret_head(bytes: &[u8], pos: usize) -> bool {
         return false;
     }
     let mut cursor = end;
-    if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
-        cursor += 1;
+    // Name may be quote-wrapped, plain or backslash-escaped
+    // (`\"HF_TOKEN\": …`, Hal0 `_NAME_SEP_RE`).
+    if let Some((content_start, _, _)) = quote_opener(bytes, cursor) {
+        cursor = content_start;
     }
     cursor = skip_hspace(bytes, cursor);
     if !matches!(bytes.get(cursor), Some(b'=' | b':')) {
@@ -910,8 +922,10 @@ fn name_value_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         return None;
     }
     let mut cursor = pos;
-    if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
-        cursor += 1;
+    // Name may be quote-wrapped, plain or backslash-escaped
+    // (`\"HF_TOKEN\": …`, Hal0 `_NAME_SEP_RE`).
+    if let Some((content_start, _, _)) = quote_opener(bytes, cursor) {
+        cursor = content_start;
     }
     cursor = skip_hspace(bytes, cursor);
     if !matches!(bytes.get(cursor), Some(b'=' | b':')) {
