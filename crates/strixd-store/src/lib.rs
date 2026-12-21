@@ -519,6 +519,36 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Applies only the present fields to one chat in a single
+    /// atomic UPDATE (fields are `COALESCE`d from the stored row in
+    /// SQL, so concurrent field edits cannot revert each other).
+    /// `created_at` is preserved from the stored row.
+    pub async fn merge_chat_fields(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        route_alias: Option<&str>,
+        recipe_id: Option<&str>,
+        updated_at: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE chats SET \
+             title = COALESCE(?, title), \
+             route_alias = COALESCE(?, route_alias), \
+             recipe_id = COALESCE(?, recipe_id), \
+             updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(title)
+        .bind(route_alias)
+        .bind(recipe_id)
+        .bind(updated_at)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Deletes one chat by id (cascading to its messages); returns `true`
     /// if a row was removed.
     pub async fn delete_chat(&self, id: &str) -> Result<bool, StoreError> {
@@ -1166,6 +1196,39 @@ mod tests {
             store.get_chat_message("msg-1").await.expect("get cascaded"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn merge_chat_fields_concurrent_edits_both_survive() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let chat = sample_chat();
+        store.insert_chat(&chat).await.expect("insert chat");
+        let (title_ok, route_ok) = tokio::join!(
+            store.merge_chat_fields(
+                "chat-1",
+                Some("Renamed concurrently"),
+                None,
+                None,
+                1_700_000_100_000,
+            ),
+            store.merge_chat_fields(
+                "chat-1",
+                None,
+                Some("route/concurrent"),
+                None,
+                1_700_000_101_000,
+            ),
+        );
+        assert!(title_ok.expect("merge title"));
+        assert!(route_ok.expect("merge route"));
+        let merged = store
+            .get_chat("chat-1")
+            .await
+            .expect("get merged")
+            .expect("chat present");
+        assert_eq!(merged.title, "Renamed concurrently");
+        assert_eq!(merged.route_alias.as_deref(), Some("route/concurrent"));
+        assert_eq!(merged.created_at, chat.created_at);
     }
 
     #[tokio::test]

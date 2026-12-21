@@ -87,7 +87,10 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             get(list_downloads).post(create_download),
         )
         .route("/api/v1/chats", get(list_chats).post(create_chat))
-        .route("/api/v1/chats/{id}", get(get_chat).delete(delete_chat))
+        .route(
+            "/api/v1/chats/{id}",
+            get(get_chat).put(update_chat).delete(delete_chat),
+        )
         .route(
             "/api/v1/chats/{id}/messages",
             get(list_messages).post(create_message),
@@ -97,6 +100,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             "/api/v1/prompts/{id}",
             get(get_prompt).put(update_prompt).delete(delete_prompt),
         )
+        .route("/api/v1/benchmarks/gate-report", post(create_gate_report))
         .route(
             "/api/v1/benchmarks",
             get(list_benchmarks).post(create_benchmark),
@@ -784,6 +788,46 @@ async fn get_chat(State(state): State<GatewayState>, Path(id): Path<String>) -> 
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateChatRequest {
+    title: Option<String>,
+    route_alias: Option<String>,
+    recipe_id: Option<String>,
+}
+
+/// Partial update of a chat (`PUT`): only present fields change,
+/// in one atomic merge UPDATE (no read-modify-write window where
+/// concurrent field edits could revert each other). Used by the
+/// `WebUI` to persist Route picker changes for existing chats.
+async fn update_chat(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    Json(request): Json<UpdateChatRequest>,
+) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    match store
+        .merge_chat_fields(
+            &id,
+            request.title.as_deref(),
+            request.route_alias.as_deref(),
+            request.recipe_id.as_deref(),
+            now_ms(),
+        )
+        .await
+    {
+        Ok(true) => match store.get_chat(&id).await {
+            Ok(Some(record)) => Json(chat_json(&record)).into_response(),
+            Ok(None) => not_found(&format!("chat {id} not found")),
+            Err(error) => store_failure(&error),
+        },
+        Ok(false) => not_found(&format!("chat {id} not found")),
+        Err(error) => store_failure(&error),
+    }
+}
+
 async fn delete_chat(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
     let store = match require_store(&state) {
         Ok(store) => store,
@@ -1076,6 +1120,206 @@ async fn delete_benchmark(State(state): State<GatewayState>, Path(id): Path<Stri
     }
 }
 
+/// Request for `POST /api/v1/benchmarks/gate-report` (M11): builds
+/// the canonical `strixd.verified-gate.v1` export document consumed
+/// by `Heretek-AI/strixd-runners` (`scripts/validate-gate-report.py`).
+/// `engine` is not part of the gate document; it only decides
+/// whether a benchmark row is also persisted (see the handler).
+#[derive(Debug, Deserialize)]
+struct GateReportRequest {
+    runner_id: String,
+    version: String,
+    sha256: String,
+    url: Option<String>,
+    result: String,
+    hardware: Option<Value>,
+    metrics: Option<Value>,
+    engine: Option<String>,
+}
+
+/// Formats an `RFC 3339` UTC timestamp (`+00:00` offset) from
+/// seconds since the Unix epoch without a date/time dependency:
+/// civil-from-days (`Howard Hinnant` algorithm) over `euclid`
+/// division so pre-epoch values also format correctly.
+fn format_rfc3339_utc(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let (hour, minute, second) = (
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+        secs_of_day % 60,
+    );
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+}
+
+fn now_rfc3339_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    format_rfc3339_utc(secs)
+}
+
+fn is_valid_https_url(value: &str) -> bool {
+    // Mirrors `is_valid_https_url` in the sibling validator: no
+    // whitespace, `https://` prefix, non-empty host (authority up
+    // to the first `/`, `?`, or `#`, minus any `:port` suffix or
+    // `[ipv6]` brackets).
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    !host.is_empty()
+}
+
+fn gate_report_engine(request: &GateReportRequest) -> Option<String> {
+    if let Some(engine) = &request.engine
+        && !engine.trim().is_empty()
+    {
+        return Some(engine.clone());
+    }
+    request.metrics.as_ref().and_then(|metrics| {
+        metrics
+            .get("engine")
+            .and_then(Value::as_str)
+            .filter(|engine| !engine.trim().is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn metric_f64(metrics: Option<&Value>, key: &str) -> Option<f64> {
+    metrics
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+}
+
+fn metric_bytes(metrics: Option<&Value>, key: &str) -> Option<i64> {
+    metrics
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+}
+
+/// Builds the `strixd.verified-gate.v1` document for a `Runner`
+/// `Channel` promotion. Validation mirrors the sibling validator
+/// (`validate-gate-report.py`): the `sha256` digest must be 64
+/// lowercase hex (uppercase is rejected, not normalized),
+/// `result` must be `pass` or `fail`, `url` when present must be
+/// a valid `https` URL with a non-empty host, and `runner_id` /
+/// `version` must be non-empty without whitespace. The document
+/// is an export artifact: when a store is configured and an
+/// `engine` is supplied (request field, else `metrics.engine`),
+/// a benchmark row is also persisted with the serialized
+/// document as `report_json`; without a store or an engine the
+/// row is skipped and the document is still returned.
+async fn create_gate_report(
+    State(state): State<GatewayState>,
+    Json(request): Json<GateReportRequest>,
+) -> Response {
+    if request.runner_id.is_empty() || request.runner_id.chars().any(char::is_whitespace) {
+        return bad_request("runner_id must be non-empty without whitespace");
+    }
+    if request.version.is_empty() || request.version.chars().any(char::is_whitespace) {
+        return bad_request("version must be non-empty without whitespace");
+    }
+    let sha256_valid = request.sha256.len() == 64
+        && request
+            .sha256
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase());
+    if !sha256_valid {
+        return bad_request("sha256 must be 64 lowercase hex characters");
+    }
+    if !matches!(request.result.as_str(), "pass" | "fail") {
+        return bad_request("result must be pass or fail");
+    }
+    if let Some(url) = &request.url
+        && !is_valid_https_url(url)
+    {
+        return bad_request("url must be a valid https URL with a non-empty host");
+    }
+    if let Some(hardware) = &request.hardware
+        && !hardware.is_object()
+    {
+        return bad_request("hardware must be an object when present");
+    }
+    if let Some(metrics) = &request.metrics
+        && !metrics.is_object()
+    {
+        return bad_request("metrics must be an object when present");
+    }
+
+    let mut document = json!({
+        "schema": "strixd.verified-gate.v1",
+        "runner_id": request.runner_id,
+        "result": request.result,
+        "sha256": request.sha256,
+        "version": request.version,
+        "evaluated_at": now_rfc3339_utc(),
+    });
+    if let Some(url) = &request.url {
+        document["url"] = Value::String(url.clone());
+    }
+    if let Some(hardware) = &request.hardware {
+        document["hardware"] = hardware.clone();
+    }
+    if let Some(metrics) = &request.metrics {
+        document["metrics"] = metrics.clone();
+    }
+
+    if let Some(store) = state.store.clone()
+        && let Some(engine) = gate_report_engine(&request)
+    {
+        let record = BenchmarkRecord {
+            id: new_record_id(),
+            recipe_id: None,
+            route: request
+                .metrics
+                .as_ref()
+                .and_then(|metrics| metrics.get("route"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            engine,
+            ttft_ms: metric_f64(request.metrics.as_ref(), "ttft_ms"),
+            prefill_tok_s: metric_f64(request.metrics.as_ref(), "prefill_tok_s"),
+            decode_tok_s: metric_f64(request.metrics.as_ref(), "decode_tok_s"),
+            peak_gtt_bytes: metric_bytes(request.metrics.as_ref(), "peak_gtt_bytes"),
+            peak_vram_bytes: metric_bytes(request.metrics.as_ref(), "peak_vram_bytes"),
+            created_at: now_ms(),
+            notes: Some(format!(
+                "gate report ({}) for {}",
+                request.result, request.runner_id
+            )),
+            report_json: Some(document.to_string()),
+        };
+        if let Err(error) = store.insert_benchmark(&record).await {
+            return store_failure(&error);
+        }
+    }
+
+    Json(document).into_response()
+}
+
 /// SPA fallback for unmatched routes: embedded assets under
 /// `/assets/` serve their file (missing assets are a JSON `404`,
 /// never the index), `/api/*` and `/v1/*` unknowns are a JSON
@@ -1171,5 +1415,40 @@ fn mime_type_for(path: &str) -> &'static str {
         Some("txt") => "text/plain; charset=utf-8",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_rfc3339_utc, is_valid_https_url};
+
+    #[test]
+    fn rfc3339_utc_formats_known_epochs() {
+        assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(format_rfc3339_utc(946_684_800), "2000-01-01T00:00:00+00:00");
+        assert_eq!(
+            format_rfc3339_utc(1_700_000_000),
+            "2023-11-14T22:13:20+00:00"
+        );
+        assert_eq!(
+            format_rfc3339_utc(1_709_208_000),
+            "2024-02-29T12:00:00+00:00"
+        );
+        assert_eq!(
+            format_rfc3339_utc(1_797_843_600),
+            "2026-12-21T09:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn https_url_validation_mirrors_sibling_validator() {
+        assert!(is_valid_https_url("https://example.com/a.deb"));
+        assert!(is_valid_https_url("https://example.com:8443/a.deb"));
+        assert!(is_valid_https_url("https://[2001:db8::1]/a.deb"));
+        assert!(!is_valid_https_url("https:///a.deb"));
+        assert!(!is_valid_https_url("https://"));
+        assert!(!is_valid_https_url("http://example.com/a.deb"));
+        assert!(!is_valid_https_url("https://exa mple.com/a.deb"));
+        assert!(!is_valid_https_url(""));
     }
 }
