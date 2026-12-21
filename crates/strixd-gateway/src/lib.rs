@@ -723,12 +723,32 @@ impl SchedulerWorker {
                     .unload(&slot_id)
                     .await
                     .map_err(|error| GatewayError::Backend(error.to_string()));
-                // Delete the row whenever the Slot is gone —
-                // including `Ok(false)` when the scheduler already
-                // pruned it as dead (finding 5). `Err` (retained
-                // child) keeps the row for boot reconciliation.
-                if matches!(result, Ok(true | false)) {
-                    delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                // Delete the row when the live Slot was removed
+                // (`Ok(true)`, unchanged). For `Ok(false)` (the
+                // scheduler holds no such Slot — already pruned,
+                // or a boot-reconciled historical `failed` row the
+                // API just 404'd), delete ONLY when the stored row
+                // still claims `running` (finding 10): a `failed`
+                // row is history carrying the operator's saved
+                // pin, and an unload attempt must not erase it.
+                // `Err` (retained child) keeps the row either way.
+                match &result {
+                    Ok(true) => {
+                        delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                    }
+                    Ok(false) => {
+                        let stored_state = match self.store.as_ref() {
+                            Some(store) => match store.get_slot(&slot_id).await {
+                                Ok(Some(stored)) => Some(stored.state),
+                                Ok(None) | Err(_) => None,
+                            },
+                            None => None,
+                        };
+                        if stored_state.as_deref() == Some("running") {
+                            delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                        }
+                    }
+                    Err(_) => {}
                 }
                 let _ = reply.send(result);
             }
@@ -770,6 +790,15 @@ impl SchedulerWorker {
         })?;
         let slot_id = slot_id_for_alias(alias);
         let now_ms = now_unix_ms();
+        // Was this Slot already live BEFORE the load? The
+        // scheduler returns existing Slots unchanged (`ensure_
+        // loaded` fast path), and only a NEW Slot may inherit a
+        // stored pin (finding 12).
+        let pre_existing = self
+            .scheduler
+            .list_slots()
+            .iter()
+            .any(|slot| slot.id == slot_id);
         // Clone the owned Slot out of the scheduler result before
         // the sweep: the scheduler borrow must end first.
         let load = match self
@@ -799,12 +828,16 @@ impl SchedulerWorker {
         let slot = load?;
         // Best-effort persistence sink: the load has already
         // succeeded, so a store-write failure only warns (S-01).
-        // Preserve a stored pin (finding 7): a fresh Slot starts
-        // unpinned, but a pin reconciled/kept in the row across
-        // restarts must survive a reload — merge it into both the
-        // persisted record and the live scheduler copy.
+        // Preserve a stored pin (finding 7) ONLY for a newly
+        // loaded Slot (finding 12): a fresh Slot starts unpinned,
+        // so a pin reconciled/kept in the row across restarts
+        // survives the reload. An already-live Slot keeps its
+        // live pin — restoring the stored value there would
+        // silently reverse an acknowledged unpin whose store
+        // write failed.
         let mut record = slot_record(&slot, now_ms);
-        if let Some(store) = self.store.as_ref()
+        if !pre_existing
+            && let Some(store) = self.store.as_ref()
             && let Ok(Some(stored)) = store.get_slot(&slot_id).await
             && stored.pinned
             && !record.pinned
@@ -813,6 +846,12 @@ impl SchedulerWorker {
             let _ = self.scheduler.pin(&slot_id, true);
         }
         persist_slot_best_effort(self.store.as_ref(), &record).await;
+        // Sweep AGAIN (finding 11): the child may have exited
+        // during the persist awaits above, leaving a `running`
+        // row for a now-dead Slot until some later call. This
+        // also catches a just-loaded Slot that died instantly —
+        // its row was just upserted above and is swept here.
+        self.delete_evicted_slot_rows().await;
         Ok(UpstreamTarget {
             base_url: format!("http://127.0.0.1:{port}"),
             engine: slot.engine,

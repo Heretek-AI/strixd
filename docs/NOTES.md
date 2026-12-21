@@ -1973,3 +1973,24 @@ file-backed stores (1-connection memory pool stalls `drop()` 30s);
 the closed-pool injection test kills its child then `mem::forget`s
 the backend; all slot-binding tests serialize on `SLOT_PORT_LOCK`.
 
+**CodeRabbit fix round 2 (PR #93, 4 findings, all verified valid).**
+(9) Route registration can no longer be stranded by handler
+cancellation: `create_route` spawns the bounded-channel
+`add_route` send as a detached task and disarms the
+`RouteClaimGuard` only after spawning it; the guard (now also
+carrying the store) additionally deletes the persisted row on
+cancel-rollback via a detached delete, so neither the claim nor
+a DB row leaks. Unit test: armed-guard drop with a landed row
+deletes claim + row. (10) Explicit unload on `Ok(false)` (Slot
+absent from the scheduler — including the API-404 case for
+boot-reconciled `failed` rows) deletes the stored row only when
+its state is `running`; `failed` history (saved pin) survives.
+`Ok(true)` deletion unchanged. Test covers both rows. (11) The
+eviction sweep runs a second time after the success-path
+persist, catching children that exit during the persist awaits.
+(12) Stored-pin restore on load is gated on the Slot being NEW
+(pre-load `list_slots()` membership); already-live Slots keep
+their live pin, so an acknowledged unpin whose store write
+failed is never reversed by reuse. Test: unpin against a closed
+pool, then reuse — still unpinned.
+

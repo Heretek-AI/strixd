@@ -1075,3 +1075,119 @@ async fn stale_running_row_swept_by_unload_false_and_shutdown() {
     store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Failed-row survival (`CodeRabbit` #93 finding 10): unload of a
+/// boot-reconciled `failed` Slot (which the scheduler does not
+/// hold, so unload answers `Ok(false)`/404) must NOT delete its
+/// row — it carries the operator's saved pin. A stale `running`
+/// row still gets deleted by the same `Ok(false)` path.
+#[tokio::test]
+async fn failed_row_survives_unload_ok_false_attempt() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("failed-row");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend(Some(store.clone()));
+    // No live load: both ids are absent from the scheduler.
+    for (id, state, pinned) in [
+        ("reconciled-model", "failed", true),
+        ("stale-running", "running", false),
+    ] {
+        store
+            .upsert_slot(&strixd_store::SlotRecord {
+                id: id.to_string(),
+                recipe_id: "recipes/test".to_string(),
+                engine: "llama-cpp".to_string(),
+                state: state.to_string(),
+                pinned,
+                estimated_ram_bytes: 1024,
+                pid: None,
+                last_used_at_unix_ms: 1_700_000_100_000,
+                created_at: 1_700_000_000_000,
+                failure_reason: Some("daemon_restart".to_string()),
+            })
+            .await
+            .expect("insert row");
+    }
+
+    assert!(
+        !backend
+            .unload_slot("reconciled-model")
+            .await
+            .expect("unload failed row"),
+        "scheduler holds no such slot"
+    );
+    let row = store
+        .get_slot("reconciled-model")
+        .await
+        .expect("get failed row")
+        .expect("failed row must survive an unload attempt");
+    assert_eq!(row.state, "failed");
+    assert!(row.pinned, "saved pin must survive");
+    assert_eq!(row.failure_reason.as_deref(), Some("daemon_restart"));
+
+    assert!(
+        !backend
+            .unload_slot("stale-running")
+            .await
+            .expect("unload stale running")
+    );
+    assert_eq!(
+        store.get_slot("stale-running").await.expect("get stale"),
+        None,
+        "stale running row is still deleted on Ok(false)"
+    );
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unpin durability (`CodeRabbit` #93 finding 12): an acknowledged
+/// unpin whose store write fails must NOT be reversed by a later
+/// reuse load restoring the stale stored pin. The live pin wins
+/// for already-live Slots; only NEW loads inherit stored pins.
+#[tokio::test]
+async fn acknowledged_unpin_survives_reuse_despite_store_write_failure() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("unpin-reuse");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend(Some(store.clone()));
+    backend.ensure_loaded("fake-model").await.expect("load");
+    assert!(backend.pin_slot("fake-model", true).await.expect("pin"));
+    assert!(
+        store
+            .get_slot("fake-model")
+            .await
+            .expect("get slot")
+            .expect("row present")
+            .pinned
+    );
+
+    // Break the store, then unpin: the API acknowledges (live
+    // pin cleared) but the persisted row keeps pinned=true.
+    store.pool().close().await;
+    assert!(
+        backend
+            .pin_slot("fake-model", false)
+            .await
+            .expect("unpin still acknowledged"),
+        "unpin must succeed live despite store failure"
+    );
+
+    // Reuse the live Slot through a chat-style ensure: the stale
+    // stored pin must NOT be restored (finding 12).
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("reuse live slot");
+    let live = backend.list_slots().await;
+    assert!(
+        live.iter().all(|slot| !slot.pinned),
+        "acknowledged unpin must not be reversed on reuse: {live:?}"
+    );
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}

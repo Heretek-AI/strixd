@@ -498,11 +498,16 @@ struct RouteRequest {
 /// disconnect) while the persistence `await` is in flight, this
 /// guard's `Drop` removes the in-memory claim instead of leaking
 /// the alias (which would 409 every retry while the backend
-/// never learns the route — `CodeRabbit` #93 finding 3). `disarm`
-/// on the success path keeps the registration.
+/// never learns the route — `CodeRabbit` #93 finding 3), and
+/// deletes any persisted row the interrupted write may have
+/// landed (same rollback, finding 9). The delete cannot await
+/// in `Drop`, so it runs as a detached task. `disarm` happens
+/// only once persistence succeeded AND backend registration was
+/// detached (see `create_route`), keeping the registration.
 struct RouteClaimGuard {
     state: GatewayState,
     alias: String,
+    store: Option<Store>,
     armed: bool,
 }
 
@@ -514,8 +519,21 @@ impl RouteClaimGuard {
 
 impl Drop for RouteClaimGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.state.remove_route(&self.alias);
+        if !self.armed {
+            return;
+        }
+        self.state.remove_route(&self.alias);
+        if let Some(store) = self.store.clone() {
+            let alias = self.alias.clone();
+            tokio::spawn(async move {
+                if let Err(error) = store.delete_route(&alias).await {
+                    tracing::warn!(
+                        alias = %alias,
+                        error = %error,
+                        "failed to roll back persisted route after cancelled create"
+                    );
+                }
+            });
         }
     }
 }
@@ -550,6 +568,7 @@ async fn create_route(
     let mut guard = RouteClaimGuard {
         state: state.clone(),
         alias: route.alias.clone(),
+        store: state.store.clone(),
         armed: true,
     };
     if let Some(store) = &state.store {
@@ -575,10 +594,20 @@ async fn create_route(
             return store_failure(&error);
         }
     }
+    // Register with the scheduler backend in a DETACHED task:
+    // `add_route` sends on a bounded (64) channel, so a full
+    // channel suspends it — a client disconnect there must not
+    // strand a claimed+persisted route the backend never sees
+    // (finding 9). The detached send completes independently of
+    // this handler's cancellation. Only then disarm: the guard
+    // covers cancellation anywhere up to this point (claim +
+    // row), and nothing after it can roll back a live route.
+    let backend = std::sync::Arc::clone(&state.backend);
+    let registration_route = route.clone();
+    tokio::spawn(async move {
+        backend.add_route(registration_route).await;
+    });
     guard.disarm();
-    // Keep the scheduler backend's registry in sync so the new
-    // runtime route can actually proxy.
-    state.backend.add_route(route.clone()).await;
     let value = serde_json::to_value(&route).unwrap_or(Value::Null);
     created_json(value)
 }
@@ -1496,10 +1525,11 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteClaimGuard, format_rfc3339_utc, is_valid_https_url};
+    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url};
     use crate::{GatewayState, UnavailableBackend};
     use std::sync::Arc;
     use strixd_core::Route;
+    use strixd_store::RouteRecord;
 
     fn guard_state() -> GatewayState {
         GatewayState::new(
@@ -1528,6 +1558,7 @@ mod tests {
             let _guard = RouteClaimGuard {
                 state: state.clone(),
                 alias: route.alias.clone(),
+                store: None,
                 armed: true,
             };
         }
@@ -1541,6 +1572,7 @@ mod tests {
             let mut guard = RouteClaimGuard {
                 state: state.clone(),
                 alias: route.alias.clone(),
+                store: None,
                 armed: true,
             };
             guard.disarm();
@@ -1548,6 +1580,63 @@ mod tests {
         assert!(
             state.find_route(&route.alias).is_some(),
             "successful create must keep the alias claim"
+        );
+    }
+
+    /// Regression (finding 9): dropping an armed guard whose
+    /// persistence write LANDED deletes the persisted row too
+    /// (detached cleanup task), so a cancelled create leaves
+    /// neither the alias claim nor a DB row behind.
+    #[tokio::test]
+    async fn route_claim_guard_deletes_persisted_row_on_cancel() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let state = GatewayState::with_store(
+            Vec::new(),
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+            Some(store.clone()),
+        )
+        .expect("valid state");
+        let route = Route {
+            alias: "cancelled-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        };
+        assert!(state.insert_route(route.clone()));
+        store
+            .upsert_route(&RouteRecord {
+                alias: route.alias.clone(),
+                recipe_ids_json: r#"["recipes/test"]"#.to_string(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .await
+            .expect("persisted row landed before cancel");
+        {
+            let _guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                store: Some(store.clone()),
+                armed: true,
+            };
+        }
+        assert!(state.find_route(&route.alias).is_none());
+        // The delete runs detached: poll briefly for it to land.
+        for _ in 0..50 {
+            if store
+                .get_route(&route.alias)
+                .await
+                .expect("get route")
+                .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "cancelled create must delete its persisted row, alias {} still stored",
+            route.alias
         );
     }
 
