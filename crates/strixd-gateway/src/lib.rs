@@ -221,6 +221,9 @@ pub struct SchedulerBackend {
     /// `GET /api/v1/runners` consumes the same configured default
     /// from `GatewayState` config when `?channel` is absent).
     default_channel: Channel,
+    /// Configured `OCI` image for container-mode launches
+    /// (`config.container_image`; boot-loud when missing).
+    container_image: Option<String>,
 }
 
 enum BackendCommand {
@@ -347,6 +350,7 @@ impl SchedulerBackend {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
         let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
         recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
+        let container_image = image.clone();
         let handle = std::thread::Builder::new()
             .name("strixd-scheduler".to_string())
             .spawn(move || {
@@ -392,6 +396,7 @@ impl SchedulerBackend {
             recipes_snapshot,
             mode,
             default_channel,
+            container_image,
         }
     }
 
@@ -406,6 +411,12 @@ impl SchedulerBackend {
     #[must_use]
     pub const fn default_channel(&self) -> Channel {
         self.default_channel
+    }
+
+    /// Configured container image for container-mode launches.
+    #[must_use]
+    pub fn container_image(&self) -> Option<&str> {
+        self.container_image.as_deref()
     }
 }
 
@@ -533,8 +544,16 @@ async fn delete_slot_best_effort(store: Option<&Store>, slot_id: &str) {
 impl SchedulerWorker {
     /// Allocates a free port for `alias`, scanning sequentially
     /// from the cursor and SKIPPING ports already assigned to other
-    /// aliases. Returns `None` on exhaustion (never wraps onto a
-    /// live engine's port).
+    /// aliases or currently occupied on the host. Returns `None`
+    /// on exhaustion (never wraps onto a live engine's port).
+    ///
+    /// Occupancy is probed at allocation time (`CodeRabbit` #93
+    /// finding 2): after a daemon exit, a surviving `Engine`
+    /// listener can still hold 19000; a fresh worker must not
+    /// reuse it — the new spawn would fail to bind, or health
+    /// polls would hit the stale engine. The probe is a
+    /// try-bind that is immediately released; the port is only
+    /// morally reserved afterwards (a narrow race remains).
     fn port_for(&mut self, alias: &str) -> Option<u16> {
         if let Some(port) = self.ports.get(alias) {
             return Some(*port);
@@ -542,44 +561,68 @@ impl SchedulerWorker {
         let span = LAST_SLOT_PORT - FIRST_SLOT_PORT + 1;
         for offset in 0..span {
             let candidate = FIRST_SLOT_PORT + ((self.next_port - FIRST_SLOT_PORT + offset) % span);
-            if !self.ports.values().any(|assigned| *assigned == candidate) {
-                self.ports.insert(alias.to_string(), candidate);
-                self.next_port = if candidate >= LAST_SLOT_PORT {
-                    FIRST_SLOT_PORT
-                } else {
-                    candidate + 1
-                };
-                return Some(candidate);
+            if self.ports.values().any(|assigned| *assigned == candidate) {
+                continue;
             }
+            if !slot_port_available(candidate) {
+                warn!(
+                    port = candidate,
+                    "slot port occupied on host; skipping in allocator"
+                );
+                continue;
+            }
+            self.ports.insert(alias.to_string(), candidate);
+            self.next_port = if candidate >= LAST_SLOT_PORT {
+                FIRST_SLOT_PORT
+            } else {
+                candidate + 1
+            };
+            return Some(candidate);
         }
         None
     }
 
     /// Mirrors a pin change into the persisted `Slot` row,
-    /// best-effort (warn on failure, never fail the pin).
-    async fn persist_pin_best_effort(&self, slot_id: &str, pinned: bool) {
-        let Some(store) = &self.store else {
+    /// best-effort (warn on failure, never fail the pin). When the
+    /// row is missing (the load-time write failed), the record is
+    /// built from the live scheduler snapshot instead of being
+    /// skipped (`CodeRabbit` #93 finding 4).
+    async fn persist_pin_best_effort(&mut self, slot_id: &str, pinned: bool) {
+        let Some(store) = self.store.clone() else {
             return;
         };
-        match store.get_slot(slot_id).await {
-            Ok(Some(mut record)) => {
-                record.pinned = pinned;
-                if let Err(error) = store.upsert_slot(&record).await {
-                    warn!(
-                        slot_id,
-                        error = %error,
-                        "failed to persist slot pin (continuing without persistence)"
-                    );
-                }
-            }
-            Ok(None) => {}
+        let existing = match store.get_slot(slot_id).await {
+            Ok(row) => row,
             Err(error) => {
                 warn!(
                     slot_id,
                     error = %error,
                     "failed to load persisted slot for pin update (continuing)"
                 );
+                None
             }
+        };
+        let mut record;
+        if let Some(stored) = existing {
+            record = stored;
+        } else {
+            let Some(live) = self
+                .scheduler
+                .list_slots()
+                .into_iter()
+                .find(|slot| slot.id == slot_id)
+            else {
+                return;
+            };
+            record = slot_record(&live, now_unix_ms());
+        }
+        record.pinned = pinned;
+        if let Err(error) = store.upsert_slot(&record).await {
+            warn!(
+                slot_id,
+                error = %error,
+                "failed to persist slot pin (continuing without persistence)"
+            );
         }
     }
 
@@ -599,6 +642,11 @@ impl SchedulerWorker {
                 delete_slot_best_effort(self.store.as_ref(), id).await;
             }
         }
+        // `list_slots()` above prunes dead Slots before we see
+        // them, so their rows never enter `ids` (finding 5):
+        // sweep any remaining `running` rows the scheduler does
+        // not hold. Historical `failed` rows are kept.
+        self.delete_evicted_slot_rows().await;
     }
 
     /// Deletes persisted `running` rows for `Slot`s no longer live
@@ -675,7 +723,11 @@ impl SchedulerWorker {
                     .unload(&slot_id)
                     .await
                     .map_err(|error| GatewayError::Backend(error.to_string()));
-                if result.as_ref().is_ok_and(|found| *found) {
+                // Delete the row whenever the Slot is gone —
+                // including `Ok(false)` when the scheduler already
+                // pruned it as dead (finding 5). `Err` (retained
+                // child) keeps the row for boot reconciliation.
+                if matches!(result, Ok(true | false)) {
                     delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
                 }
                 let _ = reply.send(result);
@@ -718,7 +770,9 @@ impl SchedulerWorker {
         })?;
         let slot_id = slot_id_for_alias(alias);
         let now_ms = now_unix_ms();
-        let slot = self
+        // Clone the owned Slot out of the scheduler result before
+        // the sweep: the scheduler borrow must end first.
+        let load = match self
             .scheduler
             .ensure_loaded(
                 &slot_id,
@@ -732,16 +786,33 @@ impl SchedulerWorker {
                 Duration::from_secs(300),
                 Duration::from_secs(1),
             )
-            .await?
-            .clone();
+            .await
+        {
+            Ok(slot) => Ok(slot.clone()),
+            Err(error) => Err(error),
+        };
+        // The scheduler evicts LRU Slots BEFORE spawning, so a
+        // failed replacement load still evicted others (finding
+        // 6): sweep evicted `running` rows on BOTH outcomes,
+        // then propagate the original error unchanged.
+        self.delete_evicted_slot_rows().await;
+        let slot = load?;
         // Best-effort persistence sink: the load has already
         // succeeded, so a store-write failure only warns (S-01).
-        let record = slot_record(&slot, now_ms);
+        // Preserve a stored pin (finding 7): a fresh Slot starts
+        // unpinned, but a pin reconciled/kept in the row across
+        // restarts must survive a reload — merge it into both the
+        // persisted record and the live scheduler copy.
+        let mut record = slot_record(&slot, now_ms);
+        if let Some(store) = self.store.as_ref()
+            && let Ok(Some(stored)) = store.get_slot(&slot_id).await
+            && stored.pinned
+            && !record.pinned
+        {
+            record.pinned = true;
+            let _ = self.scheduler.pin(&slot_id, true);
+        }
         persist_slot_best_effort(self.store.as_ref(), &record).await;
-        // The load may have evicted other Slots (LRU under the
-        // Memory Budget); drop their persisted `running` rows so
-        // the store never claims a dead Slot is live.
-        self.delete_evicted_slot_rows().await;
         Ok(UpstreamTarget {
             base_url: format!("http://127.0.0.1:{port}"),
             engine: slot.engine,
@@ -753,6 +824,14 @@ impl SchedulerWorker {
 pub const FIRST_SLOT_PORT: u16 = 19_000;
 /// Last port in the sequential `Slot` allocator range.
 pub const LAST_SLOT_PORT: u16 = 19_999;
+
+/// Whether `127.0.0.1:port` can currently be bound (allocator
+/// occupancy probe, finding 2). Any bind error (address in use,
+/// permission, transient) counts as unavailable — skipping a
+/// possibly-free port is safer than handing out an occupied one.
+fn slot_port_available(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
 
 /// Injective alias-to-slot-id mapping: port-safe characters pass
 /// through; everything else is percent-escaped (`%XX` uppercase hex)

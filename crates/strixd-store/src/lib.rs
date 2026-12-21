@@ -323,7 +323,10 @@ impl Store {
     /// this so reloading the same `Slot` never fails on a duplicate
     /// primary key.
     pub async fn upsert_slot(&self, record: &SlotRecord) -> Result<SlotRecord, StoreError> {
-        sqlx::query(
+        // RETURNING yields the persisted row: on conflict the
+        // stored `created_at` survives, so the input record would
+        // misreport it.
+        sqlx::query_as::<_, SlotRecord>(
             "INSERT INTO slots (id, recipe_id, engine, state, pinned, \
              estimated_ram_bytes, pid, last_used_at_unix_ms, created_at, \
              failure_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -333,7 +336,10 @@ impl Store {
              estimated_ram_bytes = excluded.estimated_ram_bytes, \
              pid = excluded.pid, \
              last_used_at_unix_ms = excluded.last_used_at_unix_ms, \
-             failure_reason = excluded.failure_reason",
+             failure_reason = excluded.failure_reason \
+             RETURNING id, recipe_id, engine, state, pinned, \
+             estimated_ram_bytes, pid, last_used_at_unix_ms, created_at, \
+             failure_reason",
         )
         .bind(&record.id)
         .bind(&record.recipe_id)
@@ -345,9 +351,9 @@ impl Store {
         .bind(record.last_used_at_unix_ms)
         .bind(record.created_at)
         .bind(&record.failure_reason)
-        .execute(&self.pool)
-        .await?;
-        Ok(record.clone())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
     }
 
     /// Boot reconciliation: persisted `Slot` rows still in a live
@@ -457,20 +463,23 @@ impl Store {
     /// `updated_at` of the existing row with the same alias
     /// (preserving its original `created_at`).
     pub async fn upsert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
-        sqlx::query(
+        // RETURNING yields the persisted row (stored `created_at`
+        // survives a conflict update).
+        sqlx::query_as::<_, RouteRecord>(
             "INSERT INTO routes (alias, recipe_ids_json, created_at, updated_at) \
              VALUES (?, ?, ?, ?) \
              ON CONFLICT(alias) DO UPDATE SET \
              recipe_ids_json = excluded.recipe_ids_json, \
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at \
+             RETURNING alias, recipe_ids_json, created_at, updated_at",
         )
         .bind(&record.alias)
         .bind(&record.recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(record.clone())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
     }
 
     /// Deletes one `Route` by alias; returns `true` if a row was removed.
@@ -1682,7 +1691,11 @@ mod tests {
         upserted.recipe_ids_json = r#"["gufo/default-chat"]"#.to_string();
         upserted.created_at = 1_700_000_999_000;
         upserted.updated_at = 1_700_000_060_000;
-        store.upsert_route(&upserted).await.expect("upsert route");
+        // Regression (CodeRabbit #93 finding 8): returned row is
+        // the persisted row (original created_at), not the input.
+        let returned = store.upsert_route(&upserted).await.expect("upsert route");
+        assert_eq!(returned.created_at, route.created_at);
+        assert_eq!(returned.updated_at, 1_700_000_060_000);
         let stored = store
             .get_route("strixd/muse-glimmer")
             .await
@@ -1719,7 +1732,13 @@ mod tests {
         reloaded.state = "running".to_string();
         reloaded.last_used_at_unix_ms = 1_700_000_200_000;
         reloaded.created_at = 1_700_000_900_000;
-        store.upsert_slot(&reloaded).await.expect("upsert slot");
+        // Regression (CodeRabbit #93 finding 8): the RETURNED row
+        // must be the persisted row — created_at preserved, not
+        // the input's 1_700_000_900_000.
+        let returned = store.upsert_slot(&reloaded).await.expect("upsert slot");
+        assert_eq!(returned.created_at, slot.created_at);
+        assert_eq!(returned.created_at, 1_700_000_000_000);
+        assert_eq!(returned.last_used_at_unix_ms, 1_700_000_200_000);
         assert_eq!(store.list_slots().await.expect("list slots").len(), 1);
         let stored = store
             .get_slot("slot-1")

@@ -493,6 +493,33 @@ struct RouteRequest {
     recipe_ids: Vec<String>,
 }
 
+/// Cancellation-safe rollback for a route claim in
+/// `create_route`: if the handler future is cancelled (client
+/// disconnect) while the persistence `await` is in flight, this
+/// guard's `Drop` removes the in-memory claim instead of leaking
+/// the alias (which would 409 every retry while the backend
+/// never learns the route — `CodeRabbit` #93 finding 3). `disarm`
+/// on the success path keeps the registration.
+struct RouteClaimGuard {
+    state: GatewayState,
+    alias: String,
+    armed: bool,
+}
+
+impl RouteClaimGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RouteClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.remove_route(&self.alias);
+        }
+    }
+}
+
 async fn create_route(
     State(state): State<GatewayState>,
     Json(request): Json<RouteRequest>,
@@ -517,11 +544,18 @@ async fn create_route(
             "route_exists",
         );
     }
+    // The guard owns rollback from here on: explicit error paths
+    // below still return immediately, and a cancelled future
+    // drops the guard mid-await with the same effect.
+    let mut guard = RouteClaimGuard {
+        state: state.clone(),
+        alias: route.alias.clone(),
+        armed: true,
+    };
     if let Some(store) = &state.store {
         let recipe_ids_json = match serde_json::to_string(&route.recipe_ids) {
             Ok(json) => json,
             Err(error) => {
-                state.remove_route(&route.alias);
                 return bad_request(&format!("invalid recipe_ids: {error}"));
             }
         };
@@ -538,10 +572,10 @@ async fn create_route(
                 error = %error,
                 "failed to persist route (rolling back registration)"
             );
-            state.remove_route(&route.alias);
             return store_failure(&error);
         }
     }
+    guard.disarm();
     // Keep the scheduler backend's registry in sync so the new
     // runtime route can actually proxy.
     state.backend.add_route(route.clone()).await;
@@ -1462,7 +1496,60 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_rfc3339_utc, is_valid_https_url};
+    use super::{RouteClaimGuard, format_rfc3339_utc, is_valid_https_url};
+    use crate::{GatewayState, UnavailableBackend};
+    use std::sync::Arc;
+    use strixd_core::Route;
+
+    fn guard_state() -> GatewayState {
+        GatewayState::new(
+            Vec::new(),
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+        )
+        .expect("valid state")
+    }
+
+    /// Regression (`CodeRabbit` #93 finding 3): dropping an armed
+    /// guard (future cancelled mid-persistence) removes the claim;
+    /// a disarmed guard (success path) keeps it.
+    #[test]
+    fn route_claim_guard_rolls_back_on_drop_unless_disarmed() {
+        let state = guard_state();
+        let route = Route {
+            alias: "guard-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        };
+        assert!(state.insert_route(route.clone()));
+        {
+            // Cancellation mid-await drops the armed guard here.
+            let _guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                armed: true,
+            };
+        }
+        assert!(
+            state.find_route(&route.alias).is_none(),
+            "cancelled create must not leak the alias claim"
+        );
+
+        assert!(state.insert_route(route.clone()));
+        {
+            let mut guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                armed: true,
+            };
+            guard.disarm();
+        }
+        assert!(
+            state.find_route(&route.alias).is_some(),
+            "successful create must keep the alias claim"
+        );
+    }
 
     #[test]
     fn rfc3339_utc_formats_known_epochs() {

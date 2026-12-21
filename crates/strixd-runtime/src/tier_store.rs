@@ -113,7 +113,35 @@ impl TierStoreManager {
         }
     }
 
+    /// Resolves an artifact to its contained destination path for
+    /// launching (catalog model-path derivation only).
+    ///
+    /// Unlike [`Self::resolve`] (download destinations, file-only),
+    /// a destination that already exists may be a regular file
+    /// **or a directory**: some `Engine`s serve from a pack
+    /// directory (e.g. `libosmos` `local://pack` installed as one
+    /// directory), and `LaunchRequest::model_path` documents the
+    /// pack directory for `libosmos`. Containment and symlink
+    /// rules are identical to `resolve`: the final component may
+    /// not be a symlink, every existing component is `lstat`-ed,
+    /// and the destination stays inside the canonicalized tier
+    /// root. A missing destination still resolves (the download
+    /// path), so boot never creates it here.
+    pub fn resolve_launch_path(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
+        self.resolve_inner(artifact, false)
+    }
+
+    /// Resolves a download destination: the destination must be a
+    /// regular file (or not exist yet) — never a directory.
     pub fn resolve(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
+        self.resolve_inner(artifact, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        artifact: &RecipeArtifact,
+        file_only: bool,
+    ) -> Result<PathBuf, RuntimeError> {
         let root = match artifact.tier {
             ArtifactTier::ModelDir => self.store_config.model_dir.clone(),
             ArtifactTier::NvmeTierDir => self
@@ -155,7 +183,14 @@ impl TierStoreManager {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 Err(RuntimeError::SymlinkRejected { path: dest })
             }
-            Ok(metadata) if !metadata.is_file() => Err(RuntimeError::PathEscape { path: dest }),
+            // Download destinations must stay files; launch paths
+            // may also be pack directories (never other kinds).
+            Ok(metadata) if file_only && !metadata.is_file() => {
+                Err(RuntimeError::PathEscape { path: dest })
+            }
+            Ok(metadata) if !file_only && !metadata.is_file() && !metadata.is_dir() => {
+                Err(RuntimeError::PathEscape { path: dest })
+            }
             Ok(_) => Ok(dest),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(dest),
             Err(error) => Err(error.into()),
@@ -426,6 +461,69 @@ mod tests {
         let canonical = std::fs::canonicalize(&root).expect("canonical root");
         assert!(https.starts_with(&canonical));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_launch_path_allows_pack_directory_but_download_resolve_stays_file_only() {
+        // Regression (CodeRabbit #93 finding 0): `libosmos` pack
+        // artifacts install as a DIRECTORY (`local://pack` ->
+        // model_dir/pack). Download resolution must keep rejecting
+        // it, launch resolution must accept it.
+        let root = temp_root("packdir");
+        std::fs::create_dir_all(&root).expect("create tier root");
+        let canonical_root = std::fs::canonicalize(&root).expect("canonical root");
+        let pack_dir = canonical_root.join("pack");
+        std::fs::create_dir_all(pack_dir.join("nested")).expect("create pack dir");
+        let mgr = manager(root.clone(), None);
+        let pack_artifact = artifact("local://pack", ArtifactTier::ModelDir);
+
+        let launch = mgr
+            .resolve_launch_path(&pack_artifact)
+            .expect("pack directory launch path");
+        assert_eq!(launch, pack_dir);
+        assert!(launch.is_dir());
+
+        let err = mgr
+            .resolve(&pack_artifact)
+            .expect_err("download resolve must stay file-only");
+        assert!(matches!(err, RuntimeError::PathEscape { .. }), "{err:?}");
+
+        // Regular files still resolve for launch; missing
+        // destinations still resolve (download path) for both.
+        std::fs::write(canonical_root.join("model.gguf"), b"weights").expect("write weights");
+        let file_artifact = artifact("local://model.gguf", ArtifactTier::ModelDir);
+        assert_eq!(
+            mgr.resolve_launch_path(&file_artifact)
+                .expect("file launch path"),
+            canonical_root.join("model.gguf")
+        );
+        let missing_artifact = artifact("local://missing-pack", ArtifactTier::ModelDir);
+        assert_eq!(
+            mgr.resolve_launch_path(&missing_artifact)
+                .expect("missing launch path resolves"),
+            canonical_root.join("missing-pack")
+        );
+
+        // Symlink escape stays rejected for launch paths too.
+        let outside = temp_root("pack-outside");
+        std::fs::create_dir_all(&outside).expect("create outside root");
+        std::fs::write(outside.join("secret"), b"x").expect("write outside secret");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret"), canonical_root.join("evil"))
+            .expect("plant symlink");
+        #[cfg(unix)]
+        {
+            let evil_artifact = artifact("local://evil", ArtifactTier::ModelDir);
+            let err = mgr
+                .resolve_launch_path(&evil_artifact)
+                .expect_err("symlinked launch destination must be rejected");
+            assert!(
+                matches!(err, RuntimeError::SymlinkRejected { .. }),
+                "{err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

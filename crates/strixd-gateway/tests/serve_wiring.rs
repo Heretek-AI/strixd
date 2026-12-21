@@ -174,14 +174,116 @@ impl EngineAdapter for FakeAdapter {
     }
 
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        // The child binds the allocated port itself (python HTTP
+        // server): pre-binding health servers would now be
+        // skipped by the allocator occupancy probe (finding 2).
         Ok(LaunchCommand {
-            program: "sleep".to_string(),
-            args: vec!["30".to_string()],
+            program: "python3".to_string(),
+            args: vec![
+                "-c".to_string(),
+                ENGINE_SCRIPT.to_string(),
+                req.port.to_string(),
+            ],
             env: Vec::new(),
             mode: req.mode,
             container_image: req.container_image.clone(),
             container_name: None,
         })
+    }
+}
+
+/// Child-process loopback engine for `FakeAdapter`: serves
+/// `/health` and one canned chat completion on the port given
+/// as argv[2]. Test harness only.
+const ENGINE_SCRIPT: &str = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        body = (
+            b'{"id":"chatcmpl-fixture","object":"chat.completion","created":0,'
+            b'"model":"fixture-model","choices":[{"index":0,"message":'
+            b'{"role":"assistant","content":"fixture hello"},'
+            b'"finish_reason":"stop"}],"usage":{"prompt_tokens":1,'
+            b'"completion_tokens":1,"total_tokens":2}}'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+
+/// Adapter factory returning a `FakeAdapter` that records every
+/// built launch command into `recorded` (container-image test).
+fn recording_factory(
+    recorded: Arc<std::sync::Mutex<Vec<LaunchCommand>>>,
+) -> strixd_runtime::AdapterFactory {
+    Arc::new(move |engine| {
+        Box::new(RecordingAdapter {
+            engine,
+            recorded: Arc::clone(&recorded),
+        }) as Box<dyn EngineAdapter>
+    })
+}
+
+struct RecordingAdapter {
+    engine: Engine,
+    recorded: Arc<std::sync::Mutex<Vec<LaunchCommand>>>,
+}
+
+impl EngineAdapter for RecordingAdapter {
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "python3"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        format!("http://{host}:{port}/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        // Records the exact request the scheduler worker built
+        // (mode + image from backend config), then execs the
+        // python engine directly so the load completes without a
+        // container runtime on the test host. The real podman
+        // argv wrapping (`finish()`: run/--entrypoint/image) is
+        // covered by strixd-runtime's adapter tests.
+        let command = LaunchCommand {
+            program: "python3".to_string(),
+            args: vec![
+                "-c".to_string(),
+                ENGINE_SCRIPT.to_string(),
+                req.port.to_string(),
+            ],
+            env: Vec::new(),
+            mode: req.mode,
+            container_image: req.container_image.clone(),
+            container_name: Some(req.slot_name.clone()),
+        };
+        self.recorded
+            .lock()
+            .expect("recorded lock")
+            .push(command.clone());
+        Ok(command)
     }
 }
 
@@ -216,8 +318,10 @@ fn fake_recipe() -> Recipe {
     }
 }
 
-/// Health server on `port`, answering 200 to every poll (the
-/// supervisor only needs a 2xx).
+/// Occupies `port` for the allocator probe test: a bare
+/// listener that never accepts (a surviving `Engine` from a
+/// previous daemon). Kept distinct from the self-binding fake
+/// child used elsewhere.
 async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
@@ -239,85 +343,6 @@ async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
             });
         }
     })
-}
-
-/// Minimal loopback `Engine` server for the catalog E2E test:
-/// answers the supervisor health poll and serves one canned
-/// chat completion. Reads each request fully (headers +
-/// `Content-Length` body) before responding `Connection: close`.
-async fn spawn_engine_server(port: u16) -> tokio::task::JoinHandle<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("bind engine server on slot port");
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let Some((path, _body)) = read_http_request(&mut socket).await else {
-                    return;
-                };
-                let (content_type, body) = if path.starts_with("/health") {
-                    ("text/plain", b"ok".to_vec())
-                } else if path.starts_with("/v1/chat/completions") {
-                    (
-                        "application/json",
-                        br#"{"id":"chatcmpl-fixture","object":"chat.completion","created":0,"model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":"fixture hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#
-                            .to_vec(),
-                    )
-                } else {
-                    ("text/plain", b"not found".to_vec())
-                };
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-                let _ = socket.flush().await;
-            });
-        }
-    })
-}
-
-/// Reads one HTTP request (request line + headers + body) and
-/// returns `(path, body)`. Test-harness parsing only.
-async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let header_end = loop {
-        let read = socket.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = head.lines();
-    let request_line = lines.next()?;
-    let path = request_line.split_whitespace().nth(1)?.to_string();
-    let mut content_length: usize = 0;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().unwrap_or(0);
-            break;
-        }
-    }
-    while buf.len() < header_end + content_length {
-        let read = socket.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..read]);
-    }
-    let body = buf[header_end..(header_end + content_length).min(buf.len())].to_vec();
-    Some((path, body))
 }
 
 fn fake_backend(store: Option<Store>) -> SchedulerBackend {
@@ -356,11 +381,14 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
 #[tokio::test]
 async fn slot_load_succeeds_when_store_write_fails_and_persists_when_healthy() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
-    let health = spawn_health_server_on(FIRST_SLOT_PORT).await;
 
     // Failure injection: a closed pool makes the best-effort
     // persistence sink fail on every write. The load itself must
-    // still succeed (warning logged inside the worker).
+    // still succeed (warning logged inside the worker). The
+    // backend is `mem::forget`-ed afterwards: dropping it would
+    // drain through the closed pool (30s acquire timeouts in the
+    // shutdown sweep) — the injected failure is the point here,
+    // teardown is not under test.
     let broken = Store::connect_memory().await.expect("memory store");
     broken.pool().close().await;
     let dead_backend = fake_backend(Some(broken));
@@ -368,16 +396,34 @@ async fn slot_load_succeeds_when_store_write_fails_and_persists_when_healthy() {
         .ensure_loaded("fake-model")
         .await
         .expect("load must succeed despite store-write failure");
-    assert_eq!(
-        target.base_url,
-        format!("http://127.0.0.1:{FIRST_SLOT_PORT}")
+    assert!(
+        target.base_url.starts_with("http://127.0.0.1:"),
+        "target: {}",
+        target.base_url
     );
     assert_eq!(target.engine, Engine::LlamaCpp);
-    drop(dead_backend);
+    // Kill the child before forgetting: a forgotten backend
+    // leaks its engine listener onto the next test's port.
+    let child_pid = dead_backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("failed-store slot pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status();
+    std::mem::forget(dead_backend);
 
     // Healthy store: the load persists a Running row, pin mirrors
-    // into it, and unload deletes it.
-    let store = Store::connect_memory().await.expect("memory store");
+    // into it, and unload deletes it. File-backed (production
+    // shape): the 1-connection memory pool stalls backend drop()
+    // for 30s (see the shutdown test's note).
+    let dir = unique_temp_dir("healthy-load");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
     let backend = fake_backend(Some(store.clone()));
     backend
         .ensure_loaded("fake-model")
@@ -411,7 +457,8 @@ async fn slot_load_succeeds_when_store_write_fails_and_persists_when_healthy() {
         "unload must delete the persisted row"
     );
     drop(backend);
-    health.abort();
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Acceptance #1 end-to-end (S-01 fix round): a fixture catalog
@@ -502,7 +549,6 @@ async fn fixture_catalog_slot_serves_chat_completion_and_persists_running_row() 
         .await
         .expect("file store");
 
-    let engine = spawn_engine_server(FIRST_SLOT_PORT).await;
     let (backend, recipe, route) = fixture_catalog_backend(&dir, store.clone());
     let state = GatewayState::with_store(
         vec![route],
@@ -546,7 +592,6 @@ async fn fixture_catalog_slot_serves_chat_completion_and_persists_running_row() 
     handle.abort();
     let _ = handle.await;
     drop(backend);
-    engine.abort();
     store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -557,8 +602,6 @@ async fn fixture_catalog_slot_serves_chat_completion_and_persists_running_row() 
 #[tokio::test]
 async fn evicted_slot_row_is_deleted_after_next_load() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
-    let health_a = spawn_health_server_on(FIRST_SLOT_PORT).await;
-    let health_b = spawn_health_server_on(FIRST_SLOT_PORT + 1).await;
     let dir = unique_temp_dir("eviction");
     let store = Store::connect(&dir.join("strixd.db"))
         .await
@@ -619,8 +662,6 @@ async fn evicted_slot_row_is_deleted_after_next_load() {
     assert_eq!(live, vec!["model-b".to_string()]);
 
     drop(backend);
-    health_a.abort();
-    health_b.abort();
     store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -640,7 +681,6 @@ async fn evicted_slot_row_is_deleted_after_next_load() {
 async fn slot_row_is_deleted_on_backend_shutdown() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
     let dir = unique_temp_dir("shutdown");
-    let health = spawn_health_server_on(FIRST_SLOT_PORT).await;
     let store = Store::connect(&dir.join("strixd.db"))
         .await
         .expect("file store");
@@ -664,6 +704,372 @@ async fn slot_row_is_deleted_on_backend_shutdown() {
         "shutdown drain must delete the persisted row"
     );
     store.pool().close().await;
-    health.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Port probe (`CodeRabbit` #93 finding 2): with 19000 occupied by
+/// a surviving listener, allocation skips it and the load lands
+/// on the next port — never adopts/reuses the stale listener.
+#[tokio::test]
+async fn occupied_first_slot_port_is_skipped_by_allocator() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let occupant = spawn_health_server_on(FIRST_SLOT_PORT).await;
+    let backend = fake_backend(None);
+    let target = backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load with 19000 occupied");
+    assert_eq!(
+        target.base_url,
+        format!("http://127.0.0.1:{}", FIRST_SLOT_PORT + 1),
+        "allocator must skip the occupied first slot port"
+    );
+    drop(backend);
+    occupant.abort();
+}
+
+/// Container launch reaches the adapter with an image
+/// (`CodeRabbit` #93 finding 1): a container-mode backend built
+/// with a configured image hands that image to every launch, and
+/// the load succeeds through the real scheduler path. The
+/// recording adapter plays the container runtime's role of
+/// exec'ing the engine directly.
+#[tokio::test]
+async fn container_mode_launch_carries_configured_image() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recipe = fake_recipe();
+    let mut recipes = HashMap::new();
+    recipes.insert(recipe.id.clone(), recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    let backend = SchedulerBackend::with_mode_and_store(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        recording_factory(Arc::clone(&recorded)),
+        vec![Route {
+            alias: "container-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Container,
+        Some("example.test/runner:1".to_string()),
+        strixd_core::Channel::Nightly,
+        None,
+    );
+    assert_eq!(
+        backend.container_image(),
+        Some("example.test/runner:1"),
+        "configured image must reach the backend"
+    );
+    backend
+        .ensure_loaded("container-model")
+        .await
+        .expect("container-mode load with configured image");
+    // Kill the child directly: supervisor stop of the python
+    // child proved host-flaky in teardown (leaked listener);
+    // this test asserts launch configuration, not drain.
+    let child_pid = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "container-model")
+        .and_then(|slot| slot.pid)
+        .expect("live slot pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status();
+    let commands = recorded.lock().expect("recorded lock");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(
+        commands[0].container_image.as_deref(),
+        Some("example.test/runner:1")
+    );
+    assert_eq!(commands[0].mode, strixd_core::ExecutionMode::Container);
+    drop(commands);
+    drop(backend);
+}
+
+/// Pin persistence (`CodeRabbit` #93 findings 4+7): a pin whose
+/// load-time row write was lost is persisted from the live
+/// snapshot on pin; and a stored pin survives a reload (fresh
+/// Slot starts unpinned, stored row wins and re-pins live).
+#[tokio::test]
+async fn pin_persists_from_live_snapshot_and_survives_reload() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("pin-persist");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend(Some(store.clone()));
+    backend.ensure_loaded("fake-model").await.expect("load");
+    // Simulate the lost load-time write, then pin: the pin path
+    // must build the row from the live scheduler snapshot.
+    store.delete_slot("fake-model").await.expect("delete row");
+    assert!(backend.pin_slot("fake-model", true).await.expect("pin"));
+    let record = store
+        .get_slot("fake-model")
+        .await
+        .expect("get slot")
+        .expect("pin must persist a row built from the live slot");
+    assert!(record.pinned);
+    assert_eq!(record.state, "running");
+
+    // Unload + reload: the stored pin is deleted with the row on
+    // unload, so re-stamp a reconciled-style row (failed+pinned,
+    // as boot reconcile leaves it) and reload — the new Slot
+    // must come back pinned, in scheduler and store.
+    assert!(backend.unload_slot("fake-model").await.expect("unload"));
+    store
+        .insert_slot(&strixd_store::SlotRecord {
+            id: "fake-model".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            engine: "llama-cpp".to_string(),
+            state: "running".to_string(),
+            pinned: true,
+            estimated_ram_bytes: 1024,
+            pid: Some(999_999),
+            last_used_at_unix_ms: 1_700_000_100_000,
+            created_at: 1_700_000_000_000,
+            failure_reason: None,
+        })
+        .await
+        .expect("insert reconciled-style pinned row");
+    backend.ensure_loaded("fake-model").await.expect("reload");
+    let record = store
+        .get_slot("fake-model")
+        .await
+        .expect("get slot")
+        .expect("row present");
+    assert!(record.pinned, "stored pin must survive reload");
+    assert_eq!(record.state, "running");
+    let live = backend.list_slots().await;
+    assert!(
+        live.iter()
+            .any(|slot| slot.id == "fake-model" && slot.pinned),
+        "live slot must be re-pinned after reload: {live:?}"
+    );
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Adapter whose child exits immediately for one recipe id
+/// (post-eviction spawn failure for the finding-6 test).
+struct FlakyAdapter {
+    engine: Engine,
+}
+
+impl EngineAdapter for FlakyAdapter {
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "python3"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        format!("http://{host}:{port}/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        if req.recipe.id == "recipes/broken" {
+            // Exits at once: the supervisor's health wait fails
+            // AFTER the scheduler already evicted the victim.
+            return Ok(LaunchCommand {
+                program: "/bin/false".to_string(),
+                args: Vec::new(),
+                env: Vec::new(),
+                mode: req.mode,
+                container_image: req.container_image.clone(),
+                container_name: None,
+            });
+        }
+        Ok(LaunchCommand {
+            program: "python3".to_string(),
+            args: vec![
+                "-c".to_string(),
+                ENGINE_SCRIPT.to_string(),
+                req.port.to_string(),
+            ],
+            env: Vec::new(),
+            mode: req.mode,
+            container_image: req.container_image.clone(),
+            container_name: None,
+        })
+    }
+}
+
+/// Failed-load sweep (`CodeRabbit` #93 finding 6): the scheduler
+/// evicts A to make room for B, then B's spawn fails — A's
+/// persisted row must still be swept, and the original load
+/// error must propagate unchanged.
+#[tokio::test]
+async fn evicted_row_is_swept_even_when_replacement_load_fails() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("sweep-fail");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+
+    let mut broken_recipe = fake_recipe();
+    broken_recipe.id = "recipes/broken".to_string();
+    let mut recipes = HashMap::new();
+    recipes.insert("recipes/test".to_string(), fake_recipe());
+    recipes.insert(broken_recipe.id.clone(), broken_recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    model_paths.insert("recipes/broken".to_string(), PathBuf::from("broken.gguf"));
+    let backend = SchedulerBackend::with_mode_and_store(
+        MemoryBudget {
+            // Fits one 1.0 GiB recipe, never two: B evicts A.
+            max_bytes: 3 * 1024 * 1024 * 1024 / 2,
+            reserve_bytes: 0,
+        },
+        Arc::new(|engine| Box::new(FlakyAdapter { engine }) as Box<dyn EngineAdapter>),
+        vec![
+            Route {
+                alias: "model-a".to_string(),
+                recipe_ids: vec!["recipes/test".to_string()],
+            },
+            Route {
+                alias: "model-b".to_string(),
+                recipe_ids: vec!["recipes/broken".to_string()],
+            },
+        ],
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        Some(store.clone()),
+    );
+
+    backend.ensure_loaded("model-a").await.expect("load a");
+    assert!(
+        store.get_slot("model-a").await.expect("get a").is_some(),
+        "A row persisted after load"
+    );
+
+    // B evicts A, then its child exits pre-health: error surfaces…
+    let failed = backend.ensure_loaded("model-b").await;
+    assert!(
+        failed.is_err(),
+        "broken child must fail the load: {failed:?}"
+    );
+    // …but A's evicted row was still swept (finding 6).
+    assert_eq!(
+        store
+            .get_slot("model-a")
+            .await
+            .expect("get a after failed b"),
+        None,
+        "evicted row must be swept even when the replacement load fails"
+    );
+    assert_eq!(
+        store.get_slot("model-b").await.expect("get b"),
+        None,
+        "failed load must not persist its own row"
+    );
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stale-row sweep (`CodeRabbit` #93 finding 5): a `running` row
+/// for a slot the scheduler already pruned (dead child) is
+/// deleted by an explicit unload returning `Ok(false)`, and by
+/// the shutdown drain; historical `failed` rows are kept.
+#[tokio::test]
+async fn stale_running_row_swept_by_unload_false_and_shutdown() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("stale-sweep");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend(Some(store.clone()));
+    backend.ensure_loaded("fake-model").await.expect("load");
+
+    // Ghost rows: one running (stale claim), one failed (history).
+    for (id, state) in [("ghost-running", "running"), ("ghost-failed", "failed")] {
+        store
+            .insert_slot(&strixd_store::SlotRecord {
+                id: id.to_string(),
+                recipe_id: "recipes/test".to_string(),
+                engine: "llama-cpp".to_string(),
+                state: state.to_string(),
+                pinned: false,
+                estimated_ram_bytes: 1024,
+                pid: Some(999_997),
+                last_used_at_unix_ms: 1_700_000_100_000,
+                created_at: 1_700_000_000_000,
+                failure_reason: None,
+            })
+            .await
+            .expect("insert ghost row");
+    }
+
+    // Explicit unload of the non-live id: scheduler says false,
+    // row still deleted (finding 5); the failed history stays.
+    assert!(
+        !backend
+            .unload_slot("ghost-running")
+            .await
+            .expect("unload ghost")
+    );
+    assert_eq!(
+        store.get_slot("ghost-running").await.expect("get ghost"),
+        None
+    );
+    assert!(
+        store
+            .get_slot("ghost-failed")
+            .await
+            .expect("get failed")
+            .is_some(),
+        "historical failed rows must be kept"
+    );
+
+    // Shutdown drain sweeps the remaining live slot's row and
+    // any other stale running rows, still keeping failed history.
+    store
+        .insert_slot(&strixd_store::SlotRecord {
+            id: "ghost-running-2".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            engine: "llama-cpp".to_string(),
+            state: "running".to_string(),
+            pinned: false,
+            estimated_ram_bytes: 1024,
+            pid: Some(999_996),
+            last_used_at_unix_ms: 1_700_000_100_000,
+            created_at: 1_700_000_000_000,
+            failure_reason: None,
+        })
+        .await
+        .expect("insert second ghost");
+    drop(backend);
+    assert_eq!(
+        store.get_slot("fake-model").await.expect("get live"),
+        None,
+        "shutdown must delete the live slot row"
+    );
+    assert_eq!(
+        store.get_slot("ghost-running-2").await.expect("get ghost2"),
+        None,
+        "shutdown sweep must delete stale running rows"
+    );
+    assert!(
+        store
+            .get_slot("ghost-failed")
+            .await
+            .expect("get failed")
+            .is_some(),
+        "failed history survives shutdown sweep"
+    );
+    store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

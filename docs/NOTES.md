@@ -1935,3 +1935,41 @@ fresh connection and are unaffected — drop-path tests therefore
 use file stores. `strixd-core/Cargo.toml` also gained
 `publish = false` (matching the other internal crates).
 
+**CodeRabbit fix round 1 (PR #93, 9 findings, all verified valid).**
+(0) Directory artifacts: `TierStoreManager::resolve_launch_path`
+(allows an existing directory destination; `resolve` stays
+file-only for downloads — shared `resolve_inner(…, file_only)`,
+identical containment/symlink checks). Catalog model-path
+derivation uses the launch resolver, so `libosmos` pack dirs map
+to a launch path. Tests at both layers. (1) Container image:
+sibling `runners.json` `RunnerRelease` is version/url/sha256 —
+no image field exists to select (verified read-only), so the
+honest seam is config: new `container_image` key, validated
+required (non-blank, no whitespace) iff
+`execution_mode = "container"` — boot fails loud instead of
+per-Route 503; `build_scheduler_backend` passes it through;
+backend exposes `container_image()`. Test drives a container-mode
+load through a recording adapter asserting the launch carries the
+image (real podman argv wrapping stays covered in runtime tests).
+(2) Port probe: allocator try-binds `127.0.0.1:<candidate>` and
+skips occupied ports (e.g. a surviving `Engine` on 19000 after
+daemon exit); never adopts. Consequential test change: fake
+children now bind their allocated port themselves (python HTTP
+server) instead of pre-bound health servers, which the probe
+would now correctly skip; occupied-port regression test added.
+(3) `RouteClaimGuard` (drop-armed rollback in `create_route`)
+makes the claim cancellation-safe; unit test covers drop/disarm.
+(4) Pin persistence builds the record from the live scheduler
+snapshot when the stored row is missing. (5) Stale `running`
+rows are swept in `shutdown_all` (post-prune), and explicit
+unload deletes the row on `Ok(false)` too; `failed` history kept.
+(6) Eviction sweep runs on both load outcomes before the
+original error propagates (deterministic post-eviction spawn
+failure via a `/bin/false` child for one recipe). (7) Stored pin
+merged on reload (record + `scheduler.pin`), so reconciled pins
+survive. (8) `upsert_slot`/`upsert_route` use `RETURNING` and
+return the persisted row. Test-harness notes: drop-path tests use
+file-backed stores (1-connection memory pool stalls `drop()` 30s);
+the closed-pool injection test kills its child then `mem::forget`s
+the backend; all slot-binding tests serialize on `SLOT_PORT_LOCK`.
+

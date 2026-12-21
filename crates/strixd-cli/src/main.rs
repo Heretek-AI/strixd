@@ -477,7 +477,7 @@ fn catalog_maps(
             .find(|artifact| artifact.kind == "weights")
             .or_else(|| recipe.artifacts.first());
         if let Some(artifact) = primary {
-            match manager.resolve(artifact) {
+            match manager.resolve_launch_path(artifact) {
                 Ok(path) => {
                     model_paths.insert(recipe.id.clone(), path);
                 }
@@ -512,7 +512,7 @@ fn build_scheduler_backend(
         recipes,
         model_paths,
         config.execution_mode,
-        None,
+        config.container_image.clone(),
         config.default_channel,
         store,
     )
@@ -940,6 +940,51 @@ mod tests {
         );
         assert_eq!(backend.default_channel(), strixd_core::Channel::Verified);
         drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_maps_directory_pack_artifact_to_launch_path() {
+        // Regression (CodeRabbit #93 finding 0): a `libosmos`
+        // pack artifact installed as the directory
+        // `model_dir/pack` must map to a model path; file-only
+        // download resolution used to skip the recipe entirely.
+        let dir = unique_temp_dir("catalog-packdir");
+        let model_dir = dir.join("models");
+        std::fs::create_dir_all(model_dir.join("pack")).expect("create pack dir");
+        let catalog = RecipeCatalog::from_json(
+            r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "source": "local://pack", "tier": "model_dir"}
+      ],
+      "context_length": 1048576,
+      "engine": "libosmos",
+      "id": "libosmos/pack-fixture",
+      "launch": {"extra_args": ["--dflash2"]},
+      "memory": {"estimated_ram_gib": 23.1, "min_host_ram_gib": 32},
+      "name": "Pack Fixture",
+      "schema": "strixd.recipe.v1"
+    }
+  ],
+  "schema": "strixd.catalog.v1"
+}"#,
+        )
+        .expect("pack catalog");
+        let tier_store = TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        };
+        let (_recipes, model_paths) = catalog_maps(&catalog, &tier_store);
+        let model_path = model_paths
+            .get("libosmos/pack-fixture")
+            .expect("directory pack artifact must derive a launch path");
+        assert_eq!(
+            model_path.file_name().and_then(|name| name.to_str()),
+            Some("pack")
+        );
+        assert!(model_path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

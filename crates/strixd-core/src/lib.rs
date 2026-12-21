@@ -134,6 +134,14 @@ pub struct StrixdConfig {
     /// fallback to an empty catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_path: Option<PathBuf>,
+    /// `OCI` image for `ExecutionMode::Container` `Slot` launches.
+    /// Required when `execution_mode = "container"`: `serve`
+    /// refuses to boot without it (fail-loud) instead of failing
+    /// every load per-Route. The `runners.json` manifest carries
+    /// no image field (`RunnerRelease` is version/url/sha256), so
+    /// the operator names the image here. Ignored in native mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_image: Option<String>,
     #[serde(default = "default_memory_budget")]
     pub memory_budget: MemoryBudget,
     #[serde(default = "default_tier_store")]
@@ -147,6 +155,7 @@ impl Default for StrixdConfig {
             default_channel: Channel::Nightly,
             execution_mode: ExecutionMode::Native,
             catalog_path: None,
+            container_image: None,
             memory_budget: default_memory_budget(),
             tier_store: default_tier_store(),
         }
@@ -349,6 +358,21 @@ impl StrixdConfig {
         }
         if let Some(catalog_path) = &self.catalog_path {
             validate_tier_dir(catalog_path, "catalog_path")?;
+        }
+        // Container mode without an image can only fail later,
+        // per-Route, with an adapter error — refuse the config at
+        // validation so boot fails loud (finding: CodeRabbit #93).
+        if self.execution_mode == ExecutionMode::Container {
+            let image_ok = self.container_image.as_deref().is_some_and(|image| {
+                !image.trim().is_empty() && !image.chars().any(char::is_whitespace)
+            });
+            if !image_ok {
+                return Err(validation(
+                    "execution_mode = \"container\" requires a non-empty container_image \
+                     (runners.json carries no image field; name the OCI image in config)"
+                        .to_string(),
+                ));
+            }
         }
         validate_tier_dir(&self.tier_store.model_dir, "tier_store.model_dir")?;
         if let Some(nvme_tier_dir) = &self.tier_store.nvme_tier_dir {
@@ -978,6 +1002,7 @@ bind_addr = "127.0.0.1:9090"
 default_channel = "verified"
 execution_mode = "container"
 catalog_path = "/opt/strixd/catalog.json"
+container_image = "ghcr.io/example/strixd-runner:test"
 
 [memory_budget]
 max_bytes = 137438953472
@@ -1143,6 +1168,10 @@ revision = "art/1.0"
         assert_eq!(cfg.default_channel, Channel::Verified);
         assert_eq!(cfg.execution_mode, ExecutionMode::Container);
         assert_eq!(
+            cfg.container_image.as_deref(),
+            Some("ghcr.io/example/strixd-runner:test")
+        );
+        assert_eq!(
             cfg.catalog_path,
             Some(PathBuf::from("/opt/strixd/catalog.json"))
         );
@@ -1150,6 +1179,35 @@ revision = "art/1.0"
         assert_eq!(
             cfg.tier_store.nvme_tier_dir,
             Some(PathBuf::from("/opt/strixd/nvme-tier"))
+        );
+    }
+
+    #[test]
+    fn config_rejects_container_mode_without_image() {
+        // Regression (CodeRabbit #93 finding 1): container mode
+        // with no image source must fail validation (boot-loud),
+        // never degrade to per-Route 503s. Native stays lenient.
+        let missing = VALID_CONFIG_TOML.replace(
+            "container_image = \"ghcr.io/example/strixd-runner:test\"\n",
+            "",
+        );
+        let err =
+            StrixdConfig::from_toml(&missing).expect_err("container mode without image must fail");
+        assert!(
+            err.to_string().contains("container_image"),
+            "error must name the missing key: {err}"
+        );
+
+        let blank = VALID_CONFIG_TOML.replace("ghcr.io/example/strixd-runner:test", "  ");
+        assert!(StrixdConfig::from_toml(&blank).is_err());
+
+        let native_ok = missing.replace(
+            "execution_mode = \"container\"",
+            "execution_mode = \"native\"",
+        );
+        assert!(
+            StrixdConfig::from_toml(&native_ok).is_ok(),
+            "native mode needs no image"
         );
     }
 
