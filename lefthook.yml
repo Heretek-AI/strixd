@@ -5,8 +5,9 @@
 #   * When a tool is not installed, the job prints
 #     `WARN: <tool> not installed; skipping <check>` and that check is skipped, so a
 #     workstation without the full toolchain can still commit.
-#   * Export LEFTHOOK_STRICT=1 to turn every missing required tool into a hard failure.
-#     CI must set it, so a missing tool can never silently disable a gate.
+#   * Missing required tools FAIL CLOSED by default (LEFTHOOK_STRICT unset or !=0).
+#     Set LEFTHOOK_STRICT=0 only as an explicit local opt-out; CI still enforces every gate
+#     and the anti-bypass CI step refuses merges that skipped gates.
 #   * An installed tool that fails always fails the job, except the checks explicitly
 #     documented below as advisory (fallow/cargo-fallow/cargo-machete/cargo-deny/qlty on pre-push).
 #     fallow-dead-code stays advisory unless FALLOW_BLOCKING=1 ratchets it to a hard gate.
@@ -33,7 +34,7 @@ pre-commit:
       run: |
         if ! command -v gitleaks >/dev/null 2>&1; then
           echo "WARN: gitleaks not installed; skipping secret scan."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         gitleaks protect --staged --redact --no-banner
@@ -43,7 +44,7 @@ pre-commit:
       run: |
         if ! command -v cargo >/dev/null 2>&1; then
           echo "WARN: cargo not installed; skipping cargo fmt --check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         cargo fmt --all -- --check
@@ -58,7 +59,7 @@ pre-commit:
           taplo fmt {staged_files}
         else
           echo "WARN: neither tombi nor taplo is installed; skipping TOML format check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
 
@@ -72,7 +73,7 @@ pre-commit:
           bunx --bun @biomejs/biome check --write --no-errors-on-unmatched {staged_files}
         else
           echo "WARN: biome/bunx not installed; skipping Biome check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
 
@@ -80,7 +81,7 @@ pre-commit:
       run: |
         if ! command -v typos >/dev/null 2>&1; then
           echo "WARN: typos not installed; skipping source spell check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         typos {staged_files}
@@ -91,7 +92,7 @@ pre-commit:
       run: |
         if ! command -v rumdl >/dev/null 2>&1; then
           echo "WARN: rumdl not installed; skipping Markdown lint."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         rumdl check --fix {staged_files}
@@ -105,7 +106,7 @@ pre-commit:
           cmd="uvx --no-build agnix@0.65.1"
         else
           echo "WARN: agnix/uvx not installed; skipping agent config lint."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         if [ "${AGNIX_BLOCKING:-0}" = "1" ]; then
@@ -121,6 +122,7 @@ pre-commit:
           shellcheck {staged_files}
         else
           echo "WARN: shellcheck not installed; falling back to bash -n (syntax only)."
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           for f in {staged_files}; do
             bash -n "$f" || exit 1
           done
@@ -134,13 +136,13 @@ pre-commit:
           actionlint -ignore 'reusable workflow call.*not following the format' {staged_files} || status=1
         else
           echo "WARN: actionlint not installed; skipping workflow syntax validation."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then status=1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; status=1; fi
         fi
         if command -v zizmor >/dev/null 2>&1; then
           zizmor --format=plain {staged_files} || status=1
         else
           echo "WARN: zizmor not installed; skipping workflow security audit."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then status=1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; status=1; fi
         fi
         if [ "$status" -ne 0 ]; then exit 1; fi
 
@@ -151,17 +153,16 @@ pre-push:
       run: |
         if ! command -v cargo >/dev/null 2>&1; then
           echo "WARN: cargo not installed; skipping clippy and tests."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
-        cargo clippy --all-targets -- -D warnings
-        cargo test
+        cargo clippy --all-targets -- -D warnings && cargo test
 
     - name: cargo-machete
       run: |
         if ! command -v cargo-machete >/dev/null 2>&1; then
           echo "WARN: cargo-machete not installed; skipping unused crate check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         cargo machete || echo "WARN: cargo-machete reported unused Rust dependencies (advisory)."
@@ -170,7 +171,7 @@ pre-push:
       run: |
         if ! command -v cargo-deny >/dev/null 2>&1; then
           echo "WARN: cargo-deny not installed; skipping Rust advisory/license check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         cargo deny check || echo "WARN: cargo-deny reported Rust dependency policy findings (advisory)."
@@ -179,7 +180,7 @@ pre-push:
       run: |
         if ! command -v cargo-fallow >/dev/null 2>&1; then
           echo "WARN: cargo-fallow not installed; skipping Rust dead-code/graph check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         if [ "${FALLOW_BLOCKING:-0}" = "1" ]; then
@@ -192,7 +193,7 @@ pre-push:
       run: |
         if ! command -v bun >/dev/null 2>&1; then
           echo "WARN: bun not installed; skipping bun test."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         if [ -f web/package.json ]; then
@@ -205,7 +206,7 @@ pre-push:
       run: |
         if ! command -v fallow >/dev/null 2>&1; then
           echo "WARN: fallow not installed; skipping JS/TS health check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         if [ -f web/package.json ]; then
@@ -218,7 +219,7 @@ pre-push:
       run: |
         if ! command -v fallow >/dev/null 2>&1; then
           echo "WARN: fallow not installed; skipping JS/TS dead-code check."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         run_fallow() {
@@ -247,7 +248,7 @@ pre-push:
       run: |
         if ! command -v qlty >/dev/null 2>&1; then
           echo "WARN: qlty not installed; skipping Qlty lint."
-          if [ "${LEFTHOOK_STRICT:-0}" = "1" ]; then exit 1; fi
+          if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
         if [ ! -f .qlty/qlty.toml ]; then
