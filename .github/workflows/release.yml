@@ -15,7 +15,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Group by the requested tag so distinct dispatched releases do
+  # not replace each other's pending runs; push and dispatch runs
+  # for the same tag still share one group.
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -151,8 +154,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Same ref as the build job, so $GITHUB_SHA matches the
-          # tagged commit the assets were built from (dispatch path).
+          # Same ref as the build job: fails fast when a dispatched
+          # tag does not exist, instead of releasing assets built
+          # from a branch under a freshly created tag.
           ref: ${{ inputs.tag }}
           persist-credentials: false
 
@@ -179,7 +183,7 @@ jobs:
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
           else
             gh release create "$RELEASE_TAG" \
+              --verify-tag \
               --title "strixd $RELEASE_TAG" \
-              --target "$GITHUB_SHA" \
               "${files[@]}"
           fi

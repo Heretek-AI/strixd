@@ -1578,8 +1578,11 @@ the shipped manifest at `STRIXD_VERSION=0.1.0-test.1` ->
 workflow sets it from the tag and now fail-fasts on empty
 `RELEASE_VERSION`/`STRIXD_VERSION` before invoking nfpm). Fix:
 `version: "${STRIXD_VERSION}"` plus a YAML comment stating the
-requirement. The publish job also checks out `inputs.tag` so
-`$GITHUB_SHA` matches the tagged commit on dispatch runs. Observation (sibling
+requirement. The publish job also checks out `inputs.tag` (fails
+fast on a nonexistent dispatched ref) and creates the release
+with `gh release create --verify-tag` — no `--target`, so a tag
+that does not already exist aborts instead of being created at
+the dispatch commit with assets built from another ref. Observation (sibling
 read-only, not changed here): `strixd-runners` runner manifests
 use the same `${RUNNER_VERSION:-0.1.0}` pattern and would hit the
 same fallback when the variable is set.
