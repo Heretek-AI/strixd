@@ -325,3 +325,203 @@ advisories ok, bans ok, licenses ok, sources ok
 $ cargo run -p strixd-cli -- --help
 Commands: serve, doctor, setup, help
 ```
+
+## M4 — dependency verification (Tier Store downloader)
+
+Verified before adding (`cargo search` / `cargo info`, never guessed):
+
+```text
+$ cargo search reqwest --limit 3
+reqwest = "0.13.5"
+$ cargo info reqwest@0.13.5
+version: 0.13.5, license: MIT OR Apache-2.0, rust-version: 1.85.0 (<= MSRV 1.94)
+features include: rustls, stream, json (no rustls-tls feature in 0.13.x)
+$ cargo info reqwest@0.12.28
+version: 0.12.28, rust-version: 1.64.0; local manifest features:
+  rustls-tls = ["rustls-tls-webpki-roots"], stream, json
+$ cargo info sha2
+sha2 0.11.3, license: MIT OR Apache-2.0, rust-version: 1.88 (<= MSRV 1.94)
+$ cargo info futures-util
+futures-util 0.3.34, rust-version: 1.71
+```
+
+Decisions: `reqwest 0.13.5` was tried first with its `rustls`
+feature, but `cargo deny check licenses` FAILED on
+`webpki-root-certs 1.0.12` (`CDLA-Permissive-2.0`, pulled in by
+`rustls-platform-verifier`), which `deny.toml` does not allow.
+`reqwest 0.12.28`'s `rustls-tls` feature (= `rustls-tls-webpki-roots`
+plus the `ring` provider, checked in the local registry manifest)
+fails the same way: `webpki-roots 1.0.12` is CDLA-Permissive-2.0, and
+`cargo info webpki-roots@0.26.11` shows the older line is CDLA too.
+Rather than widen `deny.toml`'s license allow-list, the workspace dep
+is `reqwest = { version = "0.12", default-features = false, features =
+["rustls-tls-native-roots", "stream", "json"] }` (resolves
+`0.12.28`): rustls with the `ring` provider and roots loaded from the
+operating system's trust store via `rustls-native-certs`
+(MIT/Apache-2.0) — the right shape for a `.deb`-installed Linux
+daemon — with no bundled roots bundle and no `aws-lc-rs`/C build.
+The `json` feature is kept for the M5 `runners.json` client.
+`futures-util` is a direct dependency because
+`Response::bytes_stream()` items are polled with `StreamExt::next`;
+`sha2 = "0.11"` supplies the `Digest`/`Sha256` API (its digests no
+longer implement `LowerHex`, so hex encoding is a small local helper;
+one `sha2` version then serves both this crate and `sqlx`).
+
+## M4 — Tier Store containment, Range/HF, and `O_NOFOLLOW` decisions
+
+- `TierStoreManager::resolve` derives the destination file name from
+  the artifact `source` basename (scheme/query/fragment and `@revision`
+  stripped, final segment percent-decoded). Absolute sources and any
+  `..` segment — raw or percent-encoded (`%2e%2e`, `%2f`) in *any*
+  segment, caught by a first-test failure during development — are
+  `PathEscape`, never silently flattened into the root. Only the two
+  configured roots are created (`create_dir_all` on the root itself);
+  the root is canonicalized with `realpath` and the returned path is
+  `canonical_root/filename`, boundary-checked as exactly one normal
+  component. An existing final component that is a symlink is rejected
+  outright (`SymlinkRejected`), as is a `.part` symlink; root ancestors
+  may contain symlinks (canonicalization resolves them).
+- `.part` handling: the part file is opened with
+  `OpenOptionsExt::custom_flags(O_NOFOLLOW)` (Linux value `0400000`
+  octal = 131072, verified with
+  `python3 -c "import os; print(oct(os.O_NOFOLLOW), os.O_NOFOLLOW)"`),
+  append mode for a resumed `206`, truncate mode for a fresh or
+  restarted `200`; an `ELOOP` open failure maps to `SymlinkRejected`.
+  Sizes always come from `symlink_metadata`, never `exists()`.
+- Resume semantics: existing `.part` size `n > 0` sends
+  `Range: bytes=n-`; `206` appends, `200` truncates and restarts,
+  `416` finalizes when the part is provably complete (`SHA-256` match,
+  or `Content-Range` total equal to the local size) and otherwise
+  restarts exactly once. After streaming, an expected `SHA-256` is
+  verified over the `.part` file; a mismatch deletes it and fails the
+  store row. Success is an atomic same-filesystem rename onto the
+  destination.
+- URLs: `https://` with a non-empty host only (mirroring the
+  `strixd-core` check), plus `http://` for loopback hosts
+  (`127.0.0.1`, `::1`, `localhost`) solely so tests can use a local
+  mock server; `ftp://` and host-less URLs are `InvalidUrl` before any
+  request. The default client sets a 10s connect timeout and no total
+  timeout (a multi-GB stream must not be cut off). `reqwest`'s default
+  redirect policy (<= 10) is kept for Hugging Face resolve URLs.
+- `hf_resolve_url` builds
+  `https://huggingface.co/{owner}/{repo}/resolve/{revision}/{path}`
+  from `hf://owner/repo/path[@revision]` (revision defaults to
+  `main`, taken after the last `@`). Owner/repo must be exactly two
+  segments; the revision check is a minimal local re-implementation
+  (non-empty, no whitespace/control/`..`) because
+  `strixd-core::is_valid_revision` is private.
+- Store persistence: with a draft supplied, the row is inserted (or
+  updated when the draft id already exists, for resumed attempts) in
+  state `downloading`, updated per streamed chunk with
+  `downloaded_bytes`/`total_bytes`, and marked `complete` after the
+  rename or `failed` on any error — a failed persist during streaming
+  aborts the download as a store error.
+- Tests use a `tokio` `TcpListener` mock on `127.0.0.1` with an
+  ephemeral port (no external network): fresh download (content,
+  atomic rename, monotonic progress, complete store row), `206`
+  resume asserting the exact `Range` header, `200` restart truncating
+  a garbage prefix, `416` finalize of a complete `.part`,
+  `SHA-256` mismatch (error variant, `.part` deleted, row `failed`),
+  traversal/absolute/symlink-escape resolution rejections,
+  unconfigured `NVMe` tier, invalid URLs, the Hub URL builder, and a
+  known-answer `SHA-256` vector.
+
+## M4 — verification results
+
+```text
+$ cargo test -p strixd-runtime
+cargo test: 14 passed (2 suites, 0.03s)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo test --workspace
+cargo test: 72 passed (11 suites, 0.05s)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+## M4 — review fixes (206 validation, redirects, HF grammar, 416, store truth)
+
+Independent review demonstrated (against loopback mocks) that a `206`
+whose `Content-Range` slice did not match the resume offset, a short
+`206` body, a redirect to a non-allowlisted host, garbage `.part`
+finalized by a `416` length assert, and percent-encoded `hf://`
+traversal were all accepted without `SHA-256`. Root-cause fixes:
+
+- **206 validation.** `Content-Range` is fully parsed
+  (`start`, `end`, `total`); a `206` whose start differs from the
+  resume offset is rejected (`InvalidPartialContent`) before any byte
+  is written, and the final on-disk length must equal the reported
+  total (`IncompleteDownload`). Regression tests: `wrong_slice_206`,
+  `short_206_body`.
+- **Redirect policy.** The default client follows at most 10 redirects
+  and only to `https://` targets or loopback `http://` targets
+  (`redirect_policy`), blocking downgrade and pivot redirects.
+- **HF grammar.** `hf_resolve_url` now mirrors the full
+  `strixd.recipe.v1` revision grammar (`is_valid_hub_revision`, same
+  rules as `strixd-core` `is_valid_revision`) and rejects
+  percent-decoded traversal (`%2e%2e`, `%2f`, `%5c`), backslashes, and
+  `?`/`#` in every segment (`is_safe_path_segment`).
+- **416.** Without a `SHA-256` expectation a `416` no longer
+  finalizes on server-asserted length; the download restarts cleanly
+  (matching-SHA finalize retained).
+- **Store truth + hashing.** The downloads row is materialized before
+  URL/SHA validation so failures persist as `failed`; `total_bytes`
+  is overwritten (incl. clearing) on every persist; `sha256_hex`
+  opens with `O_NOFOLLOW` like the write path; `lstat` component
+  checks in `TierStoreManager::resolve` now enforce (non-directory
+  component ⇒ `PathEscape`); default client gains a 30s read timeout
+  and returns `RuntimeError::Http` instead of a policy-free fallback
+  (`with_default_client`, `Default` panics only on build failure).
+
+## M4 — second-review fixes (parser-differential URLs, downgrade ban)
+
+Re-review found two remaining bypasses, both fixed at root cause:
+
+- **Parser-differential SSRF.** The URL validator used manual
+  authority splitting while `reqwest::Url::parse` (WHATWG) treats `\`
+  as a path delimiter, so `http://127.0.0.2\@127.0.0.1/…` passed the
+  loopback check yet fetched `127.0.0.2`. The validator now rejects
+  backslashes, empty authorities (`https:///…`, which WHATWG would
+  normalize to a host), and userinfo, and decides ONLY from the
+  parsed `Url` (scheme + `host_str()`, with `[::1]` bracket-aware
+  loopback matching via `is_loopback_host`).
+- **Redirect downgrade.** The redirect policy inspected only the
+  target, allowing `https` → loopback `http`. It now tracks whether
+  any previous hop was `https` (`attempt.previous()`) and requires
+  `https` targets thereafter (no downgrade, no pivot).
+- Additionally: `206` validation now bounds-checks `end`
+  (`start <= end < total`) and cross-checks `Content-Length` against
+  the slice length (`validate_partial_slice`); `416` totals parse the
+  standard `bytes */total` form so SHA-complete rows persist
+  `total_bytes`; early-validation `failed` rows record the normalized
+  expected `SHA-256`.
+
+## M4 — CodeRabbit round-1 fixes (destination lock, resume identity, rollback)
+
+Manual CodeRabbit review of PR #18 (7 threads, all verified):
+
+- **Destination lock.** A process-wide registry
+  (`DestinationGuard`, keyed by destination path, static so cloned
+  `Downloader`s share it) is acquired before `.part` inspection and
+  held through verification/rename; concurrent calls fail with
+  `DestinationBusy` instead of interleaving truncation/rename.
+- **Resume identity.** `.part` prefixes append only with a sidecar
+  (`<dest>.part.meta`) proving URL + validators; resumes send
+  `If-Range`, and a `200` answer (changed representation) restarts
+  clean. Unknown-identity prefixes are truncated, never appended.
+- **Slice rollback.** A streamed-slice mismatch truncates `.part`
+  back to the pre-response offset (`check_streamed_slice`) so
+  rejected bytes cannot enter a later completed artifact; transport
+  failures keep the valid prefix.
+- **HF revision encoding.** `hf_resolve_url` percent-encodes the
+  whole revision as one segment (`%2F` for slashes, mirroring
+  `huggingface_hub` `quote(..., safe="")`), and `TierStoreManager`
+  strips `@revision` before basename selection so `@refs/pr/1`
+  resolves to `model.gguf`, not `1`.
+- **Staging namespace.** Final destinations ending in `.part` are
+  rejected in both `resolve()` and `download()` (staging collision).
+- **Publish vs persist.** `finalize_part` returns `published=true`
+  only after rename; a completion-row failure after publication is
+  `PublishPersistFailed`, never marked `failed` afterwards.
