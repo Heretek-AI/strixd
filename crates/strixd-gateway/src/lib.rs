@@ -176,6 +176,17 @@ pub trait SlotBackend: Send + Sync {
     fn add_route(&self, _route: Route) -> BackendFuture<Result<(), GatewayError>> {
         Box::pin(async move { Ok(()) })
     }
+
+    /// Removes a backend-registered `Route` ONLY when the stored
+    /// entry still equals `expected` exactly (alias + recipe
+    /// ids) — the conditional-removal seam for cancelled-create
+    /// rollback (finding 20): a successor's entry never matches
+    /// the cancelled operation's expected route. Returns whether
+    /// an entry was removed. Default: no-op `Ok(false)` (mock
+    /// backends keep no registry; gateway state is authoritative).
+    fn remove_route(&self, _expected: Route) -> BackendFuture<Result<bool, GatewayError>> {
+        Box::pin(async move { Ok(false) })
+    }
 }
 
 /// Backend that always fails: the default for a bare local gateway
@@ -266,6 +277,13 @@ enum BackendCommand {
     },
     AddRoute {
         route: Route,
+    },
+    /// Conditional removal (finding 20): remove the entry for
+    /// `expected.alias` only when it still equals `expected`
+    /// exactly; reply with whether anything was removed.
+    RemoveRoute {
+        expected: Route,
+        reply: tokio::sync::oneshot::Sender<bool>,
     },
 }
 
@@ -770,6 +788,20 @@ impl SchedulerWorker {
             BackendCommand::AddRoute { route } => {
                 self.routes.insert(route.alias.clone(), route);
             }
+            BackendCommand::RemoveRoute { expected, reply } => {
+                // Conditional on exact equality (finding 20): a
+                // successor's entry (different recipe_ids) never
+                // matches the cancelled operation's expected
+                // route and is left untouched.
+                let removed = match self.routes.get(&expected.alias) {
+                    Some(stored) if *stored == expected => {
+                        self.routes.remove(&expected.alias);
+                        true
+                    }
+                    _ => false,
+                };
+                let _ = reply.send(removed);
+            }
         }
     }
 
@@ -1082,6 +1114,25 @@ impl SlotBackend for SchedulerBackend {
                 .send(BackendCommand::AddRoute { route })
                 .await
                 .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))
+        })
+    }
+
+    fn remove_route(&self, expected: Route) -> BackendFuture<Result<bool, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::RemoveRoute { expected, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
         })
     }
 }

@@ -24,6 +24,9 @@ use strixd_core::{
 use strixd_gateway::{
     FIRST_SLOT_PORT, GatewayState, SchedulerBackend, SlotBackend, UnavailableBackend,
 };
+mod common;
+
+use common::MockBackend;
 use strixd_runtime::{EngineAdapter, LaunchCommand, LaunchRequest, RuntimeError, TierStoreManager};
 use strixd_store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1302,4 +1305,130 @@ async fn acknowledged_unpin_survives_reuse_despite_store_write_failure() {
     drop(backend);
     store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding 20 regression: a create cancelled while its backend
+/// registration is DELAYED (gated mock `add_route`) must settle
+/// through the lifecycle task — conditional backend removal,
+/// own-row delete, claim release — so a successor create with
+/// different `recipe_ids` is the ONLY entry left in backend, DB,
+/// and gateway memory. The stale delayed registration lands
+/// after the cancel; settlement removes it by exact match, and
+/// the successor (registered before settlement runs) is never
+/// overwritten or deleted.
+#[tokio::test]
+async fn cancelled_create_with_delayed_registration_then_successor_wins() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let backend = Arc::new(MockBackend::empty().with_add_gate(gate_rx));
+    let store = Store::connect_memory().await.expect("memory store");
+    let state = GatewayState::with_store(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // First create: registration is gated (delayed). Drop the
+    // request mid-confirm (handler cancellation).
+    let first = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "race-model", "recipe_ids": ["recipes/first"] }))
+        .send();
+    let first = tokio::spawn(first);
+    // Bounded wait until the first create claimed + persisted
+    // (its row visible in the store).
+    let mut claimed = false;
+    for _ in 0..100 {
+        if store
+            .get_route("race-model")
+            .await
+            .expect("get route")
+            .is_some()
+        {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(claimed, "first create must persist before cancellation");
+    first.abort();
+    let _ = first.await;
+
+    // Open the gate: the stale registration now lands in the
+    // mock backend. Settlement must remove exactly it.
+    let _ = gate_tx.send(());
+
+    // Successor create (different recipe_ids) once the alias is
+    // released by settlement. Retry while 409 (claim held until
+    // settlement finishes) with a bounded wait.
+    let mut successor_status = 0_u16;
+    for _ in 0..100 {
+        let response = client
+            .post(format!("{base}/api/v1/routes"))
+            .json(&json!({ "alias": "race-model", "recipe_ids": ["recipes/second"] }))
+            .send()
+            .await
+            .expect("successor create");
+        successor_status = response.status().as_u16();
+        if successor_status == 201 {
+            break;
+        }
+        assert_eq!(
+            successor_status, 409,
+            "only 409 (claim held) or 201 expected"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        successor_status, 201,
+        "successor create must eventually succeed"
+    );
+
+    // Bounded settle wait: lifecycle registration of the
+    // successor enqueues via the (ungated now) mock; poll the
+    // backend registry until the successor is the sole entry.
+    let mut settled = false;
+    for _ in 0..100 {
+        let registered = backend.registered_routes();
+        if registered.len() == 1
+            && registered
+                .get("race-model")
+                .is_some_and(|route| route.recipe_ids == ["recipes/second"])
+        {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        settled,
+        "backend must hold successor only, got: {:?}",
+        backend.registered_routes()
+    );
+
+    // DB + memory also hold the successor only.
+    let stored = store
+        .get_route("race-model")
+        .await
+        .expect("get route")
+        .expect("successor row present");
+    assert_eq!(stored.recipe_ids_json, r#"["recipes/second"]"#);
+    let (_, routes) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    let aliases: Vec<&str> = routes
+        .as_array()
+        .expect("routes array")
+        .iter()
+        .map(|route| route["alias"].as_str().expect("alias"))
+        .collect();
+    assert_eq!(aliases, vec!["race-model"]);
+    let (_, one) = get_json(&client, &format!("{base}/api/v1/routes/race-model")).await;
+    assert_eq!(one["recipe_ids"], json!(["recipes/second"]));
+
+    handle.abort();
 }

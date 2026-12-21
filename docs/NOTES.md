@@ -2023,3 +2023,30 @@ recoverable failure, readable stored row asserted still-pinned
 + live unpinned BEFORE reuse; removing the identity guard
 re-pins on reuse and fails the test.
 
+**CodeRabbit fix round 4 (PR #93, 2 findings; extra-contractual —
+contract max is 3 rounds, lead-flagged).** (19) `create_route`
+records the INTENDED `created_at` on the guard BEFORE the
+upsert await, so a cancel mid-write still scoped-deletes a
+landed row; an older conflicting row (upsert preserves its
+earlier `created_at`) is correctly left alone. (20) ONE
+cancellation-safe owner for registration settlement: a detached
+lifecycle task (`run_route_lifecycle`) owns enqueue + confirm +
+rollback. The handler awaits only the oneshot confirmation
+(201 on confirmed enqueue; 503 on failure — findings 15/16
+preserved). If the handler cancels (receiver dropped) or the
+enqueue fails, the task settles in order, exactly once:
+conditional backend removal via new `RemoveRoute{expected}`
+(the worker removes only on exact `Route` equality — a
+successor's different `recipe_ids` never match), own-row delete
+(scoped by intended `created_at`), then alias-claim release.
+The `RouteClaimGuard` is disarmed the moment the lifecycle task
+spawns, so guard-Drop cleanup (pre-registration only) and
+lifecycle settlement can never double-clean. `SlotBackend::
+remove_route` defaults to no-op `Ok(false)` for mocks;
+`SchedulerBackend` implements it over the worker channel.
+Regression: gated delayed `add_route` + aborted handler +
+successor create — backend, DB, and memory hold the successor
+only (bounded polls, no sleep-as-sync). Test-harness note:
+`serve_wiring` now includes shared `tests/common` (dead mock
+helpers carry `#[allow(dead_code)]`, matching existing items).
+
