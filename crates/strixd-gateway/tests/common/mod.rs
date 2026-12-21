@@ -1,0 +1,292 @@
+//! Shared integration-test harness for the gateway suites.
+//!
+//! Both `gateway.rs` (M7 `OpenAI` proxy/auth) and `anthropic.rs` (M8
+//! `/v1/messages`) exercise the real gateway against a mock `TCP`
+//! upstream. The server plumbing — accepting connections, parsing
+//! requests, capturing them, and writing responses (including the
+//! held-tail SSE release gate) — lives here exactly once. Each suite
+//! keeps only its response-selection policy (`MockResponder`) and
+//! its fixtures, so behavior under test is unchanged.
+
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use strixd_core::{ApiKeyConfig, Engine, Route};
+use strixd_gateway::{GatewayState, SlotBackend, UpstreamTarget};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+pub struct Captured {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+#[allow(dead_code)]
+pub struct MockUpstream {
+    pub addr: SocketAddr,
+    captured: Arc<Mutex<Vec<Captured>>>,
+    release: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Chooses the `(status, content_type, body)` an upstream request
+/// receives. Implementations inspect the captured request (path and
+/// decoded JSON body) — the shared server never decides responses.
+pub trait MockResponder: Send + Sync + 'static {
+    fn respond(&self, request: &Captured) -> (u16, &'static str, Vec<u8>);
+}
+
+/// A responder closure, for suites whose policy is a simple match.
+pub struct FnResponder<F>
+where
+    F: Fn(&Captured, &Value) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    inner: F,
+}
+
+impl<F> FnResponder<F>
+where
+    F: Fn(&Captured, &Value) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    pub fn new(inner: F) -> Self {
+        Self { inner }
+    }
+}
+
+impl<F> MockResponder for FnResponder<F>
+where
+    F: Fn(&Captured, &Value) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    fn respond(&self, request: &Captured) -> (u16, &'static str, Vec<u8>) {
+        let parsed: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        (self.inner)(request, &parsed)
+    }
+}
+
+async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > 64 * 1024 {
+                    return None;
+                }
+            }
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let content_length: usize = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(content_length);
+    Some(Captured { method, path, body })
+}
+
+pub async fn spawn_mock<R>(responder: R) -> MockUpstream
+where
+    R: MockResponder,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock upstream");
+    let addr = listener.local_addr().expect("mock addr");
+    let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_loop = Arc::clone(&captured);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+        Arc::new(Mutex::new(Some(release_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let responder = Arc::new(responder);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let captured_conn = Arc::clone(&captured_loop);
+            let release_conn = Arc::clone(&release_rx);
+            let responder_conn = Arc::clone(&responder);
+            tokio::spawn(async move {
+                let Some(request) = read_request(&mut socket).await else {
+                    return;
+                };
+                let (status, content_type, body) = responder_conn.respond(&request);
+                captured_conn.lock().expect("captured lock").push(request);
+                let status_text = match status {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if content_type.contains("text/event-stream") && body.len() > 16 {
+                    // Hold the tail behind an explicit release signal:
+                    // the client must observe a complete first frame
+                    // BEFORE the mock sends the rest (no timing races,
+                    // no chunk-boundary assumptions).
+                    let mid = body.len() / 2;
+                    let _ = socket.write_all(&body[..mid]).await;
+                    let _ = socket.flush().await;
+                    let receiver = release_conn.lock().expect("release lock").take();
+                    if let Some(receiver) = receiver {
+                        let _ = receiver.await;
+                    }
+                    let _ = socket.write_all(&body[mid..]).await;
+                } else {
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    MockUpstream {
+        addr,
+        captured,
+        release,
+        handle,
+    }
+}
+
+#[allow(dead_code)]
+impl MockUpstream {
+    /// Releases a held SSE tail (one-shot; later calls are no-ops).
+    pub fn release_stream(&self) {
+        if let Some(sender) = self.release.lock().expect("release lock").take() {
+            let _ = sender.send(());
+        }
+    }
+
+    pub fn stop(self) {
+        self.handle.abort();
+    }
+
+    pub fn captured(&self) -> Vec<Captured> {
+        self.captured.lock().expect("captured lock").clone()
+    }
+}
+
+#[allow(dead_code)]
+pub struct MockBackend {
+    target: Option<UpstreamTarget>,
+    error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl MockBackend {
+    pub fn new(mock: &MockUpstream, engine: Engine) -> Self {
+        Self {
+            target: Some(UpstreamTarget {
+                base_url: format!("http://127.0.0.1:{}", mock.addr.port()),
+                engine,
+            }),
+            error: None,
+        }
+    }
+
+    pub fn with_target(base_url: String, engine: Engine) -> Self {
+        Self {
+            target: Some(UpstreamTarget { base_url, engine }),
+            error: None,
+        }
+    }
+
+    pub fn failing(error: &str) -> Self {
+        Self {
+            target: None,
+            error: Some(error.to_string()),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            target: None,
+            error: None,
+        }
+    }
+}
+
+type BackendFuture<T> = Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+impl SlotBackend for MockBackend {
+    fn ensure_loaded(
+        &self,
+        _alias: &str,
+    ) -> BackendFuture<Result<UpstreamTarget, strixd_gateway::GatewayError>> {
+        let target = self.target.clone();
+        let error = self.error.clone();
+        Box::pin(async move {
+            if let Some(error) = error {
+                return Err(strixd_gateway::GatewayError::Backend(error));
+            }
+            target.ok_or_else(|| strixd_gateway::GatewayError::Backend("no target".to_string()))
+        })
+    }
+
+    fn touch(&self, _alias: &str) -> BackendFuture<()> {
+        Box::pin(async {})
+    }
+}
+
+pub fn test_route(alias: &str) -> Route {
+    Route {
+        alias: alias.to_string(),
+        recipe_ids: vec!["recipes/test".to_string()],
+    }
+}
+
+pub fn backend_for(mock: &MockUpstream, engine: Engine) -> Arc<dyn SlotBackend> {
+    Arc::new(MockBackend::new(mock, engine))
+}
+
+pub async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gateway");
+    let addr = listener.local_addr().expect("gateway addr");
+    let app = state.app();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("gateway serve");
+    });
+    (format!("http://{addr}"), handle)
+}
+
+pub fn loopback_state(
+    routes: Vec<Route>,
+    backend: Arc<dyn SlotBackend>,
+    keys: Vec<ApiKeyConfig>,
+) -> GatewayState {
+    GatewayState::new(
+        routes,
+        keys,
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend,
+    )
+    .expect("valid state")
+}

@@ -967,14 +967,14 @@ async fn proxy_responses(
 /// completion, error, or cancellation detaches the stream). The
 /// release fires an async unmark via a spawned task since `Drop`
 /// cannot await.
-struct SlotGuard {
+pub(crate) struct SlotGuard {
     backend: Arc<dyn SlotBackend>,
     alias: String,
     released: bool,
 }
 
 impl SlotGuard {
-    async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
+    pub(crate) async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
         backend.touch(alias).await;
         let _marked = backend.mark_in_use(alias).await;
         Self {
@@ -1001,6 +1001,23 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Wraps a response body so `guard` lives until the body finishes
+/// (completion/error/cancel), for handlers built outside lib.rs.
+pub(crate) fn attach_guard_to_response(response: &mut Response, guard: SlotGuard) {
+    let placeholder = Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .expect("static placeholder response");
+    let (parts, body) = std::mem::replace(response, placeholder).into_parts();
+    let data_stream = body.into_data_stream().map(
+        move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
+            let _held = &guard;
+            item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        },
+    );
+    *response = Response::from_parts(parts, Body::from_stream(data_stream));
 }
 
 async fn proxy_with_model(

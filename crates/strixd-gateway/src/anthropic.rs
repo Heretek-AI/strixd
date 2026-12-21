@@ -106,12 +106,16 @@ pub(crate) async fn handle_messages(
         Ok(target) => target,
         Err(error) => return anthropic_backend_unavailable(&error),
     };
-    state.backend.touch(&model).await;
-    if strixd_runtime::supports_native_anthropic(target.engine) {
+    // Request-scoped eviction protection (released when the
+    // response body completes/errors/cancels — see SlotGuard).
+    let guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
+    let mut response = if strixd_runtime::supports_native_anthropic(target.engine) {
         proxy_native(&state, &target, body, stream, &headers).await
     } else {
         proxy_translated(&state, &target, &headers, &parsed, stream).await
-    }
+    };
+    crate::attach_guard_to_response(&mut response, guard);
+    response
 }
 
 /// Native `Anthropic` passthrough with `Anthropic`-shaped transport
@@ -492,6 +496,13 @@ pub fn anthropic_request_to_openai(request: &Value) -> Value {
     if let Some(model) = request.get("model") {
         out["model"] = model.clone();
     }
+    out["messages"] = json!(translate_messages(request));
+    copy_scalar_fields(request, &mut out);
+    copy_stream_fields(request, &mut out);
+    out
+}
+
+fn translate_messages(request: &Value) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(system) = request.get("system")
         && let Some(text) = system_text(system)
@@ -501,24 +512,31 @@ pub fn anthropic_request_to_openai(request: &Value) -> Value {
     }
     if let Some(turns) = request.get("messages").and_then(Value::as_array) {
         for turn in turns {
-            let role = turn.get("role").and_then(Value::as_str).unwrap_or("user");
-            match turn.get("content") {
-                Some(Value::String(text)) => {
-                    messages.push(json!({"role": role, "content": text}));
-                }
-                Some(Value::Array(blocks)) => {
-                    append_block_turn(&mut messages, role, blocks);
-                }
-                Some(Value::Object(_)) => {
-                    if let Some(block) = turn.get("content") {
-                        append_block_turn(&mut messages, role, std::slice::from_ref(block));
-                    }
-                }
-                _ => {}
-            }
+            append_turn(&mut messages, turn);
         }
     }
-    out["messages"] = json!(messages);
+    messages
+}
+
+fn append_turn(messages: &mut Vec<Value>, turn: &Value) {
+    let role = turn.get("role").and_then(Value::as_str).unwrap_or("user");
+    match turn.get("content") {
+        Some(Value::String(text)) => {
+            messages.push(json!({"role": role, "content": text}));
+        }
+        Some(Value::Array(blocks)) => {
+            append_block_turn(messages, role, blocks);
+        }
+        Some(Value::Object(_)) => {
+            if let Some(block) = turn.get("content") {
+                append_block_turn(messages, role, std::slice::from_ref(block));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn copy_scalar_fields(request: &Value, out: &mut Value) {
     for key in ["max_tokens", "temperature", "top_p"] {
         if let Some(value) = request.get(key)
             && !value.is_null()
@@ -531,6 +549,9 @@ pub fn anthropic_request_to_openai(request: &Value) -> Value {
     {
         out["stop"] = stops.clone();
     }
+}
+
+fn copy_stream_fields(request: &Value, out: &mut Value) {
     if let Some(stream) = request.get("stream") {
         out["stream"] = stream.clone();
         if stream.as_bool() == Some(true) {
@@ -544,31 +565,33 @@ pub fn anthropic_request_to_openai(request: &Value) -> Value {
         }
     }
     if let Some(tools) = request.get("tools").and_then(Value::as_array) {
-        let translated: Vec<Value> = tools
-            .iter()
-            .map(|tool| {
-                let mut function = json!({});
-                if let Some(name) = tool.get("name") {
-                    function["name"] = name.clone();
-                }
-                if let Some(description) = tool.get("description") {
-                    function["description"] = description.clone();
-                }
-                function["parameters"] = tool
-                    .get("input_schema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-                json!({"type": "function", "function": function})
-            })
-            .collect();
-        out["tools"] = json!(translated);
+        out["tools"] = json!(translate_tools(tools));
     }
     if let Some(choice) = request.get("tool_choice")
         && let Some(translated) = translate_tool_choice(choice)
     {
         out["tool_choice"] = translated;
     }
-    out
+}
+
+fn translate_tools(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            let mut function = json!({});
+            if let Some(name) = tool.get("name") {
+                function["name"] = name.clone();
+            }
+            if let Some(description) = tool.get("description") {
+                function["description"] = description.clone();
+            }
+            function["parameters"] = tool
+                .get("input_schema")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            json!({"type": "function", "function": function})
+        })
+        .collect()
 }
 
 fn append_block_turn(messages: &mut Vec<Value>, role: &str, blocks: &[Value]) {
