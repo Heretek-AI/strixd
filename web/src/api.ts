@@ -290,7 +290,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/// Same-origin guard for API paths: every gateway request goes to a
+/// relative `/api/v1/...` or `/v1/...` path on this origin. Anything
+/// else (absolute URLs, protocol-relative hosts, backslashes) is
+/// rejected before `fetch`, so user-influenced values can never steer
+/// requests (with the bearer token) to a third-party origin.
+export function assertSameOriginPath(path: string): void {
+  const allowed =
+    path === "/api/v1" || path.startsWith("/api/v1/") || path === "/v1" || path.startsWith("/v1/");
+  if (!allowed || path.includes("\\") || path.includes("://")) {
+    throw new Error(`Refusing non-gateway request path: ${path}`);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  assertSameOriginPath(path);
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -787,6 +801,7 @@ function postChatCompletion(
   body: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Response> {
+  assertSameOriginPath("/v1/chat/completions");
   return fetch("/v1/chat/completions", {
     method: "POST",
     headers: completionHeaders(),

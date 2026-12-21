@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { formatMemoryGiB } from "./App";
 import {
+  assertSameOriginPath,
   buildSystemMessage,
   type ChatMessageRecord,
   type ChatRecord,
@@ -37,6 +38,19 @@ describe("isValidToken", () => {
     expect(isValidToken("tab\ttoken")).toBe(false);
     expect(isValidToken("café-token")).toBe(false);
     expect(isValidToken("x".repeat(4097))).toBe(false);
+  });
+});
+
+describe("assertSameOriginPath", () => {
+  test("allows gateway-relative paths, rejects absolute/protocol-relative/backslash", () => {
+    expect(() => assertSameOriginPath("/api/v1/slots")).not.toThrow();
+    expect(() => assertSameOriginPath("/v1/chat/completions")).not.toThrow();
+    expect(() => assertSameOriginPath("/api/v1")).not.toThrow();
+    expect(() => assertSameOriginPath("https://evil.example/api/v1/slots")).toThrow();
+    expect(() => assertSameOriginPath("//evil.example/api/v1/slots")).toThrow();
+    expect(() => assertSameOriginPath("/api/v1\\@evil.example/x")).toThrow();
+    expect(() => assertSameOriginPath("/other/path")).toThrow();
+    expect(() => assertSameOriginPath("api/v1/slots")).toThrow();
   });
 });
 
