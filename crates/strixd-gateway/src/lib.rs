@@ -95,7 +95,7 @@ pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
 };
 pub use api::SysfsRoots;
-pub use authz::{PresentedTier, RouteClass, classify_route};
+pub use authz::{ActorInfo, PresentedTier, RouteClass, classify_route};
 pub use origin::{
     ALLOWED_ORIGINS_ENV, OriginPolicy, is_state_changing, origin_allowed, parse_allowed_origins,
 };
@@ -1522,6 +1522,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Fingerprint prefix of a stored key hash (S-12 audit actor):
+/// the first 8 hex characters. Derived from the STORED hash only
+/// — the presented plaintext is never stored or logged.
+fn key_fingerprint(stored_hash: &str) -> String {
+    stored_hash.chars().take(8).collect()
+}
+
 fn api_key_hashes(api_keys: &[ApiKeyConfig]) -> Vec<String> {
     api_keys
         .iter()
@@ -1540,6 +1547,21 @@ fn api_key_match(presented: &str, api_keys: &[ApiKeyConfig]) -> bool {
         valid |= constant_time_eq(candidate_hash.as_bytes(), stored.as_bytes());
     }
     valid
+}
+
+/// Fingerprint prefix of the in-memory API key `presented`
+/// matches, if any (S-12 audit actor). Every key is compared
+/// (no early exit) so the position of a match does not leak
+/// through timing, exactly like [`api_key_match`].
+fn api_key_fingerprint(presented: &str, api_keys: &[ApiKeyConfig]) -> Option<String> {
+    let candidate_hash = sha256_hex(presented);
+    let mut matched: Option<String> = None;
+    for stored in api_key_hashes(api_keys) {
+        if constant_time_eq(candidate_hash.as_bytes(), stored.as_bytes()) {
+            matched = Some(key_fingerprint(&stored));
+        }
+    }
+    matched
 }
 
 /// Whether `presented` matches the configured UI token.
@@ -2262,21 +2284,28 @@ async fn proxy_to_upstream(
 }
 
 async fn store_key_valid(state: &GatewayState, presented: Option<&str>) -> bool {
-    let Some(store) = &state.store else {
-        return false;
-    };
-    let Some(presented) = presented else {
-        return false;
-    };
+    store_key_fingerprint(state, presented).await.is_some()
+}
+
+/// Fingerprint prefix of the store-backed API key `presented`
+/// matches, if any (S-12 audit actor; also the validity check
+/// behind [`store_key_valid`]). Store lookup failures fail
+/// closed to `None` (same posture as the auth-status tier).
+async fn store_key_fingerprint(state: &GatewayState, presented: Option<&str>) -> Option<String> {
+    let store = state.store.as_ref()?;
+    let presented = presented?;
     let hash = sha256_hex(presented);
     match store.get_api_key_by_hash(&hash).await {
-        Ok(Some(record)) => {
-            !record.disabled && constant_time_eq(record.key_hash.as_bytes(), hash.as_bytes())
+        Ok(Some(record))
+            if !record.disabled
+                && constant_time_eq(record.key_hash.as_bytes(), hash.as_bytes()) =>
+        {
+            Some(key_fingerprint(&record.key_hash))
         }
-        Ok(None) => false,
+        Ok(_) => None,
         Err(error) => {
             warn!(error = %error, "store api key lookup failed");
-            false
+            None
         }
     }
 }
@@ -2328,7 +2357,7 @@ fn origin_forbidden(path: &str) -> Response {
 
 async fn require_auth(
     State(state): State<GatewayState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     // S-08: the static route-class table decides whether a
@@ -2364,10 +2393,29 @@ async fn require_auth(
         );
         return origin_forbidden(&path);
     }
+    // S-12: every pass path plants the audit `ActorInfo`
+    // extension (tier label + API-key fingerprint prefix, never
+    // key material) before the handler runs, mirroring the S-10
+    // `RequestId` seam. The pass/fail decisions below are
+    // byte-identical to the pre-S-12 middleware; only the
+    // extension planting (and which fingerprint the actor
+    // carries) is new. Public passes plant the bind-based tier
+    // without consulting credentials (Public handlers never
+    // consult the actor; the auth-status surface computes its
+    // own presented tier outside this layer).
     if !class.requires_credential() {
+        let actor = if is_loopback_bind(&state.bind) {
+            ActorInfo::new(PresentedTier::Loopback, None)
+        } else {
+            ActorInfo::unauthenticated()
+        };
+        request.extensions_mut().insert(actor);
         return next.run(request).await;
     }
     if is_loopback_bind(&state.bind) {
+        request
+            .extensions_mut()
+            .insert(ActorInfo::new(PresentedTier::Loopback, None));
         return next.run(request).await;
     }
     let presented = request
@@ -2376,10 +2424,26 @@ async fn require_auth(
         .and_then(|value| value.to_str().ok())
         .and_then(bearer_token)
         .filter(|token| !token.is_empty());
-    let in_memory_valid = presented.is_some_and(|token| {
-        api_key_match(token, &state.api_keys) || ui_token_match(token, state.ui_token.as_deref())
-    });
-    if in_memory_valid || store_key_valid(&state, presented).await {
+    let in_memory_fingerprint =
+        presented.and_then(|token| api_key_fingerprint(token, &state.api_keys));
+    let ui_token_valid =
+        presented.is_some_and(|token| ui_token_match(token, state.ui_token.as_deref()));
+    if in_memory_fingerprint.is_some() || ui_token_valid {
+        // Same precedence as `presented_tier_for`: an API key
+        // match wins over a UI-token match (fingerprint from the
+        // matched stored hash).
+        let tier =
+            authz::presented_tier_for(false, in_memory_fingerprint.is_some(), ui_token_valid);
+        request
+            .extensions_mut()
+            .insert(ActorInfo::new(tier, in_memory_fingerprint));
+        return next.run(request).await;
+    }
+    if let Some(store_fingerprint) = store_key_fingerprint(&state, presented).await {
+        request.extensions_mut().insert(ActorInfo::new(
+            PresentedTier::ApiKey,
+            Some(store_fingerprint),
+        ));
         return next.run(request).await;
     }
     // `/v1/messages` clients get the `Anthropic` error envelope

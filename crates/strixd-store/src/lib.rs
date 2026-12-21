@@ -2,8 +2,8 @@
 //!
 //! The `Store` owns a `SQLite` connection pool opened in `WAL` journal
 //! mode with foreign-key enforcement enabled. Embedded migrations create
-//! the `Slot`, `Route`, download, API key, chat, prompt, and benchmark
-//! tables used by later milestones. Timestamps are Unix epoch
+//! the `Slot`, `Route`, download, API key, chat, prompt, benchmark, and
+//! audit tables used by later milestones. Timestamps are Unix epoch
 //! milliseconds unless a column name says otherwise.
 
 use std::path::Path;
@@ -31,7 +31,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    2
+    3
 }
 
 /// `failure_reason` stamped on persisted `Slot` rows that boot
@@ -147,6 +147,51 @@ pub struct BenchmarkRecord {
     pub created_at: i64,
     pub notes: Option<String>,
     pub report_json: Option<String>,
+}
+
+/// Default audit retention age bound at boot (S-12): rows older
+/// than this many days are pruned on `serve` startup. The CLI may
+/// override via `STRIXD_AUDIT_RETENTION_DAYS` (invalid values fall
+/// back to this default with a warning — retention is not
+/// security-critical, unlike the fail-loud `Origin` allowlist).
+pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
+
+/// Default audit retention size bound at boot (S-12): at most this
+/// many rows survive the boot prune (oldest first out). The CLI may
+/// override via `STRIXD_AUDIT_MAX_ROWS` (invalid values fall back
+/// to this default with a warning).
+pub const DEFAULT_AUDIT_MAX_ROWS: i64 = 100_000;
+
+/// One durable audit row for a management mutation (S-12,
+/// migration `0003`): recorded after the handler outcome is known,
+/// so failed operations (e.g. unloading an unknown `Slot`) are
+/// captured with `outcome = "error"` alongside successes.
+///
+/// `id` is an `INTEGER AUTOINCREMENT` (unlike the `TEXT` uuid ids
+/// of the resource tables): the audit table is an ordered
+/// append-only log, and a monotonic id is a cheap insertion-order
+/// tiebreak for equal `ts_ms`. Callers inserting a new row leave
+/// `id = 0`; [`Store::insert_audit`] returns the persisted row via
+/// `RETURNING`. `before_json`/`after_json` are already-redacted
+/// JSON snapshots (the gateway redacts on write and again on read
+/// through the S-11 helpers); `error` is the redacted failure
+/// message on the error path. `actor` is a credential-tier label
+/// plus, for API keys, the first 8 hex chars of the stored key
+/// hash — never key material.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct AuditRecord {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub outcome: String,
+    pub message: Option<String>,
+    pub before_json: Option<String>,
+    pub after_json: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: i64,
+    pub request_id: Option<String>,
 }
 
 /// `SQLite` store backed by a pooled `WAL` database.
@@ -1014,6 +1059,104 @@ impl Store {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    /// Appends one audit row and returns it as persisted (the
+    /// `AUTOINCREMENT` id comes from `RETURNING`; the input `id`
+    /// is ignored). The gateway calls this best-effort: a failed
+    /// audit write logs a warning and never fails the mutation
+    /// (S-12).
+    pub async fn insert_audit(&self, record: &AuditRecord) -> Result<AuditRecord, StoreError> {
+        sqlx::query_as::<_, AuditRecord>(
+            "INSERT INTO audit (ts_ms, actor, action, target, outcome, \
+             message, before_json, after_json, error, duration_ms, request_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             RETURNING id, ts_ms, actor, action, target, outcome, \
+             message, before_json, after_json, error, duration_ms, request_id",
+        )
+        .bind(record.ts_ms)
+        .bind(&record.actor)
+        .bind(&record.action)
+        .bind(&record.target)
+        .bind(&record.outcome)
+        .bind(&record.message)
+        .bind(&record.before_json)
+        .bind(&record.after_json)
+        .bind(&record.error)
+        .bind(record.duration_ms)
+        .bind(&record.request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Lists audit rows oldest-first (`ts_ms`, then the monotonic
+    /// `id` tiebreak), optionally filtered to `ts_ms >= since_ms`
+    /// (the `GET /api/v1/audit?since=` cursor), one `action`, and
+    /// one `outcome`, capped at `limit` rows.
+    pub async fn list_audit(
+        &self,
+        since_ms: Option<i64>,
+        action: Option<&str>,
+        outcome: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuditRecord>, StoreError> {
+        let records = sqlx::query_as::<_, AuditRecord>(
+            "SELECT id, ts_ms, actor, action, target, outcome, \
+             message, before_json, after_json, error, duration_ms, request_id \
+             FROM audit \
+             WHERE (? IS NULL OR ts_ms >= ?) \
+             AND (? IS NULL OR action = ?) \
+             AND (? IS NULL OR outcome = ?) \
+             ORDER BY ts_ms ASC, id ASC LIMIT ?",
+        )
+        .bind(since_ms)
+        .bind(since_ms)
+        .bind(action)
+        .bind(action)
+        .bind(outcome)
+        .bind(outcome)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Counts audit rows.
+    pub async fn count_audit(&self) -> Result<i64, StoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Boot retention prune (S-12): deletes rows with
+    /// `ts_ms < older_than_ms`, then deletes the oldest excess so
+    /// at most `max_rows` rows remain (a negative `max_rows` is
+    /// treated as `0`). Returns the total number of rows deleted.
+    /// Called at `serve` startup with the age/size defaults (see
+    /// [`DEFAULT_AUDIT_RETENTION_DAYS`] /
+    /// [`DEFAULT_AUDIT_MAX_ROWS`]); the gateway never prunes
+    /// mid-flight.
+    pub async fn prune_audit(&self, older_than_ms: i64, max_rows: i64) -> Result<i64, StoreError> {
+        let by_age = sqlx::query("DELETE FROM audit WHERE ts_ms < ?")
+            .bind(older_than_ms)
+            .execute(&self.pool)
+            .await?;
+        let total = self.count_audit().await?;
+        let excess = total - max_rows.max(0);
+        let mut deleted = i64::try_from(by_age.rows_affected()).unwrap_or(i64::MAX);
+        if excess > 0 {
+            let by_excess = sqlx::query(
+                "DELETE FROM audit WHERE id IN \
+                 (SELECT id FROM audit ORDER BY id ASC LIMIT ?)",
+            )
+            .bind(excess)
+            .execute(&self.pool)
+            .await?;
+            deleted += i64::try_from(by_excess.rows_affected()).unwrap_or(i64::MAX);
+        }
+        Ok(deleted)
+    }
 }
 
 /// Whether `url` names an in-memory `SQLite` database, decoding query
@@ -1159,9 +1302,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0002 (routes table + slots.failure_reason) is
-        // the latest embedded migration.
-        assert_eq!(schema_version(), 2);
+        // Migration 0003 (audit table, S-12) is the latest
+        // embedded migration.
+        assert_eq!(schema_version(), 3);
     }
 
     #[test]
@@ -1189,6 +1332,7 @@ mod tests {
             "chat_messages",
             "prompts",
             "benchmarks",
+            "audit",
         ] {
             assert!(names.iter().any(|name| name == table), "missing {table}");
         }
@@ -1846,6 +1990,150 @@ mod tests {
         assert_eq!(reconciled.len(), 1);
         assert!(reconciled[0].pinned);
         assert_eq!(reconciled[0].state, "failed");
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_audit(ts_ms: i64, action: &str, outcome: &str) -> AuditRecord {
+        AuditRecord {
+            id: 0,
+            ts_ms,
+            actor: "loopback".to_string(),
+            action: action.to_string(),
+            target: "slot-1".to_string(),
+            outcome: outcome.to_string(),
+            message: None,
+            before_json: Some(r#"{"pinned":false}"#.to_string()),
+            after_json: Some(r#"{"pinned":true}"#.to_string()),
+            error: None,
+            duration_ms: 7,
+            request_id: Some("req-audit-1".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_insert_returning_filters_and_count() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let pin_ok = store
+            .insert_audit(&sample_audit(1_700_000_001_000, "slot.pin", "ok"))
+            .await
+            .expect("insert pin ok");
+        // RETURNING yields the AUTOINCREMENT id (input id 0 ignored).
+        assert!(pin_ok.id > 0);
+        let mut expected = sample_audit(1_700_000_001_000, "slot.pin", "ok");
+        expected.id = pin_ok.id;
+        assert_eq!(pin_ok, expected);
+
+        let unload_error = store
+            .insert_audit(&sample_audit(1_700_000_002_000, "slot.unload", "error"))
+            .await
+            .expect("insert unload error");
+        let pin_ok_late = store
+            .insert_audit(&sample_audit(1_700_000_003_000, "slot.pin", "ok"))
+            .await
+            .expect("insert late pin");
+        assert!(unload_error.id > pin_ok.id);
+        assert!(pin_ok_late.id > unload_error.id);
+        assert_eq!(store.count_audit().await.expect("count"), 3);
+
+        // Unfiltered: ts ascending (id tiebreak), all three rows.
+        assert_eq!(
+            store
+                .list_audit(None, None, None, 10)
+                .await
+                .expect("list all"),
+            vec![pin_ok.clone(), unload_error.clone(), pin_ok_late.clone()]
+        );
+        // since cursor: ts_ms >= since, inclusive.
+        assert_eq!(
+            store
+                .list_audit(Some(1_700_000_002_000), None, None, 10)
+                .await
+                .expect("list since"),
+            vec![unload_error.clone(), pin_ok_late.clone()]
+        );
+        assert_eq!(
+            store
+                .list_audit(None, Some("slot.pin"), None, 10)
+                .await
+                .expect("list by action"),
+            vec![pin_ok.clone(), pin_ok_late.clone()]
+        );
+        assert_eq!(
+            store
+                .list_audit(None, None, Some("error"), 10)
+                .await
+                .expect("list by outcome"),
+            vec![unload_error]
+        );
+        // LIMIT caps the oldest-first scan.
+        assert_eq!(
+            store
+                .list_audit(None, None, None, 1)
+                .await
+                .expect("list limit"),
+            vec![pin_ok]
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_prune_bounds_by_age_then_oldest_excess() {
+        let store = Store::connect_memory().await.expect("memory store");
+        for ts in [1_000, 2_000, 3_000_000, 4_000_000, 5_000_000] {
+            store
+                .insert_audit(&sample_audit(ts, "slot.pin", "ok"))
+                .await
+                .expect("insert audit");
+        }
+        assert_eq!(store.count_audit().await.expect("count"), 5);
+        // Age bound: ts < 3_000 drops the two oldest rows only.
+        assert_eq!(
+            store.prune_audit(3_000, 100).await.expect("prune by age"),
+            2
+        );
+        assert_eq!(store.count_audit().await.expect("count"), 3);
+        // Size bound: cap 2 drops the oldest excess (ts 3_000_000).
+        assert_eq!(store.prune_audit(0, 2).await.expect("prune by size"), 1);
+        let survivors = store
+            .list_audit(None, None, None, 10)
+            .await
+            .expect("list survivors");
+        let surviving_ts: Vec<i64> = survivors.iter().map(|row| row.ts_ms).collect();
+        assert_eq!(surviving_ts, vec![4_000_000, 5_000_000]);
+        // A no-op prune deletes nothing.
+        assert_eq!(store.prune_audit(0, 10).await.expect("prune noop"), 0);
+    }
+
+    #[tokio::test]
+    async fn audit_rows_survive_file_reconnect_restart() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-store-audit-restart-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("strixd.db");
+        let persisted;
+        {
+            let store = Store::connect(&path).await.expect("first boot store");
+            persisted = store
+                .insert_audit(&sample_audit(1_700_000_001_000, "slot.pin", "ok"))
+                .await
+                .expect("insert audit");
+            store.pool().close().await;
+        }
+        // Simulated daemon restart: a fresh pool on the same file.
+        let store = Store::connect(&path).await.expect("restarted store");
+        assert_eq!(
+            store
+                .list_audit(None, None, None, 10)
+                .await
+                .expect("audit after restart"),
+            vec![persisted],
+            "audit row written before restart must survive"
+        );
         store.pool().close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

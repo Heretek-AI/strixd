@@ -611,6 +611,78 @@ async fn reconcile_stale_slots_at_boot(store: &Store) {
     }
 }
 
+/// Audit retention age bound env knob (S-12; days).
+const AUDIT_RETENTION_DAYS_ENV: &str = "STRIXD_AUDIT_RETENTION_DAYS";
+
+/// Audit retention size bound env knob (S-12; rows).
+const AUDIT_MAX_ROWS_ENV: &str = "STRIXD_AUDIT_MAX_ROWS";
+
+/// Parses one positive audit-retention value. Retention is not
+/// security-critical (unlike the fail-loud `Origin` allowlist), so
+/// an absent/invalid/non-positive value falls back to `default`
+/// instead of refusing to serve.
+fn parse_retention_value(raw: Option<&str>, default: i64) -> i64 {
+    match raw {
+        Some(text) => match text.trim().parse::<i64>() {
+            Ok(value) if value > 0 => value,
+            _ => {
+                warn!(
+                    value = %text,
+                    default,
+                    "ignoring invalid audit retention setting; using default"
+                );
+                default
+            }
+        },
+        None => default,
+    }
+}
+
+/// Effective (`retention_days`, `max_rows`) for the boot audit
+/// prune, from the environment over the store defaults
+/// ([`strixd_store::DEFAULT_AUDIT_RETENTION_DAYS`] /
+/// [`strixd_store::DEFAULT_AUDIT_MAX_ROWS`]).
+fn audit_retention_from_env() -> (i64, i64) {
+    let days = parse_retention_value(
+        std::env::var(AUDIT_RETENTION_DAYS_ENV).ok().as_deref(),
+        strixd_store::DEFAULT_AUDIT_RETENTION_DAYS,
+    );
+    let max_rows = parse_retention_value(
+        std::env::var(AUDIT_MAX_ROWS_ENV).ok().as_deref(),
+        strixd_store::DEFAULT_AUDIT_MAX_ROWS,
+    );
+    (days, max_rows)
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Boot retention prune for the audit table (S-12): rows older
+/// than the retention age and any excess over the row cap are
+/// deleted once at startup (the gateway never prunes mid-flight).
+/// Failures warn and never block boot, like slot reconciliation.
+async fn prune_audit_at_boot(store: &Store) {
+    let (retention_days, max_rows) = audit_retention_from_env();
+    let cutoff_ms = now_unix_ms().saturating_sub(retention_days.saturating_mul(86_400_000));
+    match store.prune_audit(cutoff_ms, max_rows).await {
+        Ok(0) => {}
+        Ok(pruned) => {
+            info!(
+                pruned,
+                retention_days, max_rows, "pruned audit rows at boot (S-12 retention)"
+            );
+        }
+        Err(error) => {
+            warn!(error = %error, "audit retention prune failed at boot; continuing to serve");
+        }
+    }
+}
+
 async fn run_serve(bind: &str) -> Result<()> {
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
@@ -638,6 +710,7 @@ async fn run_serve(bind: &str) -> Result<()> {
         anyhow::anyhow!("failed to open store at {}: {error}", db_path.display())
     })?;
     reconcile_stale_slots_at_boot(&store).await;
+    prune_audit_at_boot(&store).await;
     // A configured catalog path must load: silently serving an
     // empty catalog would hide an operator misconfiguration.
     let catalog = match &file_config.catalog_path {
@@ -1084,5 +1157,18 @@ mod tests {
         assert_eq!(slot.pid, None);
         store.pool().close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_retention_env_parsing_falls_back_to_defaults() {
+        // S-12: invalid retention settings warn + default (never
+        // refuse to serve); valid positive values win.
+        assert_eq!(parse_retention_value(None, 90), 90);
+        assert_eq!(parse_retention_value(Some("30"), 90), 30);
+        assert_eq!(parse_retention_value(Some(" 45 "), 90), 45);
+        assert_eq!(parse_retention_value(Some("abc"), 90), 90);
+        assert_eq!(parse_retention_value(Some("0"), 90), 90);
+        assert_eq!(parse_retention_value(Some("-3"), 90), 90);
+        assert_eq!(parse_retention_value(Some(""), 90), 90);
     }
 }
