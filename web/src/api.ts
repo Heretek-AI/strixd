@@ -335,18 +335,17 @@ type ApiKind =
 /// path string — so request forgery via tainted input cannot occur
 /// (segments are `encodeURIComponent`-escaped path components).
 function endpointPath(kind: ApiKind, segments: string[]): string {
-  const seg = (value: string): string => encodeURIComponent(value);
   switch (kind) {
     case "doctor":
       return "/api/v1/doctor";
     case "slots":
       return "/api/v1/slots";
     case "slotPin":
-      return `/api/v1/slots/${seg(segments[0] ?? "")}/pin`;
+      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`;
     case "slotUnload":
-      return `/api/v1/slots/${seg(segments[0] ?? "")}`;
+      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`;
     case "slotLogs":
-      return `/api/v1/slots/${seg(segments[0] ?? "")}/logs`;
+      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`;
     case "recipes":
       return "/api/v1/recipes";
     case "runners":
@@ -364,25 +363,25 @@ function endpointPath(kind: ApiKind, segments: string[]): string {
     case "chatCreate":
       return "/api/v1/chats";
     case "chatGet":
-      return `/api/v1/chats/${seg(segments[0] ?? "")}`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
     case "chatUpdate":
-      return `/api/v1/chats/${seg(segments[0] ?? "")}`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
     case "chatDelete":
-      return `/api/v1/chats/${seg(segments[0] ?? "")}`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
     case "chatMessages":
-      return `/api/v1/chats/${seg(segments[0] ?? "")}/messages`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`;
     case "chatMessageCreate":
-      return `/api/v1/chats/${seg(segments[0] ?? "")}/messages`;
+      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`;
     case "prompts":
       return "/api/v1/prompts";
     case "promptCreate":
       return "/api/v1/prompts";
     case "promptGet":
-      return `/api/v1/prompts/${seg(segments[0] ?? "")}`;
+      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
     case "promptUpdate":
-      return `/api/v1/prompts/${seg(segments[0] ?? "")}`;
+      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
     case "promptDelete":
-      return `/api/v1/prompts/${seg(segments[0] ?? "")}`;
+      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
     case "benchmarks":
       return "/api/v1/benchmarks";
     case "benchmarkCreate":
