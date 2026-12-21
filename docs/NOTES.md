@@ -726,3 +726,87 @@ Manual CodeRabbit review of PR #18 (7 threads, all verified):
   only after rename; a completion-row failure after publication is
   `PublishPersistFailed`, never marked `failed` afterwards.
 
+## M6 — `SlotScheduler`: accounting, eviction, factory design
+
+- **Accounting (estimated only).** `SlotScheduler::used_bytes()` is
+  the saturating sum of `Slot::estimated_ram_bytes` over retained
+  live `Slots` (after `prune_dead()`), and `allocatable()` is
+  `MemoryBudget::allocatable_bytes()` (saturating `max - reserve`
+  in `strixd-core`). A `Recipe` need is
+  `estimated_bytes(recipe.memory.estimated_ram_gib)`:
+  `ceil(gib * 1024^3)` as `u64`, rejecting non-finite, `<= 0`,
+  zero-rounding, and `>= 2^64`-byte values with `InvalidLaunch`.
+  Live sysfs `GTT`/`VRAM` telemetry is **not** consulted in M6 —
+  that integration is M7/M9; the scheduler accounts recipe
+  estimates only.
+- **Eviction semantics.** `ensure_loaded` first prunes dead slots
+  (child exited while `Running`/`Starting`; `try_wait` in
+  `SlotSupervisor::is_running` reaps it), then returns an existing
+  live `slot_id` after touching `last_used_at_unix_ms` (idempotent,
+  no respawn, regardless of the passed `Recipe`). For a new slot:
+  `need > allocatable` fails immediately with
+  `RuntimeError::BudgetExceeded { needed_bytes, allocatable_bytes,
+  used_bytes }`. There is no in-flight-request tracking in M6, so
+  "idle" means LRU by `last_used_at_unix_ms` only (ties broken by
+  slot id) — the gateway must `touch` a `Slot` when it serves a
+  request through it. Pinned slots are never evicted: if
+  `pinned_used + need > allocatable` the scheduler returns
+  `BudgetExceeded` **without evicting anything** (atomic preflight,
+  no partial eviction); otherwise it stops+removes LRU unpinned
+  slots one at a time until `used + need <= allocatable`. The
+  adapter command is built and the provisional `Slot` validated
+  before any eviction, so `InvalidLaunch` also evicts nothing.
+- **Factory design.** `SlotScheduler::new(budget, factory)` takes
+  `AdapterFactory = Arc<dyn Fn(Engine) -> Box<dyn EngineAdapter> +
+  Send + Sync>`: each supervisor owns its adapter, so every load
+  calls the factory for a fresh `'static` boxed adapter for
+  `recipe.engine`. Production passes
+  `Arc::new(|engine| adapter_for(engine))`; tests pass a factory
+  returning a fake adapter whose command is `sleep 30` by argv.
+  The container name is the sanitized `slot_id`. On
+  `SlotSupervisor::start` failure (spawn error or health timeout —
+  `start` kills/reaps the child on timeout) the error propagates
+  and the failed slot is never inserted, so a retry starts clean.
+- **Concurrency shape.** All mutating methods take `&mut self` with
+  no interior mutability and no lock held across `.await` (`unload`
+  and the eviction stops are `async` because supervisor stop is).
+  M7 wraps the scheduler in `Arc<tokio::sync::Mutex<SlotScheduler>>`
+  to serialize `ensure_loaded`. `used_bytes()`/`list_slots()` take
+  `&mut self` because they prune dead slots first. The scheduler's
+  `Slot` copy is authoritative for `last_used_at_unix_ms`/`pinned`:
+  supervisor `set_state` stamps wall-clock time into its own copy,
+  so after a successful start the scheduler overwrites
+  `last_used_at_unix_ms` with the caller-supplied `now_ms`
+  (deterministic LRU ordering in tests).
+- **New errors.** `RuntimeError::BudgetExceeded { needed_bytes,
+  allocatable_bytes, used_bytes }` and
+  `RuntimeError::SlotNotFound { slot_id }` (from `pin` on an
+  unknown id; `touch` returns `false` and `unload` returns
+  `Ok(false)` for unknown ids instead). No new dependencies.
+
+## M6 — verification results
+
+```text
+$ cargo test -p strixd-runtime
+cargo test: 50 passed (2 suites, 0.43s)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo test --workspace
+cargo test: 108 passed (11 suites, 0.47s)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+New tests cover concurrent small slots (used-bytes sum, LRU-ordered
+listing), LRU eviction of exactly the oldest unpinned slot (pid
+reaped), pinned-oldest skipped, pinned-block `BudgetExceeded`
+fields with zero evictions (all-pinned and partially-pinnable
+atomic cases), need-over-allocatable rejection, idempotent reload
+(same pid, updated `last_used`), `estimated_bytes` edges
+(0/negative/`NaN`/infinite/overflow rejected, `0.5` GiB and `0.1`
+GiB ceil), health-timeout leaving no slot with a succeeding retry,
+unknown-slot operations plus unload reaping the pid, and a
+`SIGKILL`-crashed slot being pruned so its budget is reusable.
+

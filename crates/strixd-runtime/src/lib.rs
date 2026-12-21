@@ -1,7 +1,7 @@
 //! Runtime support for `strixd`: `Tier Store` resolution, the
 //! resumable `SHA-256`-verified downloader, the `Runner` registry
-//! client, per-`Engine` launch adapters, and the single-`Slot`
-//! supervisor.
+//! client, per-`Engine` launch adapters, the single-`Slot`
+//! supervisor, and the multi-`Slot` LRU scheduler.
 //!
 //! The downloader streams into a `.part` sibling of the destination
 //! inside the `Tier Store`, resumes with HTTP `Range` requests, and
@@ -11,6 +11,7 @@ mod adapters;
 mod downloader;
 mod error;
 mod registry;
+mod scheduler;
 mod supervisor;
 mod tier_store;
 
@@ -22,6 +23,7 @@ pub use adapters::{
 pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
 pub use error::RuntimeError;
 pub use registry::RunnerRegistryClient;
+pub use scheduler::{AdapterFactory, SlotScheduler, estimated_bytes};
 pub use supervisor::{SlotLaunch, SlotSupervisor};
 pub use tier_store::{TierStoreManager, final_path, part_path};
 
