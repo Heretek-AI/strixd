@@ -44,6 +44,34 @@ pub enum RuntimeError {
         /// Bytes actually written.
         actual: u64,
     },
+    #[error("runner channel unavailable: runner {runner_id} has no {channel} release")]
+    ChannelUnavailable {
+        /// Registry `id` of the selected `Runner` entry.
+        runner_id: String,
+        /// Requested `Channel` (`nightly` or `verified`).
+        channel: String,
+    },
+    #[error("ambiguous runner selection: {detail}")]
+    AmbiguousRunner {
+        /// Why the selection is ambiguous.
+        detail: String,
+    },
+    #[error("runner not found: {detail}")]
+    RunnerNotFound {
+        /// What was searched for.
+        detail: String,
+    },
+    #[error("invalid runner manifest: {0}")]
+    InvalidManifest(String),
+    #[error("invalid slot launch: {0}")]
+    InvalidLaunch(String),
+    #[error("health check timed out for {url} after {timeout_secs}s")]
+    HealthTimeout {
+        /// The health URL that never answered successfully.
+        url: String,
+        /// Timeout that elapsed, in seconds.
+        timeout_secs: u64,
+    },
     #[error(transparent)]
     Http(#[from] reqwest::Error),
     #[error(transparent)]

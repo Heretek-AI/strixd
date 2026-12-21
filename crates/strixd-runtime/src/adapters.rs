@@ -1,0 +1,902 @@
+//! Per-`Engine` launch adapters.
+//!
+//! Each adapter turns a [`LaunchRequest`] into an argv-only
+//! [`LaunchCommand`] using flags verified against the upstream
+//! repositories (see `docs/NOTES.md`, M5 entry, for the exact
+//! commands and `file:line` citations). No shell is ever involved:
+//! native mode execs the server binary directly, and container mode
+//! execs `podman`/`docker run ... <image> <binary> <args...>` with
+//! `--network=host`, `--device=/dev/kfd`, `--device=/dev/dri`, the
+//! model directory mounted read-only at `/models`, and (when
+//! configured) the `NVMe` tier directory mounted read-only at
+//! `/nvme`. Host networking is the documented upstream pattern for
+//! `gufo` and keeps health checks trivial; the tradeoff is that the
+//! container shares the host network namespace.
+
+use std::path::{Path, PathBuf};
+
+use strixd_core::{Engine, ExecutionMode, Recipe};
+
+use crate::error::RuntimeError;
+
+/// Container runtime used for `ExecutionMode::Container` launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContainerRuntime {
+    /// `podman` (default).
+    #[default]
+    Podman,
+    /// `docker`.
+    Docker,
+}
+
+impl ContainerRuntime {
+    /// Program name to spawn.
+    #[must_use]
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+/// Everything an `EngineAdapter` needs to build a launch command.
+#[derive(Debug, Clone)]
+pub struct LaunchRequest {
+    /// The `Recipe` being served (carries `context_length` and
+    /// `launch.extra_args`). Its `engine` must match the adapter.
+    pub recipe: Recipe,
+    /// Host path of the model. For `libosmos` this is the pack
+    /// directory (or its `osmos.json`), matching the upstream
+    /// `--config` flag; for `project-maya` the parent directory is
+    /// passed as `--model-dir`.
+    pub model_path: PathBuf,
+    /// Bind address passed to the `Engine` (`--host` where supported).
+    pub host: String,
+    /// Bind port passed to the `Engine` (`--port` where supported).
+    pub port: u16,
+    /// Native or container execution.
+    pub mode: ExecutionMode,
+    /// OCI image for container mode (`None` in native mode).
+    pub container_image: Option<String>,
+    /// `podman` or `docker` for container mode.
+    pub container_runtime: ContainerRuntime,
+    /// Container name for `--name` in container mode.
+    pub slot_name: String,
+    /// Host `NVMe` tier directory mounted at `/nvme` in container mode.
+    pub nvme_tier_dir: Option<PathBuf>,
+    /// Extra environment variables for the child process.
+    pub env: Vec<(String, String)>,
+}
+
+impl LaunchRequest {
+    /// A request with native defaults (`podman` if switched to
+    /// container mode later, slot name derived from the `Recipe` id).
+    #[must_use]
+    pub fn new(recipe: Recipe, model_path: PathBuf, host: String, port: u16) -> Self {
+        let slot_name = sanitize_slot_name(&recipe.id);
+        Self {
+            recipe,
+            model_path,
+            host,
+            port,
+            mode: ExecutionMode::Native,
+            container_image: None,
+            container_runtime: ContainerRuntime::default(),
+            slot_name,
+            nvme_tier_dir: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+/// An argv-only command ready to spawn (never passed through a shell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCommand {
+    /// Program to exec (server binary, or `podman`/`docker`).
+    pub program: String,
+    /// Arguments, in order. `Recipe` `extra_args` are always last.
+    pub args: Vec<String>,
+    /// Environment variables to set on the child.
+    pub env: Vec<(String, String)>,
+    /// Execution mode this command was built for.
+    pub mode: ExecutionMode,
+    /// Container image when `mode` is `Container`.
+    pub container_image: Option<String>,
+}
+
+/// Builds launch commands and health URLs for one `Engine`.
+pub trait EngineAdapter {
+    /// The `Engine` this adapter serves.
+    fn engine(&self) -> Engine;
+    /// Server binary name (native program / inner container command).
+    fn binary_name(&self) -> &'static str;
+    /// Whether the `Engine` natively exposes Anthropic `/v1/messages`.
+    /// Defaults to [`crate::supports_native_anthropic`].
+    fn supports_anthropic(&self) -> bool {
+        crate::supports_native_anthropic(self.engine())
+    }
+    /// Health/readiness URL for `host:port` on this `Engine`.
+    fn health_url(&self, host: &str, port: u16) -> String;
+    /// Builds the argv-only launch command for `req`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidLaunch`] when the `Recipe`
+    /// engine does not match this adapter, the host/port/model path
+    /// is unusable, or container mode lacks an image.
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError>;
+    /// Extracts a throughput value (tokens/second) from a metrics
+    /// sample. The default returns `None`; adapters whose upstream
+    /// exposes a verified Prometheus `/metrics` format override it.
+    fn parse_metrics(&self, sample: &str) -> Option<f64> {
+        let _ = sample;
+        None
+    }
+}
+
+fn health_url_for(host: &str, port: u16, path: &str) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    format!("http://{host}:{port}{path}")
+}
+
+fn sanitize_slot_name(recipe_id: &str) -> String {
+    let mut out: String = recipe_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out.push_str("strixd-slot");
+    }
+    out
+}
+
+/// Shared request validation; returns the context-length string.
+fn validate_request(engine: Engine, req: &LaunchRequest) -> Result<String, RuntimeError> {
+    let invalid = |detail: String| RuntimeError::InvalidLaunch(detail);
+    if req.recipe.engine != engine {
+        return Err(invalid(format!(
+            "recipe {} is for engine {} but adapter is for {}",
+            req.recipe.id,
+            req.recipe.engine.as_str(),
+            engine.as_str()
+        )));
+    }
+    if req.host.is_empty() || req.host.chars().any(char::is_whitespace) {
+        return Err(invalid(format!("invalid bind host: {:?}", req.host)));
+    }
+    if req.port == 0 {
+        return Err(invalid("bind port must not be 0".to_string()));
+    }
+    if req.model_path.as_os_str().is_empty() {
+        return Err(invalid("model path must not be empty".to_string()));
+    }
+    if req.recipe.context_length == 0 {
+        return Err(invalid(format!(
+            "recipe {} has context_length 0",
+            req.recipe.id
+        )));
+    }
+    Ok(req.recipe.context_length.to_string())
+}
+
+fn host_model_dir(req: &LaunchRequest) -> &Path {
+    match req.model_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn container_model_path(req: &LaunchRequest) -> Result<String, RuntimeError> {
+    let file_name = req.model_path.file_name().ok_or_else(|| {
+        RuntimeError::InvalidLaunch(format!(
+            "model path has no file name: {}",
+            req.model_path.display()
+        ))
+    })?;
+    Ok(format!("/models/{}", file_name.to_string_lossy()))
+}
+
+/// Wraps engine argv in `podman`/`docker run` when in container mode,
+/// or returns the native command otherwise.
+fn finish(
+    binary: &'static str,
+    mut engine_args: Vec<String>,
+    req: &LaunchRequest,
+) -> Result<LaunchCommand, RuntimeError> {
+    engine_args.extend(req.recipe.launch.extra_args.iter().cloned());
+    match req.mode {
+        ExecutionMode::Native => Ok(LaunchCommand {
+            program: binary.to_string(),
+            args: engine_args,
+            env: req.env.clone(),
+            mode: ExecutionMode::Native,
+            container_image: None,
+        }),
+        ExecutionMode::Container => {
+            let image = req.container_image.clone().ok_or_else(|| {
+                RuntimeError::InvalidLaunch("container mode requires a container image".to_string())
+            })?;
+            if req.slot_name.is_empty() || req.slot_name.chars().any(char::is_whitespace) {
+                return Err(RuntimeError::InvalidLaunch(format!(
+                    "invalid container name: {:?}",
+                    req.slot_name
+                )));
+            }
+            let mut args = vec![
+                "run".to_string(),
+                "--rm".to_string(),
+                "--name".to_string(),
+                req.slot_name.clone(),
+                "--network=host".to_string(),
+                "--device=/dev/kfd".to_string(),
+                "--device=/dev/dri".to_string(),
+                "-v".to_string(),
+                // project-maya's --model-dir "Must be writable"
+                // (docs/FLAGS.md:78) while weight reads stay safe
+                // read-only for the other Engines; mount rw when the
+                // launched Engine is project-maya.
+                if req.recipe.engine == Engine::ProjectMaya {
+                    format!("{}:/models:rw", host_model_dir(req).display())
+                } else {
+                    format!("{}:/models:ro", host_model_dir(req).display())
+                },
+            ];
+            if let Some(nvme_dir) = &req.nvme_tier_dir {
+                args.push("-v".to_string());
+                args.push(format!("{}:/nvme:ro", nvme_dir.display()));
+            }
+            for (key, value) in &req.env {
+                args.push("-e".to_string());
+                args.push(format!("{key}={value}"));
+            }
+            args.push(image.clone());
+            args.push(binary.to_string());
+            args.extend(engine_args);
+            Ok(LaunchCommand {
+                program: req.container_runtime.program().to_string(),
+                args,
+                env: req.env.clone(),
+                mode: ExecutionMode::Container,
+                container_image: Some(image),
+            })
+        }
+    }
+}
+
+/// Model-path argument for adapters: host path native, `/models/<file>`
+/// in container mode.
+fn model_arg(req: &LaunchRequest) -> Result<String, RuntimeError> {
+    match req.mode {
+        ExecutionMode::Native => Ok(req.model_path.display().to_string()),
+        ExecutionMode::Container => container_model_path(req),
+    }
+}
+
+/// Extracts the last whitespace-separated token of the first line
+/// starting with `name` (Prometheus exposition format).
+fn prometheus_first(sample: &str, name: &str) -> Option<f64> {
+    sample.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix(name)?;
+        if !(rest.is_empty() || rest.starts_with([' ', '\t', '{'])) {
+            return None;
+        }
+        line.split_whitespace().last()?.parse::<f64>().ok()
+    })
+}
+
+fn prometheus_sum(sample: &str, name: &str) -> Option<f64> {
+    let mut total = 0.0_f64;
+    let mut found = false;
+    for line in sample.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(name) else {
+            continue;
+        };
+        if !(rest.is_empty() || rest.starts_with([' ', '\t', '{'])) {
+            continue;
+        }
+        if let Some(value) = line
+            .split_whitespace()
+            .last()
+            .and_then(|tok| tok.parse::<f64>().ok())
+        {
+            total += value;
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+fn throughput_ratio(sample: &str, tokens_name: &str, seconds_name: &str) -> Option<f64> {
+    let tokens = prometheus_sum(sample, tokens_name)?;
+    let seconds = prometheus_sum(sample, seconds_name)?;
+    (seconds > 0.0 && tokens.is_finite() && seconds.is_finite()).then(|| tokens / seconds)
+}
+
+/// `llama.cpp` generation throughput: the `llamacpp:predicted_tokens_seconds`
+/// gauge when present, else predicted tokens / predicted seconds.
+fn llamacpp_throughput(sample: &str) -> Option<f64> {
+    prometheus_first(sample, "llamacpp:predicted_tokens_seconds")
+        .filter(|value| value.is_finite())
+        .or_else(|| {
+            throughput_ratio(
+                sample,
+                "llamacpp:tokens_predicted_total",
+                "llamacpp:tokens_predicted_seconds_total",
+            )
+        })
+}
+
+/// `libosmos` adapter: `osmos-api --config <pack> --host --port --ctx`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LibosmosAdapter;
+
+impl EngineAdapter for LibosmosAdapter {
+    fn engine(&self) -> Engine {
+        Engine::Libosmos
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "osmos-api"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        health_url_for(host, port, "/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        let ctx = validate_request(self.engine(), req)?;
+        let args = vec![
+            "--config".to_string(),
+            model_arg(req)?,
+            "--host".to_string(),
+            req.host.clone(),
+            "--port".to_string(),
+            req.port.to_string(),
+            "--ctx".to_string(),
+            ctx,
+        ];
+        finish(self.binary_name(), args, req)
+    }
+
+    fn parse_metrics(&self, sample: &str) -> Option<f64> {
+        throughput_ratio(
+            sample,
+            "vllm:request_generation_tokens_sum",
+            "vllm:request_decode_time_seconds_sum",
+        )
+    }
+}
+
+/// `project-maya` adapter: the documented HTTP entry point is the
+/// `maya.sh` launcher (the engine binaries themselves speak a stdio
+/// `--serve` protocol only). `--model-dir` is the verified flag for
+/// existing local model folders and `--context` is a setup flag
+/// saved into the model config, so this adapter is best-effort
+/// from the upstream README/`docs/FLAGS.md` (see `docs/NOTES.md`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectMayaAdapter;
+
+impl EngineAdapter for ProjectMayaAdapter {
+    fn engine(&self) -> Engine {
+        Engine::ProjectMaya
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "maya.sh"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        health_url_for(host, port, "/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        let ctx = validate_request(self.engine(), req)?;
+        let model_dir = match req.mode {
+            ExecutionMode::Native => host_model_dir(req).display().to_string(),
+            ExecutionMode::Container => "/models".to_string(),
+        };
+        let args = vec![
+            "--model-dir".to_string(),
+            model_dir,
+            "--host".to_string(),
+            req.host.clone(),
+            "--port".to_string(),
+            req.port.to_string(),
+            "--context".to_string(),
+            ctx,
+        ];
+        finish(self.binary_name(), args, req)
+    }
+}
+
+/// `gufo` adapter: `gufo serve --host --port llm --model <gguf> --context`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GufoAdapter;
+
+impl EngineAdapter for GufoAdapter {
+    fn engine(&self) -> Engine {
+        Engine::Gufo
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "gufo"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        health_url_for(host, port, "/ready")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        let ctx = validate_request(self.engine(), req)?;
+        let args = vec![
+            "serve".to_string(),
+            "--host".to_string(),
+            req.host.clone(),
+            "--port".to_string(),
+            req.port.to_string(),
+            "llm".to_string(),
+            "--model".to_string(),
+            model_arg(req)?,
+            "--context".to_string(),
+            ctx,
+        ];
+        finish(self.binary_name(), args, req)
+    }
+
+    fn parse_metrics(&self, sample: &str) -> Option<f64> {
+        llamacpp_throughput(sample)
+    }
+}
+
+/// `crucible-strix-halo` adapter:
+/// `crucible serve <checkpoint> --host --port --ctx`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrucibleAdapter;
+
+impl EngineAdapter for CrucibleAdapter {
+    fn engine(&self) -> Engine {
+        Engine::CrucibleStrixHalo
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "crucible"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        health_url_for(host, port, "/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        let ctx = validate_request(self.engine(), req)?;
+        let args = vec![
+            "serve".to_string(),
+            model_arg(req)?,
+            "--host".to_string(),
+            req.host.clone(),
+            "--port".to_string(),
+            req.port.to_string(),
+            "--ctx".to_string(),
+            ctx,
+        ];
+        finish(self.binary_name(), args, req)
+    }
+}
+
+/// `llama-cpp` adapter:
+/// `llama-server --model <gguf> --host --port --ctx-size`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LlamaCppAdapter;
+
+impl EngineAdapter for LlamaCppAdapter {
+    fn engine(&self) -> Engine {
+        Engine::LlamaCpp
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "llama-server"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        health_url_for(host, port, "/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        let ctx = validate_request(self.engine(), req)?;
+        let args = vec![
+            "--model".to_string(),
+            model_arg(req)?,
+            "--host".to_string(),
+            req.host.clone(),
+            "--port".to_string(),
+            req.port.to_string(),
+            "--ctx-size".to_string(),
+            ctx,
+        ];
+        finish(self.binary_name(), args, req)
+    }
+
+    fn parse_metrics(&self, sample: &str) -> Option<f64> {
+        llamacpp_throughput(sample)
+    }
+}
+
+/// Returns the adapter for `engine`.
+#[must_use]
+pub fn adapter_for(engine: Engine) -> Box<dyn EngineAdapter> {
+    match engine {
+        Engine::Libosmos => Box::new(LibosmosAdapter),
+        Engine::ProjectMaya => Box::new(ProjectMayaAdapter),
+        Engine::Gufo => Box::new(GufoAdapter),
+        Engine::CrucibleStrixHalo => Box::new(CrucibleAdapter),
+        Engine::LlamaCpp => Box::new(LlamaCppAdapter),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strixd_core::{RecipeLaunch, RecipeMemory};
+
+    fn recipe(engine: Engine) -> Recipe {
+        Recipe {
+            schema: "strixd.recipe.v1".to_string(),
+            id: "test/model".to_string(),
+            name: "Test Model".to_string(),
+            engine,
+            context_length: 32_768,
+            revision: None,
+            sha256: None,
+            memory: RecipeMemory {
+                estimated_ram_gib: 10.0,
+                min_host_ram_gib: 32,
+            },
+            launch: RecipeLaunch {
+                extra_args: vec!["--extra-test".to_string()],
+            },
+            artifacts: Vec::new(),
+            overlays: Vec::new(),
+            drafter: None,
+            vision: None,
+        }
+    }
+
+    fn request(engine: Engine, mode: ExecutionMode) -> LaunchRequest {
+        let mut req = LaunchRequest::new(
+            recipe(engine),
+            PathBuf::from("/host/tier/test-model.gguf"),
+            "127.0.0.1".to_string(),
+            8811,
+        );
+        req.mode = mode;
+        req.slot_name = "strixd-slot-test".to_string();
+        req.nvme_tier_dir = Some(PathBuf::from("/host/nvme"));
+        if mode == ExecutionMode::Container {
+            req.container_image = Some("example.test/runner:1".to_string());
+        }
+        req
+    }
+
+    fn assert_no_shell(command: &LaunchCommand) {
+        assert_ne!(command.program, "sh");
+        assert_ne!(command.program, "bash");
+        assert!(
+            command.args.iter().all(|arg| arg != "sh" && arg != "-c"),
+            "argv must not contain a shell invocation: {:?}",
+            command.args
+        );
+        assert_eq!(
+            command.args.last().expect("extra args last"),
+            "--extra-test",
+            "recipe extra_args must be appended last"
+        );
+    }
+
+    fn assert_container(command: &LaunchCommand, binary: &str, inner_model: &str) {
+        // project-maya needs a writable --model-dir (upstream docs).
+        let models_mount = if binary == "maya.sh" {
+            "/host/tier:/models:rw"
+        } else {
+            "/host/tier:/models:ro"
+        };
+        assert!(
+            matches!(command.program.as_str(), "podman" | "docker"),
+            "container program must be podman/docker, got {}",
+            command.program
+        );
+        assert_eq!(command.mode, ExecutionMode::Container);
+        assert_eq!(
+            command.container_image.as_deref(),
+            Some("example.test/runner:1")
+        );
+        for expected in [
+            "run",
+            "--rm",
+            "--name",
+            "strixd-slot-test",
+            "--network=host",
+            "--device=/dev/kfd",
+            "--device=/dev/dri",
+            "-v",
+            models_mount,
+            "/host/nvme:/nvme:ro",
+            "example.test/runner:1",
+            binary,
+        ] {
+            assert!(
+                command.args.iter().any(|arg| arg == expected),
+                "container args missing {expected}: {:?}",
+                command.args
+            );
+        }
+        assert!(
+            command.args.iter().any(|arg| arg == inner_model),
+            "container args missing inner model path {inner_model}: {:?}",
+            command.args
+        );
+        let image_at = command
+            .args
+            .iter()
+            .position(|arg| arg == "example.test/runner:1")
+            .expect("image present");
+        assert_eq!(command.args[image_at + 1], binary);
+    }
+
+    #[test]
+    fn adapter_for_covers_all_engines_and_anthropic_mirror() {
+        for (engine, binary) in [
+            (Engine::Libosmos, "osmos-api"),
+            (Engine::ProjectMaya, "maya.sh"),
+            (Engine::Gufo, "gufo"),
+            (Engine::CrucibleStrixHalo, "crucible"),
+            (Engine::LlamaCpp, "llama-server"),
+        ] {
+            let adapter = adapter_for(engine);
+            assert_eq!(adapter.engine(), engine);
+            assert_eq!(adapter.binary_name(), binary);
+            assert_eq!(
+                adapter.supports_anthropic(),
+                crate::supports_native_anthropic(engine),
+                "{engine:?} supports_anthropic must mirror supports_native_anthropic"
+            );
+        }
+    }
+
+    #[test]
+    fn health_urls_match_verified_paths() {
+        assert_eq!(
+            LibosmosAdapter.health_url("127.0.0.1", 8091),
+            "http://127.0.0.1:8091/health"
+        );
+        assert_eq!(
+            ProjectMayaAdapter.health_url("127.0.0.1", 8080),
+            "http://127.0.0.1:8080/health"
+        );
+        assert_eq!(
+            GufoAdapter.health_url("127.0.0.1", 8080),
+            "http://127.0.0.1:8080/ready"
+        );
+        assert_eq!(
+            CrucibleAdapter.health_url("127.0.0.1", 8790),
+            "http://127.0.0.1:8790/health"
+        );
+        assert_eq!(
+            LlamaCppAdapter.health_url("::1", 8080),
+            "http://[::1]:8080/health"
+        );
+    }
+
+    #[test]
+    fn libosmos_native_and_container_commands() {
+        let native = LibosmosAdapter
+            .build_command(&request(Engine::Libosmos, ExecutionMode::Native))
+            .expect("native libosmos");
+        assert_eq!(native.program, "osmos-api");
+        assert_eq!(native.mode, ExecutionMode::Native);
+        assert_eq!(
+            native.args,
+            [
+                "--config",
+                "/host/tier/test-model.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8811",
+                "--ctx",
+                "32768",
+                "--extra-test",
+            ]
+        );
+        assert_no_shell(&native);
+
+        let container = LibosmosAdapter
+            .build_command(&request(Engine::Libosmos, ExecutionMode::Container))
+            .expect("container libosmos");
+        assert_container(&container, "osmos-api", "/models/test-model.gguf");
+        assert_no_shell(&container);
+    }
+
+    #[test]
+    fn project_maya_native_and_container_commands() {
+        let native = ProjectMayaAdapter
+            .build_command(&request(Engine::ProjectMaya, ExecutionMode::Native))
+            .expect("native maya");
+        assert_eq!(native.program, "maya.sh");
+        assert_eq!(
+            native.args,
+            [
+                "--model-dir",
+                "/host/tier",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8811",
+                "--context",
+                "32768",
+                "--extra-test",
+            ]
+        );
+        assert_no_shell(&native);
+
+        let container = ProjectMayaAdapter
+            .build_command(&request(Engine::ProjectMaya, ExecutionMode::Container))
+            .expect("container maya");
+        assert_container(&container, "maya.sh", "/models");
+        assert_no_shell(&container);
+    }
+
+    #[test]
+    fn gufo_native_and_container_commands() {
+        let native = GufoAdapter
+            .build_command(&request(Engine::Gufo, ExecutionMode::Native))
+            .expect("native gufo");
+        assert_eq!(native.program, "gufo");
+        assert_eq!(
+            native.args,
+            [
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8811",
+                "llm",
+                "--model",
+                "/host/tier/test-model.gguf",
+                "--context",
+                "32768",
+                "--extra-test",
+            ]
+        );
+        assert_no_shell(&native);
+
+        let container = GufoAdapter
+            .build_command(&request(Engine::Gufo, ExecutionMode::Container))
+            .expect("container gufo");
+        assert_container(&container, "gufo", "/models/test-model.gguf");
+        assert_no_shell(&container);
+    }
+
+    #[test]
+    fn crucible_native_and_container_commands() {
+        let native = CrucibleAdapter
+            .build_command(&request(Engine::CrucibleStrixHalo, ExecutionMode::Native))
+            .expect("native crucible");
+        assert_eq!(native.program, "crucible");
+        assert_eq!(
+            native.args,
+            [
+                "serve",
+                "/host/tier/test-model.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8811",
+                "--ctx",
+                "32768",
+                "--extra-test",
+            ]
+        );
+        assert_no_shell(&native);
+
+        let container = CrucibleAdapter
+            .build_command(&request(
+                Engine::CrucibleStrixHalo,
+                ExecutionMode::Container,
+            ))
+            .expect("container crucible");
+        assert_container(&container, "crucible", "/models/test-model.gguf");
+        assert_no_shell(&container);
+    }
+
+    #[test]
+    fn llama_cpp_native_and_container_commands() {
+        let native = LlamaCppAdapter
+            .build_command(&request(Engine::LlamaCpp, ExecutionMode::Native))
+            .expect("native llama");
+        assert_eq!(native.program, "llama-server");
+        assert_eq!(
+            native.args,
+            [
+                "--model",
+                "/host/tier/test-model.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8811",
+                "--ctx-size",
+                "32768",
+                "--extra-test",
+            ]
+        );
+        assert_no_shell(&native);
+
+        let mut docker_req = request(Engine::LlamaCpp, ExecutionMode::Container);
+        docker_req.container_runtime = ContainerRuntime::Docker;
+        let container = LlamaCppAdapter
+            .build_command(&docker_req)
+            .expect("docker llama");
+        assert_eq!(container.program, "docker");
+        assert_container(&container, "llama-server", "/models/test-model.gguf");
+        // assert_container checks podman; docker program checked above.
+        assert_no_shell(&container);
+    }
+
+    #[test]
+    fn container_without_image_and_engine_mismatch_are_rejected() {
+        let mut req = request(Engine::LlamaCpp, ExecutionMode::Container);
+        req.container_image = None;
+        let error = LlamaCppAdapter
+            .build_command(&req)
+            .expect_err("container without image must fail");
+        assert!(
+            matches!(error, RuntimeError::InvalidLaunch(_)),
+            "got {error:?}"
+        );
+
+        let mismatched = request(Engine::Gufo, ExecutionMode::Native);
+        let error = LlamaCppAdapter
+            .build_command(&mismatched)
+            .expect_err("engine mismatch must fail");
+        assert!(
+            matches!(error, RuntimeError::InvalidLaunch(_)),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn parse_metrics_uses_verified_prometheus_formats() {
+        let llama_sample = "# TYPE llamacpp:predicted_tokens_seconds gauge\n\
+            llamacpp:predicted_tokens_seconds 42.5\n";
+        assert_eq!(LlamaCppAdapter.parse_metrics(llama_sample), Some(42.5));
+        assert_eq!(GufoAdapter.parse_metrics(llama_sample), Some(42.5));
+
+        let llama_ratio = "llamacpp:tokens_predicted_total 1000\n\
+            llamacpp:tokens_predicted_seconds_total 20\n";
+        assert_eq!(LlamaCppAdapter.parse_metrics(llama_ratio), Some(50.0));
+
+        let libosmos_sample = "vllm:request_generation_tokens_sum{model_name=\"m\"} 900\n\
+            vllm:request_decode_time_seconds_sum{model_name=\"m\"} 30.000000\n";
+        assert_eq!(LibosmosAdapter.parse_metrics(libosmos_sample), Some(30.0));
+
+        // No verified /metrics format upstream for these two engines.
+        assert_eq!(ProjectMayaAdapter.parse_metrics(llama_sample), None);
+        assert_eq!(CrucibleAdapter.parse_metrics(llama_sample), None);
+        assert_eq!(LlamaCppAdapter.parse_metrics("not metrics"), None);
+        assert_eq!(
+            LlamaCppAdapter.parse_metrics("llamacpp:predicted_tokens_seconds NaN\n"),
+            None
+        );
+    }
+}

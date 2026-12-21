@@ -59,7 +59,7 @@ impl Default for Downloader {
 /// `https`, every subsequent target must also be `https`. The target
 /// decision is taken from the parsed URL (`host_str()` brackets IPv6
 /// hosts, hence `[::1]` in the loopback check).
-fn redirect_policy() -> reqwest::redirect::Policy {
+pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         // Reqwest pushes the initial URL onto `previous` before the
         // first check, so `len() > 10` allows exactly 10 follows.
@@ -616,7 +616,7 @@ const fn hex_value(byte: u8) -> Option<u8> {
 /// authority splitting can disagree with the parser and be bypassed —
 /// e.g. `http://127.0.0.2\@127.0.0.1/…`). Backslashes and userinfo are
 /// rejected outright, and the parsed host/scheme are re-checked.
-fn validate_download_url(url: &str) -> Result<reqwest::Url, RuntimeError> {
+pub(crate) fn validate_download_url(url: &str) -> Result<reqwest::Url, RuntimeError> {
     let invalid = || RuntimeError::InvalidUrl(url.to_string());
     if url.is_empty()
         || url.contains('\\')
@@ -726,7 +726,7 @@ async fn truncate_part(path: &Path) -> Result<(), RuntimeError> {
 
 /// Lowercase hex encoding (`sha2 0.11` digests no longer implement
 /// `LowerHex` directly).
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -740,7 +740,7 @@ fn to_hex(bytes: &[u8]) -> String {
 /// hex digest. Opened with `O_NOFOLLOW` (matching `open_part`) so a
 /// symlink swapped in after streaming hashes as an error, never as the
 /// outside file's contents.
-async fn sha256_hex(path: &Path) -> Result<String, RuntimeError> {
+pub(crate) async fn sha256_hex(path: &Path) -> Result<String, RuntimeError> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
