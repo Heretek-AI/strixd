@@ -9,6 +9,7 @@ import {
   formatBytes,
   formatTemp,
   hasActiveDownloads,
+  isValidToken,
   parseRecipeIds,
   percentUsed,
   type RunnerEntry,
@@ -16,6 +17,18 @@ import {
   shortDigest,
   totalEstimatedBytes,
 } from "./api";
+
+describe("isValidToken", () => {
+  test("accepts printable ASCII tokens, rejects whitespace/control/oversize", () => {
+    expect(isValidToken("secret-key_1.abc")).toBe(true);
+    expect(isValidToken("  padded-token  ")).toBe(true);
+    expect(isValidToken("")).toBe(false);
+    expect(isValidToken("has space")).toBe(false);
+    expect(isValidToken("tab\ttoken")).toBe(false);
+    expect(isValidToken("café-token")).toBe(false);
+    expect(isValidToken("x".repeat(4097))).toBe(false);
+  });
+});
 
 describe("formatMemoryGiB", () => {
   test("formats unified memory bytes to GiB", () => {

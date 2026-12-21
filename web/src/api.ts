@@ -150,11 +150,27 @@ export function hasStoredToken(): boolean {
   return token !== null && token.trim().length > 0;
 }
 
-export function saveToken(token: string): void {
+/// Bearer-token shape accepted for storage: printable ASCII
+/// without whitespace or control characters (API keys / UI tokens
+/// are opaque and never need spaces or non-ASCII bytes). Anything
+/// else is rejected rather than stored verbatim.
+const TOKEN_PATTERN = /^[!-~]+$/;
+
+export function isValidToken(token: string): boolean {
+  const trimmed = token.trim();
+  return trimmed.length > 0 && trimmed.length <= 4096 && TOKEN_PATTERN.test(trimmed);
+}
+
+export function saveToken(token: string): boolean {
+  const trimmed = token.trim();
+  if (!isValidToken(trimmed)) {
+    return false;
+  }
   try {
-    localStorage.setItem(TOKEN_KEY, token.trim());
+    localStorage.setItem(TOKEN_KEY, trimmed);
+    return true;
   } catch {
-    return;
+    return false;
   }
 }
 

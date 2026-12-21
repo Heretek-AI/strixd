@@ -362,8 +362,9 @@ export function RoutesView() {
   }
 
   function onSaveToken() {
-    if (tokenInput.trim().length > 0) {
-      saveToken(tokenInput);
+    if (tokenInput.trim().length > 0 && !saveToken(tokenInput)) {
+      setFormError("Token rejected: use printable ASCII without spaces.");
+      return;
     }
     setTokenStored(hasStoredToken());
     setTokenInput("");
