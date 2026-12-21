@@ -248,7 +248,20 @@ impl SlotSupervisor {
                 break;
             }
             if started.elapsed() >= launch.health_timeout {
-                self.kill_and_reap().await;
+                if !self.kill_and_reap().await {
+                    // Termination unconfirmed: keep the child (and
+                    // the Failed slot record) so the caller retains
+                    // ownership and can retry stop() instead of the
+                    // supervisor being discarded over a live child.
+                    self.set_state(SlotState::Failed);
+                    return Err(RuntimeError::TerminationUnconfirmed {
+                        slot_id: self
+                            .slot
+                            .as_ref()
+                            .map_or_else(String::new, |slot| slot.id.clone()),
+                        detail: "health-timeout SIGKILL could not be confirmed".to_string(),
+                    });
+                }
                 self.drain_pumps().await;
                 self.set_state(SlotState::Failed);
                 return Err(RuntimeError::HealthTimeout {
@@ -270,8 +283,10 @@ impl SlotSupervisor {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::Io`] only when reaping the child
-    /// itself fails.
+    /// Returns [`RuntimeError::TerminationUnconfirmed`] when the
+    /// child's exit cannot be confirmed: the child handle is
+    /// retained (state stays `Stopping`) so callers must retry
+    /// `stop()` instead of discarding the supervisor.
     pub async fn stop(&mut self) -> Result<(), RuntimeError> {
         if self.child.is_none() {
             return Ok(());
@@ -289,10 +304,31 @@ impl SlotSupervisor {
             }
         }
         if self.child.is_some() && self.poll_child().is_none() {
-            self.kill_and_reap().await;
-        } else if let Some(mut child) = self.child.take() {
-            let _ = wait_bounded(&mut child).await;
+            if !self.kill_and_reap().await {
+                // Unconfirmed: retain child + Stopping state so a
+                // retry can re-attempt; do NOT report Stopped.
+                return Err(RuntimeError::TerminationUnconfirmed {
+                    slot_id: self
+                        .slot
+                        .as_ref()
+                        .map_or_else(String::new, |slot| slot.id.clone()),
+                    detail: "SIGKILL exit could not be confirmed; child retained for retry"
+                        .to_string(),
+                });
+            }
+        } else if let Some(mut child) = self.child.take()
+            && !wait_bounded(&mut child).await
+        {
+            self.child = Some(child);
+            return Err(RuntimeError::TerminationUnconfirmed {
+                slot_id: self
+                    .slot
+                    .as_ref()
+                    .map_or_else(String::new, |slot| slot.id.clone()),
+                detail: "child exit could not be confirmed within reap bound".to_string(),
+            });
         }
+        debug_assert!(self.exit_confirmed());
         self.drain_pumps().await;
         self.set_state(SlotState::Stopped);
         Ok(())
@@ -329,17 +365,47 @@ impl SlotSupervisor {
         status
     }
 
-    async fn kill_and_reap(&mut self) {
+    /// Escalates to `SIGKILL` and confirms exit. Returns `true`
+    /// only when the child is confirmed exited (reaped, or already
+    /// exited via `try_wait`); when termination cannot be confirmed
+    /// the child handle is RETAINED in `self.child` for retry and
+    /// `false` is returned — callers must not discard the supervisor
+    /// or its accounting reservation in that case.
+    async fn kill_and_reap(&mut self) -> bool {
         if let Some(mut child) = self.child.take() {
+            // Already exited (e.g. TERM landed during the grace poll
+            // race): try_wait reaps it; nothing left to confirm.
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                return true;
+            }
             let terminated = self.terminate_child(&mut child, "-KILL").await;
             if !terminated {
-                // Retention: put the child back so callers can retry
-                // termination instead of waiting on a live process.
                 self.child = Some(child);
-                return;
+                return false;
             }
-            let _ = wait_bounded(&mut child).await;
+            if wait_bounded(&mut child).await {
+                true
+            } else {
+                // Signal delivered but exit unconfirmed within the
+                // reap bound (uninterruptible sleep): retain for retry.
+                self.child = Some(child);
+                false
+            }
+        } else {
+            true
         }
+    }
+
+    /// Whether a child exit is confirmed (no child held, or the
+    /// held child has already exited and been reaped by `try_wait`).
+    pub(crate) fn exit_confirmed(&mut self) -> bool {
+        self.child.is_none() || self.poll_child().is_some()
+    }
+
+    /// Whether this supervisor still owns a (possibly live) child
+    /// handle — e.g. after `TerminationUnconfirmed` retained it.
+    pub(crate) fn child_retained(&self) -> bool {
+        self.child.is_some()
     }
 
     /// Terminates `child` with `signal`, VERIFYING the operation:

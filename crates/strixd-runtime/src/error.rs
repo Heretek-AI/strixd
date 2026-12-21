@@ -83,6 +83,13 @@ pub enum RuntimeError {
         /// Estimated bytes accounted to live `Slots` when rejected.
         used_bytes: u64,
     },
+    #[error("child termination unconfirmed for slot {slot_id}: {detail}")]
+    TerminationUnconfirmed {
+        /// Slot whose child could not be confirmed stopped.
+        slot_id: String,
+        /// Why termination could not be confirmed.
+        detail: String,
+    },
     #[error("slot not found: {slot_id}")]
     SlotNotFound {
         /// Identifier of the missing `Slot`.

@@ -150,16 +150,20 @@ fn health_url_for(host: &str, port: u16, path: &str) -> String {
 }
 
 fn sanitize_slot_name(recipe_id: &str) -> String {
-    let mut out: String = recipe_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    // Injective encoding: port-safe characters pass through and
+    // everything else is percent-escaped, so distinct identities
+    // (`a/b` vs `a-b` vs `a%2Fb`) never collapse onto one container
+    // `--name` (Podman/Docker names must be unique). `%` itself is
+    // escaped, keeping the mapping reversible.
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(recipe_id.len());
+    for byte in recipe_id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
     if out.is_empty() {
         out.push_str("strixd-slot");
     }
