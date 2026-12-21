@@ -1,10 +1,749 @@
-use axum::{Json, Router, routing::get};
+//! OpenAI-compatible `/v1/*` gateway: `Route` proxying to `Slot`s
+//! plus bind-aware bearer auth.
+//!
+//! Requests to `/v1/chat/completions` and `/v1/responses` are
+//! resolved through a [`SlotBackend`]: a `Route` alias maps to its
+//! first `Recipe`, the scheduler ensures that `Recipe` is loaded in
+//! a `Slot`, and the request body is proxied unchanged to the
+//! `Engine` serving the `Slot` on loopback. Streaming (`SSE`)
+//! responses pass through chunk by chunk; non-streaming responses
+//! are buffered and returned as JSON.
+//!
+//! Auth is bind-aware: loopback binds (`127.0.0.0/8`, `::1`) allow
+//! unauthenticated local use, while non-loopback binds refuse to
+//! start without at least one API key or UI token configured and
+//! require `Authorization: Bearer <key>` on `/v1/*`. `/healthz`
+//! stays public for liveness probes.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::State;
+use axum::http::header;
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
 use rust_embed::Embed;
+use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use strixd_core::{ApiKeyConfig, Engine, ExecutionMode, Recipe, Route};
+use strixd_runtime::{RuntimeError, SlotScheduler};
+use strixd_store::Store;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tracing::warn;
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
 struct WebAssets;
+
+/// Errors returned by gateway startup and request handling.
+#[derive(Debug, Error)]
+pub enum GatewayError {
+    /// Non-loopback bind without any configured credential.
+    #[error(
+        "non-loopback bind {bind} requires at least one API key or a UI token; refusing to start without bearer auth"
+    )]
+    AuthNotConfigured {
+        /// The bind address that requires auth.
+        bind: SocketAddr,
+    },
+    /// Invalid gateway configuration (routes, keys, bind, backend).
+    #[error("invalid gateway configuration: {0}")]
+    InvalidConfig(String),
+    /// The `Slot` backend failed (scheduler, budget, health, spawn).
+    #[error("slot backend error: {0}")]
+    Backend(String),
+    /// The upstream `Engine` request failed at the transport layer.
+    #[error(transparent)]
+    Upstream(#[from] reqwest::Error),
+    /// The upstream client could not be built.
+    #[error("failed to build upstream HTTP client: {0}")]
+    HttpClient(String),
+    /// The gateway listener failed to bind or serve.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl From<RuntimeError> for GatewayError {
+    fn from(error: RuntimeError) -> Self {
+        Self::Backend(error.to_string())
+    }
+}
+
+/// Where a loaded `Slot`'s `Engine` answers HTTP requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamTarget {
+    /// Base URL (`http://127.0.0.1:<port>` for scheduler-backed slots).
+    pub base_url: String,
+    /// `Engine` serving the `Slot`.
+    pub engine: Engine,
+}
+
+type BackendFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// Testable seam between the gateway and `Slot` loading.
+///
+/// Production uses [`SchedulerBackend`]; tests inject a mock that
+/// points at a fake upstream without spawning real `Engines`.
+pub trait SlotBackend: Send + Sync {
+    /// Ensures the `Route` alias is loaded and returns its target.
+    fn ensure_loaded(&self, alias: &str) -> BackendFuture<Result<UpstreamTarget, GatewayError>>;
+
+    /// Records use of the `Slot` behind `alias` (LRU touch).
+    fn touch(&self, alias: &str) -> BackendFuture<()>;
+}
+
+/// Backend that always fails: the default for a bare local gateway
+/// with no `Recipe`s loaded (completions answer `503`).
+pub struct UnavailableBackend;
+
+impl SlotBackend for UnavailableBackend {
+    fn ensure_loaded(&self, alias: &str) -> BackendFuture<Result<UpstreamTarget, GatewayError>> {
+        let alias = alias.to_string();
+        Box::pin(async move {
+            Err(GatewayError::Backend(format!(
+                "no slot backend configured for route {alias}"
+            )))
+        })
+    }
+
+    fn touch(&self, _alias: &str) -> BackendFuture<()> {
+        Box::pin(async {})
+    }
+}
+
+/// [`SlotBackend`] backed by the multi-`Slot` LRU scheduler.
+///
+/// A `Route` alias maps to its first `Recipe`; the backend keeps
+/// the `Route`s, `Recipe`s, and their model paths, ensures the
+/// `Recipe` is loaded via [`SlotScheduler::ensure_loaded`], and
+/// proxies to `http://127.0.0.1:<port>` where the port is
+/// allocated per alias from a sequential counter starting at
+/// 19000.
+///
+/// The scheduler owns `Box<dyn EngineAdapter>` values without
+/// `Send` bounds, so its futures are not `Send` and cannot run on
+/// axum worker tasks. The backend therefore owns the scheduler on
+/// a dedicated thread with its own current-thread runtime and
+/// processes load/touch commands over a channel; gateway handler
+/// futures only send commands and await replies.
+pub struct SchedulerBackend {
+    sender: Option<tokio::sync::mpsc::Sender<BackendCommand>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+enum BackendCommand {
+    Shutdown {
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    Ensure {
+        alias: String,
+        reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
+    },
+    Touch {
+        slot_id: String,
+    },
+}
+
+impl SchedulerBackend {
+    /// Builds a scheduler backend, spawning its dedicated worker
+    /// thread. The scheduler is constructed inside the worker
+    /// thread from `budget` and `factory` (both `Send`); the
+    /// scheduler itself is `!Send` and never crosses threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    pub fn new(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+    ) -> Self {
+        Self::with_mode(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            ExecutionMode::Native,
+            None,
+        )
+    }
+
+    /// Builds a scheduler backend with an explicit execution mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    pub fn with_mode(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+    ) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
+        let handle = std::thread::Builder::new()
+            .name("strixd-scheduler".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("scheduler worker runtime");
+                runtime.block_on(async move {
+                    let mut worker = SchedulerWorker {
+                        scheduler: SlotScheduler::new(budget, factory),
+                        routes: routes
+                            .into_iter()
+                            .map(|route| (route.alias.clone(), route))
+                            .collect(),
+                        recipes,
+                        model_paths,
+                        ports: HashMap::new(),
+                        next_port: FIRST_SLOT_PORT,
+                        mode,
+                        image,
+                    };
+                    let mut ack = None;
+                    while let Some(command) = receiver.recv().await {
+                        if let BackendCommand::Shutdown { ack: reply } = command {
+                            ack = Some(reply);
+                            break;
+                        }
+                        worker.handle(command).await;
+                    }
+                    // Graceful drain: stop every loaded Slot so no
+                    // Engine child outlives the backend.
+                    worker.shutdown_all().await;
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
+                });
+            })
+            .expect("spawn scheduler worker thread");
+        Self {
+            sender: Some(sender),
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SchedulerBackend {
+    fn drop(&mut self) {
+        // Bounded graceful drain, timeout enforced on the DROP side:
+        // a helper thread blocking-sends Shutdown{ack} and reports
+        // the drain outcome over an std channel; Drop waits with
+        // recv_timeout covering BOTH the send (a full 64-deep queue
+        // waits for worker receives) and the ack. On timeout Drop
+        // detaches both handles (helper + worker leak until process
+        // exit, Engines keep running) instead of joining forever.
+        // All failure paths converge here: helper panic/spawn
+        // refusal (done channel closes -> recv errs), full channel,
+        // retained per-call sender clones (harmless: exit is
+        // ack-gated, not channel-close-gated), wedged worker.
+        let sender = self.sender.take();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let helper = sender.as_ref().map(|sender| {
+            let sender = sender.clone();
+            std::thread::Builder::new()
+                .name("strixd-scheduler-shutdown".to_string())
+                .spawn(move || {
+                    let _ = sender.blocking_send(BackendCommand::Shutdown { ack: ack_tx });
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build();
+                    let drained = runtime.is_ok_and(|runtime| {
+                        runtime.block_on(async {
+                            tokio::time::timeout(std::time::Duration::from_secs(35), ack_rx)
+                                .await
+                                .is_ok_and(|result| result.is_ok())
+                        })
+                    });
+                    let _ = done_tx.send(drained);
+                })
+        });
+        // No helper ran (spawn refused): report accurately, detach.
+        let drained = if let Some(Ok(_helper)) = helper {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(40))
+                .unwrap_or(false)
+        } else {
+            warn!("scheduler shutdown helper unavailable; detaching worker");
+            false
+        };
+        if !drained {
+            warn!("scheduler worker did not ack shutdown in time; detaching");
+        }
+        if let Some(handle) = self.handle.take()
+            && drained
+        {
+            let _ = handle.join();
+        }
+        // Non-drained path: both handles dropped = threads detached.
+        // `sender` (taken) lives until here; worker exit is
+        // ack-gated, so live clones cannot block the happy path.
+    }
+}
+
+struct SchedulerWorker {
+    scheduler: SlotScheduler,
+    routes: HashMap<String, Route>,
+    recipes: HashMap<String, Recipe>,
+    model_paths: HashMap<String, PathBuf>,
+    ports: HashMap<String, u16>,
+    next_port: u16,
+    mode: ExecutionMode,
+    image: Option<String>,
+}
+
+impl SchedulerWorker {
+    fn port_for(&mut self, alias: &str) -> u16 {
+        if let Some(port) = self.ports.get(alias) {
+            return *port;
+        }
+        let port = self.next_port;
+        self.next_port = self
+            .next_port
+            .checked_add(1)
+            .filter(|candidate| *candidate <= LAST_SLOT_PORT)
+            .unwrap_or(FIRST_SLOT_PORT);
+        self.ports.insert(alias.to_string(), port);
+        port
+    }
+
+    async fn shutdown_all(&mut self) {
+        let ids: Vec<String> = self
+            .scheduler
+            .list_slots()
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.scheduler.unload(&id).await;
+        }
+    }
+
+    async fn handle(&mut self, command: BackendCommand) {
+        match command {
+            BackendCommand::Shutdown { ack } => {
+                let _ = ack.send(());
+            }
+            BackendCommand::Ensure { alias, reply } => {
+                let result = self.ensure_loaded(&alias).await;
+                let _ = reply.send(result);
+            }
+            BackendCommand::Touch { slot_id } => {
+                self.scheduler.touch(&slot_id, now_unix_ms());
+            }
+        }
+    }
+
+    async fn ensure_loaded(&mut self, alias: &str) -> Result<UpstreamTarget, GatewayError> {
+        let route = self
+            .routes
+            .get(alias)
+            .ok_or_else(|| GatewayError::Backend(format!("unknown route alias: {alias}")))?;
+        let recipe_id = route
+            .recipe_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| GatewayError::Backend(format!("route {alias} has no recipe")))?;
+        let recipe = self.recipes.get(&recipe_id).cloned().ok_or_else(|| {
+            GatewayError::Backend(format!("recipe {recipe_id} not found for route {alias}"))
+        })?;
+        let model_path = self.model_paths.get(&recipe_id).cloned().ok_or_else(|| {
+            GatewayError::Backend(format!("no model path for recipe {recipe_id}"))
+        })?;
+        let port = self.port_for(alias);
+        let slot_id = slot_id_for_alias(alias);
+        let slot = self
+            .scheduler
+            .ensure_loaded(
+                &slot_id,
+                &recipe,
+                model_path,
+                "127.0.0.1".to_string(),
+                port,
+                self.mode,
+                self.image.clone(),
+                now_unix_ms(),
+                Duration::from_secs(300),
+                Duration::from_secs(1),
+            )
+            .await?;
+        Ok(UpstreamTarget {
+            base_url: format!("http://127.0.0.1:{port}"),
+            engine: slot.engine,
+        })
+    }
+}
+
+/// First port handed out to a scheduler-backed `Slot`.
+pub const FIRST_SLOT_PORT: u16 = 19_000;
+/// Last port in the sequential `Slot` allocator range.
+pub const LAST_SLOT_PORT: u16 = 19_999;
+
+fn slot_id_for_alias(alias: &str) -> String {
+    alias
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+impl SlotBackend for SchedulerBackend {
+    fn ensure_loaded(&self, alias: &str) -> BackendFuture<Result<UpstreamTarget, GatewayError>> {
+        let sender = self.sender.clone();
+        let alias = alias.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::Ensure { alias, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn touch(&self, alias: &str) -> BackendFuture<()> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id_for_alias(alias);
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(BackendCommand::Touch { slot_id }).await;
+            }
+        })
+    }
+}
+
+/// Gateway configuration: bind address and credentials.
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    /// Socket address the gateway binds.
+    pub bind: SocketAddr,
+    /// Valid (non-disabled) API keys enforced on `/v1/*`.
+    pub api_keys: Vec<ApiKeyConfig>,
+    /// UI token for management endpoints (enforced from M9).
+    pub ui_token: Option<String>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:8080".parse().expect("valid default bind"),
+            api_keys: Vec::new(),
+            ui_token: None,
+        }
+    }
+}
+
+/// Returns `true` when `addr` is a loopback address
+/// (`127.0.0.0/8` or `::1`).
+#[must_use]
+pub fn is_loopback_bind(addr: &SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// Validates that a non-loopback bind has bearer auth configured.
+///
+/// Loopback binds always pass. Non-loopback binds require at
+/// least one API key or a UI token.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::AuthNotConfigured`] when `bind` is
+/// non-loopback and both key sets are empty.
+pub fn validate_bind_auth(
+    bind: SocketAddr,
+    api_keys: &[ApiKeyConfig],
+    ui_token: Option<&str>,
+) -> Result<(), GatewayError> {
+    if is_loopback_bind(&bind) {
+        return Ok(());
+    }
+    let has_key = api_keys.iter().any(|key| !key.disabled);
+    let has_token = ui_token.is_some_and(|token| !token.is_empty());
+    if has_key || has_token {
+        return Ok(());
+    }
+    Err(GatewayError::AuthNotConfigured { bind })
+}
+
+/// Lowercase hex `SHA-256` digest of `value`.
+#[must_use]
+pub fn sha256_hex(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(value.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let len = a.len().max(b.len());
+    for index in 0..len {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
+}
+
+fn api_key_hashes(api_keys: &[ApiKeyConfig]) -> Vec<String> {
+    api_keys
+        .iter()
+        .filter(|key| !key.disabled)
+        .map(|key| key.key_hash.clone())
+        .collect()
+}
+
+fn presented_key_valid(
+    presented: Option<&str>,
+    api_keys: &[ApiKeyConfig],
+    ui_token: Option<&str>,
+) -> bool {
+    let Some(presented) = presented else {
+        return false;
+    };
+    let candidate_hash = sha256_hex(presented);
+    let mut valid = false;
+    for stored in api_key_hashes(api_keys) {
+        // Compare every key (no early exit) so the position of a
+        // match does not leak through timing.
+        valid |= constant_time_eq(candidate_hash.as_bytes(), stored.as_bytes());
+    }
+    if let Some(token) = ui_token
+        && !token.is_empty()
+    {
+        valid |= constant_time_eq(presented.as_bytes(), token.as_bytes());
+    }
+    valid
+}
+
+/// Builds [`ApiKeyConfig`]s from plaintext bearer keys.
+///
+/// Keys are hashed with `SHA-256` at load; plaintext is never
+/// stored. Ids are `env-1`, `env-2`, ... in order.
+#[must_use]
+pub fn api_keys_from_plaintext(keys: &[String]) -> Vec<ApiKeyConfig> {
+    keys.iter()
+        .enumerate()
+        .map(|(index, key)| ApiKeyConfig {
+            id: format!("env-{}", index + 1),
+            label: String::new(),
+            key_hash: sha256_hex(key),
+            created_at_unix_ms: None,
+            disabled: false,
+        })
+        .collect()
+}
+
+/// Parses comma-separated plaintext keys from an environment value.
+#[must_use]
+pub fn parse_env_api_keys(value: Option<&str>) -> Vec<String> {
+    value.map_or_else(Vec::new, |raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    })
+}
+
+/// Shared gateway state: routes, credentials, backend, HTTP client.
+pub struct GatewayState {
+    routes: Vec<Route>,
+    api_keys: Vec<ApiKeyConfig>,
+    ui_token: Option<String>,
+    bind: SocketAddr,
+    backend: Arc<dyn SlotBackend>,
+    client: reqwest::Client,
+    store: Option<Store>,
+}
+
+impl GatewayState {
+    /// Builds state from routes and keys, validating both.
+    ///
+    /// Disabled keys are dropped. Duplicate route aliases and
+    /// invalid routes or keys are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError::InvalidConfig`] for invalid or
+    /// duplicate routes/keys, or when the HTTP client cannot build.
+    pub fn new(
+        routes: Vec<Route>,
+        api_keys: Vec<ApiKeyConfig>,
+        ui_token: Option<String>,
+        bind: SocketAddr,
+        backend: Arc<dyn SlotBackend>,
+    ) -> Result<Self, GatewayError> {
+        Self::with_store(routes, api_keys, ui_token, bind, backend, None)
+    }
+
+    /// Validates this state's bind/auth combination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError::AuthNotConfigured`] for a
+    /// non-loopback bind without credentials.
+    pub fn validate(&self) -> Result<(), GatewayError> {
+        validate_bind_auth(self.bind, &self.api_keys, self.ui_token.as_deref())
+    }
+
+    /// Builds state with an optional store for API-key lookups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError::InvalidConfig`] on invalid input.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn with_store(
+        routes: Vec<Route>,
+        api_keys: Vec<ApiKeyConfig>,
+        ui_token: Option<String>,
+        bind: SocketAddr,
+        backend: Arc<dyn SlotBackend>,
+        store: Option<Store>,
+    ) -> Result<Self, GatewayError> {
+        let mut seen_aliases: Vec<&str> = Vec::new();
+        for route in &routes {
+            route
+                .validate()
+                .map_err(|error| GatewayError::InvalidConfig(error.to_string()))?;
+            if seen_aliases.contains(&route.alias.as_str()) {
+                return Err(GatewayError::InvalidConfig(format!(
+                    "duplicate route alias: {}",
+                    route.alias
+                )));
+            }
+            seen_aliases.push(&route.alias);
+        }
+        let mut valid_keys: Vec<ApiKeyConfig> = Vec::new();
+        for key in &api_keys {
+            key.validate()
+                .map_err(|error| GatewayError::InvalidConfig(error.to_string()))?;
+            if !key.disabled {
+                valid_keys.push(key.clone());
+            }
+        }
+        // Fail closed at construction: non-loopback binds must carry
+        // credentials in the SAME state the middleware enforces.
+        validate_bind_auth(bind, &valid_keys, ui_token.as_deref())?;
+        Ok(Self {
+            routes,
+            api_keys: valid_keys,
+            ui_token,
+            bind,
+            backend,
+            client: upstream_client()?,
+            store,
+        })
+    }
+
+    /// Bare loopback gateway: no routes, no keys, no backend.
+    ///
+    /// Completions for any model answer `404` (no routes) and
+    /// `/v1/models` returns an empty list. M9 replaces this with
+    /// store-backed wiring.
+    #[must_use]
+    pub fn default_local() -> Self {
+        Self::new(
+            Vec::new(),
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("valid default bind"),
+            Arc::new(UnavailableBackend),
+        )
+        .expect("default local gateway state is valid")
+    }
+
+    /// Router with this state and bind-aware auth applied.
+    pub fn app(&self) -> Router {
+        build_router_with_state(self)
+    }
+
+    /// Clones shared state for router construction.
+    #[must_use]
+    pub fn clone_state(&self) -> Self {
+        Self {
+            routes: self.routes.clone(),
+            api_keys: self.api_keys.clone(),
+            ui_token: self.ui_token.clone(),
+            bind: self.bind,
+            backend: Arc::clone(&self.backend),
+            client: self.client.clone(),
+            store: self.store.clone(),
+        }
+    }
+
+    fn find_route(&self, alias: &str) -> Option<&Route> {
+        self.routes.iter().find(|route| route.alias == alias)
+    }
+}
+
+impl Clone for GatewayState {
+    fn clone(&self) -> Self {
+        self.clone_state()
+    }
+}
+
+/// Builds the upstream HTTP client: loopback `http` plus `https`
+/// with native roots, no total timeout (long generations), a
+/// bounded redirect policy, and a 30-second read-idle timeout
+/// inherited from the runtime downloader policy.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::HttpClient`] when the client cannot build.
+pub fn upstream_client() -> Result<reqwest::Client, GatewayError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| GatewayError::HttpClient(error.to_string()))
+}
 
 async fn healthz() -> Json<Value> {
     let has_ui = WebAssets::get("index.html").is_some();
@@ -15,9 +754,368 @@ async fn healthz() -> Json<Value> {
     }))
 }
 
-/// Build the base `axum` router for `strixd-gateway`.
+#[derive(Debug, Serialize)]
+struct ModelEntry {
+    id: String,
+    object: &'static str,
+    created: u64,
+    owned_by: &'static str,
+}
+
+async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
+    let data: Vec<ModelEntry> = state
+        .routes
+        .iter()
+        .map(|route| ModelEntry {
+            id: route.alias.clone(),
+            object: "model",
+            created: 0,
+            owned_by: "strixd",
+        })
+        .collect();
+    Json(json!({ "object": "list", "data": data }))
+}
+
+fn openai_error(status: StatusCode, message: &str, kind: &str, code: &str) -> Response {
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": kind,
+            "param": Value::Null,
+            "code": code,
+        }
+    });
+    (status, Json(body)).into_response()
+}
+
+fn unauthorized() -> Response {
+    openai_error(
+        StatusCode::UNAUTHORIZED,
+        "invalid or missing API key",
+        "invalid_request_error",
+        "invalid_api_key",
+    )
+}
+
+fn model_not_found(alias: &str) -> Response {
+    openai_error(
+        StatusCode::NOT_FOUND,
+        &format!("model {alias:?} not found"),
+        "invalid_request_error",
+        "model_not_found",
+    )
+}
+
+fn backend_unavailable(error: &GatewayError) -> Response {
+    openai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!("backend unavailable: {error}"),
+        "server_error",
+        "backend_unavailable",
+    )
+}
+
+/// Extracts `model`/`stream` from a raw JSON request body WITHOUT
+/// re-serializing it: the bytes forwarded upstream are the client's
+/// exact bytes (key order, number precision, duplicates intact).
+fn completion_meta(raw: &axum::body::Bytes) -> Result<(String, bool), Response> {
+    let value: Value = serde_json::from_slice(raw).map_err(|error| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid request body: {error}"),
+            "invalid_request_error",
+            "invalid_request",
+        )
+    })?;
+    let model = value.get("model").and_then(Value::as_str).ok_or_else(|| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            "request body model must be a non-empty string",
+            "invalid_request_error",
+            "invalid_request",
+        )
+    })?;
+    if model.trim().is_empty() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "request body model must be a non-empty string",
+            "invalid_request_error",
+            "invalid_request",
+        ));
+    }
+    let stream = value
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((model.to_string(), stream))
+}
+
+fn validate_upstream_base(base_url: &str) -> Result<reqwest::Url, GatewayError> {
+    let url = reqwest::Url::parse(base_url)
+        .map_err(|error| GatewayError::InvalidConfig(error.to_string()))?;
+    let loopback = url
+        .host_str()
+        .is_some_and(|host| host == "127.0.0.1" || host == "[::1]" || host == "::1");
+    let allowed = (url.scheme() == "https" && url.host_str().is_some_and(|host| !host.is_empty()))
+        || (url.scheme() == "http" && loopback);
+    if !allowed {
+        return Err(GatewayError::InvalidConfig(format!(
+            "upstream base URL must be https or loopback http: {base_url}"
+        )));
+    }
+    Ok(url)
+}
+
+async fn proxy_completion(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v1/chat/completions").await
+}
+
+async fn proxy_responses(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v1/responses").await
+}
+
+async fn proxy_with_model(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: axum::body::Bytes,
+    path: &str,
+) -> Response {
+    let (model, stream) = match completion_meta(&body) {
+        Ok(meta) => meta,
+        Err(response) => return response,
+    };
+    if state.find_route(&model).is_none() {
+        return model_not_found(&model);
+    }
+    let target = match state.backend.ensure_loaded(&model).await {
+        Ok(target) => target,
+        Err(error) => return backend_unavailable(&error),
+    };
+    state.backend.touch(&model).await;
+    proxy_to_upstream(state, &target, path, body, stream, headers).await
+}
+
+async fn proxy_to_upstream(
+    state: &GatewayState,
+    target: &UpstreamTarget,
+    path: &str,
+    body: axum::body::Bytes,
+    stream: bool,
+    headers: &HeaderMap,
+) -> Response {
+    let base = match validate_upstream_base(&target.base_url) {
+        Ok(url) => url,
+        Err(error) => return backend_unavailable(&error),
+    };
+    let Ok(url) = base.join(path) else {
+        return backend_unavailable(&GatewayError::InvalidConfig(format!(
+            "invalid upstream path: {path}"
+        )));
+    };
+    let mut request = state
+        .client
+        .post(url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        request = request.header(header::AUTHORIZATION, value.clone());
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => return backend_unavailable(&GatewayError::Upstream(error)),
+    };
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| {
+            if stream {
+                HeaderValue::from_static("text/event-stream")
+            } else {
+                HeaderValue::from_static("application/json")
+            }
+        });
+    // Upstream error statuses forward their body verbatim.
+    let is_error = !status.is_success();
+    if stream || is_error {
+        let byte_stream = response.bytes_stream().map(|item| {
+            item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        });
+        let is_sse = content_type
+            .to_str()
+            .is_ok_and(|value| value.contains("text/event-stream"));
+        let mut builder = Response::builder().status(status);
+        if let Some(map) = builder.headers_mut() {
+            map.insert(header::CONTENT_TYPE, content_type);
+            if is_sse {
+                map.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
+        }
+        return builder
+            .body(Body::from_stream(byte_stream))
+            .unwrap_or_else(|_| {
+                backend_unavailable(&GatewayError::InvalidConfig(
+                    "invalid upstream response".to_string(),
+                ))
+            });
+    }
+    match response.bytes().await {
+        Ok(bytes) => {
+            let mut builder = Response::builder().status(status);
+            if let Some(map) = builder.headers_mut() {
+                map.insert(header::CONTENT_TYPE, content_type);
+            }
+            builder.body(Body::from(bytes)).unwrap_or_else(|_| {
+                backend_unavailable(&GatewayError::InvalidConfig(
+                    "invalid upstream response".to_string(),
+                ))
+            })
+        }
+        Err(error) => backend_unavailable(&GatewayError::Upstream(error)),
+    }
+}
+
+async fn store_key_valid(state: &GatewayState, presented: Option<&str>) -> bool {
+    let Some(store) = &state.store else {
+        return false;
+    };
+    let Some(presented) = presented else {
+        return false;
+    };
+    let hash = sha256_hex(presented);
+    match store.get_api_key_by_hash(&hash).await {
+        Ok(Some(record)) => {
+            !record.disabled && constant_time_eq(record.key_hash.as_bytes(), hash.as_bytes())
+        }
+        Ok(None) => false,
+        Err(error) => {
+            warn!(error = %error, "store api key lookup failed");
+            false
+        }
+    }
+}
+
+/// Extracts the token from an `Authorization` header value,
+/// accepting the `Bearer` scheme case-insensitively (RFC 6750).
+fn bearer_token(value: &str) -> Option<&str> {
+    let mut parts = value.trim().splitn(2, char::is_whitespace);
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    parts.next().map(str::trim)
+}
+
+async fn require_auth(
+    State(state): State<GatewayState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if is_loopback_bind(&state.bind) {
+        return next.run(request).await;
+    }
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token)
+        .filter(|token| !token.is_empty());
+    if presented_key_valid(presented, &state.api_keys, state.ui_token.as_deref()) {
+        return next.run(request).await;
+    }
+    if store_key_valid(&state, presented).await {
+        return next.run(request).await;
+    }
+    unauthorized()
+}
+
+/// Builds the bare router (health only, no state) for compatibility.
 pub fn build_router() -> Router {
     Router::new().route("/healthz", get(healthz))
+}
+
+/// Builds the full gateway router for `state`.
+///
+/// `/healthz` is always public. The auth middleware applies to
+/// `/v1/*` only: loopback binds pass through, non-loopback binds
+/// require a valid bearer key (in-memory or store-backed).
+pub fn build_router_with_state(state: &GatewayState) -> Router {
+    let api = Router::new()
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(proxy_completion))
+        .route("/v1/responses", post(proxy_responses))
+        // Explicit request-body ceiling for proxy endpoints (axum's
+        // implicit default is 2 MiB; state it instead of inheriting).
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .with_state(state.clone());
+    Router::new().route("/healthz", get(healthz)).merge(api)
+}
+
+/// Validates bind/auth, then binds and serves the gateway.
+///
+/// `state` is the SINGLE source of truth: validation reads
+/// `state.bind`/`state.api_keys`/`state.ui_token` (exactly what the
+/// middleware enforces), and the bind is taken from `state.bind`.
+/// There is deliberately no separate config parameter — a
+/// config/state mismatch previously let a loopback-`state` pass
+/// validation while serving unauthenticated on a public socket.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::AuthNotConfigured`] for a non-loopback
+/// bind without credentials, or an IO error on bind/serve failure.
+pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
+    validate_bind_auth(state.bind, &state.api_keys, state.ui_token.as_deref())?;
+    let listener = TcpListener::bind(state.bind).await?;
+    let router = build_router_with_state(&state);
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// Loads environment bootstrap credentials.
+///
+/// `STRIXD_API_KEYS` (comma-separated plaintext, hashed at load)
+/// and `STRIXD_UI_TOKEN` seed the in-memory key set for M7. Store-
+/// backed keys land in M9.
+#[must_use]
+pub fn env_gateway_config(bind: SocketAddr) -> GatewayConfig {
+    let keys = parse_env_api_keys(std::env::var("STRIXD_API_KEYS").ok().as_deref());
+    let ui_token = std::env::var("STRIXD_UI_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    GatewayConfig {
+        bind,
+        api_keys: api_keys_from_plaintext(&keys),
+        ui_token,
+    }
+}
+
+/// Builds a stateful loopback `GatewayState` from environment keys.
+///
+/// # Errors
+///
+/// Bubbles up [`GatewayError::AuthNotConfigured`] (e.g. a keyless
+/// non-loopback bind from `STRIXD_API_KEYS`/`STRIXD_UI_TOKEN` being
+/// unset) instead of panicking, so the CLI can report it cleanly.
+pub fn env_state(bind: SocketAddr) -> Result<GatewayState, GatewayError> {
+    let config = env_gateway_config(bind);
+    GatewayState::new(
+        Vec::new(),
+        config.api_keys.clone(),
+        config.ui_token.clone(),
+        bind,
+        Arc::new(UnavailableBackend),
+    )
 }
 
 #[cfg(test)]
@@ -27,5 +1125,110 @@ mod tests {
     #[test]
     fn router_constructs_cleanly() {
         let _router = build_router();
+    }
+
+    #[test]
+    fn bind_auth_loopback_passes_without_keys() {
+        let loopback_v4: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let loopback_v4_range: SocketAddr = "127.5.0.9:8080".parse().expect("addr");
+        let loopback_v6: SocketAddr = "[::1]:8080".parse().expect("addr");
+        assert!(validate_bind_auth(loopback_v4, &[], None).is_ok());
+        assert!(validate_bind_auth(loopback_v4_range, &[], None).is_ok());
+        assert!(validate_bind_auth(loopback_v6, &[], None).is_ok());
+    }
+
+    #[test]
+    fn bind_auth_non_loopback_without_keys_fails() {
+        let wildcard: SocketAddr = "0.0.0.0:8080".parse().expect("addr");
+        let lan: SocketAddr = "192.168.1.5:8080".parse().expect("addr");
+        assert!(matches!(
+            validate_bind_auth(wildcard, &[], None),
+            Err(GatewayError::AuthNotConfigured { .. })
+        ));
+        assert!(matches!(
+            validate_bind_auth(lan, &[], None),
+            Err(GatewayError::AuthNotConfigured { .. })
+        ));
+        assert!(matches!(
+            validate_bind_auth(wildcard, &[], Some("")),
+            Err(GatewayError::AuthNotConfigured { .. })
+        ));
+    }
+
+    #[test]
+    fn bind_auth_non_loopback_with_key_or_token_passes() {
+        let wildcard: SocketAddr = "0.0.0.0:8080".parse().expect("addr");
+        let keys = api_keys_from_plaintext(&["secret".to_string()]);
+        assert!(validate_bind_auth(wildcard, &keys, None).is_ok());
+        assert!(validate_bind_auth(wildcard, &[], Some("ui-secret")).is_ok());
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex("secret"),
+            "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+        );
+    }
+
+    #[test]
+    fn env_keys_parse_and_hash() {
+        let keys = parse_env_api_keys(Some(" secret , test-key ,,"));
+        assert_eq!(keys, vec!["secret".to_string(), "test-key".to_string()]);
+        let configs = api_keys_from_plaintext(&keys);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(
+            configs[0].key_hash,
+            "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+        );
+        assert_eq!(parse_env_api_keys(None), Vec::<String>::new());
+        assert_eq!(parse_env_api_keys(Some("")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn state_rejects_duplicate_alias_and_invalid_key() {
+        let route = Route {
+            alias: "alias".to_string(),
+            recipe_ids: vec!["recipes/one".to_string()],
+        };
+        let duplicate = GatewayState::new(
+            vec![route.clone(), route],
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+        );
+        assert!(duplicate.is_err());
+
+        let bad_key = ApiKeyConfig {
+            id: "bad".to_string(),
+            label: String::new(),
+            key_hash: "not-a-hash".to_string(),
+            created_at_unix_ms: None,
+            disabled: false,
+        };
+        let invalid = GatewayState::new(
+            Vec::new(),
+            vec![bad_key],
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+        );
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn default_local_has_no_routes() {
+        let state = GatewayState::default_local();
+        assert_eq!(state.routes.len(), 0);
+        assert!(is_loopback_bind(&state.bind));
+    }
+
+    #[test]
+    fn slot_id_sanitizes_alias() {
+        assert_eq!(
+            slot_id_for_alias("strixd/muse glimmer"),
+            "strixd-muse-glimmer"
+        );
     }
 }

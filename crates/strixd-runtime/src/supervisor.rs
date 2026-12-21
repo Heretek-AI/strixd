@@ -29,6 +29,9 @@ use crate::error::RuntimeError;
 
 /// Maximum number of log lines retained per `Slot`.
 const LOG_RING_CAPACITY: usize = 500;
+/// Hard bound for reaping a (`SIGKILL`-ed) child.
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Grace period between `SIGTERM` and `SIGKILL` in [`SlotSupervisor::stop`].
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a signalled child to exit.
@@ -90,7 +93,14 @@ impl SlotSupervisor {
     pub fn new(adapter: Box<dyn EngineAdapter>) -> Self {
         Self {
             adapter,
-            client: reqwest::Client::new(),
+            // Bounded per-poll: an accept-and-stall peer must never
+            // wedge health polling past its deadline (the loop checks
+            // the deadline only BETWEEN polls).
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .connect_timeout(Duration::from_secs(2))
+                .build()
+                .expect("health client build (bounded timeouts are required)"),
             child: None,
             slot: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
@@ -260,7 +270,7 @@ impl SlotSupervisor {
         if self.child.is_some() && self.poll_child().is_none() {
             self.kill_and_reap().await;
         } else if let Some(mut child) = self.child.take() {
-            let _ = child.wait().await;
+            let _ = wait_bounded(&mut child).await;
         }
         self.abort_pumps().await;
         self.set_state(SlotState::Stopped);
@@ -297,7 +307,10 @@ impl SlotSupervisor {
             if let Some(pid) = child.id() {
                 send_signal(pid, "-KILL").await;
             }
-            let _ = child.wait().await;
+            // SIGKILLed child should exit promptly; bound the reap
+            // anyway (uninterruptible-sleep children must not hang
+            // shutdown forever — a leaked zombie beats a hung Drop).
+            let _ = wait_bounded(&mut child).await;
         }
     }
 
@@ -337,17 +350,27 @@ where
     })
 }
 
+/// Waits for `child` to exit with a hard bound. Returns `true` when
+/// the child exited within [`REAP_TIMEOUT`].
+async fn wait_bounded(child: &mut Child) -> bool {
+    tokio::time::timeout(REAP_TIMEOUT, child.wait())
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
 /// Sends `signal` (e.g. `-TERM`) to `pid` via the `kill` program.
-/// Returns whether the program reported success.
+/// Returns whether the program reported success. Bounded: a wedged
+/// `kill` binary must not hang shutdown paths forever.
 async fn send_signal(pid: u32, signal: &str) -> bool {
-    Command::new("kill")
+    let run = Command::new("kill")
         .args([signal, &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status();
+    tokio::time::timeout(Duration::from_secs(2), run)
         .await
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|result| result.is_ok_and(|status| status.success()))
 }
 
 fn now_unix_ms() -> i64 {

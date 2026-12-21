@@ -810,3 +810,127 @@ GiB ceil), health-timeout leaving no slot with a succeeding retry,
 unknown-slot operations plus unload reaping the pid, and a
 `SIGKILL`-crashed slot being pruned so its budget is reusable.
 
+## M7 — gateway proxy + auth: backend seam, env bootstrap, verification
+
+- **Dependency verification.** No new crates were added to the
+  workspace root: `reqwest` (workspace pin `0.12`, features
+  `rustls-tls-native-roots`/`stream`/`json` — verified via
+  `cargo search reqwest` → `0.13.5` latest, but the workspace
+  deliberately stays on the `0.12.28` line because `0.13.x`'s
+  `webpki-root-certs` is `CDLA-Permissive-2.0` and fails
+  `deny.toml` licenses, see M4), `sha2 0.11` (→ `0.11.3`),
+  `serde`, `thiserror`, `futures-util`, `tokio`, `tracing` were
+  already workspace deps. `strixd-gateway` gained path deps on
+  `strixd-core`, `strixd-runtime`, `strixd-store` and
+  `publish = false` (required: `cargo-deny` `wildcards = "deny"`
+  on internal path deps, IMPLEMENTATION_PROMPT Section 7
+  gotcha 2). Gateway now resolves the same `reqwest 0.12.28`
+  graph as the runtime, so `cargo deny check` stays clean with
+  no `deny.toml` change.
+- **Backend seam.** Routing is `Route` → `SlotBackend::ensure_loaded`
+  → upstream HTTP. The `SlotBackend` trait uses boxed futures
+  (`Pin<Box<dyn Future + Send>>`) so it is dyn-compatible as
+  `Arc<dyn SlotBackend>` in `GatewayState`. Production uses
+  `SchedulerBackend`, which maps a `Route` alias to its first
+  `Recipe`, looks up the recipe and model path, allocates a
+  loopback port per alias (sequential from 19000, wrapping at
+  19999), and calls `SlotScheduler::ensure_loaded` with the
+  M5/M6 health defaults (300s timeout, 1s interval — verified in
+  `supervisor.rs` `SlotLaunch::new`). `touch` updates the slot's
+  LRU timestamp after a served request.
+- **Scheduler Send-gap workaround.** `SlotScheduler` is `!Send`
+  because `SlotSupervisor` owns `Box<dyn EngineAdapter>` and the
+  `EngineAdapter` trait (`adapters.rs:109`) has no `Send`/`Sync`
+  supertraits — its `ensure_loaded` future cannot be `Send`,
+  so it cannot run on axum worker tasks, and the scheduler cannot
+  even be moved into a thread. `SchedulerBackend` therefore
+  takes `budget` + `AdapterFactory` (both `Send`) and constructs
+  `SlotScheduler` inside a dedicated `strixd-scheduler` worker
+  thread running its own current-thread runtime, processing
+  ensure/touch commands over a `tokio` mpsc channel. Gateway
+  handler futures only send commands and await oneshot replies.
+  Adding `Send + Sync` to `EngineAdapter` in a later milestone
+  would let this collapse to `Arc<Mutex<SlotScheduler>>`.
+- **Proxy semantics.** The request body is forwarded byte-for-byte
+  (raw `Bytes` passthrough; only `model`/`stream` are read for routing)
+  to `{target}/v1/chat/completions` or
+  `{target}/v1/responses`; `stream: true` bodies stream back via
+  `Body::from_stream` over `reqwest`'s `bytes_stream` with
+  `text/event-stream` + `no-cache` headers; non-streaming bodies
+  are buffered. Upstream error statuses forward their status and
+  body verbatim (tested with `429`). Unknown model → `404`
+  `{error:{message,type:"invalid_request_error",code:"model_not_found"}}`;
+  backend failure (`BudgetExceeded`, health, spawn) → `503`
+  `code:"backend_unavailable"`. The upstream client follows no
+  redirects (`Policy::none()`), uses a 10s connect / 30s read-idle
+  timeout and no total timeout, and upstream base URLs are
+  validated as `https` or loopback `http` before joining.
+- **Auth.** `validate_bind_auth` refuses startup for
+  non-loopback binds (`0.0.0.0`, `192.168.1.5`, …) with no
+  enabled API key and no UI token; loopback (`127.0.0.0/8`,
+  `::1`) always passes. Middleware applies to `/v1/*` only:
+  loopback binds pass through; non-loopback requires
+  `Authorization: Bearer <key>` — the presented key is
+  `SHA-256`-hex hashed and compared against every stored hash
+  with no early exit (position does not leak through timing);
+  the UI token is also accepted as a bearer credential for M7.
+  `/healthz` stays public. An optional `Store` handle enables
+  store-backed lookup via `get_api_key_by_hash` (disabled keys
+  rejected, store errors fail closed to `401` + `warn`).
+- **Env bootstrap (M7 only).** `STRIXD_API_KEYS` (comma-separated
+  plaintext, hashed at load via `sha2`) and `STRIXD_UI_TOKEN`
+  seed the in-memory key set; the CLI `serve` arm builds state via
+  `env_state(bind)` (single source of truth: `serve(state)`
+  validates and binds from the same state; construction itself
+  rejects keyless non-loopback binds) with no routes/recipes
+  (`UnavailableBackend`; any model `404`s at the route check,
+  models `[]`). The previous `build_router()` signature is
+  preserved (health-only stub) for compatibility.
+- **Smoke check.** `cargo run -p strixd-cli -- serve --bind
+  0.0.0.0:18099` (no keys env) exits with
+  `Error: gateway config: non-loopback bind 0.0.0.0:18099
+  requires at least one API key or a UI token; refusing to
+  start without bearer auth`
+  — the hard rule (never bind `0.0.0.0` without bearer auth)
+  holds end-to-end. `doctor --json` regression prints valid JSON.
+- **Review fixes.** `SchedulerBackend` drop now drains gracefully
+  via a helper-thread blocking send (a plain `try_send` on a full
+  channel deadlocked `join()`); request bodies forward as raw
+  bytes (only `model`/`stream` parsed for routing), with an
+  explicit 2 MiB `DefaultBodyLimit`; `Bearer` scheme matching is
+  case-insensitive; upstream `Authorization` is forwarded
+  verbatim (targets are operator-configured loopback).
+- **M9 follow-ups.** Store-backed wiring (API keys, routes,
+  recipes + model paths from `strixd-store`/config into
+  `SchedulerBackend`), UI-token enforcement on management
+  routes (`/api/v1/*`), and an `EngineAdapter: Send + Sync`
+  cleanup to drop the scheduler worker thread.
+
+## M7 — verification results
+
+```text
+$ cargo test -p strixd-gateway
+cargo test: 20 passed (3 suites)
+$ cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy: No issues found
+$ cargo fmt --all -- --check
+(exit 0, no output)
+$ cargo test --workspace
+cargo test: 128 passed (12 suites)
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+$ cargo run -p strixd-cli -- doctor --json
+(valid JSON, ok=false on this non-AMD dev host — regression pass)
+```
+
+New tests cover `/v1/models` alias listing, non-streaming proxy
+(body forwarded verbatim, asserted against what the mock upstream
+received), streaming `SSE` passthrough (content type + chunk
+contents), unknown-model `404` shape, backend-failure `503`,
+`/v1/responses` passthrough, upstream-error forwarding (`429`),
+non-loopback auth (no header `401`, wrong key `401`, right key
+`200` with the known `sha256("secret")` vector, `/healthz` public
+without a key), loopback unauthenticated access, and
+`validate_bind_auth` for loopback / wildcard / LAN binds with and
+without credentials.
+

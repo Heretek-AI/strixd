@@ -5,7 +5,6 @@ use std::process::Stdio;
 use strixd_core::StrixdConfig;
 use strixd_sysfs::{DoctorReport, SetupCommand, SetupPlan};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
 use tokio::process::Command as TokioCommand;
 use tracing::info;
 
@@ -139,9 +138,16 @@ async fn main() -> Result<()> {
                 bind_addr: bind,
                 ..StrixdConfig::default()
             };
-            let listener = TcpListener::bind(&cfg.bind_addr).await?;
+            let bind_addr: std::net::SocketAddr = cfg.bind_addr.parse().map_err(|error| {
+                anyhow::anyhow!("invalid bind address {}: {error}", cfg.bind_addr)
+            })?;
+            // M7 env bootstrap: STRIXD_API_KEYS (comma-separated
+            // plaintext, hashed at load) and STRIXD_UI_TOKEN seed
+            // gateway auth. Store-backed keys land in M9.
+            let state = strixd_gateway::env_state(bind_addr)
+                .map_err(|error| anyhow::anyhow!("gateway config: {error}"))?;
             info!(bind = %cfg.bind_addr, "starting strixd gateway");
-            axum::serve(listener, strixd_gateway::build_router()).await?;
+            strixd_gateway::serve(state).await?;
         }
         Command::Doctor { json } => {
             // Config load so the `O_DIRECT` probe sees the configured
