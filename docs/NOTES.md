@@ -2939,3 +2939,64 @@ the sibling checkout existing) loaded
 `extra_args` are only `--speculative`, `--dflash2`, and
 `--flash-attn on` — none owned by any adapter or in the universal
 set.
+
+## S-08 (issue #34) — route-class table + CI ratchet + auth-status endpoint
+
+Pattern adapted from Hal0: ordered rules with unclassified
+requests falling to the most restrictive class
+(`security/exposure.py` ordered `RULES`, unclassified → admin;
+pinned `Hal0ai/hal0@next/2.0` `21401b7`). The strixd table is
+`strixd-gateway/src/authz.rs` (`ROUTE_CLASSES`, first match
+wins), consulted by `require_auth` in `lib.rs` before any
+credential check. Explicitly **not** Hal0 posture-OFF:
+refuse-to-start (`validate_bind_auth`) is untouched.
+
+Behavior is preserved exactly (one-bit): `Public`
+(`/healthz`, SPA fallback, `GET /api/v1/auth/status`) never
+requires a credential; `Inference` (`/v1/models`,
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages`),
+`Management` (read/stream `GET /api/v1/*`) and
+`ManagementWrite` (mutating `POST`/`PUT`/`DELETE /api/v1/*`)
+pass on loopback binds and require a valid bearer credential
+(in-memory or store-backed API key, or the UI token as bearer)
+on non-loopback binds. The `ManagementWrite` split is
+classification-only groundwork for S-40 tiers/rotation — no
+tier enforcement ships in S-08. Unclassified `(method, path)`
+pairs deny by default as `ManagementWrite` (prefix rows for
+`/api/v1/{*path}` and `/v1/{*path}` precede the SPA rule).
+
+Method audit (preserved): the auth layer runs before method
+routing, so `HEAD`/`OPTIONS` on protected paths required a
+credential on LAN pre-S-08 and still do — `HEAD` follows the
+`GET` table entry (axum `get(...)` serves `HEAD`), `OPTIONS`
+matches no method entry and lands in the deny-by-default class
+(`401` without a credential, `405` with one). `/healthz` and
+the SPA fallback sit outside the auth layers, so their
+`HEAD`/`OPTIONS`/non-`GET` behavior (`405`/`404` from the
+handlers) is public and unchanged.
+
+`GET /api/v1/auth/status` returns `{bind_loopback,
+auth_required, presented_tier}` with `presented_tier` ∈
+`loopback|unauthenticated|api_key|ui_token`. It is public
+(wired outside the auth layer; classified `Public`): a LAN
+caller without a credential gets `200` +
+`auth_required: true` + `presented_tier: "unauthenticated"` —
+the surface the `WebUI` needs instead of a dead `401` page.
+An invalid presented key is indistinguishable from a missing
+one (no existence oracle) and key material is never echoed.
+Loopback precedence: on a loopback bind the tier is `loopback`
+and no credential is consulted; when one string matches both
+an API key and the UI token the tier is `api_key`.
+
+Ratchet design (chosen approach (b), source-scan parity in the
+S-06 style): the `authz` unit test scans the production
+`.route("...")` registrations in `lib.rs`/`api.rs` (path
+literal plus chained `get(`/`post(`/`put(`/`delete(` tokens up
+to the next registration or router terminator) and asserts
+parity with `ROUTE_CLASSES` in both directions — every
+registered `(method, pattern)` has a table row and every
+method-specific non-wildcard row has a registration — plus a
+duplicate `(method, pattern)` detection. Dev proof: a
+throwaway `GET /api/v1/throwaway-unclassified` registration
+failed the ratchet (`unclassified route registered: GET
+/api/v1/throwaway-unclassified`), then was reverted.
