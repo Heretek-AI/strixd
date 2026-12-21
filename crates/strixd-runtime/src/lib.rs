@@ -1,3 +1,18 @@
+//! Runtime support for `strixd`: `Tier Store` resolution and the
+//! resumable `SHA-256`-verified downloader.
+//!
+//! The downloader streams into a `.part` sibling of the destination
+//! inside the `Tier Store`, resumes with HTTP `Range` requests, and
+//! atomically renames the finished file into place.
+
+mod downloader;
+mod error;
+mod tier_store;
+
+pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
+pub use error::RuntimeError;
+pub use tier_store::{TierStoreManager, final_path, part_path};
+
 use strixd_core::Engine;
 
 /// Returns whether an `Engine` natively exposes the Anthropic `/v1/messages` API.
