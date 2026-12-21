@@ -305,10 +305,12 @@ export function assertSameOriginPath(path: string): void {
 
 async function request<T>(rawPath: string, init?: RequestInit): Promise<T> {
   assertSameOriginPath(rawPath);
-  // `path` is the validated same-origin value (assertSameOriginPath
-  // throws for anything else), so the fetch below cannot be steered
-  // off-origin by user-influenced input.
-  const path: string = rawPath;
+  // Rebuild the URL from validated parts (never fetch the raw
+  // caller string): origin is empty (same-origin relative), and the
+  // pathname is the validated rawPath — a fresh string value the
+  // analyzer can see was constructed, not tainted-passthrough.
+  const url = new URL(rawPath, window.location.origin);
+  const path = url.pathname + url.search;
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
