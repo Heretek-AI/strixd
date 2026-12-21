@@ -2428,22 +2428,26 @@ async fn require_auth(
         presented.and_then(|token| api_key_fingerprint(token, &state.api_keys));
     let ui_token_valid =
         presented.is_some_and(|token| ui_token_match(token, state.ui_token.as_deref()));
-    if in_memory_fingerprint.is_some() || ui_token_valid {
-        // Same precedence as `presented_tier_for`: an API key
-        // match wins over a UI-token match (fingerprint from the
-        // matched stored hash).
-        let tier =
-            authz::presented_tier_for(false, in_memory_fingerprint.is_some(), ui_token_valid);
+    // The store lookup runs whenever no in-memory key matched —
+    // including when the UI token also matches — so the actor
+    // tier/fingerprint follows the same api-key-over-ui-token
+    // precedence as the auth-status surface (`presented_tier_for`)
+    // on every credential path. Pass/fail is unchanged: any of
+    // in-memory key / store key / UI token admits the request;
+    // only the planted ActorInfo label differs from the pre-S-12
+    // short-circuit (which recorded ui_token when a store key
+    // and the UI token both matched the presented string).
+    let store_fingerprint = if in_memory_fingerprint.is_none() {
+        store_key_fingerprint(&state, presented).await
+    } else {
+        None
+    };
+    let api_key_fingerprint = in_memory_fingerprint.or(store_fingerprint);
+    if api_key_fingerprint.is_some() || ui_token_valid {
+        let tier = authz::presented_tier_for(false, api_key_fingerprint.is_some(), ui_token_valid);
         request
             .extensions_mut()
-            .insert(ActorInfo::new(tier, in_memory_fingerprint));
-        return next.run(request).await;
-    }
-    if let Some(store_fingerprint) = store_key_fingerprint(&state, presented).await {
-        request.extensions_mut().insert(ActorInfo::new(
-            PresentedTier::ApiKey,
-            Some(store_fingerprint),
-        ));
+            .insert(ActorInfo::new(tier, api_key_fingerprint));
         return next.run(request).await;
     }
     // `/v1/messages` clients get the `Anthropic` error envelope

@@ -351,6 +351,30 @@ fn store_failure(error: &StoreError) -> Response {
 /// is generous headroom, never a truncation path in practice.
 const AUDIT_BODY_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Drains `body` fully, returning `(all_bytes, captured_prefix)`
+/// where the prefix is capped at `cap`. The full bytes are what
+/// the client receives (verbatim forwarding); the prefix feeds
+/// only the audit snapshot parse, which fails closed to `None`
+/// when the body exceeded the cap. Errors mid-body surface as
+/// the bytes gathered so far (the stream is already consumed;
+/// callers here always produce complete in-memory bodies).
+async fn tee_capture_body(body: Body, cap: usize) -> (Bytes, Bytes) {
+    use futures_util::StreamExt as _;
+    let mut all = Vec::new();
+    let mut captured: Vec<u8> = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        if captured.len() < cap {
+            let room = cap - captured.len();
+            let take = room.min(chunk.len());
+            captured.extend_from_slice(&chunk[..take]);
+        }
+        all.extend_from_slice(&chunk);
+    }
+    (Bytes::from(all), Bytes::from(captured))
+}
+
 /// Default page size for `GET /api/v1/audit` (S-12).
 const DEFAULT_AUDIT_LIMIT: i64 = 200;
 
@@ -420,14 +444,13 @@ impl AuditSpec {
 /// snapshot's `id`/`alias` (generated-id creates); the stored
 /// `target` also passes `redact_log_line`.
 ///
-/// The response body is buffered (bounded by
-/// [`AUDIT_BODY_CAPTURE_LIMIT`]) solely to derive the snapshot;
-/// status and headers are preserved and the exact bytes are
-/// forwarded. Every wired handler returns small JSON (no
-/// streaming mutation exists), so buffering is unobservable. If
-/// capture fails, the forwarded body is empty — unreachable
-/// under the cap for these handlers, and the audit row still
-/// records the outcome.
+/// The response body is drained through a tee capture: chunk
+/// bytes are forwarded to the client verbatim and in full,
+/// while a copy bounded by [`AUDIT_BODY_CAPTURE_LIMIT`] is kept
+/// solely to derive the snapshot. If the body exceeds the cap,
+/// the copy fills to the cap and the snapshot parse simply
+/// fails closed to `None` (the row still records the outcome) —
+/// the forwarded response is never truncated or emptied.
 ///
 /// Best-effort sink: with no store configured the record is
 /// skipped (debug log — the tests/dev posture every other
@@ -448,10 +471,12 @@ where
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let (parts, body) = response.into_parts();
     let success = parts.status.is_success();
-    let bytes = axum::body::to_bytes(body, AUDIT_BODY_CAPTURE_LIMIT)
-        .await
-        .unwrap_or_default();
-    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    // Tee capture (review hardening): forward every byte
+    // verbatim; keep only the first AUDIT_BODY_CAPTURE_LIMIT
+    // bytes for the snapshot. Overflow never truncates the
+    // forwarded response.
+    let (bytes, captured) = tee_capture_body(body, AUDIT_BODY_CAPTURE_LIMIT).await;
+    let parsed: Option<Value> = serde_json::from_slice(&captured).ok();
     let (mut after, error_text) = if success {
         (parsed, None)
     } else {
@@ -2741,11 +2766,33 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url};
+    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url, tee_capture_body};
     use crate::{GatewayState, UnavailableBackend};
+    use axum::body::{Body, Bytes};
     use std::sync::Arc;
     use strixd_core::Route;
     use strixd_store::RouteRecord;
+
+    /// Review hardening (S-12): the audit tee-capture forwards
+    /// every byte verbatim and never truncates/empties the
+    /// response when the body exceeds the capture cap; only the
+    /// snapshot prefix is capped.
+    #[tokio::test]
+    async fn tee_capture_forwards_all_bytes_and_caps_snapshot() {
+        let payload = "a".repeat(10_000);
+        let body = Body::from(payload.clone());
+        let (all, captured) = tee_capture_body(body, 1024).await;
+        assert_eq!(all.len(), payload.len(), "full body forwarded verbatim");
+        assert_eq!(&all[..], payload.as_bytes());
+        assert_eq!(captured.len(), 1024, "snapshot prefix capped at cap");
+        assert_eq!(&captured[..], &payload.as_bytes()[..1024]);
+
+        // Under-cap bodies capture fully (snapshot parse succeeds).
+        let small = Body::from("{\"ok\":true}");
+        let (all, captured) = tee_capture_body(small, 1024).await;
+        assert_eq!(all, captured);
+        assert_eq!(captured, Bytes::from_static(b"{\"ok\":true}"));
+    }
 
     fn guard_state() -> GatewayState {
         GatewayState::new(

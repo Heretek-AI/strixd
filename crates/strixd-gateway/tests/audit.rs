@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use strixd_core::{Engine, Slot, SlotState};
 use strixd_gateway::{GatewayState, api_keys_from_plaintext, sha256_hex};
-use strixd_store::{AuditRecord, Store};
+use strixd_store::{ApiKeyRecord, AuditRecord, Store};
 
 use common::{MockBackend, spawn_gateway};
 
@@ -398,4 +398,118 @@ async fn audit_rows_survive_gateway_restart() {
     assert_eq!(rows[0].target, "missing");
     reopened.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn store_key_matching_ui_token_records_api_key_actor() {
+    // Review hardening: when one presented string matches BOTH a
+    // store-backed API key and the UI token, the audit actor
+    // label follows the same api-key-over-ui-token precedence as
+    // the auth-status surface (previously the store path
+    // short-circuited to the ApiKey tier only when the UI token
+    // did not also match — now the label is consistent).
+    let shared_secret = "shared-store-and-ui-secret";
+    let expected_fingerprint: String = sha256_hex(shared_secret).chars().take(8).collect();
+    let store = Store::connect_memory().await.expect("memory store");
+    let audit_store = store.clone();
+    store
+        .insert_api_key(&ApiKeyRecord {
+            id: "key-1".to_string(),
+            label: "test key".to_string(),
+            key_hash: sha256_hex(shared_secret),
+            created_at_unix_ms: Some(1_700_000_000_000),
+            disabled: false,
+        })
+        .await
+        .expect("insert store key");
+    let state = GatewayState::with_store(
+        Vec::new(),
+        Vec::new(),
+        Some(shared_secret.to_string()),
+        "0.0.0.0:8080".parse().expect("bind"),
+        Arc::new(MockBackend::empty()),
+        Some(store),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .delete(format!("{base}/api/v1/slots/missing"))
+        .bearer_auth(shared_secret)
+        .send()
+        .await
+        .expect("unload request");
+    assert_eq!(response.status().as_u16(), 404);
+    // Auth-status must agree on the tier label.
+    let status: Value = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .bearer_auth(shared_secret)
+        .send()
+        .await
+        .expect("status request")
+        .json()
+        .await
+        .expect("status json");
+    assert_eq!(status["presented_tier"], "api_key");
+    assert_eq!(status["auth_required"], true);
+    let rows = audit_store
+        .list_audit(None, Some("slot.unload"), None, 10)
+        .await
+        .expect("list audit");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].actor,
+        format!("api_key:{expected_fingerprint}"),
+        "store-key + UI-token both-match must record the api_key tier"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn oversized_create_response_forwards_verbatim_and_audits() {
+    // Review hardening (HTTP level, within the 2 MiB request cap):
+    // a prompt whose stored body + title still produce a large
+    // echo must forward the FULL response while the audit
+    // snapshot stays content-minimized. The >16 MiB capture-cap
+    // tee behaviour itself is unit-pinned in api.rs
+    // (`tee_capture_body` tests) because the mgmt request limit
+    // (413) makes such responses unreachable over HTTP today.
+    let store = Store::connect_memory().await.expect("memory store");
+    let audit_store = store.clone();
+    let state = loopback_store_state(store, MockBackend::empty());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let big_body = "y".repeat(1024 * 1024);
+    let response = client
+        .post(format!("{base}/api/v1/prompts"))
+        .json(&json!({
+            "title": "big prompt",
+            "body": big_body,
+            "system_prompt": "",
+        }))
+        .send()
+        .await
+        .expect("create prompt");
+    assert_eq!(response.status().as_u16(), 201);
+    let created: Value = response.json().await.expect("created json");
+    assert_eq!(created["title"], "big prompt");
+    assert!(
+        created["id"].as_str().is_some_and(|id| !id.is_empty()),
+        "full response forwarded (id present): {created}"
+    );
+    let rows = audit_store
+        .list_audit(None, Some("prompt.create"), None, 10)
+        .await
+        .expect("list audit");
+    assert_eq!(rows.len(), 1, "large create still audited");
+    assert_eq!(rows[0].outcome, "ok");
+    let snapshot = rows[0]
+        .after_json
+        .as_deref()
+        .expect("after snapshot recorded (minimized metadata)");
+    assert!(
+        !snapshot.contains("yyyyyyyyyy"),
+        "prompt body must never enter the audit snapshot"
+    );
+    handle.abort();
 }
