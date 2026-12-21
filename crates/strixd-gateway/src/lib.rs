@@ -1261,22 +1261,29 @@ async fn proxy_responses(
 pub(crate) struct SlotGuard {
     backend: Arc<dyn SlotBackend>,
     alias: String,
+    /// Whether `mark_in_use` actually recorded a mark. Release must
+    /// only unmark marks this guard recorded — an unrecorded release
+    /// would decrement a LATER request's mark on the same Slot and
+    /// make it evictable mid-flight.
+    marked: bool,
     released: bool,
 }
 
 impl SlotGuard {
     pub(crate) async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
         backend.touch(alias).await;
-        let _marked = backend.mark_in_use(alias).await;
+        let marked = backend.mark_in_use(alias).await;
         Self {
             backend,
             alias: alias.to_string(),
+            marked,
             released: false,
         }
     }
 
     fn release(&mut self) {
-        if self.released {
+        if self.released || !self.marked {
+            self.released = true;
             return;
         }
         self.released = true;
