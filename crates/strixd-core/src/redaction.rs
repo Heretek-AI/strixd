@@ -3,10 +3,12 @@
 //! Adapted core subset of Hal0's `redaction.py` (Hal0ai/hal0@next/2.0,
 //! `src/hal0/redaction.py:49-200,307-402,884-975,1506-1572` and
 //! `src/hal0/api/_redact.py`) — the core patterns plus their semantics,
-//! NOT the full 1,594-line Hal0 module (no literal harvest, no packed /
+//! NOT the full 1,594-line Hal0 module (no literal harvest, no
 //! swallowed-secret machinery, no audit-argument masking; S-12 shares
-//! the helpers exported here). Hand-rolled scanning: the workspace has
-//! no `regex` dependency and gains none for this.
+//! the helpers exported here). Packed `;`/`,` tails fail closed as
+//! in Hal0 (#2529 core): a separator ends a value only where another
+//! secret head starts after it. Hand-rolled scanning: the workspace
+//! has no `regex` dependency and gains none for this.
 //!
 //! Two complementary strategies, mirroring Hal0:
 //!
@@ -41,10 +43,15 @@
 //! client-requested response is a feature. Only synthesized error
 //! MESSAGES built from upstream/backend text are scanned.
 //!
-//! [`redact_log_line`] is linear-work-per-line: one left-to-right
-//! scan, each rule examines only the run ahead of it, no
-//! backtracking. Lines are processed whole regardless of length
-//! (a single huge line is scanned once, in place).
+//! [`redact_log_line`] complexity: one left-to-right scan. Name and
+//! flag rules are attempted ONLY at the start of a `[A-Za-z0-9_-]`
+//! run (`-` is a run character, never a boundary — Hal0 #2501), so a
+//! run is judged once, not once per hyphen segment. Keyword and
+//! known-prefix checks at other positions are constant-size
+//! first-byte/keyword compares; JWT segment scans are capped at
+//! 1024 chars per segment. Work is therefore approximately linear
+//! in line length with a bounded constant per position and no
+//! backtracking; lines are processed whole regardless of length.
 //!
 //! Hal0 fixture note: the upstream shape corpus
 //! (`tests/fixtures/redaction_shapes.json` in Hal0) could not be read
@@ -338,42 +345,179 @@ fn bare_value_end(bytes: &[u8], start: usize, class: ValueClass) -> usize {
     let mut pos = start;
     while pos < bytes.len() {
         let byte = bytes[pos];
-        let keep = match class {
+        match class {
             ValueClass::BearerToken => {
-                byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')
+                let keep = byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=');
+                if !keep {
+                    break;
+                }
+                pos += 1;
             }
             ValueClass::Bare => {
-                !byte.is_ascii_whitespace()
-                    && !matches!(byte, b';' | b',' | b'"' | b'\'' | b'&' | b'}')
+                if matches!(byte, b';' | b',') {
+                    // Packed-secret rule (Hal0 #2529, fail closed): the
+                    // separator ends the value ONLY where another
+                    // secret head starts right after it (that secret is
+                    // then masked by its own rule, keeping its name).
+                    // Otherwise separator + tail stay IN the value and
+                    // are masked with it — never left visible.
+                    if starts_secret_head(bytes, pos + 1) {
+                        break;
+                    }
+                    pos += 1;
+                    continue;
+                }
+                if byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'&' | b'}') {
+                    break;
+                }
+                pos += 1;
             }
-        };
-        if !keep {
-            break;
         }
-        pos += 1;
     }
     pos
 }
 
-/// Content span of a quoted value opening at `start` (quote char at
-/// `bytes[start]`): `(content_start, content_end)`, closing at the
-/// matching quote (backslash escapes honored) or at end of line,
-/// whichever comes first. Quotes are preserved by the caller; only
-/// the content span is masked.
+/// Shallow packed-secret head check at `pos` (after a `;`/`,`
+/// separator): skip opening quotes/brackets, then `Bearer …`,
+/// `Authorization:` with a colon nearby, a secret `--flag`, a long
+/// `client_id=`, or a secret-named `NAME[=: ]` with a value present.
+/// Deliberately shallow — it never scans a value, so
+/// [`bare_value_end`] cannot recurse through it.
+fn starts_secret_head(bytes: &[u8], pos: usize) -> bool {
+    let mut start = pos;
+    while matches!(
+        bytes.get(start),
+        Some(b'"' | b'\'' | b'(' | b'[' | b'{' | b'<')
+    ) {
+        start += 1;
+    }
+    if ci_at(bytes, start, b"bearer") {
+        let after = start + b"bearer".len();
+        if after < bytes.len() && is_hspace(bytes[after]) {
+            let value_start = skip_hspace(bytes, after);
+            return matches!(bytes.get(value_start), Some(byte)
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b'\\' | b'*'));
+        }
+        return false;
+    }
+    if ci_at(bytes, start, b"authorization") {
+        let mut cursor = start + b"authorization".len();
+        if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
+            cursor += 1;
+        }
+        cursor = skip_hspace(bytes, cursor);
+        return bytes.get(cursor) == Some(&b':');
+    }
+    if ci_at(bytes, start, b"client_id") && bytes.get(start + 9) == Some(&b'=') {
+        let mut end = start + 10;
+        while end < bytes.len()
+            && end < start + 10 + 16
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+        {
+            end += 1;
+        }
+        if end >= start + 10 + 16 {
+            return true;
+        }
+    }
+    if bytes.get(start) == Some(&b'-') && bytes.get(start + 1) == Some(&b'-') {
+        let mut end = start + 2;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+            end += 1;
+        }
+        let name: Vec<u8> = bytes[start + 2..end]
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        let named = FLAG_WORDS
+            .iter()
+            .any(|word| name.windows(word.len()).any(|window| window == *word));
+        if named {
+            return match bytes.get(end) {
+                Some(b'=') => end + 1 < bytes.len(),
+                Some(byte) if is_hspace(*byte) => {
+                    let value_start = skip_hspace(bytes, end);
+                    value_start < bytes.len()
+                }
+                _ => false,
+            };
+        }
+        return false;
+    }
+    // Secret-named NAME[=:] with a value present.
+    if !matches!(bytes.get(start), Some(byte) if is_name_byte(*byte)) {
+        return false;
+    }
+    let mut end = start;
+    while end < bytes.len() && is_name_byte(bytes[end]) {
+        end += 1;
+    }
+    let Ok(name) = std::str::from_utf8(&bytes[start..end]) else {
+        return false;
+    };
+    if !is_secret_name(name) {
+        return false;
+    }
+    let mut cursor = end;
+    if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
+        cursor += 1;
+    }
+    cursor = skip_hspace(bytes, cursor);
+    if !matches!(bytes.get(cursor), Some(b'=' | b':')) {
+        return false;
+    }
+    cursor += 1;
+    cursor = skip_hspace(bytes, cursor);
+    matches!(bytes.get(cursor), Some(byte)
+        if !byte.is_ascii_whitespace() && !matches!(byte, b',' | b'}'))
+}
+
+/// Quoted-value opener at `start`: a run of backslashes followed by
+/// `"` or `'` (Hal0 `_OPENER_RE` `#2616` — text escaped to sit inside
+/// a string). Returns `(content_start, quote, backslash_count)`.
+fn quote_opener(bytes: &[u8], start: usize) -> Option<(usize, u8, usize)> {
+    let mut pos = start;
+    while bytes.get(pos) == Some(&b'\\') {
+        pos += 1;
+    }
+    match bytes.get(pos) {
+        Some(&quote @ (b'"' | b'\'')) => Some((pos + 1, quote, pos - start)),
+        _ => None,
+    }
+}
+
+/// Content span of a quoted value opening at `start` (see
+/// [`quote_opener`]): `(content_start, content_end)`, closing at a
+/// quote preceded by exactly the opener's backslash count (Hal0
+/// `#2605/#2616`) or at end of line, whichever comes first. The
+/// opener (backslashes + quote) and closing delimiter are preserved
+/// by the caller; only the content span is masked.
 fn quoted_content_span(bytes: &[u8], start: usize) -> (usize, usize) {
-    let quote = bytes[start];
-    let mut pos = start + 1;
+    let Some((content_start, quote, backslashes)) = quote_opener(bytes, start) else {
+        return (start, start);
+    };
+    let mut pos = content_start;
     while pos < bytes.len() {
-        match bytes[pos] {
-            b'\n' => break,
-            b'\\' => pos += 1,
-            byte if byte == quote => break,
-            _ => {}
+        if bytes[pos] == b'\n' {
+            break;
+        }
+        if bytes[pos] == quote {
+            let mut preceding = 0;
+            let mut cursor = pos;
+            while cursor > content_start && bytes[cursor - 1] == b'\\' {
+                preceding += 1;
+                cursor -= 1;
+            }
+            if preceding == backslashes {
+                // Content ends before the closing delimiter's
+                // backslashes, which are preserved verbatim.
+                return (content_start, pos - preceding);
+            }
         }
         pos += 1;
     }
-    (start + 1, pos.min(bytes.len()))
+    (content_start, pos.min(bytes.len()))
 }
 
 /// The secret span starting at or after `value_start`, or `None` if
@@ -381,8 +525,8 @@ fn quoted_content_span(bytes: &[u8], start: usize) -> (usize, usize) {
 /// quoted content (see [`quoted_content_span`]); otherwise the bare
 /// run of `class`.
 fn value_span(bytes: &[u8], value_start: usize, class: ValueClass) -> Option<(usize, usize)> {
-    let byte = *bytes.get(value_start)?;
-    if byte == b'"' || byte == b'\'' {
+    bytes.get(value_start)?;
+    if quote_opener(bytes, value_start).is_some() {
         let (content_start, content_end) = quoted_content_span(bytes, value_start);
         return (content_end > content_start).then_some((content_start, content_end));
     }
@@ -417,9 +561,10 @@ const AUTH_SCHEMES: &[&[u8]] = &[
 fn authorization_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     let word = b"authorization";
     let mut pos = start + word.len();
-    // Optional quote, spaces, colon, spaces, optional quote (Hal0 `_AQ`).
-    if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
-        pos += 1;
+    // Optional quote (plain or backslash-escaped, Hal0 `_AQ`), spaces,
+    // colon, spaces, optional quote.
+    if let Some((content_start, _, _)) = quote_opener(bytes, pos) {
+        pos = content_start;
     }
     pos = skip_hspace(bytes, pos);
     if bytes.get(pos) != Some(&b':') {
@@ -427,8 +572,8 @@ fn authorization_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     }
     pos += 1;
     pos = skip_hspace(bytes, pos);
-    if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
-        pos += 1;
+    if let Some((content_start, _, _)) = quote_opener(bytes, pos) {
+        pos = content_start;
         pos = skip_hspace(bytes, pos);
     }
     // Known scheme?
@@ -460,8 +605,7 @@ fn bearer_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         return None;
     }
     let value_start = skip_hspace(bytes, after);
-    let end = bare_value_end(bytes, value_start, ValueClass::BearerToken);
-    (end > value_start).then_some((value_start, end))
+    value_span(bytes, value_start, ValueClass::BearerToken)
 }
 
 /// Long `client_id=<16+>` (Hal0: length-gated so short non-secret
@@ -578,7 +722,14 @@ fn known_token_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         b"xoxp-",
         b"xoxr-",
         b"xoxs-",
+        b"hal0ak_",
     ];
+    // Cheap first-byte gate: this rule is tried at every position
+    // (glued prefixes mask from the prefix start, Hal0 #2403), so
+    // non-candidate bytes must exit immediately.
+    if !matches!(bytes[start], b'h' | b's' | b'g' | b'x' | b'A') {
+        return None;
+    }
     let body_run = |from: usize, pred: &dyn Fn(u8) -> bool| {
         let mut end = from;
         while end < bytes.len() && pred(bytes[end]) {
@@ -608,7 +759,10 @@ fn known_token_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// JWT shape: `eyJ<10+>.<10+>.<10+>` (Hal0 shape rule).
+/// JWT shape: `eyJ<10+>.<10+>.<10+>` (Hal0 shape rule). Segments are
+/// scan-capped at 1024 chars (deviation): a glued `eyJ` inside a huge
+/// token run must not rescan the run from every candidate start.
+/// Real JWT segments are far below the cap.
 fn jwt_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     if start + 3 > bytes.len() || &bytes[start..start + 3] != b"eyJ" {
         return None;
@@ -616,6 +770,7 @@ fn jwt_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     let segment = |from: usize| {
         let mut end = from;
         while end < bytes.len()
+            && end < from + 1024
             && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
         {
             end += 1;
@@ -765,9 +920,8 @@ fn name_value_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     cursor += 1;
     cursor = skip_hspace(bytes, cursor);
     // JSON-ish dump: `"name": "value"` — opening quote is the value's.
-    value_span(bytes, cursor, ValueClass::Bare).filter(|(span_start, _)| {
-        *span_start == cursor || matches!(bytes.get(cursor), Some(b'"' | b'\''))
-    })
+    value_span(bytes, cursor, ValueClass::Bare)
+        .filter(|(span_start, _)| *span_start == cursor || quote_opener(bytes, cursor).is_some())
 }
 
 /// The secret span to mask when a rule matches AT `start`, trying
@@ -776,21 +930,27 @@ fn name_value_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 /// well-known token prefixes / JWT.
 fn secret_span_at(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     let prev = start.checked_sub(1).map(|index| bytes[index]);
-    let word_boundary = !prev.is_some_and(|byte| is_name_byte(byte) && byte != b'-');
-    let strict_boundary = !prev.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if strict_boundary
+    // Run-start boundary for name/flag rules: ANY preceding name byte
+    // blocks (including `-` — it is a run character, Hal0 #2501).
+    // Trying interior starts rescans the run from every hyphen
+    // segment (quadratic on `--token-x-` repeats).
+    let run_start = !prev.is_some_and(is_name_byte);
+    // Loose boundary for keyword heads: a preceding `-` still allows
+    // them (`-Authorization: …`, `-client_id=…`).
+    let loose_boundary = !prev.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if loose_boundary
         && ci_at(bytes, start, b"authorization")
         && let Some(span) = authorization_span(bytes, start)
     {
         return Some(span);
     }
-    if strict_boundary
+    if loose_boundary
         && ci_at(bytes, start, b"bearer")
         && let Some(span) = bearer_span(bytes, start)
     {
         return Some(span);
     }
-    if word_boundary
+    if loose_boundary
         && ci_at(bytes, start, b"client_id")
         && let Some(span) = client_id_span(bytes, start)
     {
@@ -801,22 +961,24 @@ fn secret_span_at(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     if scheme_boundary && let Some(span) = url_userinfo_span(bytes, start) {
         return Some(span);
     }
-    if bytes[start] == b'-'
-        && prev != Some(b'-')
+    if run_start
+        && bytes[start] == b'-'
         && let Some(span) = flag_span(bytes, start)
     {
         return Some(span);
     }
-    if word_boundary
+    if run_start
         && is_name_byte(bytes[start])
         && let Some(span) = name_value_span(bytes, start)
     {
         return Some(span);
     }
-    if strict_boundary && let Some(span) = known_token_span(bytes, start) {
+    // Glued known prefixes / JWTs mask from the prefix start wherever
+    // it occurs in a token (Hal0 #2403); preceding chars are kept.
+    if let Some(span) = known_token_span(bytes, start) {
         return Some(span);
     }
-    if strict_boundary && let Some(span) = jwt_span(bytes, start) {
+    if let Some(span) = jwt_span(bytes, start) {
         return Some(span);
     }
     None
@@ -1065,5 +1227,67 @@ mod tests {
         let redacted = redact_log_line(&long);
         assert!(redacted.ends_with("HF_TOKEN=***REDACTED***"));
         assert!(!redacted.contains("tailsecretvalue"));
+    }
+
+    #[test]
+    fn hyphen_runs_are_judged_once_not_per_segment() {
+        // Regression (MAJOR, review round): `-` was treated as a name
+        // boundary, so name_value_span rescanned the run from every
+        // hyphen segment — `--token-x-`x20000 took 16.5s in release.
+        // Run-start-only attempts make both probes effectively
+        // instant (the suite timeout is the guard).
+        let probe = "--token-x-".repeat(20_000);
+        assert_eq!(redact_log_line(&probe), probe);
+        let probe = "-aaaaaaaaaa".repeat(20_000);
+        assert_eq!(redact_log_line(&probe), probe);
+        // A secret planted after a long hyphen run in the SAME run
+        // (one name run judged at its start) is still masked.
+        let planted = format!("{}HF_TOKEN=plantedsecret99", "--token-x-".repeat(1_000));
+        let redacted = redact_log_line(&planted);
+        assert!(
+            !redacted.contains("plantedsecret99"),
+            "planted secret masked: tail {:?}",
+            &redacted[redacted.len().saturating_sub(40)..]
+        );
+        assert!(redacted.ends_with("=***REDACTED***"));
+        // Hyphen-led / hyphenated secret names still mask (run start
+        // includes the dashes; judging trims them).
+        assert_eq!(
+            redact_log_line("-HF_TOKEN=xsecretvalue1"),
+            "-HF_TOKEN=***REDACTED***"
+        );
+        assert_eq!(
+            redact_log_line("--HF_TOKEN=xsecretvalue1"),
+            "--HF_TOKEN=***REDACTED***"
+        );
+        assert_eq!(
+            redact_log_line("my-secret-field=xsecretvalue1"),
+            "my-secret-field=***REDACTED***"
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_and_packed_tails_fail_closed() {
+        // LOW 1: `\*+"` is a quote opener (Hal0 #2605/#2616).
+        assert_eq!(
+            redact_log_line("Authorization: Bearer \\\"escsecret99\\\""),
+            "Authorization: Bearer \\\"***REDACTED***\\\""
+        );
+        // LOW 2: separator + non-secret tail stays in the value and
+        // is masked with it (Hal0 #2529 fail-closed), while a packed
+        // secret head after the separator keeps its name.
+        assert_eq!(
+            redact_log_line("HF_TOKEN=abcpart1;defsecretpart"),
+            "HF_TOKEN=***REDACTED***"
+        );
+        assert_eq!(
+            redact_log_line("HF_TOKEN=firstsecret1;Bearer secondtokenvalue"),
+            "HF_TOKEN=***REDACTED***;Bearer ***REDACTED***"
+        );
+        // LOW 3: glued JWT / known-prefix mask from the prefix start.
+        assert_eq!(
+            redact_log_line("prefixhf_0123456789abcdefghij0123456789 end"),
+            "prefix***REDACTED*** end"
+        );
     }
 }

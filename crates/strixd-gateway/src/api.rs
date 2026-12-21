@@ -29,7 +29,7 @@ use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
-use strixd_core::redaction::{redact_config, redact_log_line, redact_text_tree};
+use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
 use strixd_core::{ArtifactTier, Channel, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
@@ -595,7 +595,60 @@ async fn pull_log_lines(
 }
 
 async fn list_recipes(State(state): State<GatewayState>) -> Response {
-    json_array(state.backend.recipes().await)
+    // S-11 (LOW5): recipe echoes carry free-text arrays
+    // (`launch.extra_args` can hold `--api-key …`, artifact `source`
+    // a URL with userinfo) under innocent key names — text-scan
+    // string values in addition to key-name projection.
+    let mut value =
+        serde_json::to_value(state.backend.recipes().await).unwrap_or(Value::Array(Vec::new()));
+    redact_text_tree(&mut value);
+    redact_config(&mut value);
+    redact_secret_argv(&mut value);
+    Json(value).into_response()
+}
+
+/// S-11 (LOW5): argv arrays split a flag and its value into separate
+/// string elements (`["--api-key", "SECRET"]`), which per-string
+/// text scanning cannot see together. Mask the element following a
+/// secret-flag element (no `=` in the flag element; `--flag=value`
+/// single elements are already handled by the text scan).
+fn redact_secret_argv(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                if key == "extra_args"
+                    && let Value::Array(args) = entry
+                {
+                    let mut index = 0;
+                    while index + 1 < args.len() {
+                        let is_secret_flag = matches!(
+                            &args[index],
+                            Value::String(flag)
+                            if flag.starts_with("--")
+                                && !flag.contains('=')
+                                && ["secret", "token", "password", "pass", "api-key", "apikey", "private-key"]
+                                    .iter()
+                                    .any(|word| flag.to_ascii_lowercase().contains(word))
+                        );
+                        if is_secret_flag {
+                            args[index + 1] = Value::String(MASK.to_string());
+                            index += 2;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                } else {
+                    redact_secret_argv(entry);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_secret_argv(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -639,7 +692,7 @@ async fn list_runners(
         Err(error) => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &format!("runners client unavailable: {error}"),
+                &redact_log_line(&format!("runners client unavailable: {error}")),
                 "server_error",
                 "runners_unavailable",
             );
@@ -650,7 +703,7 @@ async fn list_runners(
         Err(error) => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &format!("failed to fetch runners manifest: {error}"),
+                &redact_log_line(&format!("failed to fetch runners manifest: {error}")),
                 "server_error",
                 "runners_unavailable",
             );
@@ -677,6 +730,9 @@ async fn list_runners(
         _ => entry.channels.nightly.is_some(),
     });
     let mut value = serde_json::to_value(&manifest).unwrap_or(Value::Null);
+    // S-11 (LOW5): runner URLs are free-text values under innocent
+    // keys — text-scan in addition to key-name projection.
+    redact_text_tree(&mut value);
     redact_config(&mut value);
     Json(value).into_response()
 }
@@ -1255,7 +1311,10 @@ fn prompt_json(record: &PromptRecord) -> Value {
 }
 
 fn benchmark_json(record: &BenchmarkRecord) -> Value {
-    json!({
+    // S-11 (LOW4): `report_json` is a stored JSON string re-echoed
+    // here; text-scan the whole echo (idempotent — rows stored by
+    // `create_gate_report` are already redacted at write time).
+    let mut value = json!({
         "id": record.id,
         "recipe_id": record.recipe_id,
         "route": record.route,
@@ -1268,7 +1327,9 @@ fn benchmark_json(record: &BenchmarkRecord) -> Value {
         "created_at": record.created_at,
         "notes": record.notes,
         "report_json": record.report_json,
-    })
+    });
+    redact_text_tree(&mut value);
+    value
 }
 
 #[derive(Debug, Deserialize)]
@@ -1861,6 +1922,13 @@ async fn create_gate_report(State(state): State<GatewayState>, body: Bytes) -> R
     if let Some(metrics) = &request.metrics {
         document["metrics"] = metrics.clone();
     }
+    // S-11 (LOW4): the document echoes caller-supplied `url` (may
+    // carry userinfo — text scan), `hardware` and `metrics`
+    // (arbitrary objects may hold bare secrets under secret-named
+    // keys — key projection — or secret-shaped strings). Redact
+    // BEFORE both the stored `report_json` string and the response.
+    redact_text_tree(&mut document);
+    redact_config(&mut document);
 
     if let Some(store) = state.store.clone()
         && let Some(engine) = gate_report_engine(&request)

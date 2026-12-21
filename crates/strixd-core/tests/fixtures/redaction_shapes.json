@@ -28,7 +28,18 @@
     { "input": "Authorization: denied-access-42 refused", "expected": "Authorization: ***REDACTED*** refused" },
     { "input": "https://0123456789abcdef0123456789@example.invalid/x", "expected": "https://***REDACTED***@example.invalid/x" },
     { "input": "HF_TOKEN_FILE=/run/keys/hf and HF_TOKEN=realvalue123", "expected": "HF_TOKEN_FILE=/run/keys/hf and HF_TOKEN=***REDACTED***" },
-    { "input": "passed=12 failed=0 checks ok", "expected": "passed=12 failed=0 checks ok" }
+    { "input": "passed=12 failed=0 checks ok", "expected": "passed=12 failed=0 checks ok" },
+    { "input": "-HF_TOKEN=xsecretvalue1", "expected": "-HF_TOKEN=***REDACTED***" },
+    { "input": "--HF_TOKEN=xsecretvalue1", "expected": "--HF_TOKEN=***REDACTED***" },
+    { "input": "my-secret-field=xsecretvalue1", "expected": "my-secret-field=***REDACTED***" },
+    { "input": "Authorization: Bearer \\\"escsecret99\\\"", "expected": "Authorization: Bearer \\\"***REDACTED***\\\"" },
+    { "input": "Authorization: Bearer \"plainsecret99\"", "expected": "Authorization: Bearer \"***REDACTED***\"" },
+    { "input": "HF_TOKEN=abcpart1;defsecretpart", "expected": "HF_TOKEN=***REDACTED***" },
+    { "input": "HF_TOKEN=abcpart1,defsecretpart rest", "expected": "HF_TOKEN=***REDACTED*** rest" },
+    { "input": "HF_TOKEN=abcpart1;other=plainvalue", "expected": "HF_TOKEN=***REDACTED***" },
+    { "input": "xeyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345 done", "expected": "x***REDACTED*** done" },
+    { "input": "prefixhf_0123456789abcdefghij0123456789 end", "expected": "prefix***REDACTED*** end" },
+    { "input": "hal0ak_0123456789abcdefghij0123456789", "expected": "***REDACTED***" }
   ],
   "configs": [
     {
