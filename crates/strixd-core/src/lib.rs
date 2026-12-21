@@ -176,6 +176,51 @@ fn is_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn is_sha256_hex_ci(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_valid_https_url(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty() || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    !host.is_empty()
+}
+
+fn is_valid_upstream_repo(value: &str) -> bool {
+    if is_blank_or_whitespace(value) {
+        return false;
+    }
+    let mut parts = value.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(owner), Some(repo), None) if !owner.is_empty() && !repo.is_empty()
+    )
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        normalized.push(Component::CurDir.as_os_str());
+    }
+    normalized
+}
+
 fn has_parent_component(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::ParentDir))
@@ -209,13 +254,18 @@ impl StrixdConfig {
         if path.as_os_str().is_empty() {
             return Err(CoreError::InvalidPath(path.to_path_buf()));
         }
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let metadata = fs::metadata(path).map_err(|source| CoreError::ConfigIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(source) => {
+                return Err(CoreError::ConfigIo {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         if !metadata.is_file() {
             return Err(validation(format!(
                 "config path is not a file: {}",
@@ -250,7 +300,7 @@ impl StrixdConfig {
         validate_tier_dir(&self.tier_store.model_dir, "tier_store.model_dir")?;
         if let Some(nvme_tier_dir) = &self.tier_store.nvme_tier_dir {
             validate_tier_dir(nvme_tier_dir, "tier_store.nvme_tier_dir")?;
-            if nvme_tier_dir == &self.tier_store.model_dir {
+            if normalize_path(nvme_tier_dir) == normalize_path(&self.tier_store.model_dir) {
                 return Err(validation(
                     "tier_store.nvme_tier_dir must differ from tier_store.model_dir".to_string(),
                 ));
@@ -282,7 +332,7 @@ impl RunnerRelease {
             )));
         }
         if let Some(url) = &self.url
-            && !url.starts_with("https://")
+            && !is_valid_https_url(url)
         {
             return Err(validation(format!(
                 "{context}.url must be an `https://` URL: {url}"
@@ -370,7 +420,7 @@ impl RunnerManifest {
                 "rocm_base.target must be a non-empty string without whitespace".to_string(),
             ));
         }
-        if !self.rocm_base.source_index.starts_with("https://") {
+        if !is_valid_https_url(&self.rocm_base.source_index) {
             return Err(validation(format!(
                 "rocm_base.source_index must be an `https://` URL: {}",
                 self.rocm_base.source_index
@@ -391,11 +441,7 @@ impl RunnerManifest {
             if !seen_ids.insert(entry.id.as_str()) {
                 return Err(validation(format!("duplicate runner id: {}", entry.id)));
             }
-            if is_blank_or_whitespace(&entry.upstream_repo)
-                || !entry.upstream_repo.contains('/')
-                || entry.upstream_repo.starts_with('/')
-                || entry.upstream_repo.ends_with('/')
-            {
+            if !is_valid_upstream_repo(&entry.upstream_repo) {
                 return Err(validation(format!(
                     "{context}.upstream_repo must have `owner/repo` shape: {}",
                     entry.upstream_repo
@@ -436,6 +482,38 @@ pub struct RecipeArtifact {
     pub kind: String,
     pub tier: ArtifactTier,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Optional overlay, drafter, or vision encoder component of a `Recipe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeComponent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ArtifactTier>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl RecipeComponent {
+    fn validate(&self, context: &str) -> Result<(), CoreError> {
+        if is_blank_or_whitespace(&self.source) || self.source.contains("..") {
+            return Err(validation(format!(
+                "{context}.source must be a non-empty string without whitespace or `..`: {}",
+                self.source
+            )));
+        }
+        if let Some(sha256) = &self.sha256
+            && !is_sha256_hex_ci(sha256)
+        {
+            return Err(validation(format!(
+                "{context}.sha256 must be 64 hex characters"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Expected unified-RAM footprint of a `Recipe`.
@@ -464,10 +542,18 @@ pub struct Recipe {
     pub name: String,
     pub engine: Engine,
     pub context_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub memory: RecipeMemory,
     #[serde(default)]
     pub launch: RecipeLaunch,
     pub artifacts: Vec<RecipeArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<RecipeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<RecipeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<RecipeComponent>,
 }
 
 impl Recipe {
@@ -518,6 +604,14 @@ impl Recipe {
                 )));
             }
         }
+        if let Some(sha256) = &self.sha256
+            && !is_sha256_hex_ci(sha256)
+        {
+            return Err(validation(format!(
+                "recipe {} sha256 must be 64 hex characters",
+                self.id
+            )));
+        }
         if self.artifacts.is_empty() {
             return Err(validation("recipe artifacts must not be empty".to_string()));
         }
@@ -534,6 +628,22 @@ impl Recipe {
                     artifact.source
                 )));
             }
+            if let Some(sha256) = &artifact.sha256
+                && !is_sha256_hex_ci(sha256)
+            {
+                return Err(validation(format!(
+                    "{context}.sha256 must be 64 hex characters"
+                )));
+            }
+        }
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            overlay.validate(&format!("recipe overlays[{index}]"))?;
+        }
+        if let Some(drafter) = &self.drafter {
+            drafter.validate("recipe drafter")?;
+        }
+        if let Some(vision) = &self.vision {
+            vision.validate("recipe vision")?;
         }
         Ok(())
     }
@@ -921,13 +1031,96 @@ source = "local://crucible-kv/qwen4-exl3"
 
     #[test]
     fn recipe_rejects_empty_artifacts_and_zero_context() {
-        let no_artifacts = LIBOSMOS_RECIPE_TOML.replace(
-            "\n[[artifacts]]\nkind = \"weights\"\ntier = \"model_dir\"\nsource = \"hf://mrsirg97-rgb/osmos-packs/muse-glimmer-1.5\"\n",
-            "\n",
+        let no_artifacts = LIBOSMOS_RECIPE_TOML
+            .replace(
+                "[memory]\n",
+                "artifacts = []\n\n[memory]\n",
+            )
+            .replace(
+                "\n[[artifacts]]\nkind = \"weights\"\ntier = \"model_dir\"\nsource = \"hf://mrsirg97-rgb/osmos-packs/muse-glimmer-1.5\"\n",
+                "\n",
+            );
+        let err = Recipe::from_toml(&no_artifacts).expect_err("empty artifacts should fail");
+        assert!(
+            err.to_string()
+                .contains("recipe artifacts must not be empty"),
+            "unexpected error: {err}"
         );
-        assert!(Recipe::from_toml(&no_artifacts).is_err());
         let zero_context = LIBOSMOS_RECIPE_TOML.replace("1048576", "0");
         assert!(Recipe::from_toml(&zero_context).is_err());
+    }
+
+    #[test]
+    fn config_rejects_equivalent_tier_store_paths() {
+        let raw = VALID_CONFIG_TOML
+            .replace("/opt/strixd/models", "models")
+            .replace("/opt/strixd/nvme-tier", "./models");
+        let err = StrixdConfig::from_toml(&raw).expect_err("equivalent tier paths should fail");
+        assert!(
+            err.to_string().contains("must differ"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn runner_manifest_rejects_hostless_url_and_extra_repo_segment() {
+        let hostless_index = RUNNERS_JSON.replace(
+            "https://nightly.repo.amd.com/rocm/core/tarball/",
+            "https://",
+        );
+        assert!(RunnerManifest::from_json(&hostless_index).is_err());
+
+        let hostless_release = RUNNERS_JSON.replace(
+            "\"nightly\": null, \"verified\": null}\n    },\n    {\n      \"id\": \"project-maya-vulkan\"",
+            "\"nightly\": {\"url\": \"https://\"}, \"verified\": null}\n    },\n    {\n      \"id\": \"project-maya-vulkan\"",
+        );
+        assert!(RunnerManifest::from_json(&hostless_release).is_err());
+
+        let extra_segment = RUNNERS_JSON.replace("mrsirg97-rgb/libosmos", "owner/repo/extra");
+        assert!(RunnerManifest::from_json(&extra_segment).is_err());
+    }
+
+    #[test]
+    fn recipe_parses_optional_sha256_overlays_drafter_and_vision() {
+        let sha = sample_sha256();
+        let raw = format!(
+            r#"
+schema = "strixd.recipe.v1"
+id = "libosmos/muse-glimmer-1.5"
+name = "Meta Muse-Glimmer-1.5-30B (libosmos)"
+engine = "libosmos"
+context_length = 1048576
+sha256 = "{sha}"
+
+[memory]
+estimated_ram_gib = 23.1
+min_host_ram_gib = 32
+
+[drafter]
+tier = "model_dir"
+source = "hf://mrsirg97-rgb/osmos-packs/dflash2"
+sha256 = "{sha}"
+
+[vision]
+source = "hf://mrsirg97-rgb/osmos-packs/vit"
+
+[[overlays]]
+tier = "model_dir"
+source = "hf://mrsirg97-rgb/osmos-packs/q5k-dense"
+
+[[artifacts]]
+kind = "weights"
+tier = "model_dir"
+source = "hf://mrsirg97-rgb/osmos-packs/muse-glimmer-1.5"
+sha256 = "{sha}"
+"#
+        );
+        let recipe = Recipe::from_toml(&raw).expect("recipe with optional components");
+        assert_eq!(recipe.sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(recipe.overlays.len(), 1);
+        assert!(recipe.drafter.is_some());
+        assert!(recipe.vision.is_some());
+        assert_eq!(recipe.artifacts[0].sha256.as_deref(), Some(sha.as_str()));
     }
 
     #[test]
