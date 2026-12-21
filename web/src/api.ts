@@ -303,14 +303,98 @@ export function assertSameOriginPath(path: string): void {
   }
 }
 
-async function request<T>(rawPath: string, init?: RequestInit): Promise<T> {
-  assertSameOriginPath(rawPath);
-  // Rebuild the URL from validated parts (never fetch the raw
-  // caller string): origin is empty (same-origin relative), and the
-  // pathname is the validated rawPath — a fresh string value the
-  // analyzer can see was constructed, not tainted-passthrough.
-  const url = new URL(rawPath, window.location.origin);
-  const path = url.pathname + url.search;
+type ApiKind =
+  | "doctor"
+  | "slots"
+  | "slotPin"
+  | "slotUnload"
+  | "slotLogs"
+  | "recipes"
+  | "runners"
+  | "routes"
+  | "downloads"
+  | "downloadCreate"
+  | "chats"
+  | "chatCreate"
+  | "chatGet"
+  | "chatUpdate"
+  | "chatDelete"
+  | "chatMessages"
+  | "chatMessageCreate"
+  | "prompts"
+  | "promptCreate"
+  | "promptGet"
+  | "promptUpdate"
+  | "promptDelete"
+  | "benchmarks"
+  | "benchmarkCreate"
+  | "gateReport";
+
+/// Closed endpoint dispatch: the fetch URL is derived ONLY from the
+/// kind + encoded path segments below — never from a caller-supplied
+/// path string — so request forgery via tainted input cannot occur
+/// (segments are `encodeURIComponent`-escaped path components).
+function endpointPath(kind: ApiKind, segments: string[]): string {
+  const seg = (value: string): string => encodeURIComponent(value);
+  switch (kind) {
+    case "doctor":
+      return "/api/v1/doctor";
+    case "slots":
+      return "/api/v1/slots";
+    case "slotPin":
+      return `/api/v1/slots/${seg(segments[0] ?? "")}/pin`;
+    case "slotUnload":
+      return `/api/v1/slots/${seg(segments[0] ?? "")}`;
+    case "slotLogs":
+      return `/api/v1/slots/${seg(segments[0] ?? "")}/logs`;
+    case "recipes":
+      return "/api/v1/recipes";
+    case "runners":
+      return segments[0] !== undefined && segments[0].length > 0
+        ? `/api/v1/runners?${segments[0]}`
+        : "/api/v1/runners";
+    case "routes":
+      return "/api/v1/routes";
+    case "downloads":
+      return "/api/v1/downloads";
+    case "downloadCreate":
+      return "/api/v1/downloads";
+    case "chats":
+      return "/api/v1/chats";
+    case "chatCreate":
+      return "/api/v1/chats";
+    case "chatGet":
+      return `/api/v1/chats/${seg(segments[0] ?? "")}`;
+    case "chatUpdate":
+      return `/api/v1/chats/${seg(segments[0] ?? "")}`;
+    case "chatDelete":
+      return `/api/v1/chats/${seg(segments[0] ?? "")}`;
+    case "chatMessages":
+      return `/api/v1/chats/${seg(segments[0] ?? "")}/messages`;
+    case "chatMessageCreate":
+      return `/api/v1/chats/${seg(segments[0] ?? "")}/messages`;
+    case "prompts":
+      return "/api/v1/prompts";
+    case "promptCreate":
+      return "/api/v1/prompts";
+    case "promptGet":
+      return `/api/v1/prompts/${seg(segments[0] ?? "")}`;
+    case "promptUpdate":
+      return `/api/v1/prompts/${seg(segments[0] ?? "")}`;
+    case "promptDelete":
+      return `/api/v1/prompts/${seg(segments[0] ?? "")}`;
+    case "benchmarks":
+      return "/api/v1/benchmarks";
+    case "benchmarkCreate":
+      return "/api/v1/benchmarks";
+    case "gateReport":
+      return "/api/v1/benchmarks/gate-report";
+  }
+}
+
+async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit): Promise<T> {
+  const path = endpointPath(kind, segments);
+  assertSameOriginPath(path);
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -337,32 +421,32 @@ async function request<T>(rawPath: string, init?: RequestInit): Promise<T> {
 }
 
 export function getDoctor(): Promise<DoctorReport> {
-  return request<DoctorReport>("/api/v1/doctor");
+  return request<DoctorReport>("doctor", []);
 }
 
 export function getSlots(): Promise<Slot[]> {
-  return request<Slot[]>("/api/v1/slots");
+  return request<Slot[]>("slots", []);
 }
 
 export function pinSlot(id: string, pinned: boolean): Promise<{ id: string; pinned: boolean }> {
-  return request<{ id: string; pinned: boolean }>(`/api/v1/slots/${encodeURIComponent(id)}/pin`, {
+  return request<{ id: string; pinned: boolean }>("slotPin", [id], {
     method: "POST",
     body: JSON.stringify({ pinned }),
   });
 }
 
 export function unloadSlot(id: string): Promise<{ id: string; unloaded: boolean }> {
-  return request<{ id: string; unloaded: boolean }>(`/api/v1/slots/${encodeURIComponent(id)}`, {
+  return request<{ id: string; unloaded: boolean }>("slotUnload", [id], {
     method: "DELETE",
   });
 }
 
 export function getSlotLogs(id: string): Promise<SlotLogs> {
-  return request<SlotLogs>(`/api/v1/slots/${encodeURIComponent(id)}/logs`);
+  return request<SlotLogs>("slotLogs", [id]);
 }
 
 export function getRecipes(): Promise<Recipe[]> {
-  return request<Recipe[]>("/api/v1/recipes");
+  return request<Recipe[]>("recipes", []);
 }
 
 export function getRunners(channel?: ChannelName, engine?: string): Promise<RunnerManifest> {
@@ -374,23 +458,22 @@ export function getRunners(channel?: ChannelName, engine?: string): Promise<Runn
     params.set("engine", engine.trim());
   }
   const query = params.toString();
-  const path = query.length > 0 ? `/api/v1/runners?${query}` : "/api/v1/runners";
-  return request<RunnerManifest>(path);
+  return request<RunnerManifest>("runners", query.length > 0 ? [query] : []);
 }
 
 export function getRoutes(): Promise<Route[]> {
-  return request<Route[]>("/api/v1/routes");
+  return request<Route[]>("routes", []);
 }
 
 export function createRoute(route: Route): Promise<Route> {
-  return request<Route>("/api/v1/routes", {
+  return request<Route>("routes", [], {
     method: "POST",
     body: JSON.stringify({ alias: route.alias, recipe_ids: route.recipe_ids }),
   });
 }
 
 export function getDownloads(): Promise<DownloadRecord[]> {
-  return request<DownloadRecord[]>("/api/v1/downloads");
+  return request<DownloadRecord[]>("downloads", []);
 }
 
 export function createChat(input: CreateChatInput): Promise<ChatRecord> {
@@ -404,32 +487,32 @@ export function createChat(input: CreateChatInput): Promise<ChatRecord> {
   if (input.recipe_id !== undefined) {
     body.recipe_id = input.recipe_id;
   }
-  return request<ChatRecord>("/api/v1/chats", {
+  return request<ChatRecord>("chatCreate", [], {
     method: "POST",
     body: JSON.stringify(body),
   });
 }
 
 export function listChats(): Promise<ChatRecord[]> {
-  return request<ChatRecord[]>("/api/v1/chats");
+  return request<ChatRecord[]>("chats", []);
 }
 
 export function updateChat(
   id: string,
   input: { title?: string; route_alias?: string; recipe_id?: string },
 ): Promise<ChatRecord> {
-  return request<ChatRecord>(`/api/v1/chats/${encodeURIComponent(id)}`, {
+  return request<ChatRecord>("chatUpdate", [id], {
     method: "PUT",
     body: JSON.stringify(input),
   });
 }
 
 export function getChat(id: string): Promise<ChatRecord> {
-  return request<ChatRecord>(`/api/v1/chats/${encodeURIComponent(id)}`);
+  return request<ChatRecord>("chatGet", [id]);
 }
 
 export function listMessages(chatId: string): Promise<ChatMessageRecord[]> {
-  return request<ChatMessageRecord[]>(`/api/v1/chats/${encodeURIComponent(chatId)}/messages`);
+  return request<ChatMessageRecord[]>("chatMessages", [chatId]);
 }
 
 export function postMessage(
@@ -437,59 +520,59 @@ export function postMessage(
   role: string,
   content: string,
 ): Promise<ChatMessageRecord> {
-  return request<ChatMessageRecord>(`/api/v1/chats/${encodeURIComponent(chatId)}/messages`, {
+  return request<ChatMessageRecord>("chatMessageCreate", [chatId], {
     method: "POST",
     body: JSON.stringify({ role, content }),
   });
 }
 
 export function deleteChat(id: string): Promise<{ id: string; deleted: boolean }> {
-  return request<{ id: string; deleted: boolean }>(`/api/v1/chats/${encodeURIComponent(id)}`, {
+  return request<{ id: string; deleted: boolean }>("chatDelete", [id], {
     method: "DELETE",
   });
 }
 
 export function createPrompt(input: CreatePromptInput): Promise<PromptRecord> {
-  return request<PromptRecord>("/api/v1/prompts", {
+  return request<PromptRecord>("promptCreate", [], {
     method: "POST",
     body: JSON.stringify(input),
   });
 }
 
 export function listPrompts(): Promise<PromptRecord[]> {
-  return request<PromptRecord[]>("/api/v1/prompts");
+  return request<PromptRecord[]>("prompts", []);
 }
 
 export function getPrompt(id: string): Promise<PromptRecord> {
-  return request<PromptRecord>(`/api/v1/prompts/${encodeURIComponent(id)}`);
+  return request<PromptRecord>("promptGet", [id]);
 }
 
 export function updatePrompt(id: string, input: UpdatePromptInput): Promise<PromptRecord> {
-  return request<PromptRecord>(`/api/v1/prompts/${encodeURIComponent(id)}`, {
+  return request<PromptRecord>("promptUpdate", [id], {
     method: "PUT",
     body: JSON.stringify(input),
   });
 }
 
 export function deletePrompt(id: string): Promise<{ id: string; deleted: boolean }> {
-  return request<{ id: string; deleted: boolean }>(`/api/v1/prompts/${encodeURIComponent(id)}`, {
+  return request<{ id: string; deleted: boolean }>("promptDelete", [id], {
     method: "DELETE",
   });
 }
 
 export function listBenchmarks(): Promise<BenchmarkRecord[]> {
-  return request<BenchmarkRecord[]>("/api/v1/benchmarks");
+  return request<BenchmarkRecord[]>("benchmarks", []);
 }
 
 export function createBenchmark(input: CreateBenchmarkInput): Promise<BenchmarkRecord> {
-  return request<BenchmarkRecord>("/api/v1/benchmarks", {
+  return request<BenchmarkRecord>("benchmarkCreate", [], {
     method: "POST",
     body: JSON.stringify(input),
   });
 }
 
 export function createGateReport(payload: GateReportRequest): Promise<GateReport> {
-  return request<GateReport>("/api/v1/benchmarks/gate-report", {
+  return request<GateReport>("gateReport", [], {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -503,7 +586,7 @@ export function createDownload(input: {
   sha256?: string;
   recipe_id?: string;
 }): Promise<DownloadRecord> {
-  return request<DownloadRecord>("/api/v1/downloads", {
+  return request<DownloadRecord>("downloadCreate", [], {
     method: "POST",
     body: JSON.stringify({
       source: input.source,
