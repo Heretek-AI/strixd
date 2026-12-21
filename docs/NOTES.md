@@ -2050,3 +2050,34 @@ only (bounded polls, no sleep-as-sync). Test-harness note:
 `serve_wiring` now includes shared `tests/common` (dead mock
 helpers carry `#[allow(dead_code)]`, matching existing items).
 
+## S-36 strixd mirror (recipes PR #17) — `memory.context_assumption`
+
+Verified read-only against sibling
+`origin/feat/issue-10-context-envelope-advisory` (`f793a4e`):
+`schemas/recipe.schema.json` `memory.context_assumption` is an
+optional integer with minimum 1, advisory only (absence warns the
+footprint estimate declares no context budget; a value below
+`context_length` warns the estimate may understate KV — never
+clamps `context_length`); sibling `validate-recipes.py` allows the
+key in `MEMORY_KEYS` and errors on a non-positive-integer value.
+No naming mismatch: the sibling key is `memory.context_assumption`,
+mirrored exactly.
+
+Decision: `RecipeMemory.context_assumption: Option<u64>`
+(`#[serde(default, skip_serializing_if = "Option::is_none")]`
+in `strixd-core`), validated `> 0` when present in `Recipe::
+validate()` with an error naming `memory.context_assumption`
+(mirroring `min_host_ram_gib`). `RecipeMemory` keeps
+`deny_unknown_fields`, so the field is now accepted by both
+`Recipe::from_toml` and `RecipeCatalog::from_json`; absent stays
+valid and is omitted on serialization. No advisory warning is
+emitted by strixd — the sibling validator owns the warning; this
+mirror only accepts the field. Executed check: a throwaway test
+(run, then removed) parsed all 19 TOMLs from the sibling branch
+(extracted via `git archive` to gitignored `.scratch/`) through
+`Recipe::from_toml` — 19/19 passed (0 carried the field yet), and
+an injected `context_assumption = 4096` on a sibling shape parsed
+as `Some(4096)`. Core regression tests cover present-valid
+(parse+validate+round-trip), zero rejected via `validate()`, and
+absent (parses, validates, omitted on round-trip).
+

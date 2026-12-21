@@ -960,6 +960,7 @@ mod tests {
             memory: RecipeMemory {
                 estimated_ram_gib,
                 min_host_ram_gib: 32,
+                context_assumption: None,
             },
             launch: RecipeLaunch {
                 extra_args: Vec::new(),

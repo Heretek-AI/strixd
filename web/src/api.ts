@@ -66,6 +66,7 @@ interface RecipeArtifact {
 interface RecipeMemory {
   estimated_ram_gib: number;
   min_host_ram_gib: number;
+  context_assumption?: number;
 }
 
 interface RecipeLaunch {
