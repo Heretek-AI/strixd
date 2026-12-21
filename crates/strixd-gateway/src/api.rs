@@ -303,11 +303,86 @@ async fn unload_slot(State(state): State<GatewayState>, Path(id): Path<String>) 
     }
 }
 
+/// SSE stream of slot log lines: emits the current snapshot, then
+/// polls the backend (adapter-funded interval) for new lines until
+/// the client disconnects (stream drop cancels the unfold future).
+/// Unknown slots 404 BEFORE the stream starts.
 async fn slot_logs(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
-    match state.backend.slot_logs(&id).await {
-        Ok(lines) => Json(json!({ "slot_id": id, "lines": lines })).into_response(),
-        Err(error) => backend_error(&error),
+    let first = match state.backend.slot_logs(&id).await {
+        Ok(lines) => lines,
+        Err(error) => return backend_error(&error),
+    };
+    let initial = LogStreamState {
+        backend: std::sync::Arc::clone(&state.backend),
+        slot_id: id,
+        seen: first.len(),
+        pending: std::collections::VecDeque::from(first),
+        poll_interval: state.telemetry_interval,
+        done: false,
+    };
+    let stream =
+        futures_util::stream::unfold(initial, |state| async move { pull_log_lines(state).await });
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let _ = builder.headers_mut();
+    builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        backend_error(&GatewayError::InvalidConfig("invalid log stream".into()))
+    })
+}
+
+struct LogStreamState {
+    backend: std::sync::Arc<dyn crate::SlotBackend>,
+    slot_id: String,
+    seen: usize,
+    pending: std::collections::VecDeque<String>,
+    poll_interval: Duration,
+    done: bool,
+}
+
+/// One SSE log frame: `data: {"slot_id":...,"line":...}`.
+fn log_line_payload(slot_id: &str, line: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::json!({"slot_id": slot_id, "line": line})
+    )
+}
+
+async fn pull_log_lines(
+    mut state: LogStreamState,
+) -> Option<(
+    Result<Bytes, Box<dyn std::error::Error + Send + Sync>>,
+    LogStreamState,
+)> {
+    if state.done {
+        return None;
     }
+    if let Some(line) = state.pending.pop_front() {
+        return Some((
+            Ok(Bytes::from(log_line_payload(&state.slot_id, &line))),
+            state,
+        ));
+    }
+    if let Ok(lines) = state.backend.slot_logs(&state.slot_id).await {
+        if lines.len() > state.seen {
+            state.pending.extend(lines[state.seen..].iter().cloned());
+            state.seen = lines.len();
+            let line = state.pending.pop_front().expect("just extended");
+            return Some((
+                Ok(Bytes::from(log_line_payload(&state.slot_id, &line))),
+                state,
+            ));
+        }
+        // No new lines (or ring trimmed): emit heartbeat comment.
+        tokio::time::sleep(state.poll_interval).await;
+        return Some((Ok(Bytes::from(": keep-alive\n\n")), state));
+    }
+    state.done = true;
+    None
 }
 
 async fn list_recipes(State(state): State<GatewayState>) -> Response {
@@ -508,19 +583,23 @@ async fn create_download(
     } else {
         request.source.clone()
     };
-    let resolve_source = request
-        .dest_path
-        .clone()
-        .unwrap_or_else(|| request.source.clone());
-    let artifact = RecipeArtifact {
-        kind: "weights".to_string(),
-        tier,
-        source: resolve_source,
-        revision: None,
-        sha256: request.sha256.clone(),
-    };
     let manager = TierStoreManager::new(state.config.tier_store.clone());
-    let dest = match manager.resolve(&artifact) {
+    // Explicit dest_path resolves LITERALLY (`model.gguf@v2` stays
+    // `model.gguf@v2`); source-name parsing (incl. `@revision`
+    // stripping) applies only when dest_path is absent.
+    let dest_result = if let Some(file_name) = &request.dest_path {
+        manager.resolve_literal(tier, file_name)
+    } else {
+        let artifact = RecipeArtifact {
+            kind: "weights".to_string(),
+            tier,
+            source: request.source.clone(),
+            revision: None,
+            sha256: request.sha256.clone(),
+        };
+        manager.resolve(&artifact)
+    };
+    let dest = match dest_result {
         Ok(dest) => dest,
         Err(strixd_runtime::RuntimeError::TierNotConfigured) => {
             return api_error(
@@ -555,13 +634,27 @@ async fn create_download(
     let sha256 = request.sha256.clone();
     let response_record = draft.clone();
     tokio::spawn(async move {
-        let _ = download_to_tier(store, draft, download_url, dest, sha256).await;
+        if let Err(message) =
+            download_to_tier(&store, draft.clone(), download_url, dest, sha256).await
+        {
+            // Settle preflight failures (e.g. DestinationBusy) on the
+            // draft row — EXCEPT PublishPersistFailed, where bytes
+            // were already published and the row must not be failed.
+            if !message.starts_with("published bytes but completion persistence failed")
+                && let Ok(Some(mut record)) = store.get_download(&draft.id).await
+                && record.state == "pending"
+            {
+                record.state = "failed".to_string();
+                record.updated_at = now_ms();
+                let _ = store.update_download(&record).await;
+            }
+        }
     });
     created_json(download_json(&response_record))
 }
 
 async fn download_to_tier(
-    store: Store,
+    store: &Store,
     draft: DownloadRecord,
     url: String,
     dest: PathBuf,
@@ -580,7 +673,7 @@ async fn download_to_tier(
     };
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     downloader
-        .download(&url, &dest, sha256, progress_tx, Some((&store, draft)))
+        .download(&url, &dest, sha256, progress_tx, Some((store, draft)))
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -876,29 +969,34 @@ async fn update_prompt(
         Ok(store) => store,
         Err(response) => return response,
     };
-    let mut record = match store.get_prompt(&id).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return not_found(&format!("prompt {id} not found")),
-        Err(error) => return store_failure(&error),
-    };
-    if let Some(title) = request.title {
-        if title.trim().is_empty() {
-            return bad_request("title must not be empty");
-        }
-        record.title = title;
+    // Single atomic merge UPDATE: only present fields change, in
+    // SQL — overlapping edits to different fields cannot revert
+    // each other (no read-modify-write of the whole row).
+    if let Some(title) = &request.title
+        && title.trim().is_empty()
+    {
+        return bad_request("title must not be empty");
     }
-    if let Some(body) = request.body {
-        if body.trim().is_empty() {
-            return bad_request("body must not be empty");
-        }
-        record.body = body;
+    if let Some(body) = &request.body
+        && body.trim().is_empty()
+    {
+        return bad_request("body must not be empty");
     }
-    if let Some(system_prompt) = request.system_prompt {
-        record.system_prompt = Some(system_prompt);
-    }
-    record.updated_at = now_ms();
-    match store.update_prompt(&record).await {
-        Ok(true) => Json(prompt_json(&record)).into_response(),
+    match store
+        .merge_prompt_fields(
+            &id,
+            request.title.as_deref(),
+            request.body.as_deref(),
+            request.system_prompt.as_deref(),
+            now_ms(),
+        )
+        .await
+    {
+        Ok(true) => match store.get_prompt(&id).await {
+            Ok(Some(record)) => Json(prompt_json(&record)).into_response(),
+            Ok(None) => not_found(&format!("prompt {id} not found")),
+            Err(error) => store_failure(&error),
+        },
         Ok(false) => not_found(&format!("prompt {id} not found")),
         Err(error) => store_failure(&error),
     }

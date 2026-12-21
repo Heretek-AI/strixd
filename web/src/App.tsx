@@ -12,6 +12,7 @@ import {
   percentUsed,
   pinSlot,
   type Slot,
+  streamTelemetry,
   type TelemetrySnapshot,
   totalEstimatedBytes,
   unloadSlot,
@@ -61,15 +62,20 @@ function useTelemetry(): TelemetrySnapshot | null {
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot | null>(null);
 
   useEffect(() => {
-    const source = new EventSource("/api/v1/telemetry/stream");
-    source.onmessage = (event) => {
-      setSnapshot(JSON.parse(event.data) as TelemetrySnapshot);
-    };
-    source.onerror = () => {
-      setSnapshot(null);
-    };
+    const controller = new AbortController();
+    let cancelled = false;
+    streamTelemetry(controller.signal, (next) => {
+      if (!cancelled) {
+        setSnapshot(next);
+      }
+    }).catch(() => {
+      if (!cancelled) {
+        setSnapshot(null);
+      }
+    });
     return () => {
-      source.close();
+      cancelled = true;
+      controller.abort();
     };
   }, []);
 
@@ -278,7 +284,11 @@ function SlotCard({ slot }: { slot: Slot }) {
 
 function Dashboard() {
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
-  const slotsQuery = useQuery({ queryKey: ["slots"], queryFn: getSlots });
+  const slotsQuery = useQuery({
+    queryKey: ["slots"],
+    queryFn: getSlots,
+    refetchInterval: 5000,
+  });
   const telemetry = useTelemetry();
   const slots = slotsQuery.data ?? [];
 

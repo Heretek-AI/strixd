@@ -9,10 +9,12 @@ import {
   clearToken,
   createBenchmark,
   createChat,
+  createDownload,
   createGateReport,
   createPrompt,
   createRoute,
   type DownloadRecord,
+  type DownloadTier,
   deleteChat,
   deletePrompt,
   exportChatJson,
@@ -38,6 +40,7 @@ import {
   parseRecipeIds,
   percentUsed,
   postMessage,
+  type Recipe,
   saveToken,
   shortDigest,
   streamChatCompletion,
@@ -108,6 +111,7 @@ function DownloadRow({ download }: { download: DownloadRecord }) {
 }
 
 export function ModelsView() {
+  const queryClient = useQueryClient();
   const recipesQuery = useQuery({ queryKey: ["recipes"], queryFn: getRecipes });
   const downloadsQuery = useQuery({
     queryKey: ["downloads"],
@@ -211,7 +215,100 @@ export function ModelsView() {
           <DownloadRow key={download.id} download={download} />
         ))}
       </ul>
+
+      <DownloadCreateForm
+        recipes={recipesQuery.data ?? []}
+        onCreated={async () => {
+          await queryClient.invalidateQueries({ queryKey: ["downloads"] });
+        }}
+      />
     </section>
+  );
+}
+
+/// Start-download form: source URL (or pick a Recipe artifact) plus
+/// an explicit `model_dir` vs `nvme_tier_dir` Tier Store selector,
+/// mirroring the gateway's `tier` field on `POST /api/v1/downloads`.
+function DownloadCreateForm({
+  recipes,
+  onCreated,
+}: {
+  recipes: Recipe[];
+  onCreated: () => Promise<void>;
+}) {
+  const [source, setSource] = useState("");
+  const [tier, setTier] = useState<DownloadTier>("model_dir");
+  const [formError, setFormError] = useState<string | null>(null);
+  const mutation = useMutation({
+    mutationFn: () => createDownload({ source: source.trim(), tier }),
+    onSuccess: async () => {
+      setSource("");
+      setFormError(null);
+      await onCreated();
+    },
+    onError: (error) => setFormError(errorMessage(error)),
+  });
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (source.trim().length === 0) {
+      setFormError("Source URL must not be empty.");
+      return;
+    }
+    setFormError(null);
+    mutation.mutate();
+  }
+
+  return (
+    <form onSubmit={onSubmit} className="mt-8 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+      <h3 className="font-medium">Download into Tier Store</h3>
+      <p className="mt-1 text-sm text-zinc-400">
+        Choose the Tier Store area: <code className="font-mono text-xs">model_dir</code> for general
+        weights, <code className="font-mono text-xs">nvme_tier_dir</code> for high-throughput NVMe
+        artifacts.
+      </p>
+      <div className="mt-3 grid gap-3 md:grid-cols-[1fr_12rem_auto]">
+        <label className="block text-sm">
+          <span className="text-zinc-400">Source URL</span>
+          <input
+            value={source}
+            onChange={(event) => setSource(event.target.value)}
+            placeholder="https://…/model.gguf or hf://owner/repo/path"
+            className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+          />
+        </label>
+        <label className="block text-sm">
+          <span className="text-zinc-400">Tier Store area</span>
+          <select
+            aria-label="Tier Store area"
+            value={tier}
+            onChange={(event) => setTier(event.target.value as DownloadTier)}
+            className="mt-1 block w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+          >
+            <option value="model_dir">model_dir (general)</option>
+            <option value="nvme_tier_dir">nvme_tier_dir (NVMe)</option>
+          </select>
+        </label>
+        <button
+          type="submit"
+          disabled={mutation.isPending || source.trim().length === 0}
+          className="self-end rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
+        >
+          {mutation.isPending ? "Starting…" : "Start download"}
+        </button>
+      </div>
+      {recipes.length > 0 ? (
+        <p className="mt-2 text-xs text-zinc-500">
+          Tip: copy a Recipe artifact source above; tiers listed on each Recipe card show where its
+          bytes belong.
+        </p>
+      ) : null}
+      {formError !== null ? (
+        <p className="mt-3 text-sm text-red-300" role="alert">
+          {formError}
+        </p>
+      ) : null}
+    </form>
   );
 }
 
@@ -232,6 +329,11 @@ export function RunnersView() {
       <p className="mt-1 text-sm text-zinc-400">
         A Runner is a versioned, ROCm-pinned packaged build of an Engine. Pick a Channel to see
         which Runners have a release published to it.
+      </p>
+      <p className="mt-1 text-sm text-zinc-500">
+        Execution mode (native vs container) and ROCm version pinning are gateway-global today
+        (config `execution_mode` / the ROCm base above) — no per-Runner launch endpoint exists yet,
+        so this view is read-only for them rather than showing inert toggles.
       </p>
 
       <fieldset className="mt-4 flex gap-2">
@@ -359,6 +461,7 @@ export function RoutesView() {
   const [formError, setFormError] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState("");
   const [tokenStored, setTokenStored] = useState<boolean>(() => hasStoredToken());
+  const [tokenError, setTokenError] = useState<string | null>(null);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080";
 
@@ -388,19 +491,25 @@ export function RoutesView() {
     createRouteMutation.mutate({ alias: trimmedAlias, recipe_ids: recipeIds });
   }
 
-  function onSaveToken() {
+  async function onSaveToken() {
     if (tokenInput.trim().length > 0 && !saveToken(tokenInput)) {
-      setFormError("Token rejected: use printable ASCII without spaces.");
+      setTokenError("Token rejected: use printable ASCII without spaces.");
       return;
     }
+    setTokenError(null);
     setTokenStored(hasStoredToken());
     setTokenInput("");
+    // Refresh authenticated queries so a saved token takes effect
+    // immediately (routes/doctor/slots/recipes/runners/downloads).
+    await queryClient.invalidateQueries();
   }
 
-  function onClearToken() {
+  async function onClearToken() {
     clearToken();
+    setTokenError(null);
     setTokenStored(hasStoredToken());
     setTokenInput("");
+    await queryClient.invalidateQueries();
   }
 
   async function onCopy(text: string, label: string) {
@@ -509,9 +618,14 @@ export function RoutesView() {
         <p className="mt-1 text-sm text-zinc-400">
           On a loopback bind no key is needed. When the gateway requires one, paste your bearer
           token here: it is stored only in this browser (`localStorage` key `strixd-token`) and sent
-          as an `Authorization: Bearer` header on management requests. EventSource telemetry cannot
-          send that header, so Dashboard telemetry needs a loopback bind.
+          as an `Authorization: Bearer` header on management requests — including the Dashboard
+          telemetry stream, which is fetched with the same header.
         </p>
+        {tokenError !== null ? (
+          <p className="mt-2 text-sm text-red-300" role="alert">
+            {tokenError}
+          </p>
+        ) : null}
         <p className="mt-2 text-sm text-zinc-300">
           {tokenStored
             ? "A bearer token is stored in this browser."
@@ -570,7 +684,11 @@ export function RoutesView() {
 }
 
 export function LogsView() {
-  const slotsQuery = useQuery({ queryKey: ["slots"], queryFn: getSlots });
+  const slotsQuery = useQuery({
+    queryKey: ["slots"],
+    queryFn: getSlots,
+    refetchInterval: 5000,
+  });
   const [selectedSlotId, setSelectedSlotId] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLPreElement>(null);
@@ -578,11 +696,20 @@ export function LogsView() {
   const slots = slotsQuery.data ?? [];
   const firstSlotId = slots.length > 0 ? slots[0].id : "";
 
+  // Reconcile selection against the live Slot list: keep the
+  // current id while it exists; otherwise select the first
+  // available id, or clear when the list is empty.
   useEffect(() => {
-    if (selectedSlotId.length === 0 && firstSlotId.length > 0) {
+    if (slots.length === 0) {
+      if (selectedSlotId.length > 0) {
+        setSelectedSlotId("");
+      }
+      return;
+    }
+    if (!slots.some((slot) => slot.id === selectedSlotId)) {
       setSelectedSlotId(firstSlotId);
     }
-  }, [selectedSlotId, firstSlotId]);
+  }, [selectedSlotId, firstSlotId, slots]);
 
   const logsQuery = useQuery({
     queryKey: ["slot-logs", selectedSlotId],

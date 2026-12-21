@@ -357,9 +357,38 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
         .expect("pin missing request");
     assert_eq!(response.status().as_u16(), 404);
 
-    let (status, body) = get_json(&client, &format!("{base}/api/v1/slots/slot-1/logs")).await;
-    assert_eq!(status, 200);
-    assert_eq!(body["lines"], json!(["boot", "ready"]));
+    // Slot logs are an SSE stream: snapshot lines first, then
+    // keep-alive comments. Read a bounded prefix (the stream is
+    // open-ended by design) rather than the whole body.
+    let response = client
+        .get(format!("{base}/api/v1/slots/slot-1/logs"))
+        .send()
+        .await
+        .expect("logs request");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE log stream, got {content_type}"
+    );
+    let mut stream = response.bytes_stream();
+    let mut prefix = String::new();
+    while prefix.matches("data:").count() < 2 {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("log line within timeout")
+            .expect("log stream item")
+            .expect("log chunk");
+        prefix.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(prefix.contains("\"boot\""), "prefix: {prefix}");
+    assert!(prefix.contains("\"ready\""), "prefix: {prefix}");
+    drop(stream);
     let (status, _) = get_json(&client, &format!("{base}/api/v1/slots/missing/logs")).await;
     assert_eq!(status, 404);
 

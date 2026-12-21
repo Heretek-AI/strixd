@@ -846,26 +846,39 @@ pub fn estimated_bytes(ram_gib: f64) -> Result<u64, RuntimeError> {
 
 /// Serves starter-thread controls until a Stop confirms exit or the
 /// channel closes. Runs on the starter's current-thread runtime.
+///
+/// The channel receive is bridged through `spawn_blocking`: a plain
+/// blocking `recv()` here would starve the current-thread runtime,
+/// so the supervisor's log pumps (tokio tasks on THIS runtime)
+/// could never run and post-start output would never be collected.
+/// With the blocking recv offloaded, pumps run between controls.
 async fn serve_slot_controls(
     supervisor: &mut SlotSupervisor,
     control_rx: std::sync::mpsc::Receiver<SlotControl>,
 ) {
+    let shared = Arc::new(std::sync::Mutex::new(control_rx));
     loop {
-        match control_rx.recv() {
-            Ok(SlotControl::Stop { ack }) => {
+        let shared_recv = Arc::clone(&shared);
+        let received = tokio::task::spawn_blocking(move || {
+            shared_recv.lock().expect("control receiver lock").recv()
+        })
+        .await;
+        let Ok(control) = received else { break };
+        let Ok(control) = control else { break };
+        match control {
+            SlotControl::Stop { ack } => {
                 let stopped = supervisor.stop().await.is_ok() && supervisor.exit_confirmed();
                 let _ = ack.send(stopped);
                 if stopped {
                     break;
                 }
             }
-            Ok(SlotControl::Poll { ack }) => {
+            SlotControl::Poll { ack } => {
                 let _ = ack.send(supervisor.is_running());
             }
-            Ok(SlotControl::Logs { ack }) => {
+            SlotControl::Logs { ack } => {
                 let _ = ack.send(supervisor.log_lines());
             }
-            Err(_) => break,
         }
     }
 }
