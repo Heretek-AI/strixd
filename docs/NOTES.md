@@ -497,3 +497,31 @@ Re-review found two remaining bypasses, both fixed at root cause:
   standard `bytes */total` form so SHA-complete rows persist
   `total_bytes`; early-validation `failed` rows record the normalized
   expected `SHA-256`.
+
+## M4 — CodeRabbit round-1 fixes (destination lock, resume identity, rollback)
+
+Manual CodeRabbit review of PR #18 (7 threads, all verified):
+
+- **Destination lock.** A process-wide registry
+  (`DestinationGuard`, keyed by destination path, static so cloned
+  `Downloader`s share it) is acquired before `.part` inspection and
+  held through verification/rename; concurrent calls fail with
+  `DestinationBusy` instead of interleaving truncation/rename.
+- **Resume identity.** `.part` prefixes append only with a sidecar
+  (`<dest>.part.meta`) proving URL + validators; resumes send
+  `If-Range`, and a `200` answer (changed representation) restarts
+  clean. Unknown-identity prefixes are truncated, never appended.
+- **Slice rollback.** A streamed-slice mismatch truncates `.part`
+  back to the pre-response offset (`check_streamed_slice`) so
+  rejected bytes cannot enter a later completed artifact; transport
+  failures keep the valid prefix.
+- **HF revision encoding.** `hf_resolve_url` percent-encodes the
+  whole revision as one segment (`%2F` for slashes, mirroring
+  `huggingface_hub` `quote(..., safe="")`), and `TierStoreManager`
+  strips `@revision` before basename selection so `@refs/pr/1`
+  resolves to `model.gguf`, not `1`.
+- **Staging namespace.** Final destinations ending in `.part` are
+  rejected in both `resolve()` and `download()` (staging collision).
+- **Publish vs persist.** `finalize_part` returns `published=true`
+  only after rename; a completion-row failure after publication is
+  `PublishPersistFailed`, never marked `failed` afterwards.
