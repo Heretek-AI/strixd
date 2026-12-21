@@ -335,60 +335,66 @@ type ApiKind =
 /// path string — so request forgery via tainted input cannot occur
 /// (segments are `encodeURIComponent`-escaped path components).
 function endpointPath(kind: ApiKind, segments: string[]): string {
+  const seg = segments[0] ?? "";
   switch (kind) {
     case "doctor":
       return "/api/v1/doctor";
     case "slots":
       return "/api/v1/slots";
-    case "slotPin":
-      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/pin`;
-    case "slotUnload":
-      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}`;
-    case "slotLogs":
-      return `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`;
     case "recipes":
       return "/api/v1/recipes";
-    case "runners":
-      return segments[0] !== undefined && segments[0].length > 0
-        ? `/api/v1/runners?${segments[0]}`
-        : "/api/v1/runners";
     case "routes":
       return "/api/v1/routes";
     case "downloads":
-      return "/api/v1/downloads";
     case "downloadCreate":
       return "/api/v1/downloads";
     case "chats":
-      return "/api/v1/chats";
     case "chatCreate":
       return "/api/v1/chats";
-    case "chatGet":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
-    case "chatUpdate":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
-    case "chatDelete":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`;
-    case "chatMessages":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`;
-    case "chatMessageCreate":
-      return `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`;
     case "prompts":
-      return "/api/v1/prompts";
     case "promptCreate":
       return "/api/v1/prompts";
-    case "promptGet":
-      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
-    case "promptUpdate":
-      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
-    case "promptDelete":
-      return `/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`;
     case "benchmarks":
-      return "/api/v1/benchmarks";
     case "benchmarkCreate":
       return "/api/v1/benchmarks";
     case "gateReport":
       return "/api/v1/benchmarks/gate-report";
+    case "slotPin":
+      return `/api/v1/slots/${encodeURIComponent(seg)}/pin`;
+    case "slotUnload":
+      return `/api/v1/slots/${encodeURIComponent(seg)}`;
+    case "slotLogs":
+      return `/api/v1/slots/${encodeURIComponent(seg)}/logs`;
+    case "chatGet":
+    case "chatUpdate":
+    case "chatDelete":
+      return `/api/v1/chats/${encodeURIComponent(seg)}`;
+    case "chatMessages":
+    case "chatMessageCreate":
+      return `/api/v1/chats/${encodeURIComponent(seg)}/messages`;
+    case "promptGet":
+    case "promptUpdate":
+    case "promptDelete":
+      return `/api/v1/prompts/${encodeURIComponent(seg)}`;
+    case "runners":
+      return runnersPath(segments);
   }
+}
+
+/// Builds the runners query here via `URLSearchParams`
+/// (percent-encoded), never by interpolating a raw caller string.
+function runnersPath(segments: string[]): string {
+  const params = new URLSearchParams();
+  const channel = segments[0] ?? "";
+  const engine = segments[1] ?? "";
+  if (channel.length > 0) {
+    params.set("channel", channel);
+  }
+  if (engine.trim().length > 0) {
+    params.set("engine", engine.trim());
+  }
+  const query = params.toString();
+  return query.length > 0 ? `/api/v1/runners?${query}` : "/api/v1/runners";
 }
 
 async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit): Promise<T> {
@@ -449,15 +455,7 @@ export function getRecipes(): Promise<Recipe[]> {
 }
 
 export function getRunners(channel?: ChannelName, engine?: string): Promise<RunnerManifest> {
-  const params = new URLSearchParams();
-  if (channel !== undefined) {
-    params.set("channel", channel);
-  }
-  if (engine !== undefined && engine.trim().length > 0) {
-    params.set("engine", engine.trim());
-  }
-  const query = params.toString();
-  return request<RunnerManifest>("runners", query.length > 0 ? [query] : []);
+  return request<RunnerManifest>("runners", [channel ?? "", engine ?? ""]);
 }
 
 export function getRoutes(): Promise<Route[]> {
