@@ -2141,13 +2141,49 @@ mod tests {
     /// Health server that refuses (closes without responding) until
     /// `release` fires, then answers 200 — used to hold a startup in
     /// its health-wait so the caller future can be cancelled first.
-    async fn spawn_gated_health_server()
-    -> (u16, Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
+    /// Permit-storing one-shot latch for gated fake upstreams:
+    /// `release` is remembered even when it races ahead of the
+    /// waiter's registration (a bare `Notify::notify_waiters`
+    /// permit is lost in that race under parallel test load,
+    /// which flaked `cancelled_ensure_keeps_pending_*`).
+    #[derive(Debug, Default)]
+    struct GateLatch {
+        released: std::sync::atomic::AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl GateLatch {
+        fn release(&self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+
+        async fn wait(&self) {
+            loop {
+                if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                // Register the waiter BEFORE rechecking so a
+                // concurrent release cannot slip between the
+                // check above and the await (lost-wakeup race).
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    async fn spawn_gated_health_server() -> (u16, Arc<GateLatch>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind gated health");
         let port = listener.local_addr().expect("health addr").port();
-        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GateLatch::default());
         let gate_conn = Arc::clone(&gate);
         let handle = tokio::spawn(async move {
             loop {
@@ -2167,7 +2203,7 @@ mod tests {
                         .nth(1)
                         .is_some_and(|path| path.starts_with("/v1/models"));
                     if !is_models {
-                        gate.notified().await;
+                        gate.wait().await;
                     }
                     let _ = socket.write_all(&fake_response(&request)).await;
                     let _ = socket.flush().await;
@@ -2183,7 +2219,7 @@ mod tests {
     async fn spawn_fake_upstream(
         models_body: String,
         chat_body: String,
-        models_gate: Option<Arc<tokio::sync::Notify>>,
+        models_gate: Option<Arc<GateLatch>>,
     ) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -2202,7 +2238,7 @@ mod tests {
                     let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
                     let body = if path.starts_with("/v1/models") {
                         if let Some(gate) = &models_gate {
-                            gate.notified().await;
+                            gate.wait().await;
                         }
                         models_body
                     } else if path.starts_with("/v1/chat/completions") {
@@ -2374,7 +2410,7 @@ mod tests {
         // slot is observable in `Warming` via `list_slots` and
         // the dispatch predicate refuses it; after release it
         // finalizes to `Running`.
-        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GateLatch::default());
         let (port, server) = spawn_fake_upstream(
             MODELS_OK_BODY.to_string(),
             MODELS_OK_BODY.to_string(),
@@ -2422,7 +2458,7 @@ mod tests {
             !SlotScheduler::is_ready_for_dispatch(&warming),
             "Warming slot must refuse dispatch via the predicate"
         );
-        gate.notify_waiters();
+        gate.release();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut running = false;
         while tokio::time::Instant::now() < deadline {
@@ -3625,7 +3661,7 @@ mod tests {
     async fn warming_slot_never_tombstoned_while_child_alive() {
         // S-05 + S-04: a `Warming` slot whose child is alive is
         // never tombstoned (and never probed) by the tick.
-        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(GateLatch::default());
         let (port, server) = spawn_fake_upstream(
             MODELS_OK_BODY.to_string(),
             MODELS_OK_BODY.to_string(),
@@ -3685,7 +3721,7 @@ mod tests {
         assert_eq!(slow.state, SlotState::Warming);
         assert!(!slow.stalled, "Warming slots are never probe-flagged");
 
-        gate.notify_waiters();
+        gate.release();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if scheduler
@@ -3798,7 +3834,7 @@ mod tests {
         assert!(cancelled.is_err(), "caller future must time out first");
         // Pending reservation is visible+accounted immediately.
         assert_eq!(scheduler.used_bytes(), 20 * GIB);
-        gate.notify_waiters();
+        gate.release();
 
         // Reservation is accounted while startup continues detached.
         // (list_slots prunes/reconciles; Pending counts as used.)
