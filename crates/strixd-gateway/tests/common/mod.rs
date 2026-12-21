@@ -13,12 +13,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use strixd_core::{ApiKeyConfig, Engine, Route};
+use strixd_core::{ApiKeyConfig, Engine, Recipe, Route, Slot};
 use strixd_gateway::{GatewayState, SlotBackend, UpstreamTarget};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct Captured {
     pub method: String,
     pub path: String,
@@ -195,6 +196,11 @@ impl MockUpstream {
 pub struct MockBackend {
     target: Option<UpstreamTarget>,
     error: Option<String>,
+    /// Live-slot fixtures; interior mutex so pin/unload through
+    /// the backend trait are visible to later list calls.
+    slots: Arc<Mutex<Vec<Slot>>>,
+    logs: Vec<String>,
+    recipes: Vec<Recipe>,
 }
 
 #[allow(dead_code)]
@@ -206,6 +212,9 @@ impl MockBackend {
                 engine,
             }),
             error: None,
+            slots: Arc::new(Mutex::new(Vec::new())),
+            logs: Vec::new(),
+            recipes: Vec::new(),
         }
     }
 
@@ -213,6 +222,9 @@ impl MockBackend {
         Self {
             target: Some(UpstreamTarget { base_url, engine }),
             error: None,
+            slots: Arc::new(Mutex::new(Vec::new())),
+            logs: Vec::new(),
+            recipes: Vec::new(),
         }
     }
 
@@ -220,6 +232,9 @@ impl MockBackend {
         Self {
             target: None,
             error: Some(error.to_string()),
+            slots: Arc::new(Mutex::new(Vec::new())),
+            logs: Vec::new(),
+            recipes: Vec::new(),
         }
     }
 
@@ -227,7 +242,31 @@ impl MockBackend {
         Self {
             target: None,
             error: None,
+            slots: Arc::new(Mutex::new(Vec::new())),
+            logs: Vec::new(),
+            recipes: Vec::new(),
         }
+    }
+
+    /// Sets the live-slot fixtures returned by `list_slots`.
+    #[must_use]
+    pub fn with_slots(mut self, slots: Vec<Slot>) -> Self {
+        self.slots = Arc::new(Mutex::new(slots));
+        self
+    }
+
+    /// Sets the log lines returned by `slot_logs`.
+    #[must_use]
+    pub fn with_logs(mut self, logs: Vec<String>) -> Self {
+        self.logs = logs;
+        self
+    }
+
+    /// Sets the `Recipe`s returned by `recipes`.
+    #[must_use]
+    pub fn with_recipes(mut self, recipes: Vec<Recipe>) -> Self {
+        self.recipes = recipes;
+        self
     }
 }
 
@@ -251,6 +290,69 @@ impl SlotBackend for MockBackend {
     fn touch(&self, _alias: &str) -> BackendFuture<()> {
         Box::pin(async {})
     }
+
+    fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
+        let slots = Arc::clone(&self.slots);
+        Box::pin(async move { slots.lock().expect("slots lock").clone() })
+    }
+
+    fn pin_slot(
+        &self,
+        slot_id: &str,
+        pinned: bool,
+    ) -> BackendFuture<Result<bool, strixd_gateway::GatewayError>> {
+        let slots = Arc::clone(&self.slots);
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let mut slots = slots.lock().expect("slots lock");
+            match slots.iter_mut().find(|slot| slot.id == slot_id) {
+                Some(slot) => {
+                    slot.pinned = pinned;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn unload_slot(
+        &self,
+        slot_id: &str,
+    ) -> BackendFuture<Result<bool, strixd_gateway::GatewayError>> {
+        let slots = Arc::clone(&self.slots);
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let mut slots = slots.lock().expect("slots lock");
+            match slots.iter().position(|slot| slot.id == slot_id) {
+                Some(index) => {
+                    slots.remove(index);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn slot_logs(
+        &self,
+        slot_id: &str,
+    ) -> BackendFuture<Result<Vec<String>, strixd_gateway::GatewayError>> {
+        let slots = Arc::clone(&self.slots);
+        let logs = self.logs.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let slots = slots.lock().expect("slots lock");
+            if !slots.iter().any(|slot| slot.id == slot_id) {
+                return Err(strixd_gateway::GatewayError::SlotNotFound(slot_id));
+            }
+            Ok(logs)
+        })
+    }
+
+    fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
+        let recipes = self.recipes.clone();
+        Box::pin(async move { recipes })
+    }
 }
 
 pub fn test_route(alias: &str) -> Route {
@@ -260,6 +362,7 @@ pub fn test_route(alias: &str) -> Route {
     }
 }
 
+#[allow(dead_code)]
 pub fn backend_for(mock: &MockUpstream, engine: Engine) -> Arc<dyn SlotBackend> {
     Arc::new(MockBackend::new(mock, engine))
 }

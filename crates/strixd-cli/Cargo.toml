@@ -16,9 +16,13 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
 strixd-core = { path = "../strixd-core" }
 strixd-gateway = { path = "../strixd-gateway" }
+strixd-runtime = { path = "../strixd-runtime" }
+strixd-store = { path = "../strixd-store" }
 strixd-sysfs = { path = "../strixd-sysfs" }
 tokio = { workspace = true }
 tracing = { workspace = true }
