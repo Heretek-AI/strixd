@@ -4119,6 +4119,14 @@ mod tests {
             .await
             .expect("kill child");
         assert!(status.success());
+        // Close the port for real: aborting the fake health
+        // server removes the listener the successful load
+        // polled. (Leaving it up made this load race the 200ms
+        // health timeout against a live listener — a
+        // parallel-load flake: the fresh `sleep` child was
+        // health-checked against the stale server and could
+        // reach Running instead of timing out.)
+        server.abort();
 
         let t1 = t0 + 40_000;
         let error = load_result(&mut scheduler, "a", 10.0, t1, 1, Duration::from_millis(200))

@@ -426,6 +426,30 @@ impl AuditSpec {
     }
 }
 
+impl AuditSpec {
+    /// Builds a spec directly from the handler extensions
+    /// (the shared one-liner all 14 mutating handlers use;
+    /// `target` is copied, so callers may move their own
+    /// binding into the inner future afterwards).
+    fn from_extensions(
+        state: &GatewayState,
+        actor: Option<&Extension<crate::authz::ActorInfo>>,
+        request_id: Option<&Extension<crate::RequestId>>,
+        action: &'static str,
+        target: &str,
+        before: Option<Value>,
+    ) -> Self {
+        Self::new(
+            state,
+            actor.map(|Extension(info)| info),
+            request_id.map(|Extension(id)| id.as_str()),
+            action,
+            target,
+            before,
+        )
+    }
+}
+
 /// Runs one management mutation and records its durable audit row
 /// afterwards (S-12; the Hal0 `record_action` precedent: outcome
 /// recorded AFTER the body runs, ok and error alike, then the
@@ -780,12 +804,13 @@ async fn pin_slot(
     body: Bytes,
 ) -> Response {
     let before = slot_snapshot_value(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "slot.pin",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(
@@ -816,12 +841,13 @@ async fn unload_slot(
     Path(id): Path<String>,
 ) -> Response {
     let before = slot_snapshot_value(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "slot.unload",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(&state.clone(), spec, |_| {}, unload_slot_inner(state, id)).await
@@ -1162,12 +1188,13 @@ async fn create_route(
     body: Bytes,
 ) -> Response {
     let target = peek_body_string(&body, "alias");
-    let spec = AuditSpec::new(
+    let audit_target = target.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "route.create",
-        &target,
+        &audit_target,
         None,
     );
     with_audit(
@@ -1501,12 +1528,13 @@ async fn create_download(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let spec = AuditSpec::new(
+    let audit_target = String::new();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "download.create",
-        "",
+        &audit_target,
         None,
     );
     with_audit(
@@ -1733,12 +1761,13 @@ async fn create_chat(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let spec = AuditSpec::new(
+    let audit_target = String::new();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "chat.create",
-        "",
+        &audit_target,
         None,
     );
     with_audit(&state.clone(), spec, |_| {}, create_chat_inner(state, body)).await
@@ -1804,12 +1833,13 @@ async fn update_chat(
     body: Bytes,
 ) -> Response {
     let before = existing_chat_value(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "chat.update",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(
@@ -1857,12 +1887,13 @@ async fn delete_chat(
     Path(id): Path<String>,
 ) -> Response {
     let before = existing_chat_value(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "chat.delete",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(&state.clone(), spec, |_| {}, delete_chat_inner(state, id)).await
@@ -1913,16 +1944,17 @@ async fn create_message(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let spec = AuditSpec::new(
-        &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
-        "chat_message.create",
-        &id,
-        None,
-    );
     // Data minimization (S-12): the message `content` is user
     // content — the audit snapshot keeps metadata only.
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
+        &state,
+        actor.as_ref(),
+        request_id.as_ref(),
+        "chat_message.create",
+        &audit_target,
+        None,
+    );
     with_audit(
         &state.clone(),
         spec,
@@ -1988,16 +2020,17 @@ async fn create_prompt(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let spec = AuditSpec::new(
-        &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
-        "prompt.create",
-        "",
-        None,
-    );
     // Data minimization (S-12): prompt `body`/`system_prompt` are
     // user content — the audit snapshot keeps metadata only.
+    let audit_target = String::new();
+    let spec = AuditSpec::from_extensions(
+        &state,
+        actor.as_ref(),
+        request_id.as_ref(),
+        "prompt.create",
+        &audit_target,
+        None,
+    );
     with_audit(
         &state.clone(),
         spec,
@@ -2062,12 +2095,13 @@ async fn update_prompt(
     body: Bytes,
 ) -> Response {
     let before = existing_prompt_metadata(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "prompt.update",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(
@@ -2128,12 +2162,13 @@ async fn delete_prompt(
     Path(id): Path<String>,
 ) -> Response {
     let before = existing_prompt_metadata(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "prompt.delete",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(&state.clone(), spec, |_| {}, delete_prompt_inner(state, id)).await
@@ -2186,12 +2221,13 @@ async fn create_benchmark(
     request_id: Option<Extension<crate::RequestId>>,
     body: Bytes,
 ) -> Response {
-    let spec = AuditSpec::new(
+    let audit_target = String::new();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "benchmark.create",
-        "",
+        &audit_target,
         None,
     );
     with_audit(
@@ -2284,12 +2320,13 @@ async fn delete_benchmark(
     Path(id): Path<String>,
 ) -> Response {
     let before = existing_benchmark_value(&state, &id).await;
-    let spec = AuditSpec::new(
+    let audit_target = id.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "benchmark.delete",
-        &id,
+        &audit_target,
         before,
     );
     with_audit(
@@ -2433,12 +2470,13 @@ async fn create_gate_report(
     body: Bytes,
 ) -> Response {
     let target = peek_body_string(&body, "runner_id");
-    let spec = AuditSpec::new(
+    let audit_target = target.clone();
+    let spec = AuditSpec::from_extensions(
         &state,
-        actor.as_ref().map(|Extension(info)| info),
-        request_id.as_ref().map(|Extension(id)| id.as_str()),
+        actor.as_ref(),
+        request_id.as_ref(),
         "gate_report.create",
-        &target,
+        &audit_target,
         None,
     );
     with_audit(
