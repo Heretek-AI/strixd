@@ -89,30 +89,46 @@ describe("doctorSeverity and failingChecks", () => {
     return { checks, ok, amd_card: "card1" };
   }
 
+  // S-18: fixtures carry the full diagnosis shape; the
+  // severity/confidence derivation under test here still keys
+  // off the legacy status + ok fields.
+  function check(
+    name: string,
+    status: "pass" | "warn" | "fail",
+    detail: string,
+  ): DoctorReport["checks"][number] {
+    return {
+      name,
+      id: name,
+      status,
+      severity: status === "pass" ? "ok" : status,
+      confidence: "high",
+      detail,
+      evidence: [detail],
+      next_steps: [],
+      fixable: false,
+    };
+  }
+
   test("pass-only report is ok", () => {
-    const value = report([{ name: "dev_kfd", status: "pass", detail: "ok" }], true);
+    const value = report([check("dev_kfd", "pass", "ok")], true);
     expect(doctorSeverity(value)).toBe("ok");
     expect(failingChecks(value)).toEqual([]);
   });
 
   test("warn-only report is warn when ok", () => {
-    const value = report([{ name: "user_groups", status: "warn", detail: "check" }], true);
+    const value = report([check("user_groups", "warn", "check")], true);
     expect(doctorSeverity(value)).toBe("warn");
   });
 
   test("fail dominates warn and a not-ok report", () => {
     const value = report(
-      [
-        { name: "user_groups", status: "warn", detail: "check" },
-        { name: "dev_kfd", status: "fail", detail: "missing" },
-      ],
+      [check("user_groups", "warn", "check"), check("dev_kfd", "fail", "missing")],
       false,
     );
     expect(doctorSeverity(value)).toBe("fail");
     expect(failingChecks(value)).toEqual(["dev_kfd"]);
-    expect(
-      doctorSeverity(report([{ name: "user_groups", status: "warn", detail: "check" }], false)),
-    ).toBe("fail");
+    expect(doctorSeverity(report([check("user_groups", "warn", "check")], false))).toBe("fail");
   });
 });
 
