@@ -239,6 +239,7 @@ jobs:
   web:
     name: WebUI typecheck, build, test, fallow
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: web
@@ -263,3 +264,13 @@ jobs:
 
       - name: Fallow dead-code check (blocking)
         run: npx --yes "fallow@3.53.0" dead-code --no-cache
+
+      # S-21: Playwright smoke over the production build (route-mocks
+      # only, 2 viewports). CI=true makes the webServer build fresh
+      # and never reuse an existing server; browsers are installed
+      # per-run (never committed), OS deps via --with-deps.
+      - name: Install Playwright chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Playwright smoke (route-mocked, 2 viewports)
+        run: bun run test:e2e

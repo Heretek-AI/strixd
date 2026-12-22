@@ -1,0 +1,5 @@
+# Playwright run artifacts (S-21): regenerated every run, only
+# kept on failure inside the run — never commit them.
+/test-results/
+/playwright-report/
+/blob-report/
