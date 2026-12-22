@@ -201,12 +201,20 @@ fn config_path_from(
 /// existing but unreadable/invalid file is returned as an error
 /// string so doctor can report it (as a `config` check) instead
 /// of silently losing the configured `nvme_tier_dir`.
-fn load_config() -> Result<StrixdConfig, String> {
-    let path = config_path_from(
+/// The resolved config file path (same precedence as
+/// [`load_config`]); `serve` also hands it to the gateway so
+/// `PUT /api/v1/config` writes the very file that was loaded
+/// (S-28). `None` when no home directory is determinable.
+fn config_file_path() -> Option<PathBuf> {
+    config_path_from(
         std::env::var_os("CONFIGURATION_DIRECTORY").as_ref(),
         std::env::var_os("XDG_CONFIG_HOME").as_ref(),
         std::env::var_os("HOME").as_ref(),
-    );
+    )
+}
+
+fn load_config() -> Result<StrixdConfig, String> {
+    let path = config_file_path();
     let Some(path) = path else {
         return Ok(StrixdConfig::default());
     };
@@ -820,7 +828,11 @@ async fn run_serve(bind: &str) -> Result<()> {
     // explicit config and user-mode runs are unchanged.
     let state_directory = std::env::var_os("STATE_DIRECTORY");
     let tier_store = effective_tier_store(&file_config, state_directory.as_ref());
-    file_config.tier_store = tier_store;
+    // The gateway's changeset base stays the config as loaded
+    // from disk (S-28); the remapped Tier Store rides along
+    // separately for downloads (S-17).
+    let gateway_base_config = file_config.clone();
+    file_config.tier_store = tier_store.clone();
     let bind_addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid bind address {bind}: {error}"))?;
@@ -879,7 +891,9 @@ async fn run_serve(bind: &str) -> Result<()> {
         Some(store),
     )
     .map_err(|error| anyhow::anyhow!("gateway config: {error}"))?
-    .with_config(file_config)
+    .with_config(gateway_base_config)
+    .with_effective_tier_store(tier_store)
+    .with_config_path(config_file_path())
     .with_runners_url(runners_url)
     .with_origin_policy(env_config.allowed_origins);
     info!(bind = %bind_addr, store = %db_path.display(), "starting strixd gateway");

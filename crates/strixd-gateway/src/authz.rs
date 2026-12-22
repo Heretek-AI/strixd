@@ -217,6 +217,13 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/audit",
         ],
     },
+    // S-28: config preview is compute-only (no mutation), so
+    // it classifies as read `Management` despite POST.
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::Management,
+        patterns: &["/api/v1/config/preview"],
+    },
     RouteRun {
         method: MethodTag::Post,
         class: RouteClass::ManagementWrite,
@@ -235,7 +242,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Put,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}"],
+        patterns: &["/api/v1/chats/{id}", "/api/v1/config"],
     },
     RouteRun {
         method: MethodTag::Delete,
@@ -540,6 +547,8 @@ mod tests {
             (Method::GET, "/api/v1/benchmarks"),
             (Method::GET, "/api/v1/benchmarks/bench-1"),
             (Method::GET, "/api/v1/audit"),
+            // S-28: compute-only preview classifies as read.
+            (Method::POST, "/api/v1/config/preview"),
         ];
         for (method, path) in management {
             assert_eq!(
@@ -563,6 +572,7 @@ mod tests {
             (Method::POST, "/api/v1/benchmarks/gate-report"),
             (Method::POST, "/api/v1/benchmarks"),
             (Method::DELETE, "/api/v1/benchmarks/bench-1"),
+            (Method::PUT, "/api/v1/config"),
         ];
         for (method, path) in management_write {
             assert_eq!(

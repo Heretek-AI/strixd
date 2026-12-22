@@ -31,12 +31,13 @@ use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
+use strixd_core::config_store::{ConfigStore, ConfigWriteError, compute_changeset};
 use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
-use strixd_core::{ArtifactTier, Channel, Engine, RecipeArtifact, Route};
+use strixd_core::{ArtifactTier, Channel, CoreError, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
     AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord,
@@ -120,6 +121,8 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             get(get_benchmark).delete(delete_benchmark),
         )
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/config/preview", post(config_preview))
+        .route("/api/v1/config", put(update_config))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -708,6 +711,176 @@ async fn health() -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "embedded_ui": has_ui,
     }))
+}
+
+/// Request body of the S-28 config endpoints:
+/// `{ "patch": { ...dotted settings leaves... } }`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigPatchRequest {
+    patch: Value,
+}
+
+/// Maps a typed core settings error to the S-10 details shape:
+/// `loc` is the dotted leaf path split into segments, and the
+/// message is fixed text per case — the core validator's own
+/// wording can embed submitted values and never reaches the
+/// wire. Owned-elsewhere leaves name the owning route.
+fn settings_invalid_response(error: &CoreError) -> Response {
+    let CoreError::SettingsInvalid { path, hint, .. } = error else {
+        return bad_request_body("invalid settings patch");
+    };
+    let loc: Vec<String> = if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('.').map(str::to_string).collect()
+    };
+    let msg = match hint {
+        Some(hint) => format!("field `{path}` is owned elsewhere; use {hint}"),
+        None if path.is_empty() => "invalid settings patch".to_string(),
+        None => format!("invalid value for `{path}`"),
+    };
+    bad_request_detailed(
+        "invalid settings patch",
+        vec![FieldError::new(loc, msg, "validation_error")],
+    )
+}
+
+/// Maps a config-write failure to its envelope: conflict
+/// (`409`, diverging leaf paths in `details`), lock busy
+/// (`503 config.lock_busy` + `Retry-After`), anything else a
+/// fixed-text `500` (error text can embed file contents).
+fn config_write_error_response(error: &ConfigWriteError) -> Response {
+    match error {
+        ConfigWriteError::Conflict { paths } => {
+            let body = json!({
+                "error": {
+                    "message": "config changed on disk since preview",
+                    "type": "invalid_request_error",
+                    "code": "config_conflict",
+                    "details": { "paths": paths },
+                }
+            });
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+        ConfigWriteError::LockBusy { .. } => {
+            let mut response = api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "config lock busy",
+                "server_error",
+                "config.lock_busy",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            response
+        }
+        ConfigWriteError::Io { .. } | ConfigWriteError::Invalid { .. } => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config file could not be read or written",
+            "server_error",
+            "config_error",
+        ),
+    }
+}
+
+/// `POST /api/v1/config/preview` (S-28): computes the changeset
+/// for `patch` WITHOUT applying it. Compute-only — no state
+/// change, deliberately NOT audited (only the audited PUT
+/// records a mutation). Classified `Management` in S-08's
+/// table despite POST.
+async fn config_preview(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let request: ConfigPatchRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // Changeset base (S-28): the boot-loaded in-memory config,
+    // shared with PUT. PUT passes it to the writer as the
+    // expected-before config, so an external edit diverging
+    // disk from this base conflicts there (see
+    // `update_config_inner`).
+    let base = state.config.clone();
+    match compute_changeset(&base, &request.patch) {
+        Ok(changeset) => {
+            Json(serde_json::to_value(&changeset).unwrap_or_else(|_| json!({ "changes": [] })))
+                .into_response()
+        }
+        Err(error) => settings_invalid_response(&error),
+    }
+}
+
+/// `PUT /api/v1/config` (S-28): applies `patch` through the
+/// atomic locked writer, so the applied changeset is the same
+/// computation preview ran. Audited (`config.update`) like
+/// every management mutation. The running process's
+/// in-memory config is NOT mutated: every current settings
+/// leaf is restart-required, and the response says so.
+async fn update_config(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    let target = state.config_path.as_ref().map_or_else(
+        || "config.toml".to_string(),
+        |path| path.display().to_string(),
+    );
+    let before = serde_json::to_value(&state.config).ok();
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "config.update",
+        target,
+        before,
+        |after| {
+            // Audit `after` is the applied config, not the
+            // whole response envelope.
+            if let Some(config) = after.get("config").cloned() {
+                *after = config;
+            }
+        },
+        // Sync file IO in a block_on-shaped future: the config
+        // file is tiny and the audited tee-capture awaits the
+        // future inline (the doctor handler's sync sysfs reads
+        // are the same posture).
+        async move { update_config_inner(&state, &body) },
+    )
+    .await
+}
+
+fn update_config_inner(state: &GatewayState, body: &Bytes) -> Response {
+    let request: ConfigPatchRequest = match parse_json_body(body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let Some(path) = state.config_path.clone() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config file path not configured",
+            "server_error",
+            "config_not_configured",
+        );
+    };
+    let store = ConfigStore::new(&path);
+    // Changeset base = boot-loaded config (the same base
+    // preview used). The writer re-reads disk inside its locks
+    // and conflicts if an external edit diverged the file
+    // from this expected-before base.
+    let current = state.config.clone();
+    let changeset = match compute_changeset(&current, &request.patch) {
+        Ok(changeset) => changeset,
+        Err(error) => return settings_invalid_response(&error),
+    };
+    let requires_restart = changeset.requires_restart();
+    match store.write_if_unchanged(&current, changeset.merged()) {
+        Ok(applied) => Json(json!({
+            "config": serde_json::to_value(&applied).unwrap_or(Value::Null),
+            "changeset": serde_json::to_value(&changeset).unwrap_or(Value::Null),
+            "requires_restart": requires_restart,
+        }))
+        .into_response(),
+        Err(error) => config_write_error_response(&error),
+    }
 }
 
 /// `GET /api/v1/auth/status` (S-08): bind/auth posture for the
@@ -1594,7 +1767,7 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     } else {
         request.source.clone()
     };
-    let manager = TierStoreManager::new(state.config.tier_store.clone());
+    let manager = TierStoreManager::new(state.effective_tier_store.clone());
     // Explicit dest_path resolves LITERALLY (`model.gguf@v2` stays
     // `model.gguf@v2`); source-name parsing (incl. `@revision`
     // stripping) applies only when dest_path is absent.

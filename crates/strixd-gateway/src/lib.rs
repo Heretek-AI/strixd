@@ -78,6 +78,7 @@ use strixd_core::budget::{
 use strixd_core::redaction::redact_log_line;
 use strixd_core::{
     ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone, StrixdConfig,
+    TierStore,
 };
 use strixd_runtime::{RuntimeError, SlotScheduler};
 use strixd_store::{SlotRecord, Store};
@@ -1644,6 +1645,12 @@ pub struct GatewayState {
     client: reqwest::Client,
     store: Option<Store>,
     config: StrixdConfig,
+    /// Effective `Tier Store` for downloads (S-17 system-service
+    /// remap of an unset `model_dir`); defaults to
+    /// `config.tier_store`. Kept separate from `config` so the
+    /// S-28 changeset base stays the config as loaded from disk.
+    effective_tier_store: TierStore,
+    config_path: Option<PathBuf>,
     sysfs_roots: SysfsRoots,
     telemetry_interval: Duration,
     runners_url: Option<String>,
@@ -1727,6 +1734,8 @@ impl GatewayState {
             client: upstream_client()?,
             store,
             config: StrixdConfig::default(),
+            effective_tier_store: StrixdConfig::default().tier_store,
+            config_path: None,
             sysfs_roots: SysfsRoots::default(),
             telemetry_interval: crate::api::DEFAULT_TELEMETRY_INTERVAL,
             runners_url: None,
@@ -1769,6 +1778,8 @@ impl GatewayState {
             client: self.client.clone(),
             store: self.store.clone(),
             config: self.config.clone(),
+            effective_tier_store: self.effective_tier_store.clone(),
+            config_path: self.config_path.clone(),
             sysfs_roots: self.sysfs_roots.clone(),
             telemetry_interval: self.telemetry_interval,
             runners_url: self.runners_url.clone(),
@@ -1781,7 +1792,31 @@ impl GatewayState {
     /// downloads). Builder for tests and the CLI `serve` arm.
     #[must_use]
     pub fn with_config(mut self, config: StrixdConfig) -> Self {
+        self.effective_tier_store = config.tier_store.clone();
         self.config = config;
+        self
+    }
+
+    /// Overrides the effective `Tier Store` used by downloads
+    /// (the CLI `serve` arm passes the S-17-remapped store
+    /// here while `config` stays as loaded from disk, so S-28
+    /// changeset bases match the file). Builder for tests and
+    /// the CLI `serve` arm.
+    #[must_use]
+    pub fn with_effective_tier_store(mut self, tier_store: TierStore) -> Self {
+        self.effective_tier_store = tier_store;
+        self
+    }
+
+    /// Sets the on-disk config file path for the S-28
+    /// `PUT /api/v1/config` write seam (`None` keeps PUT
+    /// answering `503 config_not_configured`; preview still
+    /// computes against [`Self::with_config`]'s in-memory
+    /// config). Builder for tests and the CLI `serve` arm,
+    /// which resolves the same path `load_config` reads.
+    #[must_use]
+    pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
+        self.config_path = path;
         self
     }
 
