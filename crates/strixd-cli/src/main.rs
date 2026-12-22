@@ -1014,26 +1014,42 @@ fn run_verify_channel(
             bundle_path.display()
         );
     }
-    let output = std::process::Command::new(cosign_bin)
-        .args([
-            "verify-blob",
-            "--bundle",
-            &bundle_path.to_string_lossy(),
-            "--certificate-identity",
-            identity,
-            "--certificate-oidc-issuer",
-            issuer,
-            &manifest_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "cosign not found or not executable: {cosign_bin} ({error}); \
+    let output = (|| {
+        // ETXTBSY (26) is transient: the kernel refuses exec of a
+        // file still being written/published (observed as a CI
+        // flake exec'ing the just-written test shim). Retry briefly
+        // only for that errno; every other error is final.
+        for attempt in 0..20 {
+            match std::process::Command::new(cosign_bin)
+                .args([
+                    "verify-blob",
+                    "--bundle",
+                    &bundle_path.to_string_lossy(),
+                    "--certificate-identity",
+                    identity,
+                    "--certificate-oidc-issuer",
+                    issuer,
+                    &manifest_path.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(output) => return Ok(output),
+                Err(error) if error.raw_os_error() == Some(26) && attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("retry loop always returns")
+    })()
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "cosign not found or not executable: {cosign_bin} ({error}); \
                  install cosign 3.x (see packaging/release-manifest.schema.json / \
                  .github/workflows/release.yml pinned install) or pass --cosign-bin"
-            )
-        })?;
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
