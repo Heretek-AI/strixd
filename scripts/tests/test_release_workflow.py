@@ -137,6 +137,11 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1).strip(), "release-publish")
         self.assertIn("cancel-in-progress: false", concurrency)
+        # NOTE: queue: max would retain up to 100 pending runs
+        # instead of the default queue: single replacing the one
+        # pending run, but actionlint 1.7.12 (latest) rejects the
+        # queue key -- adopting it would red this repo's workflow
+        # gate. The tradeoff is documented in release.yml.
 
 
 class ModuleLoaderTests(unittest.TestCase):

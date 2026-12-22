@@ -28,6 +28,14 @@ concurrency:
   # one group with cancel-in-progress: false serializes policy
   # evaluation + publication across tags; a same-tag push/dispatch
   # pair serializes exactly as it did under per-tag groups.
+  # Known tradeoff: GitHub's default queue: single keeps one
+  # pending run per group, so a third concurrent dispatch cancels
+  # the pending one (visible in the Actions UI; re-run it to
+  # publish). queue: max would retain up to 100 pending runs, but
+  # this repo's workflow gate (actionlint 1.7.12, the latest
+  # release) rejects the queue key, so it cannot be adopted until
+  # actionlint learns it. A cancelled pending run never publishes
+  # a wrong pointer -- it publishes nothing.
   group: release-publish
   cancel-in-progress: false
 
