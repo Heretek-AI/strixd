@@ -233,6 +233,13 @@ def tracked_files(root: Path) -> list[Path]:
     return [root / name for name in names if name]
 
 
+# Files that legitimately contain the citation PATTERN as
+# data (the allowlist key itself, the regex, fixture strings
+# for orphan tests). Excluded by path in check_adr_refs;
+# every other tracked file is scanned.
+SELF_SCAN_EXEMPT = frozenset({"scripts/check-drift.py", "scripts/tests/test_check_drift.py"})
+
+
 def check_adr_refs(root: Path) -> list[str]:
     errors: list[str] = []
     adr_dir = root / "docs" / "adr"
@@ -260,6 +267,8 @@ def check_adr_refs(root: Path) -> list[str]:
         if path.suffix not in SCAN_SUFFIXES or not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
+        if rel in SELF_SCAN_EXEMPT:
+            continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
