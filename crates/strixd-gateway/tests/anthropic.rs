@@ -386,6 +386,40 @@ async fn auth_applies_to_messages_on_non_loopback() {
 }
 
 #[tokio::test]
+async fn crash_looping_messages_returns_anthropic_503_with_retry_after() {
+    // S-03 on the Anthropic path: same `503` + `Retry-After`
+    // mapping, Anthropic envelope preserved.
+    let backend: Arc<dyn strixd_gateway::SlotBackend> =
+        Arc::new(MockBackend::crash_looping("native-model", 7));
+    let state = loopback_state(vec![test_route("native-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "native-model",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let response = client
+        .post(format!("{base}/v1/messages"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("messages request");
+    assert_eq!(response.status().as_u16(), 503);
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("7")
+    );
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["type"], "error", "Anthropic envelope: {body}");
+    assert_eq!(body["error"]["type"], "api_error");
+    handle.abort();
+}
+
+#[tokio::test]
 async fn native_backend_down_uses_anthropic_503_envelope() {
     // Crucible target on a dead port: transport failure must use the
     // Anthropic envelope, not the shared OpenAI proxy envelope.

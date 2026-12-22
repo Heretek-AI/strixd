@@ -50,6 +50,24 @@ pub(crate) fn anthropic_error(status: StatusCode, kind: &str, message: &str) -> 
 }
 
 fn anthropic_backend_unavailable(error: &GatewayError) -> Response {
+    // S-03: a crash-loop refusal keeps the `Anthropic` envelope and
+    // its `503`, but also carries `Retry-After` (seconds, `> 0`) —
+    // generated before any upstream call, like the `OpenAI` path.
+    if let GatewayError::CrashLooping {
+        retry_after_secs, ..
+    } = error
+    {
+        let mut response = anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            &format!("backend unavailable: {error}"),
+        );
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            crate::crash_loop_retry_after_header(*retry_after_secs),
+        );
+        return response;
+    }
     anthropic_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "api_error",
