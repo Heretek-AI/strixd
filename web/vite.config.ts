@@ -20,6 +20,19 @@ function versionHtmlPlugin(version: string): Plugin {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "VITE_");
   const apiTarget = env.VITE_API_TARGET || "http://127.0.0.1:8080";
+  // Fail at config load (not mid-request) on a malformed target:
+  // Vite's proxy would otherwise crash the dev server on the
+  // first proxied request with an opaque TypeError.
+  try {
+    const parsed = new URL(apiTarget);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`unsupported protocol ${parsed.protocol}`);
+    }
+  } catch {
+    throw new Error(
+      `Invalid VITE_API_TARGET: ${JSON.stringify(apiTarget)} (expected an http(s) URL, e.g. http://127.0.0.1:8080)`,
+    );
+  }
   return {
     plugins: [react(), tailwindcss(), versionHtmlPlugin(appVersion)],
     resolve: {
