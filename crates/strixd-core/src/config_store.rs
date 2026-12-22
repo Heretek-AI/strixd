@@ -1197,7 +1197,11 @@ mod tests {
     fn writer_round_trips_and_preserves_comments() {
         let dir = unique_temp_dir("roundtrip");
         let path = dir.join("config.toml");
-        let original = "# operator comment\nbind_addr = \"127.0.0.1:8080\"\n\n[memory_budget]\nmax_bytes = 1000\nreserve_bytes = 100\n";
+        // The comment sits on the SAME line-table entry being
+        // changed (max_bytes) — the hardest decor case: the
+        // writer must mutate the value item in place so the
+        // leading comment decor on that key survives.
+        let original = "# operator comment\nbind_addr = \"127.0.0.1:8080\"\n\n[memory_budget]\n# sized for this host\nmax_bytes = 1000\nreserve_bytes = 100\n";
         fs::write(&path, original).expect("seed config");
         let store = ConfigStore::new(&path);
         let current = store.load().expect("load seed");
@@ -1210,6 +1214,10 @@ mod tests {
         assert_eq!(written.memory_budget.max_bytes, 2000);
         let text = fs::read_to_string(&path).expect("read back");
         assert!(text.contains("# operator comment"), "comment lost: {text}");
+        assert!(
+            text.contains("# sized for this host"),
+            "changed-leaf comment lost: {text}"
+        );
         assert!(
             text.contains("max_bytes = 2000"),
             "new value missing: {text}"
