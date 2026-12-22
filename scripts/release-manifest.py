@@ -17,8 +17,12 @@ moves (S-15 pointer semantics, with one refinement):
       already-current. Without it the primary flow could never sign
       a normal stable release.
     * older-line stable tag (``pointer_reason == "older-line"``)
-      -> no manifest: a backport deliberately moves no Channel
-      pointer, so it carries no signed channel manifest.
+      -> no manifest is GENERATED: a backport deliberately moves
+      no Channel pointer. (A tag that was current when first
+      signed still carries that historical pair on its release;
+      the workflow's verify step re-authenticates such a pair on
+      redispatch — reuse of an authenticated historical pair is
+      distinct from generating a new backport manifest.)
     * preview tag -> ``nightly.json`` (the S-15 ``preview`` pointer
       is this program's nightly Channel file; see docs/NOTES.md
       S-16 for the naming decision).

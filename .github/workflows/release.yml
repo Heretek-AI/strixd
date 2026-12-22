@@ -304,12 +304,16 @@ jobs:
       # signed channel pair (<channel>.json + .bundle) to an
       # already-published release after this job runs, so a
       # re-dispatch of an already-signed release legitimately sees
-      # that pair as remote-only extras. ONLY the expected pair for
-      # THIS release's policy channel is tolerated: the other
-      # channel's pair, or any channel asset on a no-pointer
-      # release, still fails here. The sign job owns its own
-      # verify-or-refuse logic for the pair (never overwritten
-      # there either).
+      # that pair as remote-only extras. ONLY the pair for THIS
+      # release's policy CHANNEL is tolerated (preview -> nightly,
+      # stable -> stable) — by channel, not by pointer eligibility:
+      # an older-line tag signed while it was current still carries
+      # its historical stable pair after a newer line takes the
+      # pointer, and redispatch must reuse-and-reauthenticate it
+      # (verify-published owns that check), never reject it here.
+      # The other channel's pair still fails here. Toleration is
+      # not generation: sign-channel creates no pair and moves no
+      # pointer for older-line releases.
       - name: Collision preflight (immutable publication)
         id: preflight
         env:
@@ -367,18 +371,32 @@ jobs:
                   continue
               name, digest = line.split("\t", 1)
               local[name] = digest
-          # Expected signed pair for THIS release's policy channel
-          # only (S-16 fix round): preview -> nightly pair; stable
-          # pointer/already-current -> stable pair; no-pointer
-          # (older-line) -> empty (no channel asset is tolerated).
+          # Tolerated signed pair for THIS release's policy CHANNEL
+          # (S-16 fix round 2): preview -> nightly pair; stable ->
+          # stable pair regardless of pointer_reason. An older-line
+          # redispatch reuses the historical pair signed while the
+          # tag was current; tolerating it here only lets publish
+          # skip the upload — verify-published must still
+          # authenticate it (cosign + digest cross-checks) before
+          # the run can pass, and sign-channel generates no new
+          # pair / moves no pointer for older-line. A partial pair
+          # (exactly one of manifest/bundle remote-only) fails here.
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_pair = {"nightly.json", "nightly.json.bundle"}
-          elif os.environ.get("POLICY_POINTER") == "stable" or os.environ.get("POLICY_POINTER_REASON") == "already-current":
+          elif os.environ.get("POLICY_CHANNEL") == "stable":
               expected_pair = {"stable.json", "stable.json.bundle"}
           else:
               expected_pair = set()
           only_remote = set(remote) - set(local)
           only_local = set(local) - set(remote)
+          if only_remote & expected_pair and only_remote & expected_pair != expected_pair:
+              print(
+                  f"ERROR: partial signed channel pair in remote-only extras: "
+                  f"{sorted(only_remote & expected_pair)} (expected the full pair "
+                  f"{sorted(expected_pair)} or none); refusing to upload",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
           if only_local or not only_remote <= expected_pair:
               print(
                   f"ERROR: asset set differs (only-remote={sorted(only_remote)}, "
@@ -521,7 +539,7 @@ jobs:
           else
             echo "eligible=false" >> "$GITHUB_OUTPUT"
             echo "channel_file=" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release moves no channel pointer (older-line backport); no signed channel manifest is generated for it."
+            echo "::notice::Release moves no channel pointer (older-line backport); no NEW signed channel manifest is generated for it and no channel pointer moves. A pair signed while this tag was current, if already on the release, is reused only after authentication in verify-published."
           fi
 
       - name: Download published release assets by tag
@@ -874,18 +892,22 @@ jobs:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
                   sums[match.group(2)] = match.group(1)
-          # S-16: THIS release's expected signed channel pair is
-          # appended after publish and is not listed in
-          # SHA256SUMS.txt (which covers the build assets only);
-          # its API digests are still checked in the loop below, and
-          # the pair is authenticated by the cosign step that
-          # follows. Only the expected pair is excluded here: the
-          # OTHER channel's pair (or any channel asset on a
-          # no-pointer release) stays in expected_sums and fails
-          # the SHA256SUMS set equality below as an unexpected asset.
+          # S-16: THIS release's signed channel pair is appended
+          # after publish and is not listed in SHA256SUMS.txt
+          # (which covers the build assets only); its API digests
+          # are still checked in the loop below, and the pair is
+          # authenticated by the cosign step that follows. The pair
+          # is selected by policy CHANNEL (preview -> nightly,
+          # stable -> stable, including an older-line tag whose
+          # historical pair was signed while it was current): that
+          # exclusion is not trust — a present pair must still
+          # authenticate and cross-check in the next step, and a
+          # partial pair fails there. Only this channel's pair is
+          # excluded: the OTHER channel's pair stays in
+          # expected_sums and fails the set equality below.
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_pair = {"nightly.json", "nightly.json.bundle"}
-          elif os.environ.get("POLICY_POINTER") == "stable" or os.environ.get("POLICY_POINTER_REASON") == "already-current":
+          elif os.environ.get("POLICY_CHANNEL") == "stable":
               expected_pair = {"stable.json", "stable.json.bundle"}
           else:
               expected_pair = set()
@@ -975,14 +997,26 @@ jobs:
           verify_dir = Path(os.environ["RUNNER_TEMP"]) / "verify-published"
           tag = os.environ["RELEASE_TAG"]
 
-          # Expected pair for THIS release, from policy (S-16 fix
-          # round): preview -> nightly pair; stable pointer /
-          # already-current -> stable pair; older-line -> none.
+          # Expected pair for THIS release, selected by policy
+          # CHANNEL (S-16 fix round 2): preview -> nightly pair;
+          # stable -> stable pair. Pointer eligibility decides only
+          # whether sign-channel may CREATE a new pair (older-line:
+          # never — no new pair, no channel-pointer move); it does
+          # not decide whether an already-present pair is allowed.
+          # An older-line release carrying the pair signed while it
+          # was current reuses that historical pair here, but only
+          # after full cosign authentication + field/digest
+          # cross-checks below pass; with no pair present it is a
+          # normal unsigned backport and this step is a notice.
           expected_file = None
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_file = "nightly.json"
-          elif os.environ.get("POLICY_POINTER") == "stable" or os.environ.get("POLICY_POINTER_REASON") == "already-current":
+          elif os.environ.get("POLICY_CHANNEL") == "stable":
               expected_file = "stable.json"
+          creation_eligible = (
+              expected_file is not None
+              and os.environ.get("POLICY_POINTER_REASON") != "older-line"
+          )
           expected_pair = (
               {expected_file, expected_file + ".bundle"} if expected_file else set()
           )
@@ -1010,10 +1044,17 @@ jobs:
           has_manifest = (verify_dir / expected_file).is_file()
           has_bundle = (verify_dir / (expected_file + ".bundle")).is_file()
           if not has_manifest and not has_bundle:
-              print(
-                  "::notice::No signed channel manifest on this release (signing runs in the "
-                  "main-branch dispatch sign-channel job); digest verification above stands."
-              )
+              if creation_eligible:
+                  print(
+                      "::notice::No signed channel manifest on this release (signing runs in the "
+                      "main-branch dispatch sign-channel job); digest verification above stands."
+                  )
+              else:
+                  print(
+                      "::notice::Older-line release carries no signed channel manifest "
+                      "(no new pair is generated and no channel pointer moves); "
+                      "digest verification above stands."
+                  )
               sys.exit(0)
           if has_manifest != has_bundle:
               print(
