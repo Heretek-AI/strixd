@@ -72,6 +72,21 @@ pub enum RuntimeError {
         /// Timeout that elapsed, in seconds.
         timeout_secs: u64,
     },
+    #[error("readiness probe failed for {url}: {detail}")]
+    ReadinessFailed {
+        /// The readiness URL that never answered ready.
+        url: String,
+        /// Why the probe was not satisfied (empty/garbage model
+        /// list, transport failure, deadline, early child exit).
+        detail: String,
+    },
+    #[error("sentinel completion failed: {detail}")]
+    SentinelFailed {
+        /// Why the opt-in sentinel completion was not coherent
+        /// (transport failure, timeout, non-success status, or a
+        /// response without a nonempty completion text).
+        detail: String,
+    },
     #[error(
         "memory budget exceeded: needed {needed_bytes} bytes, allocatable {allocatable_bytes} bytes, used {used_bytes} bytes"
     )]

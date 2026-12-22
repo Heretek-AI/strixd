@@ -68,6 +68,16 @@ fn anthropic_backend_unavailable(error: &GatewayError) -> Response {
         );
         return response;
     }
+    if let GatewayError::SlotNotReady { slot_id } = error {
+        // S-04: same structured not-ready refusal, Anthropic
+        // envelope (the envelope has no code field; the message
+        // names the slot and its warming state).
+        return anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            &format!("slot {slot_id} is not ready for dispatch (still warming)"),
+        );
+    }
     anthropic_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "api_error",

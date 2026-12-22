@@ -758,6 +758,13 @@ impl RecipeMemory {
 pub struct RecipeLaunch {
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Opt-in sentinel completion after layered readiness passes
+    /// (S-04): `Some(true)` requires one coherent minimal chat
+    /// completion from the freshly spawned `Engine` before the
+    /// `Slot` may enter `Running`; `None`/`Some(false)` is off
+    /// (the default everywhere until per-`Engine` verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentinel: Option<bool>,
 }
 
 /// Declarative model definition binding weights to an `Engine`
@@ -971,6 +978,10 @@ pub enum SlotState {
     #[default]
     Pending,
     Starting,
+    /// Health answered but the layered readiness phase (S-04:
+    /// `/v1/models` nonempty, opt-in sentinel) is still running.
+    /// Serde-additive (`"warming"`); never dispatch-ready.
+    Warming,
     Running,
     Stopping,
     Stopped,
@@ -984,6 +995,7 @@ impl SlotState {
         match self {
             Self::Pending => "pending",
             Self::Starting => "starting",
+            Self::Warming => "warming",
             Self::Running => "running",
             Self::Stopping => "stopping",
             Self::Stopped => "stopped",
@@ -1446,6 +1458,24 @@ revision = "art/1.0"
         assert_eq!(recipe.artifacts.len(), 1);
         assert_eq!(recipe.artifacts[0].tier, ArtifactTier::ModelDir);
         assert_eq!(recipe.launch.extra_args, ["--dflash2"]);
+        // S-04: absent sentinel is off (`None`) and omitted when
+        // serialized.
+        assert_eq!(recipe.launch.sentinel, None);
+        let serialized = serde_json::to_string(&recipe.launch).expect("serialize launch");
+        assert!(!serialized.contains("sentinel"), "got {serialized}");
+    }
+
+    #[test]
+    fn recipe_launch_sentinel_parses_when_present() {
+        // S-04: `launch.sentinel` is additive in core; the sibling
+        // recipes validator mirror is tracked in docs/NOTES.md.
+        let raw = LIBOSMOS_RECIPE_TOML.replace(
+            "extra_args = [\"--dflash2\"]",
+            "extra_args = [\"--dflash2\"]\nsentinel = true",
+        );
+        let recipe = Recipe::from_toml(&raw).expect("valid recipe");
+        assert_eq!(recipe.launch.sentinel, Some(true));
+        recipe.validate().expect("sentinel recipe validates");
     }
 
     #[test]
@@ -2082,6 +2112,7 @@ sha256 = "{sha}"
     fn slot_state_as_str_matches_persisted_names() {
         assert_eq!(SlotState::Pending.as_str(), "pending");
         assert_eq!(SlotState::Starting.as_str(), "starting");
+        assert_eq!(SlotState::Warming.as_str(), "warming");
         assert_eq!(SlotState::Running.as_str(), "running");
         assert_eq!(SlotState::Stopping.as_str(), "stopping");
         assert_eq!(SlotState::Stopped.as_str(), "stopped");

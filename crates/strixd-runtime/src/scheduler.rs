@@ -33,6 +33,7 @@
 //! `last_used_at_unix_ms` with the caller-supplied `now_ms`.
 //!
 //! Crash-loop breaker (S-03): consecutive spawn/health load failures
+//! (including S-04 post-spawn readiness/sentinel failures)
 //! for a `Slot` id (held in [`SlotScheduler::crash_loops`], outside
 //! the live-`Slot` map because a failed load leaves no live `Slot`)
 //! throttle later loads with exponential backoff, park the id after
@@ -136,6 +137,10 @@ struct ManagedSlot {
     /// Real monotonic start of this spawn attempt (S-03):
     /// completion stamp = `started_at_ms + started_instant.elapsed()`.
     started_instant: Instant,
+    /// Live `Slot` snapshots from the starter-owned supervisor
+    /// (S-04): drained in `reconcile_pending` so `Starting`/
+    /// `Warming` are observable while startup is still pending.
+    state_rx: Option<std::sync::mpsc::Receiver<Slot>>,
 }
 
 /// Commands understood by a starter-owned Slot thread.
@@ -295,7 +300,8 @@ impl SlotScheduler {
     /// the error is propagated.
     ///
     /// Crash-loop breaker (S-03): an actual spawn/health failure
-    /// (spawn `Io`, early child exit, `HealthTimeout`, unconfirmed
+    /// (spawn `Io`, early child exit, `HealthTimeout`, layered
+    /// readiness/sentinel failure (S-04, post-spawn), unconfirmed
     /// termination) increments the slot id's consecutive-failure
     /// counter; later calls inside the exponential backoff — or at
     /// any time once parked after [`CRASH_LOOP_PARK_AFTER`]
@@ -383,7 +389,7 @@ impl SlotScheduler {
 
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
-        let (health_url, command, provisional) = self.build_validated_launch(
+        let (health_url, readiness_url, command, provisional) = self.build_validated_launch(
             slot_id, recipe, model_path, host, port, mode, image, need, now_ms,
         )?;
 
@@ -393,6 +399,8 @@ impl SlotScheduler {
             provisional,
             command,
             health_url,
+            readiness_url,
+            recipe.launch.sentinel.unwrap_or(false),
             health_timeout,
             health_interval,
             recipe.engine,
@@ -506,9 +514,12 @@ impl SlotScheduler {
         image: Option<String>,
         need: u64,
         now_ms: i64,
-    ) -> Result<(String, crate::LaunchCommand, Slot), RuntimeError> {
+    ) -> Result<(String, Option<String>, crate::LaunchCommand, Slot), RuntimeError> {
         let adapter = (self.factory)(recipe.engine);
         let health_url = adapter.health_url(&host, port);
+        // Layered readiness (S-04): the adapter's verified probe
+        // kind decides the post-health URL (`None` = health-only).
+        let readiness_url = adapter.readiness_url(&host, port);
         let mut request = LaunchRequest::new(recipe.clone(), model_path, host, port);
         request.mode = mode;
         request.container_image = image;
@@ -527,7 +538,7 @@ impl SlotScheduler {
         provisional.validate().map_err(|error| {
             RuntimeError::InvalidLaunch(format!("invalid slot {slot_id}: {error}"))
         })?;
-        Ok((health_url, command, provisional))
+        Ok((health_url, readiness_url, command, provisional))
     }
 
     /// Evicts LRU victims (confirming exit before each removal)
@@ -560,13 +571,19 @@ impl SlotScheduler {
         provisional: Slot,
         command: crate::LaunchCommand,
         health_url: String,
+        readiness_url: Option<String>,
+        sentinel: bool,
         health_timeout: Duration,
         health_interval: Duration,
         engine: Engine,
     ) -> usize {
         let fallback = provisional.clone();
+        let (state_tx, state_rx) = std::sync::mpsc::channel::<Slot>();
         let launch = SlotLaunch::new(provisional, command, health_url)
-            .with_health(health_timeout, health_interval);
+            .with_health(health_timeout, health_interval)
+            .with_readiness(readiness_url)
+            .with_sentinel(sentinel)
+            .with_state_tx(state_tx);
         // The adapter (and thus the supervisor built from it) is
         // constructed INSIDE the starter thread below: trait objects
         // without Send/Sync bounds cannot cross threads at all. The
@@ -590,6 +607,7 @@ impl SlotScheduler {
             // spawning call's `now_ms` (set in `build_validated_launch`).
             started_at_ms: fallback.last_used_at_unix_ms,
             started_instant: Instant::now(),
+            state_rx: Some(state_rx),
         });
         // Detached starter owns the real supervisor on a dedicated
         // current-thread runtime thread (the supervisor is `!Send`:
@@ -728,8 +746,9 @@ impl SlotScheduler {
                 Ok(())
             }
             Err(error) => {
-                // Post-spawn failure (spawn/health/early-exit):
-                // feed the breaker (S-03). Preflight errors never
+                // Post-spawn failure (spawn/health/readiness/
+                // sentinel/early-exit): feed the breaker (S-03,
+                // S-04). Preflight errors never
                 // reach this path — they return before spawn.
                 let failed_slot_id = outcome.slot.id.clone();
                 let failure_ms = crash_loop_completion_ms(
@@ -948,6 +967,24 @@ impl SlotScheduler {
         Ok(true)
     }
 
+    /// THE dispatch-readiness predicate (S-04): the single
+    /// definition of whether a `Slot` may receive gateway
+    /// dispatch. Adapted from Hal0's ready-set seam
+    /// (`slots/state.py` `is_ready_for_dispatch`): only a `Slot`
+    /// whose layered readiness completed (`Running`) is
+    /// dispatchable — `Pending`/`Starting`/`Warming` (health ok,
+    /// readiness or sentinel still running), `Stopping`,
+    /// `Stopped`, and `Failed` are all refused. The gateway
+    /// consumes this predicate (scheduler worker pre/post-load
+    /// checks) and maps a refusal to its structured not-ready
+    /// error; no other crate re-derives the rule. This is the
+    /// only definition in the workspace (grep-provable — see
+    /// `docs/NOTES.md`, S-04).
+    #[must_use]
+    pub fn is_ready_for_dispatch(slot: &Slot) -> bool {
+        slot.state == SlotState::Running
+    }
+
     /// Snapshots of live `Slots`, sorted by
     /// `last_used_at_unix_ms` ascending (LRU first, ties broken by
     /// slot id). Dead `Slots` are pruned first.
@@ -1013,6 +1050,30 @@ impl SlotScheduler {
         for index in (0..self.slots.len()).rev() {
             if !self.slots[index].pending {
                 continue;
+            }
+            // Drain live supervisor snapshots (S-04) so `Starting`/
+            // `Warming` are observable on the pending record. Only
+            // state+pid cross over (the scheduler copy stays
+            // authoritative for pin/`last_used`); a `Running`
+            // snapshot is capped back to the pre-outcome state
+            // while still pending — the completion outcome below
+            // is what flips the record to `Running`.
+            let snapshots: Vec<Slot> = match self.slots[index].state_rx.as_ref() {
+                Some(receiver) => {
+                    let mut drained = Vec::new();
+                    while let Ok(snapshot) = receiver.try_recv() {
+                        drained.push(snapshot);
+                    }
+                    drained
+                }
+                None => Vec::new(),
+            };
+            for snapshot in snapshots {
+                let managed = &mut self.slots[index];
+                if snapshot.state != SlotState::Running {
+                    managed.slot.state = snapshot.state;
+                }
+                managed.slot.pid = snapshot.pid;
             }
             let outcome = match self.slots[index].completion.as_mut() {
                 Some(receiver) => match receiver.try_recv() {
@@ -1084,7 +1145,7 @@ impl SlotScheduler {
             let dead = !self.managed_is_running(index)
                 && matches!(
                     self.slots[index].slot.state,
-                    SlotState::Running | SlotState::Starting
+                    SlotState::Running | SlotState::Starting | SlotState::Warming
                 );
             if dead {
                 self.slots.remove(index);
@@ -1288,6 +1349,13 @@ mod tests {
             format!("http://{host}:{port}/health")
         }
 
+        fn readiness_probe_kind(&self) -> crate::ReadinessProbeKind {
+            // Test recipes run the verified LlamaCpp engine, so the
+            // fake declares its (S-04) models probe too; the fake
+            // health servers serve a nonempty `/v1/models`.
+            crate::ReadinessProbeKind::ModelsNonEmpty
+        }
+
         fn build_command(&self, req: &LaunchRequest) -> Result<crate::LaunchCommand, RuntimeError> {
             Ok(crate::LaunchCommand {
                 program: "sleep".to_string(),
@@ -1443,6 +1511,7 @@ mod tests {
             },
             launch: RecipeLaunch {
                 extra_args: Vec::new(),
+                sentinel: None,
             },
             artifacts: vec![RecipeArtifact {
                 kind: "weights".to_string(),
@@ -1464,6 +1533,32 @@ mod tests {
         }
     }
 
+    /// Canned nonempty OpenAI-shaped model list for `/v1/models`
+    /// (S-04): the `FakeAdapter` declares the models probe, so
+    /// fake servers must serve this for the readiness phase.
+    const MODELS_OK_BODY: &str =
+        r#"{"object":"list","data":[{"id":"fixture-model","object":"model"}]}"#;
+
+    fn fake_response(request: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(request);
+        let is_models = text
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|path| path.starts_with("/v1/models"));
+        let body: &[u8] = if is_models {
+            MODELS_OK_BODY.as_bytes()
+        } else {
+            b"ok"
+        };
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
     async fn spawn_health_server() -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind health");
         let port = listener.local_addr().expect("health addr").port();
@@ -1475,11 +1570,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut request = [0_u8; 1024];
                     let _ = socket.read(&mut request).await;
-                    let _ = socket
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
+                    let _ = socket.write_all(&fake_response(&request)).await;
                     let _ = socket.flush().await;
                 });
             }
@@ -1507,17 +1598,329 @@ mod tests {
                 tokio::spawn(async move {
                     let mut request = [0_u8; 1024];
                     let _ = socket.read(&mut request).await;
-                    gate.notified().await;
-                    let _ = socket
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
+                    // Only the health poll is gated (the S-04
+                    // readiness probe that follows must not hang
+                    // on the one-shot gate).
+                    let text = String::from_utf8_lossy(&request);
+                    let is_models = text
+                        .split_whitespace()
+                        .nth(1)
+                        .is_some_and(|path| path.starts_with("/v1/models"));
+                    if !is_models {
+                        gate.notified().await;
+                    }
+                    let _ = socket.write_all(&fake_response(&request)).await;
                     let _ = socket.flush().await;
                 });
             }
         });
         (port, gate, handle)
+    }
+
+    /// Routing fake upstream for S-04 tests: `/health` 200,
+    /// `/v1/models` serves `models_body` (optionally gated on
+    /// `models_gate`), chat completions serve `chat_body`.
+    async fn spawn_fake_upstream(
+        models_body: String,
+        chat_body: String,
+        models_gate: Option<Arc<tokio::sync::Notify>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let models_body = models_body.clone();
+                let chat_body = chat_body.clone();
+                let models_gate = models_gate.clone();
+                tokio::spawn(async move {
+                    let request = read_fake_request(&mut socket).await;
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = if path.starts_with("/v1/models") {
+                        if let Some(gate) = &models_gate {
+                            gate.notified().await;
+                        }
+                        models_body
+                    } else if path.starts_with("/v1/chat/completions") {
+                        chat_body
+                    } else {
+                        "ok".to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    async fn read_fake_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buffer: Vec<u8> = Vec::new();
+        let read_more = async {
+            let mut chunk = [0_u8; 1024];
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        buffer.extend_from_slice(&chunk[..count]);
+                        let text = String::from_utf8_lossy(&buffer);
+                        if let Some(header_end) = text.find("\r\n\r\n") {
+                            let content_length: usize = text[..header_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buffer.len() >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_more).await;
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    #[test]
+    fn dispatch_predicate_only_running_is_ready() {
+        // S-04: the single scheduler predicate refuses every
+        // non-Running state, Warming included.
+        for state in [
+            SlotState::Pending,
+            SlotState::Starting,
+            SlotState::Warming,
+            SlotState::Stopping,
+            SlotState::Stopped,
+            SlotState::Failed,
+        ] {
+            let slot = Slot {
+                id: "x".to_string(),
+                recipe_id: "test/x".to_string(),
+                engine: Engine::LlamaCpp,
+                state,
+                pinned: false,
+                estimated_ram_bytes: 1,
+                pid: None,
+                last_used_at_unix_ms: 0,
+            };
+            assert!(
+                !SlotScheduler::is_ready_for_dispatch(&slot),
+                "{state:?} must not be dispatch-ready"
+            );
+        }
+        let running = Slot {
+            state: SlotState::Running,
+            ..Slot {
+                id: "x".to_string(),
+                recipe_id: "test/x".to_string(),
+                engine: Engine::LlamaCpp,
+                state: SlotState::Pending,
+                pinned: false,
+                estimated_ram_bytes: 1,
+                pid: None,
+                last_used_at_unix_ms: 0,
+            }
+        };
+        assert!(SlotScheduler::is_ready_for_dispatch(&running));
+    }
+
+    #[tokio::test]
+    async fn readiness_failure_never_running_and_feeds_breaker_once() {
+        // S-04 acceptance: 200-health + empty `/v1/models` =>
+        // Failed+reaped (no live slot, never Running), and the
+        // post-spawn failure feeds the breaker exactly once.
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let (port, server) = spawn_fake_upstream(
+            r#"{"object":"list","data":[]}"#.to_string(),
+            MODELS_OK_BODY.to_string(),
+            None,
+        )
+        .await;
+        let t0 = 1_700_000_000_000_i64;
+        let error = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t0,
+            port,
+            Duration::from_millis(700),
+        )
+        .await
+        .expect_err("empty models must fail readiness");
+        assert!(
+            matches!(&error, RuntimeError::ReadinessFailed { url, .. }
+                if url.ends_with("/v1/models")),
+            "got {error:?}"
+        );
+        assert!(
+            scheduler.list_slots().is_empty(),
+            "readiness failure must leave no live (Running) slot"
+        );
+        let builds_after_failure = builds.load(Ordering::SeqCst);
+        let retry = load_result(
+            &mut scheduler,
+            "a",
+            10.0,
+            t0,
+            port,
+            Duration::from_millis(700),
+        )
+        .await
+        .expect_err("immediate retry must hit the breaker");
+        assert!(
+            crash_looping_retry_after(&retry, "a") > 0,
+            "retry must be CrashLooping, got {retry:?}"
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_after_failure,
+            "breaker refusal must build zero adapters"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn warming_observable_during_readiness_and_not_dispatchable() {
+        // S-04 acceptance: with `/v1/models` gated, the pending
+        // slot is observable in `Warming` via `list_slots` and
+        // the dispatch predicate refuses it; after release it
+        // finalizes to `Running`.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (port, server) = spawn_fake_upstream(
+            MODELS_OK_BODY.to_string(),
+            MODELS_OK_BODY.to_string(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let recipe = recipe("slow", 10.0);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200),
+            scheduler.ensure_loaded(
+                "slow",
+                &recipe,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                2000,
+                Duration::from_secs(10),
+                Duration::from_millis(25),
+            ),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "caller must time out during gated models"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_warming = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(slot) = scheduler
+                .list_slots()
+                .into_iter()
+                .find(|slot| slot.id == "slow")
+                && slot.state == SlotState::Warming
+            {
+                saw_warming = Some(slot);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let warming = saw_warming.expect("Warming must be observable during readiness");
+        assert!(
+            !SlotScheduler::is_ready_for_dispatch(&warming),
+            "Warming slot must refuse dispatch via the predicate"
+        );
+        gate.notify_waiters();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut running = false;
+        while tokio::time::Instant::now() < deadline {
+            if scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "slow" && slot.state == SlotState::Running)
+            {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(running, "released readiness must finalize to Running");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sentinel_recipe_garbage_completion_fails_and_counts() {
+        // S-04: `recipe.launch.sentinel = Some(true)` plumbs to
+        // the supervisor; a garbage completion fails distinct
+        // (`SentinelFailed`) and feeds the breaker (post-spawn).
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let (port, server) = spawn_fake_upstream(
+            MODELS_OK_BODY.to_string(),
+            r#"{"choices":[{"message":{"content":""}}]}"#.to_string(),
+            None,
+        )
+        .await;
+        let mut sentinel_recipe = recipe("sent", 10.0);
+        sentinel_recipe.launch.sentinel = Some(true);
+        let t0 = 1_700_000_000_000_i64;
+        let error = load_recipe_result(
+            &mut scheduler,
+            "sent",
+            &sentinel_recipe,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("garbage sentinel completion must fail the load");
+        assert!(
+            matches!(&error, RuntimeError::SentinelFailed { .. }),
+            "got {error:?}"
+        );
+        assert_eq!(
+            scheduler.list_slots(),
+            Vec::<Slot>::new(),
+            "sentinel failure must leave no live slot"
+        );
+        let builds_after_failure = builds.load(Ordering::SeqCst);
+        let retry = load_recipe_result(
+            &mut scheduler,
+            "sent",
+            &sentinel_recipe,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("immediate retry must hit the breaker");
+        assert!(
+            matches!(&retry, RuntimeError::CrashLooping { .. }),
+            "got {retry:?}"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), builds_after_failure);
+        server.abort();
     }
 
     async fn load_result(

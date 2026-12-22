@@ -93,6 +93,14 @@ pub enum GatewayError {
         /// Seconds until the next attempt may be made.
         retry_after_secs: u64,
     },
+    /// The `Slot` exists but is not dispatch-ready (S-04: e.g.
+    /// still `Warming` while layered readiness runs): maps to
+    /// `503` with code `slot_not_ready` (`OpenAI` envelope).
+    #[error("slot {slot_id} is not ready for dispatch")]
+    SlotNotReady {
+        /// Identifier of the not-ready `Slot`.
+        slot_id: String,
+    },
     /// No live `Slot` has the requested id (management-API `404`).
     #[error("slot not found: {0}")]
     SlotNotFound(String),
@@ -926,12 +934,28 @@ impl SchedulerWorker {
         // Slot (new pid) that must still inherit the stored pin,
         // while a truly reused Slot keeps its live pin
         // (acknowledged unpin wins).
-        let snapshot_pid: Option<Option<u32>> = self
+        let snapshot_slot: Option<Slot> = self
             .scheduler
             .list_slots()
-            .iter()
-            .find(|slot| slot.id == slot_id)
-            .map(|slot| slot.pid);
+            .into_iter()
+            .find(|slot| slot.id == slot_id);
+        // Single dispatch predicate (S-04): an existing slot that
+        // is not `Running` — still `Warming` while layered
+        // readiness runs (e.g. after a cancelled load left a
+        // detached starter pending), `Starting`, or a retained
+        // `Failed` reservation — refuses dispatch promptly with
+        // the structured not-ready error instead of proxying to
+        // a not-ready upstream. Scheduler-level `ensure_loaded`
+        // pending/reattach semantics are unchanged for direct
+        // scheduler callers; this is the gateway dispatch seam.
+        if let Some(existing) = &snapshot_slot
+            && !SlotScheduler::is_ready_for_dispatch(existing)
+        {
+            return Err(GatewayError::SlotNotReady {
+                slot_id: slot_id.clone(),
+            });
+        }
+        let snapshot_pid: Option<Option<u32>> = snapshot_slot.as_ref().map(|slot| slot.pid);
         // Clone the owned Slot out of the scheduler result before
         // the sweep: the scheduler borrow must end first.
         let load = match self
@@ -959,6 +983,14 @@ impl SchedulerWorker {
         // then propagate the original error unchanged.
         self.delete_evicted_slot_rows().await;
         let slot = load?;
+        // Belt-and-braces post-load predicate check (S-04): the
+        // scheduler only returns `Ok` for a load that reached
+        // `Running` (plus the legacy retained-`Failed` reuse
+        // path, which the pre-check above now refuses first);
+        // never hand dispatch a not-ready slot.
+        if !SlotScheduler::is_ready_for_dispatch(&slot) {
+            return Err(GatewayError::SlotNotReady { slot_id });
+        }
         // Best-effort persistence sink: the load has already
         // succeeded, so a store-write failure only warns (S-01).
         // Preserve a stored pin (finding 7) ONLY for a newly
@@ -1701,6 +1733,18 @@ fn backend_unavailable(error: &GatewayError) -> Response {
             crash_loop_retry_after_header(*retry_after_secs),
         );
         return response;
+    }
+    if let GatewayError::SlotNotReady { slot_id } = error {
+        // S-04: structured not-ready refusal from the single
+        // scheduler predicate — same `503` backend envelope with
+        // a distinguishable code so clients can tell "still
+        // warming, retry shortly" from a hard backend failure.
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("slot {slot_id} is not ready for dispatch (still warming)"),
+            "server_error",
+            "slot_not_ready",
+        );
     }
     openai_error(
         StatusCode::SERVICE_UNAVAILABLE,

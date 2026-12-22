@@ -372,6 +372,38 @@ async fn crash_looping_returns_503_with_retry_after_header() {
 }
 
 #[tokio::test]
+async fn slot_not_ready_returns_503_with_slot_not_ready_code() {
+    // S-04 acceptance (gateway seam): a Warming slot refused by
+    // the single dispatch predicate maps to a structured `503`
+    // whose OpenAI code is `slot_not_ready`, naming the slot.
+    let backend = Arc::new(MockBackend::not_ready("test-model"));
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(response.status().as_u16(), 503);
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["error"]["code"], "slot_not_ready");
+    assert_eq!(body["error"]["type"], "server_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("test-model")),
+        "message should name the slot: {body}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn responses_proxies_passthrough() {
     let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
     let backend = backend_for(&mock, Engine::LlamaCpp);

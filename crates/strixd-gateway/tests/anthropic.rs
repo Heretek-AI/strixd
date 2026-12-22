@@ -420,6 +420,39 @@ async fn crash_looping_messages_returns_anthropic_503_with_retry_after() {
 }
 
 #[tokio::test]
+async fn slot_not_ready_messages_returns_anthropic_503() {
+    // S-04 on the Anthropic path: a Warming refusal keeps the
+    // Anthropic `503` envelope and names the slot in the message.
+    let backend: Arc<dyn strixd_gateway::SlotBackend> =
+        Arc::new(MockBackend::not_ready("native-model"));
+    let state = loopback_state(vec![test_route("native-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "native-model",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let response = client
+        .post(format!("{base}/v1/messages"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("messages request");
+    assert_eq!(response.status().as_u16(), 503);
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["type"], "error", "Anthropic envelope: {body}");
+    assert_eq!(body["error"]["type"], "api_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("native-model")),
+        "message should name the slot: {body}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn native_backend_down_uses_anthropic_503_envelope() {
     // Crucible target on a dead port: transport failure must use the
     // Anthropic envelope, not the shared OpenAI proxy envelope.

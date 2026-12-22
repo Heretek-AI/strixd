@@ -2387,3 +2387,138 @@ seconds instead of `InvalidLaunch("startup did not complete")`
 (4) `retry_after` ceil uses `saturating_add(999)`; boundary unit
 test pins `i64::MAX` behaviour.
 
+
+## S-04 (issue #30) — layered readiness, opt-in sentinel, `Warming`, single dispatch predicate
+
+Adapted from Hal0's layered probe (`providers/container.py:2228-2334`),
+output-sanity seam (`slots/state.py:267-283`), and ready-set seam
+(`is_ready_for_dispatch`, `slots/state.py:147-149,159`). Policy:
+health answering is necessary but no longer sufficient for verified
+`Engine`s — a false-green (200 health, no servable model list) must
+fail the load, reap the child, and feed the S-03 breaker.
+
+### Per-`Engine` readiness probe table
+
+| Engine | `/v1/models` evidence | Probe kind (default) |
+|---|---|---|
+| `gufo` | M5: `docs/server/README.md:67-69` every server answers `GET /v1/models` | `ModelsNonEmpty` |
+| `llama-cpp` | Fresh 2026-12-21: `gh api repos/ggml-org/llama.cpp/contents/tools/server/README.md` `:1414` "GET `/v1/models`: OpenAI-compatible Model Info API" (M5 did not quote it; verified now before enabling) | `ModelsNonEmpty` |
+| `libosmos` | M5: `tools/api/route.c:129,210` lists `GET /health`, `GET /metrics` only — no `/v1/models` route found | `HealthOnly` (unverified) |
+| `project-maya` | M5: no `/v1/models` evidence (`/health` only) | `HealthOnly` (unverified) |
+| `crucible-strix-halo` | M5: `docs/SERVER.md:98-99` `GET /health` readiness; no `/v1/models` route found | `HealthOnly` (unverified) |
+
+Mechanism: `ReadinessProbeKind` on `EngineAdapter` (trait default
+`HealthOnly` = zero change; `EngineSpec.models_verified` drives the
+real adapters; `readiness_url()` derives `http://host:port/v1/models`).
+
+### Readiness phase (supervisor)
+
+After the health poll passes, when a readiness URL is configured
+the `Slot` enters `Warming` and the supervisor polls
+`GET /v1/models` until it returns a success status whose body is
+an OpenAI-shaped list with a nonempty `data` array. Parsing is
+defensive (`models_first_id`): garbage, non-JSON, wrong-shape, and
+empty-list bodies are all simply "not ready" and are re-polled.
+The phase is bounded by the REMAINING shared health budget (the
+same `started` deadline as health: 300s total in production, same
+1s poll interval) — health + readiness share one budget, so a slow
+model load cannot extend the wait past it. Only readiness passing
+may enter `Running`. Failure (deadline, early child exit) kills and
+reaps the child, marks the `Slot` `Failed`, and returns the new
+distinct **`RuntimeError::ReadinessFailed { url, detail }`** —
+post-spawn, so it feeds the S-03 breaker exactly like a health
+failure (phase-based classification; never preflight).
+
+### Opt-in sentinel
+
+`Recipe.launch.sentinel: Option<bool>` in core (serde default
+`None` = off, omitted on serialization; scheduler
+`unwrap_or(false)`). Default OFF everywhere — no recipe sets it.
+When `Some(true)`, after `/v1/models` passes the supervisor POSTs
+one minimal chat completion (`Say pong.`, `max_tokens: 16`,
+non-streaming) to `{upstream-origin}/v1/chat/completions` using
+the first listed model id (fallback: recipe id) and requires a
+coherent completion: valid JSON whose first choice carries
+nonempty text (`message.content` string or text parts, or legacy
+`text`). Shape only, never exact-match. Timeout is its own
+`DEFAULT_SENTINEL_TIMEOUT` = **30s** (per-request plus wrapper),
+independent of the shared health budget — slow-prefill false
+positives are the accepted opt-in tradeoff. Failure kills/reaps,
+marks `Failed`, and returns the distinct
+**`RuntimeError::SentinelFailed { detail }`**, also feeding the
+breaker. Sentinel-off tradeoff (documented + tested): a garbage
+completion is never probed and the `Slot` runs.
+
+**Sibling-mirror flag (future, not edited here):** the sibling
+`strixd-recipes` validator/schema does not yet allow
+`launch.sentinel` (its `deny_unknown_fields`/`LAUNCH_KEYS` would
+reject `sentinel = true` in a recipe TOML). Catalogs built by the
+recipes repo therefore cannot contain the field yet; strixd core
+accepts it today (TOML + catalog JSON). A sibling mirror (schema +
+validator key) is required before any recipe may set it.
+
+### `Warming` + observability
+
+`SlotState::Warming` (`"warming"`, serde-additive) sits between
+health-ok and `Running`. The supervisor publishes a `Slot`
+snapshot on every state transition (`SlotLaunch.state_tx`); the
+scheduler drains those into the pending record in
+`reconcile_pending`, so `Starting`/`Warming` are observable via
+`list_slots` while the starter thread still owns the supervisor
+(a `Running` snapshot is capped back while pending — the
+completion outcome is what flips the record). Exhaustive-match
+audit: core `as_str`, supervisor `poll_child` (child exit while
+`Warming` => `Failed`), scheduler `prune_dead` (pools `Warming`
+with `Starting`/`Running`), store boot reconcile (persisted
+`warming` is stale alongside `pending`/`starting`/`running`).
+Web `Slot.state` is a plain `string`, so `warming` flows through
+with no web state change; web `RecipeLaunch` gains additive
+`sentinel?: boolean`.
+
+### Single dispatch predicate + gateway refusal
+
+ONE definition: `SlotScheduler::is_ready_for_dispatch(&Slot)`
+(scheduler.rs) — `state == Running` only. Grep-provable:
+
+```text
+$ grep -rn "pub fn is_ready_for_dispatch" crates/
+crates/strixd-runtime/src/scheduler.rs:    pub fn is_ready_for_dispatch
+```
+
+Gateway consumption (all three dispatch paths funnel through
+`SlotBackend::ensure_loaded`): the `SchedulerWorker` checks the
+predicate on its pre-load snapshot AND on the loaded `Slot`; a
+refusal returns `GatewayError::SlotNotReady { slot_id }`, mapped
+to a structured `503` — OpenAI envelope with
+`code: "slot_not_ready"`, `type: "server_error"` (message names
+the slot); Anthropic envelope `type: "api_error"` (message names
+the slot). Scheduler-level `ensure_loaded` pending semantics are
+preserved (direct callers still await/reattach a pending start);
+the prompt refusal fires at the gateway dispatch seam, reachable
+in practice for a detached pending load (e.g. its original caller
+cancelled) whose slot is observable as `Warming`.
+
+### Tests (acceptance mapping)
+
+Supervisor (fake upstream routing health/models/chat):
+empty `/v1/models` => `ReadinessFailed` + `Failed` + pid reaped;
+garbage models body => `ReadinessFailed`; slow-but-correct models
+within budget => `Running` with `Starting -> Warming -> Running`
+observed on the state sink; sentinel-on garbage completion =>
+distinct `SentinelFailed` + reaped; sentinel-off same garbage =>
+`Running`; sentinel-on coherent => `Running`; parser tables for
+models/sentinel/`upstream_origin`.
+Scheduler: readiness failure leaves no live slot and feeds the
+breaker exactly once (immediate retry `CrashLooping`, zero builds
+via counting factory); `Warming` observable during gated-models
+readiness via `list_slots` and predicate-refused, then finalizes
+to `Running`; `launch.sentinel = Some(true)` recipe with garbage
+completion => `SentinelFailed` + breaker; predicate state table
+(only `Running` ready). Existing scheduler/gateway fakes now
+declare the models probe and serve a nonempty `/v1/models`
+(assertions unchanged).
+Gateway: `MockBackend::not_ready` drives `503` +
+`code: "slot_not_ready"` on `/v1/chat/completions` and the
+Anthropic `503` envelope on `/v1/messages`.
+Core: `launch.sentinel` absent=`None`/omitted, present parses;
+`SlotState::Warming.as_str() == "warming"`.

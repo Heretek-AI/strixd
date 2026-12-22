@@ -204,6 +204,9 @@ pub struct MockBackend {
     /// When set, `ensure_loaded` refuses with a typed crash-loop
     /// error (S-03) instead of a backend string.
     crash_looping: Option<(String, u64)>,
+    /// When set, `ensure_loaded` refuses with the typed not-ready
+    /// error for `slot_id` (S-04 Warming predicate seam).
+    not_ready: Option<String>,
     /// Live-slot fixtures; interior mutex so pin/unload through
     /// the backend trait are visible to later list calls.
     slots: Arc<Mutex<Vec<Slot>>>,
@@ -228,6 +231,7 @@ impl MockBackend {
             }),
             error: None,
             crash_looping: None,
+            not_ready: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -241,6 +245,7 @@ impl MockBackend {
             target: Some(UpstreamTarget { base_url, engine }),
             error: None,
             crash_looping: None,
+            not_ready: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -254,6 +259,7 @@ impl MockBackend {
             target: None,
             error: Some(error.to_string()),
             crash_looping: None,
+            not_ready: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -270,6 +276,7 @@ impl MockBackend {
             target: None,
             error: None,
             crash_looping: Some((slot_id.to_string(), retry_after_secs)),
+            not_ready: None,
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -283,6 +290,24 @@ impl MockBackend {
             target: None,
             error: None,
             crash_looping: None,
+            not_ready: None,
+            slots: Arc::new(Mutex::new(Vec::new())),
+            logs: Vec::new(),
+            recipes: Vec::new(),
+            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            add_gate: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Backend whose loads refuse with the typed not-ready error
+    /// (S-04): the slot is still warming per the scheduler
+    /// predicate, so dispatch is refused before any upstream call.
+    pub fn not_ready(slot_id: &str) -> Self {
+        Self {
+            target: None,
+            error: None,
+            crash_looping: None,
+            not_ready: Some(slot_id.to_string()),
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
@@ -337,12 +362,16 @@ impl SlotBackend for MockBackend {
         let target = self.target.clone();
         let error = self.error.clone();
         let crash_looping = self.crash_looping.clone();
+        let not_ready = self.not_ready.clone();
         Box::pin(async move {
             if let Some((slot_id, retry_after_secs)) = crash_looping {
                 return Err(strixd_gateway::GatewayError::CrashLooping {
                     slot_id,
                     retry_after_secs,
                 });
+            }
+            if let Some(slot_id) = not_ready {
+                return Err(strixd_gateway::GatewayError::SlotNotReady { slot_id });
             }
             if let Some(error) = error {
                 return Err(strixd_gateway::GatewayError::Backend(error));
