@@ -214,6 +214,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/prompts/{id}",
             "/api/v1/benchmarks",
             "/api/v1/benchmarks/{id}",
+            "/api/v1/audit",
         ],
     },
     RouteRun {
@@ -403,6 +404,69 @@ pub const fn presented_tier_for(
     }
 }
 
+/// Who authenticated the current request (S-12 audit `actor`),
+/// planted as a request extension by the crate-root `require_auth`
+/// middleware on every pass path before the handler runs (the
+/// `RequestId` seam's sibling). Carries NO key material:
+///
+/// * `tier` is the [`PresentedTier`] the request presented under
+///   the same precedence as the auth-status surface (loopback
+///   bypass first, then API key over UI token).
+/// * `fingerprint` is set only for the `ApiKey` tier: the first 8
+///   hex characters of the matched STORED key hash (in-memory
+///   `ApiKeyConfig` or store-backed record — never recomputed from
+///   or containing the presented plaintext). It distinguishes
+///   which key acted without identifying it beyond that prefix.
+///
+/// [`ActorInfo::actor_string`] renders the durable audit label:
+/// `loopback`, `unauthenticated`, `ui_token`, or
+/// `api_key:<fingerprint>` (`api_key` when no fingerprint is
+/// available, which cannot happen on a real credential pass).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ActorInfo {
+    /// Credential tier label (see [`PresentedTier`]).
+    pub tier: PresentedTier,
+    /// First 8 hex chars of the matched stored API-key hash;
+    /// `None` for every non-`ApiKey` tier.
+    pub fingerprint: Option<String>,
+}
+
+impl ActorInfo {
+    /// Builds an `ActorInfo` from a tier and an optional key
+    /// fingerprint.
+    #[must_use]
+    pub const fn new(tier: PresentedTier, fingerprint: Option<String>) -> Self {
+        Self { tier, fingerprint }
+    }
+
+    /// The no-credential actor (Public pass on a non-loopback
+    /// bind; audit mutations never resolve to this on a passing
+    /// request).
+    #[must_use]
+    pub const fn unauthenticated() -> Self {
+        Self {
+            tier: PresentedTier::Unauthenticated,
+            fingerprint: None,
+        }
+    }
+
+    /// Durable audit `actor` label for this request.
+    #[must_use]
+    pub fn actor_string(&self) -> String {
+        match self.tier {
+            PresentedTier::Loopback => "loopback".to_string(),
+            PresentedTier::Unauthenticated => "unauthenticated".to_string(),
+            PresentedTier::UiToken => "ui_token".to_string(),
+            PresentedTier::ApiKey => match &self.fingerprint {
+                Some(fingerprint) if !fingerprint.is_empty() => {
+                    format!("api_key:{fingerprint}")
+                }
+                _ => "api_key".to_string(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -475,6 +539,7 @@ mod tests {
             (Method::GET, "/api/v1/prompts/prompt-1"),
             (Method::GET, "/api/v1/benchmarks"),
             (Method::GET, "/api/v1/benchmarks/bench-1"),
+            (Method::GET, "/api/v1/audit"),
         ];
         for (method, path) in management {
             assert_eq!(
@@ -616,6 +681,32 @@ mod tests {
         assert_eq!(PresentedTier::Unauthenticated.as_str(), "unauthenticated");
         assert_eq!(PresentedTier::ApiKey.as_str(), "api_key");
         assert_eq!(PresentedTier::UiToken.as_str(), "ui_token");
+    }
+
+    #[test]
+    fn actor_strings_carry_tier_and_fingerprint_only() {
+        // S-12: the durable audit actor is a tier label; only an
+        // API-key actor carries the stored-hash fingerprint prefix.
+        assert_eq!(
+            ActorInfo::new(PresentedTier::Loopback, None).actor_string(),
+            "loopback"
+        );
+        assert_eq!(
+            ActorInfo::unauthenticated().actor_string(),
+            "unauthenticated"
+        );
+        assert_eq!(
+            ActorInfo::new(PresentedTier::UiToken, None).actor_string(),
+            "ui_token"
+        );
+        assert_eq!(
+            ActorInfo::new(PresentedTier::ApiKey, Some("0123abcd".to_string())).actor_string(),
+            "api_key:0123abcd"
+        );
+        assert_eq!(
+            ActorInfo::new(PresentedTier::ApiKey, None).actor_string(),
+            "api_key"
+        );
     }
 
     #[test]

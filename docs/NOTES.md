@@ -3273,6 +3273,97 @@ idempotency asserted on inputs and outputs — an adapted subset,
 not the upstream corpus verbatim. Lead to flag the waiver to
 Depth-0.
 
+## S-12 (#38) — durable audit table for management mutations
+
+Migration `0003_audit.sql` (sequenced after `0002` via the single
+embedded `sqlx` migrator — Hal0's three-authority split is the
+anti-pattern avoided): `audit {id INTEGER PK AUTOINCREMENT, ts_ms,
+actor, action, target, outcome CHECK IN ('ok','error'), message,
+before_json, after_json, error, duration_ms CHECK >= 0,
+request_id}` + indexes on `ts_ms`/`action`/`outcome`. The
+`INTEGER AUTOINCREMENT` id (deviation from the house `TEXT` uuid
+resource ids, deliberate): the table is an ordered append-only
+log, and a monotonic id is the `ts_ms` tiebreak for ordering and
+stays monotonic across retention deletes.
+
+**Writer:** `with_audit` in `crates/strixd-gateway/src/api.rs`
+(Hal0 activity/__init__.py:449-505 precedent — outcome recorded
+AFTER the body, ok+error, duration+request_id, then the original
+response propagates unchanged: a failed unload of an unknown
+`Slot` still 404s). Each mutating handler is a thin audited
+wrapper over its unchanged `*_inner` body: `before` is a
+pre-mutation snapshot where cheap (live `Slot` JSON for
+pin/unload; existing chat/prompt-metadata/benchmark JSON for
+update/delete; `NULL` for creates), `after` is the response
+payload JSON on success (or the envelope `error.message` → `error`
+column on failure). Best-effort sink (S-01 posture): insert
+failure warns and never fails the mutation; no-store states
+(tests/dev) skip silently at `debug` (documented). The response
+body is buffered bounded (16 MiB cap; every wired handler
+returns small JSON, no streaming mutation exists) to derive
+`after`; status/headers/bytes forward verbatim.
+
+**Action catalog** (dot-style; `target` = primary id/alias, or the
+`after` snapshot's `id`/`alias` for generated-id creates):
+`slot.pin`, `slot.unload`, `route.create`, `download.create`,
+`chat.create`, `chat.update`, `chat.delete`,
+`chat_message.create`, `prompt.create`, `prompt.update`,
+`prompt.delete`, `benchmark.create`, `benchmark.delete`,
+`gate_report.create`.
+
+**Actor design:** `require_auth` plants an `ActorInfo` extension
+(tier + fingerprint) on every pass path before handlers run (the
+S-10 `RequestId` seam's sibling; pass/fail decisions unchanged,
+API-key precedence over UI token preserved, store lookup still
+short-circuited behind in-memory/UI matches). `actor` =
+`loopback` | `ui_token` | `unauthenticated` |
+`api_key:<fp>` where `<fp>` = first 8 hex chars of the matched
+STORED hash (in-memory `ApiKeyConfig` or store record) — never
+plaintext, never recomputed from presented material; the bearer
+string itself is touched only inside the constant-time compares
+the middleware already did. No new auth tiers (S-40's groundwork
+untouched). Missing extension (handler reached outside the
+layered router) falls back to the bind posture.
+
+**Redaction (S-11 helpers, double-pass):** write path —
+`before`/`after` snapshots pass `redact_text_tree` then
+`redact_config`; `target`/`error` pass `redact_log_line`. Read
+path (`GET /api/v1/audit`) re-parses and re-redacts snapshots and
+log-line-scans `message`/`error` again (Hal0 double-pass lesson:
+rows written before a helper change cannot smuggle secret-shaped
+text past the read). Data minimization: snapshots are the
+resource's existing echo MINUS user-content bodies — chat-message
+`content` and prompt `body`/`system_prompt` are stripped
+(`strip_snapshot_keys`; prompt `before` is metadata-only by
+construction), so message/prompt bodies never enter the audit
+table at all. (A secret planted in a prompt TITLE is still
+masked by the text scan — `api_key=…` in a string value — while
+the create response echo keeps the caller's title verbatim:
+redaction is audit-side only.) `message` column stays `NULL`
+today (no handler produces a distinct summary; reserved).
+
+**Query:** `GET /api/v1/audit?since=&action=&outcome=&limit=`
+(classified `Management`; ratchet row added in the GET Management
+run, ahead of the prefix deny). `since` = inclusive `ts_ms >=`
+epoch-millis cursor; non-numeric/negative ⇒ structured `400`
+(S-10 `details`). `outcome`/`action` filter literally (no match
+⇒ empty page). `limit` default 200, clamp max 1000,
+non-numeric/non-positive ⇒ `400`. Rows oldest-first
+(`ts_ms, id`), snapshots returned as parsed JSON values.
+
+**Retention:** boot-only prune in `run_serve` (after store
+connect + slot reconciliation; never mid-flight):
+`STRIXD_AUDIT_RETENTION_DAYS` (default 90) age cutoff +
+`STRIXD_AUDIT_MAX_ROWS` (default 100_000) oldest-excess cap, via
+`Store::prune_audit` (age `DELETE`, then `id IN (SELECT … ORDER BY
+id LIMIT excess)`). Defaults live in `strixd-store`
+(`DEFAULT_AUDIT_RETENTION_DAYS`/`DEFAULT_AUDIT_MAX_ROWS`);
+config-file keys are S-28 territory (not added here). Invalid
+env values warn + fall back to defaults (retention is
+non-security-critical — deliberately unlike the fail-loud
+`STRIXD_ALLOWED_ORIGINS`); prune failures warn and never block
+boot; pruned count logs at `info`. No metrics (S-37).
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11

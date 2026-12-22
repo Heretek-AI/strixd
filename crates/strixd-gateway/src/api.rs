@@ -14,14 +14,20 @@
 //! they survive a restart; without a store they are memory-only.
 //! The `Slot` pin/unload endpoints act on the live scheduler
 //! directly (and mirror into `slots` rows best-effort).
+//!
+//! Since S-12 every management mutation is recorded in the
+//! durable `audit` table after its outcome is known (see
+//! [`with_audit`]: redacted before/after snapshots, tier-labelled
+//! `actor`, best-effort sink) and readable at
+//! `GET /api/v1/audit`.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -33,8 +39,8 @@ use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_t
 use strixd_core::{ArtifactTier, Channel, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
-    BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord, RouteRecord,
-    Store, StoreError, new_record_id,
+    AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord,
+    RouteRecord, Store, StoreError, new_record_id,
 };
 
 use super::{GatewayError, GatewayState, SlotBackend, WebAssets, is_loopback_bind};
@@ -113,6 +119,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             "/api/v1/benchmarks/{id}",
             get(get_benchmark).delete(delete_benchmark),
         )
+        .route("/api/v1/audit", get(list_audit))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -339,6 +346,343 @@ fn store_failure(error: &StoreError) -> Response {
     }
 }
 
+/// Response-body bytes captured for the audit `after` snapshot
+/// (S-12): mutation responses are small JSON echoes, so the cap
+/// is generous headroom, never a truncation path in practice.
+const AUDIT_BODY_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Drains `body` fully, returning `(all_bytes, captured_prefix)`
+/// where the prefix is capped at `cap`. The full bytes are what
+/// the client receives (verbatim forwarding); the prefix feeds
+/// only the audit snapshot parse, which fails closed to `None`
+/// when the body exceeded the cap. Errors mid-body surface as
+/// the bytes gathered so far (the stream is already consumed;
+/// callers here always produce complete in-memory bodies).
+async fn tee_capture_body(body: Body, cap: usize) -> (Bytes, Bytes) {
+    use futures_util::StreamExt as _;
+    let mut all = Vec::new();
+    let mut captured: Vec<u8> = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        if captured.len() < cap {
+            let room = cap - captured.len();
+            let take = room.min(chunk.len());
+            captured.extend_from_slice(&chunk[..take]);
+        }
+        all.extend_from_slice(&chunk);
+    }
+    (Bytes::from(all), Bytes::from(captured))
+}
+
+/// Default page size for `GET /api/v1/audit` (S-12).
+const DEFAULT_AUDIT_LIMIT: i64 = 200;
+
+/// Maximum page size for `GET /api/v1/audit` (S-12): larger
+/// `limit` values clamp to this instead of erroring.
+const MAX_AUDIT_LIMIT: i64 = 1_000;
+
+/// What one audited mutation records (S-12): the `actor` label
+/// and `request_id` come from the `require_auth`/`RequestId`
+/// extensions; `before` is the handler-supplied pre-mutation
+/// resource snapshot (`None` for creates and unknown targets).
+struct AuditSpec {
+    actor: String,
+    request_id: Option<String>,
+    action: &'static str,
+    target: String,
+    before: Option<Value>,
+}
+
+impl AuditSpec {
+    fn new(
+        state: &GatewayState,
+        actor: Option<&crate::authz::ActorInfo>,
+        request_id: Option<&str>,
+        action: &'static str,
+        target: &str,
+        before: Option<Value>,
+    ) -> Self {
+        // Extension missing (handler reached outside the layered
+        // router): fall back to the bind posture, mirroring the
+        // tier the middleware would have planted.
+        let actor = actor.map_or_else(
+            || {
+                if is_loopback_bind(&state.bind) {
+                    "loopback".to_string()
+                } else {
+                    "unauthenticated".to_string()
+                }
+            },
+            crate::authz::ActorInfo::actor_string,
+        );
+        Self {
+            actor,
+            request_id: request_id.map(str::to_string),
+            action,
+            target: target.to_string(),
+            before,
+        }
+    }
+}
+
+impl AuditSpec {
+    /// Builds a spec directly from the handler extensions
+    /// (the shared one-liner all 14 mutating handlers use;
+    /// `target` is copied, so callers may move their own
+    /// binding into the inner future afterwards).
+    fn from_extensions(
+        state: &GatewayState,
+        actor: Option<&Extension<crate::authz::ActorInfo>>,
+        request_id: Option<&Extension<crate::RequestId>>,
+        action: &'static str,
+        target: &str,
+        before: Option<Value>,
+    ) -> Self {
+        Self::new(
+            state,
+            actor.map(|Extension(info)| info),
+            request_id.map(|Extension(id)| id.as_str()),
+            action,
+            target,
+            before,
+        )
+    }
+}
+
+/// The two audit extensions every mutating handler extracts,
+/// packed so [`audited`] stays within argument limits.
+struct AuditCtx(
+    Option<Extension<crate::authz::ActorInfo>>,
+    Option<Extension<crate::RequestId>>,
+);
+
+/// Builds the [`AuditSpec`] from `ctx` and runs [`with_audit`]
+/// (the shared shape of all 14 mutating handlers).
+async fn audited<Fut>(
+    state: GatewayState,
+    ctx: AuditCtx,
+    action: &'static str,
+    target: String,
+    before: Option<Value>,
+    map_after: impl FnOnce(&mut Value),
+    fut: Fut,
+) -> Response
+where
+    Fut: std::future::Future<Output = Response>,
+{
+    let AuditCtx(actor, request_id) = ctx;
+    let spec = AuditSpec::from_extensions(
+        &state,
+        actor.as_ref(),
+        request_id.as_ref(),
+        action,
+        &target,
+        before,
+    );
+    with_audit(&state, spec, map_after, fut).await
+}
+
+/// Runs one management mutation and records its durable audit row
+/// afterwards (S-12; the Hal0 `record_action` precedent: outcome
+/// recorded AFTER the body runs, ok and error alike, then the
+/// original response propagates unchanged — a failed unload of an
+/// unknown `Slot` still answers `404`).
+///
+/// `after` derivation: on a success status the snapshot is the
+/// response payload JSON (the resource's existing echo), first
+/// passed through `map_after` (the data-minimization seam:
+/// chat-message and prompt snapshots strip body content), then
+/// redacted — text-tree scan, then key-name projection (the
+/// `list_slots` order). On an error status the row records the
+/// envelope's `error.message` (or a fixed status string) through
+/// `redact_log_line`, with no `after`. `before` gets the same
+/// redaction. An empty `target` is filled from the `after`
+/// snapshot's `id`/`alias` (generated-id creates); the stored
+/// `target` also passes `redact_log_line`.
+///
+/// The response body is drained through a tee capture: chunk
+/// bytes are forwarded to the client verbatim and in full,
+/// while a copy bounded by [`AUDIT_BODY_CAPTURE_LIMIT`] is kept
+/// solely to derive the snapshot. If the body exceeds the cap,
+/// the copy fills to the cap and the snapshot parse simply
+/// fails closed to `None` (the row still records the outcome) —
+/// the forwarded response is never truncated or emptied.
+///
+/// Best-effort sink: with no store configured the record is
+/// skipped (debug log — the tests/dev posture every other
+/// store-backed endpoint already treats as `503`-only); a failed
+/// insert warns and NEVER fails the mutation (the S-01 sink
+/// posture).
+async fn with_audit<Fut>(
+    state: &GatewayState,
+    spec: AuditSpec,
+    map_after: impl FnOnce(&mut Value),
+    fut: Fut,
+) -> Response
+where
+    Fut: std::future::Future<Output = Response>,
+{
+    let started = Instant::now();
+    let response = fut.await;
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let (parts, body) = response.into_parts();
+    let success = parts.status.is_success();
+    // Tee capture (review hardening): forward every byte
+    // verbatim; keep only the first AUDIT_BODY_CAPTURE_LIMIT
+    // bytes for the snapshot. Overflow never truncates the
+    // forwarded response.
+    let (bytes, captured) = tee_capture_body(body, AUDIT_BODY_CAPTURE_LIMIT).await;
+    let parsed: Option<Value> = serde_json::from_slice(&captured).ok();
+    let (mut after, error_text) = if success {
+        (parsed, None)
+    } else {
+        let message = parsed
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || format!("request failed with status {}", parts.status),
+                str::to_string,
+            );
+        (None, Some(message))
+    };
+    if let Some(after) = after.as_mut() {
+        map_after(after);
+        redact_text_tree(after);
+        redact_config(after);
+    }
+    let mut before = spec.before;
+    if let Some(before) = before.as_mut() {
+        redact_text_tree(before);
+        redact_config(before);
+    }
+    let target = if spec.target.is_empty() {
+        after
+            .as_ref()
+            .and_then(|value| value.get("id").or_else(|| value.get("alias")))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        spec.target.clone()
+    };
+    let record = AuditRecord {
+        id: 0,
+        ts_ms: now_ms(),
+        actor: spec.actor,
+        action: spec.action.to_string(),
+        target: redact_log_line(&target),
+        outcome: if success { "ok" } else { "error" }.to_string(),
+        message: None,
+        before_json: before.map(|value| value.to_string()),
+        after_json: after.map(|value| value.to_string()),
+        error: error_text.map(|text| redact_log_line(&text)),
+        duration_ms,
+        request_id: spec.request_id,
+    };
+    match &state.store {
+        Some(store) => {
+            if let Err(error) = store.insert_audit(&record).await {
+                tracing::warn!(
+                    action = record.action,
+                    target = record.target,
+                    error = %error,
+                    "failed to write audit row (mutation already applied)"
+                );
+            }
+        }
+        None => {
+            tracing::debug!(
+                action = record.action,
+                "skipping audit record: no store configured"
+            );
+        }
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+/// Pre-mutation `Slot` snapshot for pin/unload audit rows: the
+/// live `Slot` JSON (pinned flag, state, …) when the backend
+/// knows the id, else `None` (unknown `Slot` — the failure
+/// itself is still audited by the caller).
+async fn slot_snapshot_value(state: &GatewayState, slot_id: &str) -> Option<Value> {
+    state
+        .backend
+        .list_slots()
+        .await
+        .into_iter()
+        .find(|slot| slot.id == slot_id)
+        .map(|slot| serde_json::to_value(slot).unwrap_or(Value::Null))
+}
+
+/// Prompt audit snapshot (S-12 data minimization): identity and
+/// timestamps ONLY — the prompt `body`/`system_prompt` are user
+/// content and are never copied into the audit table (the same
+/// rule as chat-message content).
+fn prompt_metadata_json(record: &PromptRecord) -> Value {
+    json!({
+        "id": record.id,
+        "title": record.title,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    })
+}
+
+async fn existing_prompt_metadata(state: &GatewayState, id: &str) -> Option<Value> {
+    let store = state.store.as_ref()?;
+    store
+        .get_prompt(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|record| prompt_metadata_json(&record))
+}
+
+async fn existing_chat_value(state: &GatewayState, id: &str) -> Option<Value> {
+    let store = state.store.as_ref()?;
+    store
+        .get_chat(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|record| chat_json(&record))
+}
+
+async fn existing_benchmark_value(state: &GatewayState, id: &str) -> Option<Value> {
+    let store = state.store.as_ref()?;
+    store
+        .get_benchmark(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|record| benchmark_json(&record))
+}
+
+/// Removes top-level keys from a response-derived snapshot
+/// (the audit data-minimization seam: chat-message `content`
+/// and prompt `body`/`system_prompt` never enter the audit
+/// table).
+fn strip_snapshot_keys(value: &mut Value, keys: &[&str]) {
+    if let Value::Object(map) = value {
+        for key in keys {
+            map.remove(*key);
+        }
+    }
+}
+
+/// Best-effort peek at one string field of a JSON request body
+/// (audit target for body-identified creates); empty when
+/// absent or unparsable, so target derivation falls back to the
+/// response `id`.
+fn peek_body_string(body: &Bytes, key: &str) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get(key).and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
+}
+
 fn json_array<T: Serialize>(values: Vec<T>) -> Response {
     // S-11: management-list echoes pass through key-name redaction
     // (`list_routes`, `list_recipes`); shapes are unchanged for
@@ -487,9 +831,25 @@ struct PinRequest {
 
 async fn pin_slot(
     State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let before = slot_snapshot_value(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "slot.pin",
+        id.clone(),
+        before,
+        |_| {},
+        pin_slot_inner(state, id, body),
+    )
+    .await
+}
+
+async fn pin_slot_inner(state: GatewayState, id: String, body: Bytes) -> Response {
     let request: PinRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -501,7 +861,26 @@ async fn pin_slot(
     }
 }
 
-async fn unload_slot(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+async fn unload_slot(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let before = slot_snapshot_value(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "slot.unload",
+        id.clone(),
+        before,
+        |_| {},
+        unload_slot_inner(state, id),
+    )
+    .await
+}
+
+async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
     match state.backend.unload_slot(&id).await {
         Ok(true) => Json(json!({ "id": id, "unloaded": true })).into_response(),
         Ok(false) => not_found(&format!("slot {id} not found")),
@@ -829,7 +1208,26 @@ impl Drop for RouteClaimGuard {
     }
 }
 
-async fn create_route(State(state): State<GatewayState>, body: Bytes) -> Response {
+async fn create_route(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    let target = peek_body_string(&body, "alias");
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "route.create",
+        target.clone(),
+        None,
+        |_| {},
+        create_route_inner(state, body),
+    )
+    .await
+}
+
+async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
     let request: RouteRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1145,7 +1543,25 @@ fn validate_download_dest(dest_path: &str) -> Result<(), Response> {
     }
 }
 
-async fn create_download(State(state): State<GatewayState>, body: Bytes) -> Response {
+async fn create_download(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "download.create",
+        String::new(),
+        None,
+        |_| {},
+        create_download_inner(state, body),
+    )
+    .await
+}
+
+async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let request: DownloadRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1354,7 +1770,25 @@ async fn list_chats(State(state): State<GatewayState>) -> Response {
     }
 }
 
-async fn create_chat(State(state): State<GatewayState>, body: Bytes) -> Response {
+async fn create_chat(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "chat.create",
+        String::new(),
+        None,
+        |_| {},
+        create_chat_inner(state, body),
+    )
+    .await
+}
+
+async fn create_chat_inner(state: GatewayState, body: Bytes) -> Response {
     let request: CreateChatRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1408,9 +1842,25 @@ struct UpdateChatRequest {
 /// `WebUI` to persist Route picker changes for existing chats.
 async fn update_chat(
     State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let before = existing_chat_value(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "chat.update",
+        id.clone(),
+        before,
+        |_| {},
+        update_chat_inner(state, id, body),
+    )
+    .await
+}
+
+async fn update_chat_inner(state: GatewayState, id: String, body: Bytes) -> Response {
     let request: UpdateChatRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1439,7 +1889,26 @@ async fn update_chat(
     }
 }
 
-async fn delete_chat(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+async fn delete_chat(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let before = existing_chat_value(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "chat.delete",
+        id.clone(),
+        before,
+        |_| {},
+        delete_chat_inner(state, id),
+    )
+    .await
+}
+
+async fn delete_chat_inner(state: GatewayState, id: String) -> Response {
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
@@ -1479,9 +1948,26 @@ struct CreateMessageRequest {
 
 async fn create_message(
     State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    // Data minimization (S-12): the message `content` is user
+    // content — the audit snapshot keeps metadata only.
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "chat_message.create",
+        id.clone(),
+        None,
+        |value| strip_snapshot_keys(value, &["content"]),
+        create_message_inner(state, id, body),
+    )
+    .await
+}
+
+async fn create_message_inner(state: GatewayState, id: String, body: Bytes) -> Response {
     let request: CreateMessageRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1531,7 +2017,27 @@ async fn list_prompts(State(state): State<GatewayState>) -> Response {
     }
 }
 
-async fn create_prompt(State(state): State<GatewayState>, body: Bytes) -> Response {
+async fn create_prompt(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    // Data minimization (S-12): prompt `body`/`system_prompt` are
+    // user content — the audit snapshot keeps metadata only.
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "prompt.create",
+        String::new(),
+        None,
+        |value| strip_snapshot_keys(value, &["body", "system_prompt"]),
+        create_prompt_inner(state, body),
+    )
+    .await
+}
+
+async fn create_prompt_inner(state: GatewayState, body: Bytes) -> Response {
     let request: CreatePromptRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1580,9 +2086,25 @@ struct UpdatePromptRequest {
 
 async fn update_prompt(
     State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    let before = existing_prompt_metadata(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "prompt.update",
+        id.clone(),
+        before,
+        |value| strip_snapshot_keys(value, &["body", "system_prompt"]),
+        update_prompt_inner(state, id, body),
+    )
+    .await
+}
+
+async fn update_prompt_inner(state: GatewayState, id: String, body: Bytes) -> Response {
     let request: UpdatePromptRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1624,7 +2146,26 @@ async fn update_prompt(
     }
 }
 
-async fn delete_prompt(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+async fn delete_prompt(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let before = existing_prompt_metadata(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "prompt.delete",
+        id.clone(),
+        before,
+        |_| {},
+        delete_prompt_inner(state, id),
+    )
+    .await
+}
+
+async fn delete_prompt_inner(state: GatewayState, id: String) -> Response {
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
@@ -1665,7 +2206,25 @@ async fn list_benchmarks(State(state): State<GatewayState>) -> Response {
     }
 }
 
-async fn create_benchmark(State(state): State<GatewayState>, body: Bytes) -> Response {
+async fn create_benchmark(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "benchmark.create",
+        String::new(),
+        None,
+        |_| {},
+        create_benchmark_inner(state, body),
+    )
+    .await
+}
+
+async fn create_benchmark_inner(state: GatewayState, body: Bytes) -> Response {
     let request: CreateBenchmarkRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1739,7 +2298,26 @@ async fn get_benchmark(State(state): State<GatewayState>, Path(id): Path<String>
     }
 }
 
-async fn delete_benchmark(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+async fn delete_benchmark(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let before = existing_benchmark_value(&state, &id).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "benchmark.delete",
+        id.clone(),
+        before,
+        |_| {},
+        delete_benchmark_inner(state, id),
+    )
+    .await
+}
+
+async fn delete_benchmark_inner(state: GatewayState, id: String) -> Response {
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(response) => return response,
@@ -1864,7 +2442,26 @@ fn metric_bytes(metrics: Option<&Value>, key: &str) -> Option<i64> {
 /// a benchmark row is also persisted with the serialized
 /// document as `report_json`; without a store or an engine the
 /// row is skipped and the document is still returned.
-async fn create_gate_report(State(state): State<GatewayState>, body: Bytes) -> Response {
+async fn create_gate_report(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    let target = peek_body_string(&body, "runner_id");
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "gate_report.create",
+        target.clone(),
+        None,
+        |_| {},
+        create_gate_report_inner(state, body),
+    )
+    .await
+}
+
+async fn create_gate_report_inner(state: GatewayState, body: Bytes) -> Response {
     let request: GateReportRequest = match parse_json_body(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1961,6 +2558,123 @@ async fn create_gate_report(State(state): State<GatewayState>, body: Bytes) -> R
     }
 
     Json(document).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    since: Option<String>,
+    action: Option<String>,
+    outcome: Option<String>,
+    limit: Option<String>,
+}
+
+/// Parses the `since` cursor (epoch milliseconds, `ts_ms >= since`
+/// inclusive): non-numeric or negative values are a structured
+/// `400` (S-10 details), never echoed back.
+fn parse_audit_since(raw: Option<&str>) -> Result<Option<i64>, Response> {
+    match raw {
+        None => Ok(None),
+        Some(text) => match text.trim().parse::<i64>() {
+            Ok(since) if since >= 0 => Ok(Some(since)),
+            _ => Err(bad_request_field(
+                "since",
+                "since must be a non-negative integer (epoch milliseconds)",
+            )),
+        },
+    }
+}
+
+/// Parses `limit`: absent ⇒ [`DEFAULT_AUDIT_LIMIT`]; above
+/// [`MAX_AUDIT_LIMIT`] ⇒ clamped; non-numeric or non-positive ⇒
+/// structured `400`.
+fn parse_audit_limit(raw: Option<&str>) -> Result<i64, Response> {
+    match raw {
+        None => Ok(DEFAULT_AUDIT_LIMIT),
+        Some(text) => match text.trim().parse::<i64>() {
+            Ok(limit) if limit >= 1 => Ok(limit.min(MAX_AUDIT_LIMIT)),
+            _ => Err(bad_request_field(
+                "limit",
+                "limit must be a positive integer",
+            )),
+        },
+    }
+}
+
+/// One stored snapshot cell re-read for the wire: parsed back to
+/// JSON (rows written before a redaction-helper change cannot
+/// smuggle secret-shaped text past the read path).
+fn audit_snapshot_value(stored: Option<&str>) -> Value {
+    stored
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// One audit row on the wire (S-12): `before_json`/`after_json`
+/// are re-parsed JSON values (null when absent). Defense in
+/// depth (the Hal0 double-pass lesson): snapshots are redacted
+/// AGAIN on read (text-tree scan + key-name projection) and
+/// `message`/`error` pass `redact_log_line`, on top of the
+/// write-time redaction in [`with_audit`].
+fn audit_row_json(record: &AuditRecord) -> Value {
+    let mut before = audit_snapshot_value(record.before_json.as_deref());
+    let mut after = audit_snapshot_value(record.after_json.as_deref());
+    redact_text_tree(&mut before);
+    redact_config(&mut before);
+    redact_text_tree(&mut after);
+    redact_config(&mut after);
+    json!({
+        "id": record.id,
+        "ts_ms": record.ts_ms,
+        "actor": record.actor,
+        "action": record.action,
+        "target": record.target,
+        "outcome": record.outcome,
+        "message": record.message.as_ref().map(|text| redact_log_line(text)),
+        "before_json": before,
+        "after_json": after,
+        "error": record.error.as_ref().map(|text| redact_log_line(text)),
+        "duration_ms": record.duration_ms,
+        "request_id": record.request_id,
+    })
+}
+
+/// `GET /api/v1/audit` (S-12): durable audit rows oldest-first,
+/// filterable by `since` (epoch-millis cursor, inclusive),
+/// `action`, and `outcome`; `limit` defaults to
+/// [`DEFAULT_AUDIT_LIMIT`] and clamps to [`MAX_AUDIT_LIMIT`].
+/// Classified `Management` (read-only) in
+/// [`crate::authz::ROUTE_CLASSES`].
+async fn list_audit(
+    State(state): State<GatewayState>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let since = match parse_audit_since(query.since.as_deref()) {
+        Ok(since) => since,
+        Err(response) => return response,
+    };
+    let limit = match parse_audit_limit(query.limit.as_deref()) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    match store
+        .list_audit(
+            since,
+            query.action.as_deref(),
+            query.outcome.as_deref(),
+            limit,
+        )
+        .await
+    {
+        Ok(records) => {
+            let values: Vec<Value> = records.iter().map(audit_row_json).collect();
+            Json(Value::Array(values)).into_response()
+        }
+        Err(error) => store_failure(&error),
+    }
 }
 
 /// SPA fallback for unmatched routes: embedded assets under
@@ -2063,11 +2777,33 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url};
+    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url, tee_capture_body};
     use crate::{GatewayState, UnavailableBackend};
+    use axum::body::{Body, Bytes};
     use std::sync::Arc;
     use strixd_core::Route;
     use strixd_store::RouteRecord;
+
+    /// Review hardening (S-12): the audit tee-capture forwards
+    /// every byte verbatim and never truncates/empties the
+    /// response when the body exceeds the capture cap; only the
+    /// snapshot prefix is capped.
+    #[tokio::test]
+    async fn tee_capture_forwards_all_bytes_and_caps_snapshot() {
+        let payload = "a".repeat(10_000);
+        let body = Body::from(payload.clone());
+        let (all, captured) = tee_capture_body(body, 1024).await;
+        assert_eq!(all.len(), payload.len(), "full body forwarded verbatim");
+        assert_eq!(&all[..], payload.as_bytes());
+        assert_eq!(captured.len(), 1024, "snapshot prefix capped at cap");
+        assert_eq!(&captured[..], &payload.as_bytes()[..1024]);
+
+        // Under-cap bodies capture fully (snapshot parse succeeds).
+        let small = Body::from("{\"ok\":true}");
+        let (all, captured) = tee_capture_body(small, 1024).await;
+        assert_eq!(all, captured);
+        assert_eq!(captured, Bytes::from_static(b"{\"ok\":true}"));
+    }
 
     fn guard_state() -> GatewayState {
         GatewayState::new(
