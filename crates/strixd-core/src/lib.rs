@@ -74,7 +74,13 @@ pub struct TierStore {
     pub nvme_tier_dir: Option<PathBuf>,
 }
 
-fn default_model_dir() -> PathBuf {
+/// Compiled default `Tier Store` weights directory (relative).
+/// Public so the CLI can recognize "unset" (serde fills this value
+/// when `tier_store.model_dir` is absent) and, under the system
+/// service model (S-17), remap it under `$STATE_DIRECTORY`; an
+/// explicitly configured different value always wins.
+#[must_use]
+pub fn default_model_dir() -> PathBuf {
     PathBuf::from(".local/share/strixd/models")
 }
 

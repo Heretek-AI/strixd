@@ -7,6 +7,53 @@ Linux-native Rust AI inference control plane, OpenAI/Anthropic `/v1/*` gateway, 
 - [`Heretek-AI/strixd-runners`](https://github.com/Heretek-AI/strixd-runners) — Nightly ROCm (`TheRock gfx1151`) `.deb`, `.rpm`, and GHCR OCI **Runner** builds and `runners.json` registry.
 - [`Heretek-AI/strixd-recipes`](https://github.com/Heretek-AI/strixd-recipes) — Declarative model **Recipes** for `libosmos`, `project-maya`, `gufo`, `crucible-strix-halo`, and `llama.cpp`.
 
+## Service (systemd)
+
+Installing the `.deb`/`.rpm` package installs a **system service**
+(`/usr/lib/systemd/system/strixd.service`, `WantedBy=multi-user.target`)
+and enables and starts it from the package maintainer scripts — on a
+systemd host, `systemctl is-active strixd` reports `active` right after
+installation, with zero manual edits. On hosts without systemd (some
+containers/LXC), the maintainer scripts are guarded no-ops and the
+install still succeeds; start the service by your environment's means.
+
+The service runs as a systemd `DynamicUser` named `strixd` (no static
+account is created; needs systemd ≥ 237) with `SupplementaryGroups=render
+video` for `/dev/kfd` and `/dev/dri` access. Paths under the system
+service:
+
+| Purpose | Path |
+| --- | --- |
+| Config | `/etc/strixd/config.toml` (created by you; missing file = built-in defaults) |
+| Database | `/var/lib/strixd/strixd.db` |
+| Tier Store `model_dir` (when unset in config) | `/var/lib/strixd/models` |
+
+> **Loopback by default:** the service binds `127.0.0.1:8080` only.
+> Exposing the gateway on the LAN requires an explicit bind override
+> *and* bearer auth — the gateway refuses to start keyless on a
+> non-loopback bind:
+>
+> ```ini
+> # systemctl edit strixd
+> [Service]
+> ExecStart=
+> ExecStart=/usr/bin/strixd serve --bind 0.0.0.0:8080
+> EnvironmentFile=/etc/strixd/strixd.env   # STRIXD_API_KEYS=… (root-only)
+> ```
+
+Development/user-mode runs are unchanged: invoking `strixd serve`
+directly still uses `~/.config/strixd/config.toml` and
+`~/.local/share/strixd/strixd.db` (with `$XDG_CONFIG_HOME` /
+`$XDG_DATA_HOME` respected). The systemd-provided
+`$CONFIGURATION_DIRECTORY` / `$STATE_DIRECTORY` take precedence only
+when systemd sets them.
+
+Migration note: this system service is the fresh-install path. Data
+from an earlier user-mode run (`~/.config/strixd`, `~/.local/share/strixd`)
+is **not** migrated automatically and keeps working in user mode; copy
+it manually (database to `/var/lib/strixd/`, config to `/etc/strixd/`)
+if you want the service to pick it up.
+
 ## Quick Start (Development)
 
 ```bash

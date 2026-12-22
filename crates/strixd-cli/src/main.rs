@@ -161,20 +161,74 @@ enum RoutesCommand {
     },
 }
 
-/// Load `~/.config/strixd/config.toml` (`$XDG_CONFIG_HOME` respected).
-/// A missing file falls back to defaults silently; an existing but
-/// unreadable/invalid file is returned as an error string so doctor
-/// can report it (as a `config` check) instead of silently losing the
-/// configured `nvme_tier_dir`.
+/// First entry of a systemd directory environment variable
+/// (`$STATE_DIRECTORY` / `$CONFIGURATION_DIRECTORY`), which may
+/// carry a colon-separated list when several directories are
+/// configured. Empty entries never count.
+fn first_path_entry(value: Option<&OsString>) -> Option<PathBuf> {
+    value.and_then(|raw| std::env::split_paths(raw).find(|entry| !entry.as_os_str().is_empty()))
+}
+
+/// Config file path under the service model (S-17): the
+/// systemd-provided `$CONFIGURATION_DIRECTORY` (the `/etc/strixd`
+/// directory itself) wins, then `$XDG_CONFIG_HOME/strixd`, then
+/// `$HOME/.config/strixd`. `None` when no directory can be
+/// determined at all (callers fall back to defaults, as before).
+fn config_path_from(
+    configuration_directory: Option<&OsString>,
+    xdg_config_home: Option<&OsString>,
+    home: Option<&OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = first_path_entry(configuration_directory) {
+        return Some(dir.join("config.toml"));
+    }
+    if let Some(dir) = xdg_config_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir).join("strixd").join("config.toml"));
+    }
+    home.filter(|value| !value.is_empty()).map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("strixd")
+            .join("config.toml")
+    })
+}
+
+/// Load the daemon config. Precedence (S-17): system service
+/// `$CONFIGURATION_DIRECTORY/config.toml`, then
+/// `$XDG_CONFIG_HOME/strixd/config.toml`, then
+/// `~/.config/strixd/config.toml` — so user-mode runs are
+/// unchanged. A missing file falls back to defaults silently; an
+/// existing but unreadable/invalid file is returned as an error
+/// string so doctor can report it (as a `config` check) instead
+/// of silently losing the configured `nvme_tier_dir`.
 fn load_config() -> Result<StrixdConfig, String> {
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    let Some(dir) = config_dir else {
+    let path = config_path_from(
+        std::env::var_os("CONFIGURATION_DIRECTORY").as_ref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_ref(),
+        std::env::var_os("HOME").as_ref(),
+    );
+    let Some(path) = path else {
         return Ok(StrixdConfig::default());
     };
-    let path = dir.join("strixd").join("config.toml");
     StrixdConfig::load_or_default(&path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Effective `Tier Store` for `serve` (S-17 system service model).
+/// Under the system service (`$STATE_DIRECTORY` set by systemd)
+/// an unset `tier_store.model_dir` — i.e. still equal to the
+/// compiled relative default from `strixd-core` — resolves to
+/// `$STATE_DIRECTORY/models` instead of the cwd-relative default,
+/// which is meaningless for a `DynamicUser=` service. An
+/// explicitly configured `model_dir` always wins, as does the
+/// default when no state directory is present (user mode).
+fn effective_tier_store(config: &StrixdConfig, state_directory: Option<&OsString>) -> TierStore {
+    let mut tier_store = config.tier_store.clone();
+    if let Some(state) = first_path_entry(state_directory)
+        && tier_store.model_dir == strixd_core::default_model_dir()
+    {
+        tier_store.model_dir = state.join("models");
+    }
+    tier_store
 }
 
 /// First non-empty comma-separated entry of an env value.
@@ -200,12 +254,20 @@ fn resolve_token(flag: Option<&str>) -> Option<String> {
     resolve_token_from(flag, env_value.as_deref())
 }
 
-/// Data directory database path: `$XDG_DATA_HOME/strixd/strixd.db`
-/// or `~/.local/share/strixd/strixd.db`.
-fn data_db_path_from(xdg_data_home: Option<&OsString>, home: Option<&OsString>) -> Option<PathBuf> {
-    if let Some(dir) = xdg_data_home
-        && !dir.is_empty()
-    {
+/// Data directory database path (S-17): the systemd-provided
+/// `$STATE_DIRECTORY/strixd.db` (`/var/lib/strixd/strixd.db` under
+/// the system service) wins, then
+/// `$XDG_DATA_HOME/strixd/strixd.db`, then
+/// `~/.local/share/strixd/strixd.db`.
+fn data_db_path_from(
+    state_directory: Option<&OsString>,
+    xdg_data_home: Option<&OsString>,
+    home: Option<&OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = first_path_entry(state_directory) {
+        return Some(dir.join("strixd.db"));
+    }
+    if let Some(dir) = xdg_data_home.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(dir).join("strixd").join("strixd.db"));
     }
     home.filter(|home| !home.is_empty())
@@ -214,6 +276,7 @@ fn data_db_path_from(xdg_data_home: Option<&OsString>, home: Option<&OsString>) 
 
 fn data_db_path() -> Option<PathBuf> {
     data_db_path_from(
+        std::env::var_os("STATE_DIRECTORY").as_ref(),
         std::env::var_os("XDG_DATA_HOME").as_ref(),
         std::env::var_os("HOME").as_ref(),
     )
@@ -721,13 +784,21 @@ async fn run_serve(bind: &str) -> Result<()> {
     // env bootstrap (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN` /
     // `STRIXD_ALLOWED_ORIGINS`), and the runners registry URL
     // from `STRIXD_RUNNERS_URL`.
-    let file_config = load_config()
+    let mut file_config = load_config()
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
+    // S-17 system service model: an unset Tier Store model_dir
+    // resolves under $STATE_DIRECTORY (/var/lib/strixd/models);
+    // explicit config and user-mode runs are unchanged.
+    let state_directory = std::env::var_os("STATE_DIRECTORY");
+    let tier_store = effective_tier_store(&file_config, state_directory.as_ref());
+    file_config.tier_store = tier_store;
     let bind_addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid bind address {bind}: {error}"))?;
     let db_path = data_db_path().ok_or_else(|| {
-        anyhow::anyhow!("cannot determine data directory: set XDG_DATA_HOME or HOME")
+        anyhow::anyhow!(
+            "cannot determine data directory: set STATE_DIRECTORY (system service), XDG_DATA_HOME or HOME"
+        )
     })?;
     if let Some(parent) = db_path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
@@ -1330,18 +1401,108 @@ mod tests {
     }
 
     #[test]
-    fn data_db_path_prefers_xdg_then_home() {
+    fn data_db_path_prefers_state_then_xdg_then_home() {
+        let state = OsString::from("/var/lib/strixd");
         let xdg = OsString::from("/xdg-data");
         let home = OsString::from("/home/tester");
+        // S-17: $STATE_DIRECTORY (system service) wins over XDG/HOME;
+        // the directory already names strixd, so no extra component.
         assert_eq!(
-            data_db_path_from(Some(&xdg), Some(&home)),
+            data_db_path_from(Some(&state), Some(&xdg), Some(&home)),
+            Some(PathBuf::from("/var/lib/strixd/strixd.db"))
+        );
+        assert_eq!(
+            data_db_path_from(None, Some(&xdg), Some(&home)),
             Some(PathBuf::from("/xdg-data/strixd/strixd.db"))
         );
         assert_eq!(
-            data_db_path_from(None, Some(&home)),
+            data_db_path_from(None, None, Some(&home)),
             Some(PathBuf::from("/home/tester/.local/share/strixd/strixd.db"))
         );
-        assert_eq!(data_db_path_from(None, None), None);
+        assert_eq!(data_db_path_from(None, None, None), None);
+        // Empty values never count at any level.
+        let empty = OsString::default();
+        assert_eq!(
+            data_db_path_from(Some(&empty), Some(&xdg), Some(&home)),
+            Some(PathBuf::from("/xdg-data/strixd/strixd.db"))
+        );
+        assert_eq!(
+            data_db_path_from(Some(&empty), Some(&empty), Some(&empty)),
+            None
+        );
+        // systemd may list several directories: the first wins.
+        let multi = OsString::from("/var/lib/strixd:/var/lib/other");
+        assert_eq!(
+            data_db_path_from(Some(&multi), None, None),
+            Some(PathBuf::from("/var/lib/strixd/strixd.db"))
+        );
+    }
+
+    #[test]
+    fn config_path_prefers_configuration_directory_then_xdg_then_home() {
+        let configuration = OsString::from("/etc/strixd");
+        let xdg = OsString::from("/xdg-config");
+        let home = OsString::from("/home/tester");
+        // S-17: $CONFIGURATION_DIRECTORY already names strixd.
+        assert_eq!(
+            config_path_from(Some(&configuration), Some(&xdg), Some(&home)),
+            Some(PathBuf::from("/etc/strixd/config.toml"))
+        );
+        assert_eq!(
+            config_path_from(None, Some(&xdg), Some(&home)),
+            Some(PathBuf::from("/xdg-config/strixd/config.toml"))
+        );
+        assert_eq!(
+            config_path_from(None, None, Some(&home)),
+            Some(PathBuf::from("/home/tester/.config/strixd/config.toml"))
+        );
+        assert_eq!(config_path_from(None, None, None), None);
+        let empty = OsString::default();
+        assert_eq!(
+            config_path_from(Some(&empty), Some(&xdg), Some(&home)),
+            Some(PathBuf::from("/xdg-config/strixd/config.toml"))
+        );
+        assert_eq!(
+            config_path_from(Some(&empty), Some(&empty), Some(&empty)),
+            None
+        );
+    }
+
+    #[test]
+    fn effective_tier_store_remaps_default_model_dir_under_state_only() {
+        let state = OsString::from("/var/lib/strixd");
+        // Unset (compiled default) under the system service:
+        // resolves under the state directory.
+        let default_config = StrixdConfig::default();
+        assert_eq!(
+            effective_tier_store(&default_config, Some(&state)).model_dir,
+            PathBuf::from("/var/lib/strixd/models")
+        );
+        assert_eq!(
+            effective_tier_store(&default_config, Some(&state)).nvme_tier_dir,
+            None
+        );
+        // No state directory (user mode): the default stands.
+        assert_eq!(
+            effective_tier_store(&default_config, None).model_dir,
+            strixd_core::default_model_dir()
+        );
+        // Explicitly configured model_dir always wins.
+        let mut explicit = StrixdConfig::default();
+        explicit.tier_store.model_dir = PathBuf::from("/srv/models");
+        explicit.tier_store.nvme_tier_dir = Some(PathBuf::from("/mnt/nvme-tier"));
+        let effective = effective_tier_store(&explicit, Some(&state));
+        assert_eq!(effective.model_dir, PathBuf::from("/srv/models"));
+        assert_eq!(
+            effective.nvme_tier_dir,
+            Some(PathBuf::from("/mnt/nvme-tier"))
+        );
+        // Empty state directory never remaps.
+        let empty = OsString::default();
+        assert_eq!(
+            effective_tier_store(&default_config, Some(&empty)).model_dir,
+            strixd_core::default_model_dir()
+        );
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

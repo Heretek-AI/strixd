@@ -5,9 +5,47 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Default bind is loopback (127.0.0.1:8080, clap default in
+# strixd-cli). Binding a LAN address requires an explicit
+# ExecStart override (systemctl edit strixd) AND bearer auth
+# (STRIXD_API_KEYS): the gateway refuses to start keyless on a
+# non-loopback bind. See README "Service (systemd)".
 ExecStart=/usr/bin/strixd serve
 Restart=on-failure
 RestartSec=3
 
+# S-17 system service model: no static account is created. The
+# dynamic user/group pair is named "strixd" (User=/Group= name the
+# dynamic pair when DynamicUser=yes) and released on stop.
+# StateDirectory/ConfigurationDirectory create and own
+# /var/lib/strixd and /etc/strixd for the runtime user and export
+# $STATE_DIRECTORY / $CONFIGURATION_DIRECTORY, which strixd serve
+# honors ahead of the XDG/HOME user-mode paths (a DynamicUser
+# service has no HOME).
+User=strixd
+Group=strixd
+DynamicUser=yes
+StateDirectory=strixd
+ConfigurationDirectory=strixd
+
+# GPU device access: /dev/kfd and /dev/dri/renderD* are group
+# render/video (this is why PrivateDevices= is deliberately NOT
+# set — it would hide the GPU nodes). The group names exist on
+# systemd systems; DynamicUser + SupplementaryGroups needs
+# systemd >= 237.
+SupplementaryGroups=render video
+
+# Hardening (defense in depth, kept functional): the filesystem
+# is read-only except the state directory, /home is unreachable
+# (the default Tier Store model_dir resolves under
+# $STATE_DIRECTORY/models in system mode; an explicit model_dir
+# must likewise live outside /home), and sockets are limited to
+# AF_UNIX/IP plus the loopback/LAN TCP the gateway binds.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

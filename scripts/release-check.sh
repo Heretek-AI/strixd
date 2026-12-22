@@ -28,9 +28,9 @@
 #      (the env var crates/strixd-cli reads), its manifest URL must
 #      be reachable. When unset this gate is SKIP-noted, not passed.
 #   5. Package contents: build the nfpm .deb and assert it contains
-#      /usr/bin/strixd and /usr/lib/systemd/user/strixd.service
-#      (the paths packaging/nfpm.yaml ships today; S-17 changes the
-#      service model and will update this expectation).
+#      /usr/bin/strixd and /usr/lib/systemd/system/strixd.service
+#      (S-17 system service model) and NOT the old user unit at
+#      /usr/lib/systemd/user/strixd.service.
 #   6. Gate report: with --gate-report <path>, run
 #      scripts/check-gate-report.py on it. Without the flag this
 #      gate is SKIP-noted, not passed.
@@ -266,7 +266,7 @@ else
 fi
 
 # ── 5. Package contents (nfpm .deb) ───────────────────────────────────────────
-step "5. Package contents: nfpm .deb contains /usr/bin/strixd + systemd user unit"
+step "5. Package contents: nfpm .deb contains /usr/bin/strixd + systemd system unit"
 
 if ! command -v nfpm >/dev/null 2>&1; then
   fail "nfpm not found -- install pinned nfpm 2.49.2 (SHA-256-verified steps in .github/workflows/release.yml)"
@@ -293,10 +293,12 @@ import sys
 import tarfile
 from pathlib import Path
 
-# Expected paths are the ones packaging/nfpm.yaml ships today:
-# /usr/bin/strixd and /usr/lib/systemd/user/strixd.service
-# (S-17 will change the service model and this expectation).
-EXPECTED = {"usr/bin/strixd", "usr/lib/systemd/user/strixd.service"}
+# Expected paths are the ones packaging/nfpm.yaml ships (S-17
+# system service model): /usr/bin/strixd and
+# /usr/lib/systemd/system/strixd.service. The pre-S-17 user unit
+# path must NOT come back.
+EXPECTED = {"usr/bin/strixd", "usr/lib/systemd/system/strixd.service"}
+FORBIDDEN = {"usr/lib/systemd/user/strixd.service"}
 
 data = Path(os.environ["STRIXD_DEB"]).read_bytes()
 if not data.startswith(b"!<arch>\n"):
@@ -325,9 +327,13 @@ missing = sorted(EXPECTED - names)
 if missing:
     print(f"FAIL  built .deb is missing expected paths: {missing}", file=sys.stderr)
     sys.exit(1)
+forbidden = sorted(FORBIDDEN & names)
+if forbidden:
+    print(f"FAIL  built .deb still ships the pre-S-17 user unit path(s): {forbidden}", file=sys.stderr)
+    sys.exit(1)
 PY
       then
-        info "nfpm .deb contains /usr/bin/strixd and /usr/lib/systemd/user/strixd.service"
+        info "nfpm .deb contains /usr/bin/strixd and /usr/lib/systemd/system/strixd.service (no user unit)"
       else
         fail "nfpm .deb package contents (see packaging/nfpm.yaml)"
       fi

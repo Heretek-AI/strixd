@@ -139,6 +139,103 @@ jobs:
           printf '%s\n' "${files[@]}"
           shellcheck "${files[@]}"
 
+  # S-17 acceptance: CI asserts nfpm package contents (binary +
+  # unit paths) on every PR, without a full release. A placeholder
+  # payload stands in for the binary — nfpm packages whatever bytes
+  # are at ./target/release/strixd, and this job asserts PATHS and
+  # maintainer scripts, not binary content. The real binary is
+  # packaged by release.yml on tags.
+  package-contents:
+    name: Package contents (nfpm deb+rpm paths, S-17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pinned nfpm 2.49.2, SHA-256 verified (same pin/hashes as release.yml).
+      - name: Install nfpm 2.49.2 (SHA-256 verified)
+        env:
+          NFPM_VERSION: "2.49.2"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+              sum="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+              ;;
+            aarch64 | arm64)
+              asset="nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz"
+              sum="c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+            -o "$tmp/nfpm.tar.gz" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/nfpm.tar.gz" -C "$tmp" nfpm
+          sudo install -m 0755 "$tmp/nfpm" /usr/local/bin/nfpm
+          nfpm --version
+
+      - name: Build deb+rpm with placeholder payload and assert contents
+        env:
+          STRIXD_VERSION: "0.0.0"
+        run: |
+          set -euo pipefail
+          # rpm query tools for the .rpm assertions below.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm > /dev/null
+          mkdir -p target/release "$RUNNER_TEMP/pkg"
+          printf '#!/bin/sh\nexit 0\n' > target/release/strixd
+          chmod +x target/release/strixd
+          nfpm pkg --config packaging/nfpm.yaml --packager deb \
+            --target "$RUNNER_TEMP/pkg/strixd.deb"
+          nfpm pkg --config packaging/nfpm.yaml --packager rpm \
+            --target "$RUNNER_TEMP/pkg/strixd.rpm"
+
+          echo "== .deb file list"
+          dpkg-deb -c "$RUNNER_TEMP/pkg/strixd.deb" | tee "$RUNNER_TEMP/pkg/deb-list.txt"
+          grep -Fq "./usr/bin/strixd" "$RUNNER_TEMP/pkg/deb-list.txt"
+          grep -Fq "./usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"
+          if grep -Fq "usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"; then
+            echo "ERROR: .deb still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
+            exit 1
+          fi
+
+          echo "== .deb maintainer scripts (postinst/prerm/postrm must drive systemctl)"
+          mkdir -p "$RUNNER_TEMP/pkg/deb-control"
+          dpkg-deb -e "$RUNNER_TEMP/pkg/strixd.deb" "$RUNNER_TEMP/pkg/deb-control"
+          for script in postinst prerm postrm; do
+            test -f "$RUNNER_TEMP/pkg/deb-control/$script"
+            grep -Fq "systemctl" "$RUNNER_TEMP/pkg/deb-control/$script"
+            echo "deb $script: present, drives systemctl"
+          done
+
+          echo "== .rpm file list"
+          rpm -qpl "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-list.txt"
+          grep -Fxq "/usr/bin/strixd" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          grep -Fxq "/usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          if grep -Fxq "/usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"; then
+            echo "ERROR: .rpm still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
+            exit 1
+          fi
+
+          echo "== .rpm scriptlets (must drive systemctl)"
+          rpm -qp --scripts "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          grep -Fq "systemctl enable strixd.service" "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          grep -Fq "systemctl stop strixd.service" "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          grep -Fq "systemctl daemon-reload" "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          echo "package contents OK: /usr/bin/strixd + /usr/lib/systemd/system/strixd.service in deb+rpm, no user unit, maintainer scripts drive systemctl"
+
   web:
     name: WebUI typecheck, build, test, fallow
     runs-on: ubuntu-24.04
