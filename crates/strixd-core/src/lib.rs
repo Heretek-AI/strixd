@@ -610,6 +610,11 @@ impl RecipeComponent {
 pub struct RecipeMemory {
     pub estimated_ram_gib: f64,
     pub min_host_ram_gib: u64,
+    /// Optional context length in tokens the `estimated_ram_gib`
+    /// footprint was budgeted at (KV headroom included). Advisory
+    /// only: never clamps `context_length`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_assumption: Option<u64>,
 }
 
 /// Launch flags handed to the `Engine` serving a `Recipe`.
@@ -684,6 +689,11 @@ impl Recipe {
         if self.memory.min_host_ram_gib == 0 {
             return Err(validation(
                 "recipe memory.min_host_ram_gib must be greater than 0".to_string(),
+            ));
+        }
+        if self.memory.context_assumption == Some(0) {
+            return Err(validation(
+                "recipe memory.context_assumption must be greater than 0".to_string(),
             ));
         }
         for arg in &self.launch.extra_args {
@@ -1430,6 +1440,70 @@ sha256 = "{sha}"
         let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
         assert!(recipe.revision.is_none());
         assert!(recipe.artifacts[0].revision.is_none());
+    }
+
+    #[test]
+    fn recipe_parses_present_context_assumption_and_round_trips() {
+        let raw = LIBOSMOS_RECIPE_TOML.replace(
+            "min_host_ram_gib = 32",
+            "min_host_ram_gib = 32\ncontext_assumption = 131072",
+        );
+        let recipe = Recipe::from_toml(&raw).expect("valid context_assumption");
+        assert_eq!(recipe.memory.context_assumption, Some(131_072));
+        recipe
+            .validate()
+            .expect("present context_assumption validates");
+        let serialized = toml::to_string(&recipe).expect("recipe serializes");
+        assert!(
+            serialized.contains("context_assumption = 131072"),
+            "serialized recipe missing context_assumption: {serialized}"
+        );
+        let reparsed = Recipe::from_toml(&serialized).expect("round-tripped recipe");
+        assert_eq!(reparsed, recipe);
+    }
+
+    #[test]
+    fn recipe_rejects_zero_context_assumption_via_validate() {
+        let mut recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        recipe.memory.context_assumption = Some(0);
+        let err = recipe
+            .validate()
+            .expect_err("zero context_assumption should fail");
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "zero context_assumption should fail validation, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("recipe memory.context_assumption must be greater than 0"),
+            "unexpected error: {err}"
+        );
+        let raw = LIBOSMOS_RECIPE_TOML.replace(
+            "min_host_ram_gib = 32",
+            "min_host_ram_gib = 32\ncontext_assumption = 0",
+        );
+        let err = Recipe::from_toml(&raw).expect_err("zero context_assumption should fail parsing");
+        assert!(
+            err.to_string()
+                .contains("recipe memory.context_assumption must be greater than 0"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn recipe_absent_context_assumption_parses_validates_and_is_omitted() {
+        let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        assert_eq!(recipe.memory.context_assumption, None);
+        recipe
+            .validate()
+            .expect("absent context_assumption validates");
+        let serialized = toml::to_string(&recipe).expect("recipe serializes");
+        assert!(
+            !serialized.contains("context_assumption"),
+            "absent context_assumption must be omitted: {serialized}"
+        );
+        let reparsed = Recipe::from_toml(&serialized).expect("round-tripped recipe");
+        assert_eq!(reparsed, recipe);
     }
 
     #[test]

@@ -50,6 +50,7 @@ fn sample_recipe() -> Recipe {
         memory: RecipeMemory {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
+            context_assumption: None,
         },
         launch: RecipeLaunch::default(),
         artifacts: vec![RecipeArtifact {
