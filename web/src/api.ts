@@ -22,6 +22,10 @@ interface DoctorFixStep {
   id: string;
   label: string;
   command: string | null;
+  // Required stdin for `command`, present only on steps whose
+  // command consumes input (e.g. the ttm `tee` step); omitted
+  // otherwise.
+  stdin?: string;
 }
 
 interface DoctorCheck {
