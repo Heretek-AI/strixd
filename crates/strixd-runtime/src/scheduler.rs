@@ -9,6 +9,15 @@
 //! `Slot::estimated_ram_bytes` (derived from `Recipe` memory
 //! estimates) over live `Slots`. Live sysfs `GTT`/`VRAM` telemetry
 //! integration is M7/M9 work; the scheduler does not read sysfs.
+//! Since S-02 the effective ceiling is the configured
+//! [`MemoryBudget`] capped by an injected live-pool snapshot
+//! (`min(config, live_pool)`), and a load is refused before any
+//! adapter build or eviction when the `Recipe`'s
+//! `min_host_ram_gib` exceeds the injected host RAM. Both values
+//! are plain snapshots taken at construction (see
+//! [`SlotScheduler::with_host_memory`]); the scheduler still
+//! reads no sysfs itself — the gateway/cli layer reads
+//! `strixd_sysfs::HostMemory` and injects the primitives.
 //!
 //! Concurrency shape: every mutating method takes `&mut self` and
 //! there is no interior mutability and no lock held across `.await`.
@@ -96,17 +105,59 @@ pub struct SlotScheduler {
     budget: MemoryBudget,
     factory: AdapterFactory,
     slots: Vec<ManagedSlot>,
+    /// Live host pool in bytes for the S-02 capped ceiling:
+    /// `Some(pool)` caps the configured allocatable ceiling at
+    /// `min(configured, pool)`; `None` (unknown) leaves the
+    /// configured ceiling unchanged.
+    live_pool_bytes: Option<u64>,
+    /// Host RAM in `GiB` for `min_host_ram_gib` enforcement:
+    /// `Some(gib)` refuses loads whose recipe minimum exceeds
+    /// it; `None` (unknown) skips enforcement.
+    host_ram_gib: Option<u64>,
 }
 
 impl SlotScheduler {
     /// Creates an empty scheduler accounting against `budget`, using
     /// `factory` to build one adapter (and supervisor) per new `Slot`.
+    ///
+    /// No host-memory snapshot is injected: the configured
+    /// `Memory Budget` ceiling stands unchanged and
+    /// `min_host_ram_gib` is not enforced (S-02 unknown-host
+    /// semantics). Prefer [`SlotScheduler::with_host_memory`]
+    /// when the caller can read the live host counters.
     #[must_use]
     pub fn new(budget: MemoryBudget, factory: AdapterFactory) -> Self {
+        Self::with_host_memory(budget, factory, None, None)
+    }
+
+    /// Creates a scheduler with an injected host-memory snapshot
+    /// (S-02), taken once at construction — host RAM does not
+    /// change at runtime, and the `cgroup` limit is a boot-time
+    /// property of the service.
+    ///
+    /// `live_pool_bytes` caps the effective ceiling via
+    /// [`MemoryBudget::allocatable_capped`]; `host_ram_gib` is
+    /// the host size `Recipe.memory.min_host_ram_gib` is checked
+    /// against before any adapter build or eviction. Either may
+    /// be `None` for unknown (ceiling unchanged / enforcement
+    /// skipped — never treated as 0); `Some(0)` is sanitized to
+    /// `None` for the same reason. Production callers derive
+    /// both from one `strixd_sysfs::HostMemory` read
+    /// (`live_pool_bytes()` / `host_ram_gib()`); the scheduler
+    /// itself stays sysfs-free.
+    #[must_use]
+    pub fn with_host_memory(
+        budget: MemoryBudget,
+        factory: AdapterFactory,
+        live_pool_bytes: Option<u64>,
+        host_ram_gib: Option<u64>,
+    ) -> Self {
         Self {
             budget,
             factory,
             slots: Vec::new(),
+            live_pool_bytes: live_pool_bytes.filter(|value| *value > 0),
+            host_ram_gib: host_ram_gib.filter(|value| *value > 0),
         }
     }
 
@@ -122,11 +173,27 @@ impl SlotScheduler {
         crate::scheduler::estimated_bytes(ram_gib)
     }
 
-    /// Unified-RAM bytes available for active `Slots` after reserve:
-    /// `MemoryBudget::allocatable_bytes()`.
+    /// Effective unified-RAM ceiling for active `Slots`: the
+    /// configured `MemoryBudget::allocatable_bytes()` capped by
+    /// the injected live host pool when known (S-02) —
+    /// `min(config_allocatable, live_pool)`, unchanged when the
+    /// pool is unknown.
     #[must_use]
     pub const fn allocatable(&self) -> u64 {
-        self.budget.allocatable_bytes()
+        self.budget.allocatable_capped(self.live_pool_bytes)
+    }
+
+    /// Injected live host pool in bytes, or `None` when unknown.
+    #[must_use]
+    pub const fn live_pool_bytes(&self) -> Option<u64> {
+        self.live_pool_bytes
+    }
+
+    /// Injected host RAM in `GiB` for `min_host_ram_gib`
+    /// enforcement, or `None` when unknown (enforcement skipped).
+    #[must_use]
+    pub const fn host_ram_gib(&self) -> Option<u64> {
+        self.host_ram_gib
     }
 
     /// Estimated bytes accounted to live `Slots`.
@@ -164,8 +231,12 @@ impl SlotScheduler {
     /// negative `now_ms`, a non-positive/non-finite/overflowing
     /// `estimated_ram_gib`, or an adapter launch failure;
     /// [`RuntimeError::BudgetExceeded`] when the need can never fit
-    /// the allocatable budget; and the supervisor's spawn/health
-    /// errors (`Io`, `HealthTimeout`) unchanged.
+    /// the effective (live-pool-capped) allocatable budget;
+    /// [`RuntimeError::InsufficientHostRam`] — before any adapter
+    /// build or eviction — when a host RAM snapshot was injected
+    /// and `recipe.memory.min_host_ram_gib` exceeds it, naming
+    /// both numbers; and the supervisor's spawn/health errors
+    /// (`Io`, `HealthTimeout`) unchanged.
     #[allow(clippy::too_many_arguments)] // Flat launch parameters mandated by the M6 API.
     pub async fn ensure_loaded(
         &mut self,
@@ -235,9 +306,26 @@ impl SlotScheduler {
         }
     }
 
-    /// Budget preflight: estimates `recipe` need and rejects when it
-    /// can never fit (alone or alongside protected bytes).
+    /// Budget preflight: enforces `min_host_ram_gib` first, then
+    /// estimates `recipe` need and rejects when it can never fit
+    /// (alone or alongside protected bytes) under the effective
+    /// live-pool-capped ceiling.
+    ///
+    /// The host-RAM check runs inside `check_budget`, which
+    /// `ensure_loaded` calls before `build_validated_launch`, so
+    /// a refusal happens pre-launch-build: zero adapter builds
+    /// and zero evictions. Unknown host RAM (`None`) skips the
+    /// check entirely.
     fn check_budget(&self, recipe: &Recipe) -> Result<u64, RuntimeError> {
+        if let Some(host_gib) = self.host_ram_gib
+            && recipe.memory.min_host_ram_gib > host_gib
+        {
+            return Err(RuntimeError::InsufficientHostRam {
+                recipe_id: recipe.id.clone(),
+                min_host_ram_gib: recipe.memory.min_host_ram_gib,
+                host_ram_gib: host_gib,
+            });
+        }
         let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
         let allocatable = self.allocatable();
         let used = self.used_bytes_unpruned();
@@ -905,6 +993,8 @@ fn sanitize_slot_name(slot_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use strixd_core::{ArtifactTier, FootprintSource, RecipeArtifact, RecipeLaunch, RecipeMemory};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -946,6 +1036,21 @@ mod tests {
 
     fn fake_factory() -> AdapterFactory {
         Arc::new(|engine| Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>)
+    }
+
+    /// Factory counting every adapter construction, so tests can
+    /// prove a refusal happened before any adapter was built.
+    fn counting_factory(builds: Arc<AtomicU64>) -> AdapterFactory {
+        Arc::new(move |engine| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>
+        })
+    }
+
+    fn recipe_with_min(slot_id: &str, estimated_ram_gib: f64, min_host_ram_gib: u64) -> Recipe {
+        let mut recipe = recipe(slot_id, estimated_ram_gib);
+        recipe.memory.min_host_ram_gib = min_host_ram_gib;
+        recipe
     }
 
     fn recipe(slot_id: &str, estimated_ram_gib: f64) -> Recipe {
@@ -1056,6 +1161,34 @@ mod tests {
             .ensure_loaded(
                 slot_id,
                 &recipe,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                now_ms,
+                health_timeout,
+                Duration::from_millis(25),
+            )
+            .await
+        {
+            Ok(slot) => Ok(slot.clone()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn load_recipe_result(
+        scheduler: &mut SlotScheduler,
+        slot_id: &str,
+        recipe: &Recipe,
+        now_ms: i64,
+        port: u16,
+        health_timeout: Duration,
+    ) -> Result<Slot, RuntimeError> {
+        match scheduler
+            .ensure_loaded(
+                slot_id,
+                recipe,
                 PathBuf::from("/models/model.gguf"),
                 "127.0.0.1".to_string(),
                 port,
@@ -1293,6 +1426,200 @@ mod tests {
         assert_eq!(used_bytes, 0);
         assert_eq!(scheduler.list_slots().len(), 0);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn insufficient_host_ram_refused_pre_launch_build_with_both_numbers() {
+        // S-02 acceptance: a 128 GiB-minimum recipe on a 64 GiB
+        // fixture host is refused before adapter build / eviction,
+        // naming both numbers.
+        let (port, server) = spawn_health_server().await;
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler = SlotScheduler::with_host_memory(
+            budget(100 * GIB),
+            counting_factory(Arc::clone(&builds)),
+            Some(64 * GIB),
+            Some(64),
+        );
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        builds.store(0, Ordering::SeqCst);
+
+        let big = recipe_with_min("big", 10.0, 128);
+        let error = load_recipe_result(
+            &mut scheduler,
+            "big",
+            &big,
+            2000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("128 GiB minimum cannot load on a 64 GiB host");
+        let RuntimeError::InsufficientHostRam {
+            recipe_id,
+            min_host_ram_gib,
+            host_ram_gib,
+        } = &error
+        else {
+            panic!("expected InsufficientHostRam, got {error:?}");
+        };
+        assert_eq!(recipe_id, &big.id);
+        assert_eq!(*min_host_ram_gib, 128);
+        assert_eq!(*host_ram_gib, 64);
+        let message = error.to_string();
+        assert!(
+            message.contains("128") && message.contains("64"),
+            "error must name both numbers: {message}"
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            0,
+            "refusal must precede any adapter build"
+        );
+        assert_eq!(slot_ids(&mut scheduler), ["a"], "zero evictions on refusal");
+        assert_eq!(scheduler.used_bytes(), 10 * GIB);
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn host_ram_one_gib_below_minimum_refuses_equal_admits() {
+        // Regression (S-02 fix round, MAJOR) at the enforcement
+        // layer: an injected 63 GiB host refuses a 64-minimum
+        // recipe but admits a 63-minimum one. (The sysfs
+        // conversion tests pin how MemTotal bytes become this
+        // integer: a true 63 GiB host's colonized MemTotal floors
+        // to 61, also a refusal.)
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::with_host_memory(
+            budget(100 * GIB),
+            fake_factory(),
+            Some(63 * GIB),
+            Some(63),
+        );
+        let too_big = recipe_with_min("a", 10.0, 64);
+        let error = load_recipe_result(
+            &mut scheduler,
+            "a",
+            &too_big,
+            1000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("64 GiB minimum must be refused on a 63 GiB host");
+        let RuntimeError::InsufficientHostRam {
+            min_host_ram_gib,
+            host_ram_gib,
+            ..
+        } = error
+        else {
+            panic!("expected InsufficientHostRam, got {error:?}");
+        };
+        assert_eq!(min_host_ram_gib, 64);
+        assert_eq!(host_ram_gib, 63);
+        assert_eq!(scheduler.list_slots().len(), 0);
+
+        let just_fits = recipe_with_min("b", 10.0, 63);
+        load_recipe_result(
+            &mut scheduler,
+            "b",
+            &just_fits,
+            2000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("63 GiB minimum must be admitted on a 63 GiB host");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn capped_ceiling_tracks_fixture_hosts_32_64_128() {
+        // S-02 acceptance: effective ceiling = min(config, live
+        // pool). Configured allocatable is the static default
+        // shape 110 - 8 = 102 GiB.
+        let configured = MemoryBudget {
+            max_bytes: 110 * GIB,
+            reserve_bytes: 8 * GIB,
+        };
+        for (pool_gib, fits_gib, fits_ram_gib, rejected_ram_gib) in [
+            (32_u64, 32_u64, 32.0, 33.0),
+            (64, 64, 64.0, 65.0),
+            (128, 102, 102.0, 103.0),
+        ] {
+            let (port, server) = spawn_health_server().await;
+            let mut scheduler = SlotScheduler::with_host_memory(
+                configured,
+                fake_factory(),
+                Some(pool_gib * GIB),
+                Some(pool_gib),
+            );
+            let expected_ceiling = (102 * GIB).min(pool_gib * GIB);
+            assert_eq!(
+                scheduler.allocatable(),
+                expected_ceiling,
+                "{pool_gib} GiB host"
+            );
+
+            let error = load_result(
+                &mut scheduler,
+                "over",
+                rejected_ram_gib,
+                1000,
+                port,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("need above the capped ceiling must be rejected");
+            let RuntimeError::BudgetExceeded {
+                allocatable_bytes, ..
+            } = error
+            else {
+                panic!("expected BudgetExceeded, got {error:?}");
+            };
+            assert_eq!(allocatable_bytes, expected_ceiling);
+            assert_eq!(scheduler.list_slots().len(), 0);
+
+            load_ok(&mut scheduler, "fits", fits_ram_gib, 2000, port).await;
+            assert_eq!(scheduler.used_bytes(), fits_gib * GIB);
+
+            unload_all(&mut scheduler).await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_host_counters_leave_scheduler_unchanged() {
+        // S-02 acceptance: unknown counters (None, or Some(0)
+        // sanitized to None) leave the operator ceiling standing
+        // and skip min_host_ram_gib enforcement entirely.
+        let (port, server) = spawn_health_server().await;
+        for mut scheduler in [
+            SlotScheduler::new(budget(30 * GIB), fake_factory()),
+            SlotScheduler::with_host_memory(budget(30 * GIB), fake_factory(), None, None),
+            SlotScheduler::with_host_memory(budget(30 * GIB), fake_factory(), Some(0), Some(0)),
+        ] {
+            assert_eq!(scheduler.allocatable(), 30 * GIB);
+            assert_eq!(scheduler.live_pool_bytes(), None);
+            assert_eq!(scheduler.host_ram_gib(), None);
+            let recipe = recipe_with_min("a", 10.0, 128);
+            load_recipe_result(
+                &mut scheduler,
+                "a",
+                &recipe,
+                1000,
+                port,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("unknown host RAM must not refuse the load");
+            assert_eq!(scheduler.used_bytes(), 10 * GIB);
+            unload_all(&mut scheduler).await;
+        }
         server.abort();
     }
 

@@ -353,6 +353,13 @@ impl SchedulerBackend {
     /// into `slots` rows, but a store-write failure only logs a
     /// warning — it never fails the load that triggered it (S-01).
     ///
+    /// No host-memory snapshot is injected: the configured
+    /// `Memory Budget` ceiling stands unchanged and
+    /// `min_host_ram_gib` is not enforced (S-02 unknown-host
+    /// semantics). Prefer
+    /// [`SchedulerBackend::with_mode_and_store_and_host_memory`]
+    /// when the caller can read the live host counters.
+    ///
     /// # Panics
     ///
     /// Panics when the worker thread cannot be spawned.
@@ -369,6 +376,51 @@ impl SchedulerBackend {
         default_channel: Channel,
         store: Option<Store>,
     ) -> Self {
+        Self::with_mode_and_store_and_host_memory(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            default_channel,
+            store,
+            None,
+        )
+    }
+
+    /// Builds a scheduler backend like
+    /// [`SchedulerBackend::with_mode_and_store`], additionally
+    /// injecting a host-memory snapshot (S-02) into the worker's
+    /// scheduler: the effective ceiling becomes
+    /// `min(configured Memory Budget, host live pool)` and loads
+    /// whose `Recipe.memory.min_host_ram_gib` exceeds the host
+    /// RAM are refused before any adapter build. `None` (or a
+    /// snapshot with unknown counters) keeps the S-02
+    /// unknown-host semantics of `with_mode_and_store`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_mode_and_store_and_host_memory(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+        host_memory: Option<strixd_sysfs::HostMemory>,
+    ) -> Self {
+        let (live_pool_bytes, host_ram_gib) = match &host_memory {
+            Some(host) => (host.live_pool_bytes(), host.host_ram_gib()),
+            None => (None, None),
+        };
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
         let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
         recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
@@ -382,7 +434,12 @@ impl SchedulerBackend {
                     .expect("scheduler worker runtime");
                 runtime.block_on(async move {
                     let mut worker = SchedulerWorker {
-                        scheduler: SlotScheduler::new(budget, factory),
+                        scheduler: SlotScheduler::with_host_memory(
+                            budget,
+                            factory,
+                            live_pool_bytes,
+                            host_ram_gib,
+                        ),
                         routes: routes
                             .into_iter()
                             .map(|route| (route.alias.clone(), route))
