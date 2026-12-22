@@ -3473,3 +3473,14 @@ $ cargo test --workspace  → test_exit:0
 tombi/taplo not installed locally, so the deny.toml comment edit was
 not tombi-verified; comments are plain TOML comments and
 `cargo deny check` re-verified green on the edited file.
+
+**WAIVER GRANTED (user decision 2026-12-21, relayed via
+Depth-0):** the literal acceptance criterion "upstream
+`redaction_shapes.json` corpus passes" is waived for S-11
+closure. Substitute evidence: this authored pattern-family
+corpus, the packed/escaped/glued-prefix regressions, the
+reviewer-re-timed quadratic fix (16.5s → ~3.8ms on the 200k
+input), and the final-round packed-`client_id` idempotency +
+escaped-quote name fixes. The upstream corpus is NOT claimed
+to pass; the waiver is terminal for this criterion (not a
+deferral). Recorded on PR #106 and issue #37.
