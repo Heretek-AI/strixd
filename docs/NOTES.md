@@ -2812,3 +2812,130 @@ and value pins live in `budget.rs` tests. Store-row string
 states (`failed`/`running` in `strixd-store`/gateway
 reconciliation) are persisted-record reconciliation, not
 `SlotState` lifecycle moves, and are out of scope.
+
+## S-07 (issue #33) — per-`Engine` owned-flag screening for `extra_args`
+
+Pattern adapted from Hal0 (`slots/argv.py` `_canon` at `:620-636`:
+split `flag=value` before lookup, `_` reads as `-` in long flags,
+short spellings fold onto their long partner; the managed-flag
+denylist at `:160-169` screened at save and launch, ADR-0029
+Dec.2). Hal0's llama-specific lists are **not** copied: every
+spelling below is an adapter-injected flag verified in the M5
+evidence above. One deliberate strengthening over Hal0's `_canon`
+(which is token-exact): the attached short form (`-p8080`) also
+matches, by the first-letter rule below.
+
+### Per-`Engine` owned-flag tables (`EngineAdapter::managed_flags`)
+
+Each adapter declares the spellings it injects itself — the
+single source for launch screening (`EngineSpec::owned_flags`,
+next to the `build_*_args` that emit them). The `mode` parameter
+is carried for adapters whose container wrapping could inject
+different `Engine` flags; all five inject identical `Engine`
+flags in both modes (container harness flags `--name`,
+`--network=host`, `--entrypoint=…` are `podman`/`docker` arguments
+before the image, never `Engine` flags, and stay out of
+`extra_args` scope — screening applies equally in container mode
+to the tokens after the image).
+
+| Engine | Adapter injects | Screened spellings | M5 provenance (upstream citations in the M5 entry above) |
+|---|---|---|---|
+| `libosmos` | `--config <pack> --host --port --ctx` | `--config`, `--host`, `--port`, `--ctx` | `README.md:137-140` flag table; no short spellings verified, none screened |
+| `project-maya` | `--config <installed maya-<model>.json> --host --port` | `--config`, `--host`, `--port` | `--host`/`--port` `docs/FLAGS.md:127-128`; `--config` is the adapter's installed-config serving start (M5 CodeRabbit correction) |
+| `gufo` | `serve --host --port llm --model --context` | `--host`, `-i`, `--port`, `-p`, `--model`, `-m`, `--context`, `-c` | shape `docs/server/README.md:8,113-115`; `-i`/`-p` aliases `docs/cli/serve.md:35-36`; `-m`/`-c` aliases `docs/cli/text.md:8-11` |
+| `crucible-strix-halo` | `serve <checkpoint> --host --port --ctx` | `--host`, `--port`, `--ctx` | `docs/SERVER.md:5-6` host/port, `:24` `--ctx` example; checkpoint is positional, so no model-path flag exists to own |
+| `llama-cpp` | `--model --host --port --ctx-size` | `--model`, `-m`, `--host`, `--port`, `--ctx-size`, `-c` | `tools/server/README.md:101` `-m, --model`; `:50` `-c, --ctx-size`; `:199-200` host/port |
+
+`gufo` flags are screened by token match over the appended
+`extra_args` regardless of the `serve`/modality position they
+follow in the assembled argv.
+
+### Two screening layers
+
+- **Save (`strixd-core`):** `Recipe::validate()` screens
+  `launch.extra_args` against `UNIVERSAL_MANAGED_FLAGS` — the
+  documented union of the five tables above (`--host`, `--port`,
+  `--config`, `--ctx`, `--ctx-size`, `--model`, `--context`,
+  `-i`, `-p`, `-m`, `-c`). Core has no adapter, so this
+  engine-agnostic union is the save-time set; a runtime test
+  (`universal_managed_flags_match_adapter_union`) pins it to the
+  union of the adapter tables so the two cannot drift. The error
+  is `CoreError::Validation` naming the declared flag, the
+  offending token, and the universal owner. Catalog loading goes
+  through the same screen: `RecipeCatalog::from_json` /
+  `load_from_path` validate every `Recipe`.
+- **Launch (`strixd-runtime`):** `EngineSpec::build_command`
+  screens `extra_args` against its own `managed_flags(mode)`
+  before building/wrapping the command (both modes). This
+  per-`Engine` screen is authoritative at launch — it also
+  guards `Recipe`s that reach the adapter without save-time
+  validation. The error is `RuntimeError::InvalidLaunch` naming
+  the declared flag, the offending token, and the owning
+  `Engine` (kebab-case `Engine` string).
+
+### Matching rules (shared matcher in `strixd-core`)
+
+- Case-sensitive: no case folding (`--Port` never matches
+  `--port`); flags are case-sensitive upstream.
+- Long flags: the name before any `=` must match exactly after
+  `_`→`-` folding applied to BOTH declared and user spellings
+  (`--ctx_size=8192` matches `--ctx-size`); `--ports` does not
+  match `--port` (no prefix matching outside the `=` split).
+- Short flags: the FIRST letter after `-` decides — `-p`,
+  `-p=8080`, and the attached-value form `-p8080` all match a
+  declared `-p`. Letters after the first are never treated as
+  separate bundled shorts: every owned short here takes a value,
+  so an `Engine` parser consumes the rest of the token as that
+  value anyway (a bundle starting with an owned letter is
+  rejected; bundles starting with other letters pass — documented
+  residual, no bundled form of the OWNED shorts is verified in
+  the M5 evidence).
+- Token scan, no value consumption: a bare `--port` matches
+  whatever token follows (even one intended as its value), and an
+  owned-looking token matches even in value position after a
+  non-owned flag.
+- A bare `--` stops screening: tokens after it are positional in
+  the `Engine`'s own parsing too, so they pass through untouched
+  (adapters append `extra_args` last, keeping this consistent).
+- Malformed tokens (`=x`, bare `-`, `--=x`) match nothing and
+  pass through; argv arrays only, never shell-joined.
+
+### Duplicate owned flags: shared last-wins helper
+
+`dedupe_owned_flags_last_wins` runs on adapter-assembled argv in
+`build_command` (after `build_args`, before `extra_args` are
+appended by `finish`): if an adapter ever injected the same owned
+flag twice, only the last occurrence survives, at its last
+position — the `Engine`s' own last-wins semantics, made
+deterministic. Occurrences group as `(flag, value?)` (joined
+`--flag=value` and attached `-fvalue` carry their value;
+otherwise a following non-flag token is the value) and key on the
+declared spelling. The five `build_*_args` each inject every
+owned flag once, so the helper is a no-op today and is unit-tested
+directly. User duplicates of NON-owned flags are never deduped —
+they pass through and the `Engine` last-wins them itself.
+
+### Tested residuals (unscreened by design)
+
+- Flags NOT in the M5 verified tables above stay unscreened —
+  including Hal0's host-owned/preset lists, which are not copied.
+- `project-maya` `--model-dir` / `--context`: verified upstream
+  setup flags (`docs/FLAGS.md:78,108`) the adapter deliberately
+  never injects on a serving launch, hence not owned and
+  unscreened (pinned by a launch pass-through test referencing
+  this residual).
+- Positional `extra_args` tokens (e.g. a second positional for
+  `crucible`'s checkpoint slot) are not flag tokens and stay
+  unscreened; screening is token-match over flags only.
+- Short bundles whose first letter is not owned (see above).
+
+### Sibling catalog check (executed)
+
+A throwaway integration test (run, then removed — it depends on
+the sibling checkout existing) loaded
+`../strixd-recipes/dist/catalog.json` via
+`RecipeCatalog::load_from_path` and re-validated every entry:
+19/19 `Recipe`s pass under the new rules. Their current
+`extra_args` are only `--speculative`, `--dflash2`, and
+`--flash-attn on` — none owned by any adapter or in the universal
+set.

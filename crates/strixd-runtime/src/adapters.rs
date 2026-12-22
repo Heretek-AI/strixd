@@ -17,7 +17,9 @@
 
 use std::path::{Path, PathBuf};
 
-use strixd_core::{Engine, ExecutionMode, Recipe};
+use strixd_core::{
+    Engine, ExecutionMode, Recipe, first_managed_flag_offense, managed_flag_for_token,
+};
 
 use crate::error::RuntimeError;
 
@@ -136,6 +138,25 @@ pub trait EngineAdapter {
     fn engine(&self) -> Engine;
     /// Server binary name (native program / inner container command).
     fn binary_name(&self) -> &'static str;
+    /// Owned-flag spellings this adapter itself injects into the
+    /// `Engine` argv (S-07), derived from the same flags
+    /// `build_command` emits — this declaration is the single
+    /// source for launch screening: `Recipe` `extra_args` setting
+    /// any of these flags, in any spelling, is rejected with
+    /// [`RuntimeError::InvalidLaunch`]. Provenance per flag is the
+    /// M5 verified-flag evidence in `docs/NOTES.md` (S-07 entry).
+    ///
+    /// `mode` is part of the contract for adapters whose container
+    /// wrapping injects different `Engine` flags; the five real
+    /// adapters inject identical `Engine` flags in both modes (the
+    /// container harness flags — `--name`, `--network=host`,
+    /// `--entrypoint=…` — are `podman`/`docker` arguments before
+    /// the image, not `Engine` flags, and stay out of `extra_args`
+    /// scope). The default is empty (adapters injecting no owned
+    /// flags, e.g. test fakes with their own `build_command`).
+    fn managed_flags(&self, _mode: ExecutionMode) -> &'static [&'static str] {
+        &[]
+    }
     /// Whether the `Engine` natively exposes Anthropic `/v1/messages`.
     /// Defaults to [`crate::supports_native_anthropic`].
     fn supports_anthropic(&self) -> bool {
@@ -165,7 +186,9 @@ pub trait EngineAdapter {
     ///
     /// Returns [`RuntimeError::InvalidLaunch`] when the `Recipe`
     /// engine does not match this adapter, the host/port/model path
-    /// is unusable, or container mode lacks an image.
+    /// is unusable, container mode lacks an image, or
+    /// `launch.extra_args` sets a flag from [`Self::managed_flags`]
+    /// (S-07).
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError>;
     /// Extracts a throughput value (tokens/second) from a metrics
     /// sample. The default returns `None`; adapters whose upstream
@@ -233,6 +256,102 @@ fn validate_request(engine: Engine, req: &LaunchRequest) -> Result<String, Runti
         )));
     }
     Ok(req.recipe.context_length.to_string())
+}
+
+/// Launch-time owned-flag screen for `Recipe` `extra_args`
+/// (S-07): rejects the first token that sets a flag the launching
+/// `Engine`'s adapter injects itself, in any spelling (see
+/// `strixd_core::managed_flag_for_token` for the matching rules).
+/// This per-`Engine` screen is authoritative at launch; the
+/// save-time screen in `strixd-core` uses the broader universal
+/// union. Container mode screens identically — `extra_args` land
+/// after the image/`--entrypoint`, so the same `Engine` flags are
+/// at stake. The error names the declared flag, the offending
+/// token, and the owning `Engine`.
+fn screen_extra_args(
+    engine: Engine,
+    managed_flags: &[&str],
+    extra_args: &[String],
+) -> Result<(), RuntimeError> {
+    if let Some((flag, token)) = first_managed_flag_offense(extra_args, managed_flags) {
+        return Err(RuntimeError::InvalidLaunch(format!(
+            "recipe launch.extra_args may not set managed flag {flag} (from {token:?}) owned by Engine {}: the {} adapter injects {flag} itself and it cannot be overridden via extra_args",
+            engine.as_str(),
+            engine.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `token` parses as a flag for value-grouping purposes
+/// in assembled adapter argv (a `--long`, or a `-x` short whose
+/// first letter is alphabetic; negative numbers are values).
+fn is_flag_token(token: &str) -> bool {
+    if token.starts_with("--") {
+        token.len() > 2
+    } else {
+        token.len() > 1
+            && token[1..]
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+    }
+}
+
+/// Whether `token` is the attached-value short form (`-p8080` or
+/// `-p=8080`), which carries its value inside the same token.
+fn is_attached_short(token: &str) -> bool {
+    !token.starts_with("--") && token.len() > 2 && token.starts_with('-')
+}
+
+/// Shared last-wins helper for duplicate owned flags in
+/// adapter-assembled argv (S-07): if an adapter ever injects the
+/// same owned flag twice, only the LAST occurrence survives, at
+/// its last position — matching the `Engine`s' own last-wins
+/// parsing, deterministically. Occurrences are grouped as
+/// `(flag, value?)`: a joined `--flag=value` or attached `-fvalue`
+/// token carries its value, otherwise a following non-flag token
+/// is the value. Keyed by the declared spelling from
+/// `managed_flags`; the adapters emit exactly one spelling per
+/// owned flag, so equal spellings are equal flags. Non-owned
+/// tokens (subcommands, positionals, other flags) pass through
+/// untouched and in order. Applied to adapter-assembled args
+/// only — user `extra_args` duplicates of non-owned flags are
+/// never deduped here (the `Engine` last-wins them itself).
+fn dedupe_owned_flags_last_wins(args: &[String], managed_flags: &[&str]) -> Vec<String> {
+    let mut occurrences: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let token = &args[index];
+        if let Some(declared) = managed_flag_for_token(token, managed_flags) {
+            let declared = declared.to_string();
+            let mut group = vec![token.clone()];
+            let joined = token.contains('=') || is_attached_short(token);
+            index += 1;
+            if !joined && index < args.len() && !is_flag_token(&args[index]) {
+                group.push(args[index].clone());
+                index += 1;
+            }
+            occurrences.push((Some(declared), group));
+        } else {
+            occurrences.push((None, vec![args[index].clone()]));
+            index += 1;
+        }
+    }
+    let mut last_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (position, (declared, _)) in occurrences.iter().enumerate() {
+        if let Some(declared) = declared {
+            last_index.insert(declared.as_str(), position);
+        }
+    }
+    occurrences
+        .iter()
+        .enumerate()
+        .flat_map(|(position, (declared, group))| match declared {
+            Some(declared) if last_index.get(declared.as_str()) != Some(&position) => Vec::new(),
+            _ => group.clone(),
+        })
+        .collect()
 }
 
 fn host_model_dir(req: &LaunchRequest) -> &Path {
@@ -444,6 +563,9 @@ pub struct EngineSpec {
     /// (S-04 per-`Engine` table in `docs/NOTES.md`): `gufo` and
     /// `llama-cpp` only today.
     models_verified: bool,
+    /// Owned-flag spellings injected by `build_args` (S-07); the
+    /// single source behind `managed_flags()` screening.
+    owned_flags: &'static [&'static str],
     build_args: fn(&LaunchRequest, &str) -> Result<Vec<String>, RuntimeError>,
     parse_metrics: fn(&str) -> Option<f64>,
 }
@@ -455,6 +577,10 @@ impl EngineAdapter for EngineSpec {
 
     fn binary_name(&self) -> &'static str {
         self.binary
+    }
+
+    fn managed_flags(&self, _mode: ExecutionMode) -> &'static [&'static str] {
+        self.owned_flags
     }
 
     fn health_url(&self, host: &str, port: u16) -> String {
@@ -471,7 +597,10 @@ impl EngineAdapter for EngineSpec {
 
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
         let ctx = validate_request(self.engine, req)?;
+        let managed = self.managed_flags(req.mode);
+        screen_extra_args(self.engine, managed, &req.recipe.launch.extra_args)?;
         let args = (self.build_args)(req, &ctx)?;
+        let args = dedupe_owned_flags_last_wins(&args, managed);
         finish(self.binary, args, req)
     }
 
@@ -597,6 +726,49 @@ pub type CrucibleAdapter = EngineSpec;
 /// Public adapter type for `llama-cpp` (`llama-server`).
 pub type LlamaCppAdapter = EngineSpec;
 
+/// Owned flags injected by `build_libosmos_args` (S-07), in
+/// emission order. Verified spellings only (`docs/NOTES.md` M5:
+/// `README.md:137-140` flag table); no short spellings are
+/// verified for this `Engine`, so none are screened.
+const LIBOSMOS_MANAGED_FLAGS: &[&str] = &["--config", "--host", "--port", "--ctx"];
+
+/// Owned flags injected by `build_project_maya_args` (S-07):
+/// `--config`/`--host`/`--port` only. `--model-dir` and
+/// `--context` are verified upstream (M5: `docs/FLAGS.md:78,108`)
+/// but are setup flags the adapter deliberately never injects on
+/// a serving launch, so they stay unscreened (documented residual
+/// in `docs/NOTES.md`, S-07).
+const PROJECT_MAYA_MANAGED_FLAGS: &[&str] = &["--config", "--host", "--port"];
+
+/// Owned flags injected by `build_gufo_args` (S-07). Long forms
+/// are emitted after the `serve` subcommand and modality;
+/// screening is by token match over the appended `extra_args`
+/// regardless of position. Short aliases are the verified alternate
+/// spellings of the same flags (M5: `--host`/`-i`, `--port`/`-p` in
+/// `docs/cli/serve.md:35-36`; `--model`/`-m`, `--context`/`-c` in
+/// `docs/cli/text.md:8-11`).
+const GUFO_MANAGED_FLAGS: &[&str] = &[
+    "--host",
+    "-i",
+    "--port",
+    "-p",
+    "--model",
+    "-m",
+    "--context",
+    "-c",
+];
+
+/// Owned flags injected by `build_crucible_args` (S-07). The
+/// checkpoint path is positional upstream (M5:
+/// `docs/SERVER.md:24`), so there is no model-path flag to own.
+const CRUCIBLE_MANAGED_FLAGS: &[&str] = &["--host", "--port", "--ctx"];
+
+/// Owned flags injected by `build_llama_cpp_args` (S-07). Short
+/// aliases are the verified alternate spellings (M5:
+/// `tools/server/README.md:101` `-m, --model`; `:50`
+/// `-c, --ctx-size`).
+const LLAMA_CPP_MANAGED_FLAGS: &[&str] = &["--model", "-m", "--host", "--port", "--ctx-size", "-c"];
+
 /// Constructor for [`LibosmosAdapter`].
 #[must_use]
 pub const fn libosmos_adapter() -> LibosmosAdapter {
@@ -605,6 +777,7 @@ pub const fn libosmos_adapter() -> LibosmosAdapter {
         binary: "osmos-api",
         health_path: "/health",
         models_verified: false,
+        owned_flags: LIBOSMOS_MANAGED_FLAGS,
         build_args: build_libosmos_args,
         parse_metrics: libosmos_metrics,
     }
@@ -618,6 +791,7 @@ pub const fn project_maya_adapter() -> ProjectMayaAdapter {
         binary: "maya.sh",
         health_path: "/health",
         models_verified: false,
+        owned_flags: PROJECT_MAYA_MANAGED_FLAGS,
         build_args: build_project_maya_args,
         parse_metrics: no_metrics,
     }
@@ -631,6 +805,7 @@ pub const fn gufo_adapter() -> GufoAdapter {
         binary: "gufo",
         health_path: "/ready",
         models_verified: true,
+        owned_flags: GUFO_MANAGED_FLAGS,
         build_args: build_gufo_args,
         parse_metrics: llamacpp_throughput,
     }
@@ -644,6 +819,7 @@ pub const fn crucible_adapter() -> CrucibleAdapter {
         binary: "crucible",
         health_path: "/health",
         models_verified: false,
+        owned_flags: CRUCIBLE_MANAGED_FLAGS,
         build_args: build_crucible_args,
         parse_metrics: no_metrics,
     }
@@ -657,6 +833,7 @@ pub const fn llama_cpp_adapter() -> LlamaCppAdapter {
         binary: "llama-server",
         health_path: "/health",
         models_verified: true,
+        owned_flags: LLAMA_CPP_MANAGED_FLAGS,
         build_args: build_llama_cpp_args,
         parse_metrics: llamacpp_throughput,
     }
@@ -720,6 +897,30 @@ mod tests {
             req.container_image = Some("example.test/runner:1".to_string());
         }
         req
+    }
+
+    fn adapter(engine: Engine) -> LibosmosAdapter {
+        match engine {
+            Engine::Libosmos => libosmos_adapter(),
+            Engine::ProjectMaya => project_maya_adapter(),
+            Engine::Gufo => gufo_adapter(),
+            Engine::CrucibleStrixHalo => crucible_adapter(),
+            Engine::LlamaCpp => llama_cpp_adapter(),
+        }
+    }
+
+    fn request_with_extra(
+        engine: Engine,
+        mode: ExecutionMode,
+        extra_args: &[&str],
+    ) -> LaunchRequest {
+        let mut req = request(engine, mode);
+        req.recipe.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
+        req
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(ToString::to_string).collect()
     }
 
     fn assert_no_shell(command: &LaunchCommand) {
@@ -1053,6 +1254,257 @@ mod tests {
             matches!(error, RuntimeError::InvalidLaunch(_)),
             "got {error:?}"
         );
+    }
+
+    #[test]
+    fn managed_flags_tables_match_verified_owned_flags() {
+        // S-07 per-Engine tables (docs/NOTES.md, S-07 provenance):
+        // identical in native and container mode.
+        for (engine, expected) in [
+            (
+                Engine::Libosmos,
+                &["--config", "--host", "--port", "--ctx"][..],
+            ),
+            (Engine::ProjectMaya, &["--config", "--host", "--port"][..]),
+            (
+                Engine::Gufo,
+                &[
+                    "--host",
+                    "-i",
+                    "--port",
+                    "-p",
+                    "--model",
+                    "-m",
+                    "--context",
+                    "-c",
+                ][..],
+            ),
+            (
+                Engine::CrucibleStrixHalo,
+                &["--host", "--port", "--ctx"][..],
+            ),
+            (
+                Engine::LlamaCpp,
+                &["--model", "-m", "--host", "--port", "--ctx-size", "-c"][..],
+            ),
+        ] {
+            for mode in [ExecutionMode::Native, ExecutionMode::Container] {
+                assert_eq!(
+                    adapter(engine).managed_flags(mode),
+                    expected,
+                    "{engine:?} managed flags in {mode:?} mode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn universal_managed_flags_match_adapter_union() {
+        // Core's save-time universal set is the union of the five
+        // adapter tables; pin the two so they cannot drift.
+        let mut union: Vec<&str> = [
+            Engine::Libosmos,
+            Engine::ProjectMaya,
+            Engine::Gufo,
+            Engine::CrucibleStrixHalo,
+            Engine::LlamaCpp,
+        ]
+        .iter()
+        .flat_map(|engine| {
+            adapter(*engine)
+                .managed_flags(ExecutionMode::Native)
+                .iter()
+                .copied()
+        })
+        .collect();
+        union.sort_unstable();
+        union.dedup();
+        let mut universal = strixd_core::UNIVERSAL_MANAGED_FLAGS.to_vec();
+        universal.sort_unstable();
+        assert_eq!(union, universal);
+    }
+
+    #[test]
+    fn extra_args_owned_flags_rejected_at_launch_all_spellings() {
+        // S-07 launch screen, table-driven per Engine: every owned
+        // flag in every spelling (`--flag`, `--flag=value`, `-f`,
+        // `-f=value`, attached `-fvalue`, `_`/`-` folding) must
+        // fail with `InvalidLaunch` naming the declared flag and
+        // the owning Engine — in native AND container mode.
+        let cases: &[(Engine, &[&str], &str)] = &[
+            (Engine::Libosmos, &["--config", "/tmp/pack"], "--config"),
+            (Engine::Libosmos, &["--config=/tmp/pack"], "--config"),
+            (Engine::Libosmos, &["--host", "0.0.0.0"], "--host"),
+            (Engine::Libosmos, &["--port=9999"], "--port"),
+            (Engine::Libosmos, &["--ctx", "8192"], "--ctx"),
+            (
+                Engine::ProjectMaya,
+                &["--config=/tmp/maya.json"],
+                "--config",
+            ),
+            (Engine::ProjectMaya, &["--host=0.0.0.0"], "--host"),
+            (Engine::ProjectMaya, &["--port", "9999"], "--port"),
+            (Engine::Gufo, &["--host", "0.0.0.0"], "--host"),
+            (Engine::Gufo, &["-i", "0.0.0.0"], "-i"),
+            (Engine::Gufo, &["-i0.0.0.0"], "-i"),
+            (Engine::Gufo, &["-i=0.0.0.0"], "-i"),
+            (Engine::Gufo, &["--port=8080"], "--port"),
+            (Engine::Gufo, &["-p8080"], "-p"),
+            (Engine::Gufo, &["-p=8080"], "-p"),
+            (Engine::Gufo, &["--model=/tmp/m.gguf"], "--model"),
+            (Engine::Gufo, &["-m/tmp/m.gguf"], "-m"),
+            (Engine::Gufo, &["--context=8192"], "--context"),
+            (Engine::Gufo, &["-c8192"], "-c"),
+            (Engine::CrucibleStrixHalo, &["--host=0.0.0.0"], "--host"),
+            (Engine::CrucibleStrixHalo, &["--port", "8791"], "--port"),
+            (Engine::CrucibleStrixHalo, &["--ctx=8192"], "--ctx"),
+            (Engine::LlamaCpp, &["--model", "/tmp/m.gguf"], "--model"),
+            (Engine::LlamaCpp, &["-m/tmp/m.gguf"], "-m"),
+            (Engine::LlamaCpp, &["-m=/tmp/m.gguf"], "-m"),
+            (Engine::LlamaCpp, &["--host=0.0.0.0"], "--host"),
+            (Engine::LlamaCpp, &["--port=9932"], "--port"),
+            (Engine::LlamaCpp, &["--ctx-size", "8192"], "--ctx-size"),
+            (Engine::LlamaCpp, &["--ctx_size=8192"], "--ctx-size"),
+            (Engine::LlamaCpp, &["-c8192"], "-c"),
+            // A bare owned flag matches even in value position of
+            // a preceding non-owned flag (token scan, no value
+            // consumption).
+            (Engine::LlamaCpp, &["--flash-attn", "--port"], "--port"),
+        ];
+        for (engine, extra_args, declared) in cases {
+            for mode in [ExecutionMode::Native, ExecutionMode::Container] {
+                let req = request_with_extra(*engine, mode, extra_args);
+                let err = adapter(*engine)
+                    .build_command(&req)
+                    .expect_err("owned flag in extra_args must be rejected at launch");
+                let message = err.to_string();
+                assert!(
+                    matches!(err, RuntimeError::InvalidLaunch(_)),
+                    "{engine:?} {extra_args:?} must be InvalidLaunch, got {err:?}"
+                );
+                assert!(
+                    message.contains(declared)
+                        && message.contains(&format!("owned by Engine {}", engine.as_str())),
+                    "{engine:?} {extra_args:?} must name {declared} + owning Engine, got {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extra_args_non_owned_and_post_terminator_pass_at_launch() {
+        // S-07 pass-throughs at launch: sibling-catalog flags,
+        // near-miss names (`--ports` is not `--port`), case
+        // variants, malformed tokens, anything after `--`, and
+        // flags owned by OTHER Engines (the launch screen is
+        // per-Engine; the broader save-time union lives in core).
+        let generic_pass: &[&[&str]] = &[
+            &["--speculative"],
+            &["--dflash2"],
+            &["--flash-attn", "on"],
+            &["--ports"],
+            &["--Port=9999"],
+            &["=x", "-", "--=x"],
+            &["--", "--port", "-p8080", "--model"],
+        ];
+        let engines = [
+            Engine::Libosmos,
+            Engine::ProjectMaya,
+            Engine::Gufo,
+            Engine::CrucibleStrixHalo,
+            Engine::LlamaCpp,
+        ];
+        for engine in engines {
+            for extra_args in generic_pass {
+                let req = request_with_extra(engine, ExecutionMode::Native, extra_args);
+                let command = adapter(engine)
+                    .build_command(&req)
+                    .unwrap_or_else(|err| panic!("{engine:?} {extra_args:?} must pass, got {err}"));
+                assert!(
+                    command.args.ends_with(&strings(extra_args)),
+                    "{engine:?} {extra_args:?} must be appended untouched: {:?}",
+                    command.args
+                );
+            }
+        }
+        // Cross-Engine flags this adapter does not inject pass the
+        // launch screen (per-Engine authoritative tables).
+        for (engine, extra_args) in [
+            (Engine::Libosmos, &["--model"][..]),
+            (Engine::ProjectMaya, &["--ctx", "8192"][..]),
+            (Engine::Gufo, &["--ctx"][..]),
+            (Engine::CrucibleStrixHalo, &["--config", "/tmp/pack"][..]),
+            (Engine::LlamaCpp, &["--config"][..]),
+            // Documented residual (docs/NOTES.md, S-07):
+            // project-maya's verified-but-not-injected setup flags
+            // stay unscreened at launch.
+            (Engine::ProjectMaya, &["--model-dir", "/tmp/models"][..]),
+            (Engine::ProjectMaya, &["--context", "8192"][..]),
+        ] {
+            let req = request_with_extra(engine, ExecutionMode::Native, extra_args);
+            adapter(engine).build_command(&req).unwrap_or_else(|err| {
+                panic!("{engine:?} {extra_args:?} must pass launch, got {err}")
+            });
+        }
+    }
+
+    #[test]
+    fn dedupe_owned_flags_last_wins_deterministically() {
+        // S-07 shared helper: duplicate owned flags in
+        // adapter-assembled argv keep only the last occurrence (at
+        // its last position); non-owned duplicates pass through.
+        let managed = llama_cpp_adapter().managed_flags(ExecutionMode::Native);
+        assert_eq!(
+            dedupe_owned_flags_last_wins(
+                &strings(&[
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "1111",
+                    "--model",
+                    "/tmp/m.gguf",
+                    "--port",
+                    "2222",
+                    "--other",
+                    "x",
+                    "--other",
+                    "y",
+                ]),
+                managed,
+            ),
+            strings(&[
+                "--host",
+                "127.0.0.1",
+                "--model",
+                "/tmp/m.gguf",
+                "--port",
+                "2222",
+                "--other",
+                "x",
+                "--other",
+                "y",
+            ])
+        );
+        // Joined and attached forms group with no following value.
+        assert_eq!(
+            dedupe_owned_flags_last_wins(&strings(&["--port=1111", "--port=2222"]), managed),
+            strings(&["--port=2222"])
+        );
+        assert_eq!(
+            dedupe_owned_flags_last_wins(&strings(&["-c1111", "-c2222"]), managed),
+            strings(&["-c2222"])
+        );
+        // `_`/`-` folding keys duplicates onto the declared flag.
+        assert_eq!(
+            dedupe_owned_flags_last_wins(
+                &strings(&["--ctx-size", "1111", "--ctx_size", "2222"]),
+                managed,
+            ),
+            strings(&["--ctx_size", "2222"])
+        );
+        // No duplicates: argv unchanged.
+        let clean = strings(&["serve", "--host", "127.0.0.1", "--port", "8080"]);
+        assert_eq!(dedupe_owned_flags_last_wins(&clean, managed), clean);
     }
 
     #[test]
