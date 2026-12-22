@@ -348,9 +348,21 @@ fn fake_recipe() -> Recipe {
 /// previous daemon). Kept distinct from the self-binding fake
 /// child used elsewhere.
 async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("bind health server on slot port");
+    // Bounded retry: a just-dropped predecessor backend's child
+    // may still hold the slot port briefly while its supervisor
+    // stop drains (observed flake under parallel load).
+    let mut attempt = 0;
+    let listener = loop {
+        attempt += 1;
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => break listener,
+            Err(error) if attempt < 100 => {
+                let _ = error;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("bind health server on slot port: {error}"),
+        }
+    };
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -896,10 +908,20 @@ async fn occupied_first_slot_port_is_skipped_by_allocator() {
         .ensure_loaded("fake-model")
         .await
         .expect("load with 19000 occupied");
-    assert_eq!(
-        target.base_url,
-        format!("http://127.0.0.1:{}", FIRST_SLOT_PORT + 1),
-        "allocator must skip the occupied first slot port"
+    // The allocator must skip the occupied first port. It may
+    // land beyond FIRST+1 when a sibling lane test's detached
+    // starter orphan still holds the next port(s) — the skip,
+    // not the exact landing port, is the invariant here.
+    let allocated_port: u16 = target
+        .base_url
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("numeric allocated port");
+    assert!(
+        allocated_port > FIRST_SLOT_PORT,
+        "allocator must skip the occupied first slot port, got {}",
+        target.base_url
     );
     drop(backend);
     occupant.abort();
@@ -3045,4 +3067,218 @@ async fn models_list_assignment_names_and_both_names_callable() {
     );
     handle.abort();
     drop(client);
+}
+
+// ---------------------------------------------------------------------------
+// S-25 fix-round tests: operator pin writes intent back to the
+// Assignment (store + worker map); per-Assignment execution_mode
+// overrides the backend default per load.
+
+/// One operator-pin direction (S-25 fix): seed assignment with
+/// `initial`, load, HTTP-pin to `target`, assert the store row
+/// and the post-reload live slot both carry `target`.
+async fn run_pin_direction(client: &reqwest::Client, name: &str, initial: bool, target: bool) {
+    let store = Store::connect_memory().await.expect("memory store");
+    let mut seeded = test_assignment(name, "recipes/test");
+    seeded.pinned = initial;
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(
+            &seeded,
+            1_700_000_000_000,
+        ))
+        .await
+        .expect("seed assignment");
+    let backend = Arc::new(fake_backend_with(
+        vec![assignment_route(name, name)],
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+    ));
+    backend
+        .add_assignment(seeded)
+        .await
+        .expect("register assignment");
+    backend.ensure_loaded(name).await.expect("load assignment");
+    assert_eq!(
+        backend.list_slots().await[0].pinned,
+        initial,
+        "precondition: slot pin = {initial}"
+    );
+    let state = GatewayState::with_store(
+        vec![assignment_route(name, name)],
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let response = client
+        .post(format!("{base}/api/v1/slots/{name}/pin"))
+        .json(&json!({ "pinned": target }))
+        .send()
+        .await
+        .expect("pin request");
+    assert_eq!(response.status().as_u16(), 200);
+    // Await the abort so the gateway task drops its backend Arc
+    // before the reload/teardown below (and before `drop(backend)`),
+    // otherwise the worker + engine child outlive the test and
+    // hold the first slot port into the next serialized test.
+    handle.abort();
+    let _ = handle.await;
+    let row = store
+        .get_assignment(name)
+        .await
+        .expect("get assignment")
+        .expect("assignment row");
+    assert_eq!(row.pinned, target, "operator pin wrote back to store row");
+    backend.unload_slot(name).await.expect("unload");
+    backend.ensure_loaded(name).await.expect("reload");
+    assert_eq!(
+        backend.list_slots().await[0].pinned,
+        target,
+        "reload mirrors written-back intent = {target}"
+    );
+    drop(backend);
+    store.pool().close().await;
+}
+
+#[tokio::test]
+async fn operator_unpin_writes_back_assignment_intent() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let client = reqwest::Client::new();
+    run_pin_direction(&client, "pinned-model", true, false).await;
+}
+
+#[tokio::test]
+async fn operator_pin_writes_back_assignment_intent() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let client = reqwest::Client::new();
+    run_pin_direction(&client, "plain-model", false, true).await;
+}
+
+/// Kills a loaded slot's child directly (container-test pattern):
+/// supervisor stop of the python child proved host-flaky in
+/// teardown (leaked listener), and these tests assert launch
+/// configuration, not drain.
+async fn kill_live_child(backend: &SchedulerBackend, slot_id: &str) {
+    if let Some(pid) = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == slot_id)
+        .and_then(|slot| slot.pid)
+    {
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn assignment_execution_mode_overrides_backend_default() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+
+    // Container assignment under a Native backend: the launch
+    // goes out Container with the configured image.
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut assignment = test_assignment("mode-model", "recipes/test");
+    assignment.execution_mode = Some(strixd_core::ExecutionMode::Container);
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        recording_factory(Arc::clone(&recorded)),
+        vec![assignment_route("mode-model", "mode-model")],
+        {
+            let mut recipes = HashMap::new();
+            recipes.insert("recipes/test".to_string(), fake_recipe());
+            recipes
+        },
+        {
+            let mut model_paths = HashMap::new();
+            model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+            model_paths
+        },
+        strixd_core::ExecutionMode::Native,
+        Some("example.test/runner:1".to_string()),
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        {
+            let mut assignments = HashMap::new();
+            assignments.insert("mode-model".to_string(), assignment);
+            assignments
+        },
+    );
+    backend
+        .ensure_loaded("mode-model")
+        .await
+        .expect("container load");
+    {
+        let recorded = recorded.lock().expect("recorded launches");
+        assert_eq!(recorded.len(), 1, "one launch: {recorded:?}");
+        assert_eq!(
+            recorded[0].mode,
+            strixd_core::ExecutionMode::Container,
+            "assignment mode overrides backend Native"
+        );
+        assert_eq!(
+            recorded[0].container_image.as_deref(),
+            Some("example.test/runner:1")
+        );
+    }
+    kill_live_child(&backend, "mode-model").await;
+    drop(backend);
+
+    // Reverse direction: Native assignment under a Container
+    // backend launches Native.
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut assignment = test_assignment("mode-model", "recipes/test");
+    assignment.execution_mode = Some(strixd_core::ExecutionMode::Native);
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        recording_factory(Arc::clone(&recorded)),
+        vec![assignment_route("mode-model", "mode-model")],
+        {
+            let mut recipes = HashMap::new();
+            recipes.insert("recipes/test".to_string(), fake_recipe());
+            recipes
+        },
+        {
+            let mut model_paths = HashMap::new();
+            model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+            model_paths
+        },
+        strixd_core::ExecutionMode::Container,
+        Some("example.test/runner:1".to_string()),
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        {
+            let mut assignments = HashMap::new();
+            assignments.insert("mode-model".to_string(), assignment);
+            assignments
+        },
+    );
+    backend
+        .ensure_loaded("mode-model")
+        .await
+        .expect("native load");
+    {
+        let recorded = recorded.lock().expect("recorded launches");
+        assert_eq!(recorded.len(), 1, "one launch: {recorded:?}");
+        assert_eq!(
+            recorded[0].mode,
+            strixd_core::ExecutionMode::Native,
+            "assignment mode overrides backend Container"
+        );
+    }
+    kill_live_child(&backend, "mode-model").await;
+    drop(backend);
 }

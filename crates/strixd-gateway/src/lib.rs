@@ -1090,12 +1090,16 @@ pub async fn backfill_assignments(
             Ok(Some(stored)) => stored.pinned,
             Ok(None) => false,
             Err(error) => {
+                // S-25 fix: a read ERROR (not an absent row) must
+                // not seed pinned=false permanently — skip this
+                // route (counted) and retry on the next boot.
                 warn!(
                     alias = %row.alias,
                     error = %error,
-                    "failed to read persisted slot pin for assignment backfill; defaulting to unpinned"
+                    "failed to read persisted slot pin for assignment backfill; skipping route (retried next boot)"
                 );
-                false
+                outcome.skipped += 1;
+                continue;
             }
         };
         let assignment = Assignment {
@@ -1246,6 +1250,47 @@ impl SchedulerWorker {
         }
     }
 
+    /// Resolves a slot id back to its `Assignment` name by the
+    /// injective `slot_id_for_assignment` encoding (S-25 fix).
+    fn assignment_name_for_slot(&self, slot_id: &str) -> Option<String> {
+        self.assignments
+            .keys()
+            .find(|name| slot_id_for_assignment(name) == slot_id)
+            .cloned()
+    }
+
+    /// Writes an operator pin change back to the owning
+    /// `Assignment`'s persistent intent (S-25 fix round): the
+    /// in-memory worker map updates first (so subsequent loads
+    /// this process mirror the new intent immediately), then the
+    /// store row best-effort (warn on failure, never fail the
+    /// pin — the slots-sink pattern). No matching assignment
+    /// (slot loaded by another path) = no-op. Flap semantics are
+    /// untouched: the operator `pin()` already reset the flap in
+    /// the scheduler; this only mirrors the resulting intent.
+    async fn persist_assignment_pin_best_effort(&mut self, slot_id: &str, pinned: bool) {
+        let Some(name) = self.assignment_name_for_slot(slot_id) else {
+            return;
+        };
+        if let Some(assignment) = self.assignments.get_mut(&name) {
+            assignment.pinned = pinned;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if let Err(error) = store
+            .update_assignment_pinned(&name, pinned, now_unix_ms())
+            .await
+        {
+            warn!(
+                assignment = %name,
+                slot_id,
+                error = %error,
+                "failed to persist assignment pin intent (continuing without persistence)"
+            );
+        }
+    }
+
     async fn shutdown_all(&mut self) {
         let ids: Vec<String> = self
             .scheduler
@@ -1385,6 +1430,19 @@ impl SchedulerWorker {
                 };
                 if result.as_ref().is_ok_and(|found| *found) {
                     self.persist_pin_best_effort(&slot_id, pinned).await;
+                    // S-25 fix: write the operator's pin intent
+                    // back to the Assignment (store row + worker
+                    // map) so the next load mirrors the NEW intent
+                    // instead of silently re-pinning from stale
+                    // assignment intent. Covers the breaker-only
+                    // path too: `scheduler.pin` returns `Ok` there
+                    // (breaker reset, no live Slot), and that `Ok`
+                    // is exactly the `found` case above — pinning
+                    // sets next-load intent true, unpinning false,
+                    // symmetric with the live-slot path. A pure
+                    // `SlotNotFound` (404) writes nothing.
+                    self.persist_assignment_pin_best_effort(&slot_id, pinned)
+                        .await;
                 }
                 let _ = reply.send(result);
             }

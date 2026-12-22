@@ -1469,6 +1469,18 @@ impl TryFrom<RouteLegacy> for Route {
     type Error = CoreError;
 
     fn try_from(legacy: RouteLegacy) -> Result<Self, CoreError> {
+        // S-25 fix: a legacy payload with an EMPTY `recipe_ids`
+        // list and no explicit `assignment_name` references
+        // nothing — reject here (not just in `Route::validate`,
+        // which cannot distinguish it from the valid derived
+        // {alias} form) so API and direct-core paths both refuse.
+        if legacy.assignment_name.is_none() && legacy.recipe_ids.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(validation(format!(
+                "route {} must reference at least one recipe_id or name an assignment_name",
+                legacy.alias
+            )));
+        }
         // Assignment name defaults to the alias (the backfill
         // naming rule); an explicit `legacy_recipe_ids_json`
         // (new-form round-trip) wins over deriving one from a
@@ -2814,6 +2826,16 @@ sha256 = "{sha}"
         let new_form: Route = serde_json::from_str(r#"{"alias":"a","assignment_name":"shared"}"#)
             .expect("new-form route parses");
         assert_eq!(new_form.assignment_name, "shared");
+        // S-25 fix: empty legacy list with no assignment_name is
+        // rejected at deserialize; with one, it parses harmlessly.
+        assert!(
+            serde_json::from_str::<Route>(r#"{"alias":"a","recipe_ids":[]}"#).is_err(),
+            "empty legacy recipe_ids without assignment_name must fail"
+        );
+        let empty_with_assignment: Route =
+            serde_json::from_str(r#"{"alias":"a","recipe_ids":[],"assignment_name":"x"}"#)
+                .expect("empty recipe_ids with assignment_name parses");
+        assert_eq!(empty_with_assignment.assignment_name, "x");
 
         let assignment = Assignment {
             name: "shared".to_string(),

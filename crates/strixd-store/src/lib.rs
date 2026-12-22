@@ -667,6 +667,27 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    /// Updates one `Assignment`'s persistent pin intent and
+    /// `updated_at`; returns `true` if a row matched. The
+    /// operator-pin write-back (S-25 fix): pin intent lives here
+    /// durably, so an operator unpin survives the next load
+    /// instead of being silently re-pinned from stale intent.
+    pub async fn update_assignment_pinned(
+        &self,
+        name: &str,
+        pinned: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE assignments SET pinned = ?, updated_at = ? WHERE name = ?")
+                .bind(pinned)
+                .bind(now_ms)
+                .bind(name)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Deletes one `Assignment` by name; returns `true` if a row
     /// was removed. (Rename = delete+create, ADR-0005 Q3.)
     pub async fn delete_assignment(&self, name: &str) -> Result<bool, StoreError> {
@@ -2097,6 +2118,29 @@ mod tests {
         assert_eq!(
             stored_route.legacy_recipe_ids_json.as_deref(),
             Some(r#"["tail/recipe"]"#)
+        );
+
+        // Pin-intent write-back (S-25 fix): updates pinned +
+        // updated_at only; missing name matches nothing.
+        assert!(
+            store
+                .update_assignment_pinned("fast-chat", false, 1_700_000_070_000)
+                .await
+                .expect("update assignment pinned")
+        );
+        let after_pin = store
+            .get_assignment("fast-chat")
+            .await
+            .expect("get after pin update")
+            .expect("present");
+        assert!(!after_pin.pinned);
+        assert_eq!(after_pin.updated_at, 1_700_000_070_000);
+        assert_eq!(after_pin.recipe_id, "gufo/default-chat");
+        assert!(
+            !store
+                .update_assignment_pinned("missing", true, 1_700_000_070_000)
+                .await
+                .expect("update missing assignment pinned")
         );
 
         assert!(

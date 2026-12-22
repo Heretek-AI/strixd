@@ -4496,3 +4496,12 @@ reserved/unused. No assignments CRUD API in S-25 (store layer
 only; rename = delete+create). Assignment `execution_mode`
 overrides the backend default per load; `pinned` mirrors onto
 the live Slot at load finish via `pin_for_state_restore`.
+
+Fix round (review): operator pin/unpin now writes intent back to
+the Assignment (store row + worker map) on every successful
+`PinSlot` — live slot and breaker-only (`scheduler.pin` Ok with
+no live Slot) alike, symmetric; pure not-found writes nothing.
+Without this, an operator unpin of a pinned Assignment was
+silently re-pinned at next load. Backfill: a slot-row read ERROR
+(not mere absence) now skips the route (counted, retried next
+boot) instead of permanently seeding `pinned=false`.
