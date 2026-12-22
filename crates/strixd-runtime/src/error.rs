@@ -97,10 +97,11 @@ pub enum RuntimeError {
         detail: String,
     },
     #[error(
-        "memory budget exceeded: needed {needed_bytes} bytes, allocatable {allocatable_bytes} bytes, used {used_bytes} bytes"
+        "memory budget exceeded: needed {needed_bytes} bytes, allocatable {allocatable_bytes} bytes, used {used_bytes} bytes, protected {protected_bytes} bytes, evictable {evictable_bytes} bytes, shortfall {shortfall_bytes} bytes"
     )]
     BudgetExceeded {
-        /// Estimated unified-RAM bytes the new `Slot` would need.
+        /// Estimated unified-RAM bytes the new `Slot` would need
+        /// (the raw `Recipe` estimate, without headroom; S-19).
         needed_bytes: u64,
         /// Effective allocatable ceiling for the host:
         /// `MemoryBudget::allocatable_bytes()` capped by the live
@@ -108,6 +109,20 @@ pub enum RuntimeError {
         allocatable_bytes: u64,
         /// Estimated bytes accounted to live `Slots` when rejected.
         used_bytes: u64,
+        /// Bytes that can never be evicted at rejection time:
+        /// pinned `Slots` plus in-use (`users > 0`) and pending
+        /// `Slots` (S-19).
+        protected_bytes: u64,
+        /// Estimated bytes of evictable `Slots` (idle, unpinned,
+        /// non-pending) at rejection time — the most a load could
+        /// ever reclaim; `used_bytes == protected_bytes +
+        /// evictable_bytes` over the retained `Slot` map (S-19).
+        evictable_bytes: u64,
+        /// Bytes still missing after evicting every evictable
+        /// `Slot`: `(needed + headroom) - (allocatable -
+        /// protected)`, saturating, so `> 0` exactly when the
+        /// load was refused (S-19).
+        shortfall_bytes: u64,
     },
     #[error(
         "insufficient host RAM for recipe {recipe_id}: requires at least \

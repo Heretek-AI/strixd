@@ -48,6 +48,22 @@
 //! starts with a clear breaker). See `docs/NOTES.md` (S-03) for the
 //! chosen constants and rationale.
 //!
+//! Admission plan (S-19): [`SlotScheduler::plan_load`] is a pure
+//! dry-run of the budget gate `ensure_loaded` runs. Both share the
+//! one evaluation core (`evaluate_admission` over the retained
+//! `Slot` map), so the planned victim sequence cannot drift from
+//! the eviction loop over the same retained map ensure evaluates
+//! after its entry prune; dead-unpruned slots count until pruned:
+//! `protected` bytes (pinned, in-use, or
+//! pending `Slots`) can never be reclaimed, evictable `Slots` are
+//! ordered LRU (`last_used_at_unix_ms` ascending, slot-id tie-break)
+//! exactly as eviction picks them, and the effective need is the
+//! `Recipe` estimate plus the configured headroom (default 0,
+//! saturating). The plan never mutates — no prune, no adapter
+//! build, no eviction — and a refusal is evidenced
+//! (`protected_bytes`, `evictable_bytes`, `shortfall_bytes` on
+//! [`RuntimeError::BudgetExceeded`]) instead of only named.
+//!
 //! Watchdog + tombstones (S-05): [`SlotScheduler::watchdog_tick`] is
 //! the background tick the gateway worker drives periodically: it
 //! reconciles pending starts, prunes `Slots` whose child died
@@ -233,6 +249,140 @@ struct StartOutcome {
     slot: Slot,
 }
 
+/// One `Slot` an admission plan would evict, in eviction order:
+/// least-recently-used first (`last_used_at_unix_ms` ascending,
+/// slot-id tie-break — the order `ensure_loaded` evicts in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictionCandidate {
+    /// Identifier of the evictable `Slot`.
+    pub slot_id: String,
+    /// Estimated unified-RAM bytes the eviction would reclaim.
+    pub estimated_ram_bytes: u64,
+    /// `last_used_at_unix_ms` the LRU ordering is based on.
+    pub last_used_at_unix_ms: i64,
+}
+
+/// Pure dry-run answer to "would a new `Slot` for this `Recipe`
+/// fit, and what would be evicted?" (S-19), produced by
+/// [`SlotScheduler::plan_load`] from the same evaluation core
+/// `ensure_loaded` gates on, so the victim sequence cannot drift.
+///
+/// Accounting is over the retained `Slot` map as-is: `used_bytes`
+/// partitions into `protected_bytes` (pinned, in-use, or pending
+/// `Slots`) plus the evictable candidates. The effective need is
+/// `need_bytes + headroom_bytes` (saturating); the load fits iff
+/// the effective need is at most `allocatable_bytes -
+/// protected_bytes` (everything evictable reclaimed), equivalently
+/// iff evicting the listed prefix brings `used_bytes` low enough.
+/// `shortfall_bytes` is `effective_need - (allocatable -
+/// protected)`, saturating: `0` exactly when `fits` is true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionPlan {
+    /// Whether a new `Slot` for the `Recipe` would be admitted
+    /// under the `Memory Budget` (launch-build and crash-loop
+    /// gates are separate `ensure_loaded` refusals; see
+    /// [`SlotScheduler::plan_load`]).
+    pub fits: bool,
+    /// Raw estimated unified-RAM bytes of the `Recipe` (before
+    /// headroom).
+    pub need_bytes: u64,
+    /// Configured admission headroom added to `need_bytes`
+    /// (saturating) for the fits/eviction arithmetic; default 0.
+    pub headroom_bytes: u64,
+    /// Effective allocatable ceiling: configured `Memory Budget`
+    /// capped by the injected live host pool when known (S-02).
+    pub allocatable_bytes: u64,
+    /// Estimated bytes accounted to retained `Slots` (a dead but
+    /// not-yet-pruned `Slot` still counts until the next mutating
+    /// entry point prunes it).
+    pub used_bytes: u64,
+    /// Bytes that can never be evicted: pinned `Slots` plus
+    /// in-use (`users > 0`) and pending `Slots`.
+    pub protected_bytes: u64,
+    /// Eviction victims in the exact order `ensure_loaded` would
+    /// evict them over the same retained map ensure evaluates
+    /// after its entry prune (dead-unpruned slots count until
+    /// pruned): the minimal LRU prefix that makes room when
+    /// `fits` is true, or *all* evictable `Slots` (the maximum
+    /// reclaimable evidence) when it is false.
+    pub evictable_lru: Vec<EvictionCandidate>,
+    /// Bytes still missing after evicting every evictable `Slot`;
+    /// `0` when `fits` is true.
+    pub shortfall_bytes: u64,
+}
+
+/// Internal snapshot of one admission evaluation (S-19): the single
+/// computation behind both [`SlotScheduler::plan_load`] and the
+/// `ensure_loaded` budget gate, so plan and gate can never drift.
+/// `evictable_lru` here is the FULL ordered candidate list; the
+/// public plan truncates it to the minimal victim prefix when the
+/// load fits.
+#[derive(Debug, Clone)]
+struct AdmissionEvaluation {
+    need_bytes: u64,
+    headroom_bytes: u64,
+    effective_need_bytes: u64,
+    allocatable_bytes: u64,
+    used_bytes: u64,
+    protected_bytes: u64,
+    evictable_bytes: u64,
+    evictable_lru: Vec<EvictionCandidate>,
+    fits: bool,
+    shortfall_bytes: u64,
+}
+
+impl AdmissionEvaluation {
+    /// The evidenced refusal for this evaluation (S-19): raw need,
+    /// the S-02-capped ceiling, retained used bytes, and the
+    /// protected/evictable/shortfall split at evaluation time.
+    fn budget_exceeded(&self) -> RuntimeError {
+        RuntimeError::BudgetExceeded {
+            needed_bytes: self.need_bytes,
+            allocatable_bytes: self.allocatable_bytes,
+            used_bytes: self.used_bytes,
+            protected_bytes: self.protected_bytes,
+            evictable_bytes: self.evictable_bytes,
+            shortfall_bytes: self.shortfall_bytes,
+        }
+    }
+
+    /// Minimal LRU victim prefix `ensure_loaded` would evict to
+    /// make the effective need fit (mirrors the eviction loop's
+    /// stop condition against a shrinking used total); all
+    /// candidates when the load cannot fit even after evicting
+    /// every evictable `Slot`.
+    fn victim_prefix(&self) -> Vec<EvictionCandidate> {
+        if !self.fits {
+            return self.evictable_lru.clone();
+        }
+        let mut remaining_used = self.used_bytes;
+        let mut prefix = Vec::new();
+        for candidate in &self.evictable_lru {
+            if self.effective_need_bytes <= self.allocatable_bytes.saturating_sub(remaining_used) {
+                break;
+            }
+            prefix.push(candidate.clone());
+            remaining_used = remaining_used.saturating_sub(candidate.estimated_ram_bytes);
+        }
+        prefix
+    }
+
+    /// Public dry-run view of this evaluation.
+    fn into_plan(self) -> AdmissionPlan {
+        let evictable_lru = self.victim_prefix();
+        AdmissionPlan {
+            fits: self.fits,
+            need_bytes: self.need_bytes,
+            headroom_bytes: self.headroom_bytes,
+            allocatable_bytes: self.allocatable_bytes,
+            used_bytes: self.used_bytes,
+            protected_bytes: self.protected_bytes,
+            evictable_lru,
+            shortfall_bytes: self.shortfall_bytes,
+        }
+    }
+}
+
 /// Enforces a [`MemoryBudget`] across concurrent `Slots` with LRU
 /// eviction of idle unpinned `Slots` and pin protection.
 pub struct SlotScheduler {
@@ -248,6 +398,12 @@ pub struct SlotScheduler {
     /// `Some(gib)` refuses loads whose recipe minimum exceeds
     /// it; `None` (unknown) skips enforcement.
     host_ram_gib: Option<u64>,
+    /// Admission headroom in bytes (S-19): reserved on top of each
+    /// new `Slot`'s estimated need for the fits/eviction
+    /// arithmetic (saturating). Default 0; set at construction
+    /// via [`SlotScheduler::with_headroom_bytes`] (the gateway
+    /// does not wire it yet — a later settings seam).
+    headroom_bytes: u64,
     /// Crash-loop breaker state per slot id (S-03), in-memory only.
     /// Keyed by the same stable slot id `ensure_loaded` receives
     /// (the gateway derives it injectively from the route alias),
@@ -317,6 +473,7 @@ impl SlotScheduler {
             slots: Vec::new(),
             live_pool_bytes: live_pool_bytes.filter(|value| *value > 0),
             host_ram_gib: host_ram_gib.filter(|value| *value > 0),
+            headroom_bytes: 0,
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
@@ -365,6 +522,30 @@ impl SlotScheduler {
         self.host_ram_gib
     }
 
+    /// Builder: sets the admission headroom in bytes (S-19) —
+    /// reserved on top of each new `Slot`'s estimated need in
+    /// both [`Self::plan_load`] and the `ensure_loaded` gate
+    /// (saturating arithmetic). Default 0 (no headroom). The
+    /// gateway does not wire this yet (later settings seam); the
+    /// scheduler field is the seam.
+    #[must_use]
+    pub fn with_headroom_bytes(mut self, headroom_bytes: u64) -> Self {
+        self.headroom_bytes = headroom_bytes;
+        self
+    }
+
+    /// Sets the admission headroom in bytes (S-19); see
+    /// [`Self::with_headroom_bytes`].
+    pub fn set_headroom_bytes(&mut self, headroom_bytes: u64) {
+        self.headroom_bytes = headroom_bytes;
+    }
+
+    /// Configured admission headroom in bytes (S-19); default 0.
+    #[must_use]
+    pub const fn headroom_bytes(&self) -> u64 {
+        self.headroom_bytes
+    }
+
     /// Estimated bytes accounted to live `Slots`.
     ///
     /// Dead `Slots` (child exited while `Running`/`Starting`) are
@@ -374,18 +555,66 @@ impl SlotScheduler {
         self.used_bytes_unpruned()
     }
 
+    /// Pure dry-run of the `ensure_loaded` budget gate for a NEW
+    /// `Slot` loading `recipe` (S-19): evaluates the exact
+    /// predicate and LRU order the gate uses — over the one shared
+    /// `evaluate_admission` core — and returns the [`AdmissionPlan`]
+    /// (minimal victim prefix when it fits, all evictable
+    /// candidates plus the exact shortfall when it does not).
+    ///
+    /// Purity contract: `&self`, zero mutation. No dead-`Slot`
+    /// prune (unlike [`Self::used_bytes`]/[`Self::list_slots`], the
+    /// retained map is read as-is, so a dead-but-unpruned `Slot`
+    /// still occupies the plan's used/protected/evictable
+    /// accounting until the next mutating entry point prunes it —
+    /// death is not derivable from any clock and polling it would
+    /// reap/mutate, so the retained-map view is the contract), no
+    /// adapter factory call (zero builds), no eviction, spawn, or
+    /// `last_used_at_unix_ms` touch.
+    ///
+    /// Scope divergences from `ensure_loaded`, by design: the
+    /// error set is the factory-free preflight subset the gate
+    /// runs before its launch build — [`RuntimeError::InsufficientHostRam`]
+    /// (S-02) and estimate [`RuntimeError::InvalidLaunch`] (NaN /
+    /// non-positive / overflowing `estimated_ram_gib`) — returned
+    /// as `Err` exactly as the gate returns them; a budget
+    /// overflow is NOT an error here but `Ok(plan { fits: false,
+    /// shortfall_bytes > 0 })`. Adapter launch-build screening
+    /// (`build_validated_launch`) and the crash-loop breaker gate
+    /// are `ensure_loaded`-only refusals a later `fits: true` plan
+    /// does not pre-clear. The signature carries no slot id, so
+    /// the already-loaded idempotent path is not detected: the
+    /// plan budgets a new `Slot` for `recipe` (a same-`Recipe`
+    /// `Slot` already running participates normally, protected or
+    /// evictable, exactly as a load under a different slot id
+    /// would treat it).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InsufficientHostRam`] when an
+    /// injected host RAM snapshot is exceeded, and
+    /// [`RuntimeError::InvalidLaunch`] when the `Recipe` estimate
+    /// is not positive and finite (see [`Self::estimated_bytes`]).
+    pub fn plan_load(&self, recipe: &Recipe) -> Result<AdmissionPlan, RuntimeError> {
+        Ok(self.evaluate_admission(recipe)?.into_plan())
+    }
+
     /// Returns the live `Slot` for `slot_id`, loading it if needed.
     ///
     /// If `slot_id` is already loaded, its `last_used_at_unix_ms` is
     /// updated to `now_ms` and it is returned unchanged (no second
     /// spawn). Otherwise the needed bytes are derived from
-    /// `recipe.memory.estimated_ram_gib`; when they do not fit,
-    /// least-recently-used unpinned `Slots` are evicted (oldest
+    /// `recipe.memory.estimated_ram_gib`; when they (plus the
+    /// configured headroom, S-19) do not fit, least-recently-used
+    /// unpinned `Slots` are evicted (oldest
     /// `last_used_at_unix_ms` first, ties broken by slot id) until
-    /// the new `Slot` fits. Pinned `Slots` are never evicted: when
-    /// pinned bytes plus the new need exceed the allocatable budget,
-    /// [`RuntimeError::BudgetExceeded`] is returned and nothing is
-    /// evicted. The launch command is built and validated before any
+    /// the new `Slot` fits — the same victims
+    /// [`Self::plan_load`] lists, from the same evaluation core.
+    /// Pinned (and in-use/pending) `Slots` are never evicted: when
+    /// protected bytes plus the effective need exceed the
+    /// allocatable budget, the evidenced
+    /// [`RuntimeError::BudgetExceeded`] (protected/evictable/
+    /// shortfall split) is returned and nothing is evicted. The launch command is built and validated before any
     /// eviction, so a PREFLIGHT [`RuntimeError::InvalidLaunch`]
     /// (bad slot id / ram estimate / launch-command build) evicts
     /// nothing. An `InvalidLaunch` returned AFTER the child starts
@@ -474,13 +703,18 @@ impl SlotScheduler {
             return Ok(&self.slots[index].slot);
         }
 
-        let need = self.check_budget(recipe)?;
+        // Budget preflight (S-19 shared core): the same evaluation
+        // `plan_load` reports, so the planned victim prefix and
+        // this gate's evictions cannot drift. The raw need still
+        // stamps the provisional Slot; fits/eviction run on the
+        // effective need (raw + configured headroom, saturating).
+        let evaluation = self.check_budget(recipe)?;
         // Crash-loop gate (S-03): after the budget preflight (its
         // errors surface unchanged and never count) but before any
         // adapter build, so a refused retry costs zero builds and
         // zero spawns.
         self.crash_loop_gate(slot_id, now_ms)?;
-        let allocatable = self.allocatable();
+        let need = evaluation.need_bytes;
 
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
@@ -488,7 +722,7 @@ impl SlotScheduler {
             slot_id, recipe, model_path, host, port, mode, image, need, now_ms,
         )?;
 
-        self.evict_until_fits(need, allocatable).await?;
+        self.evict_until_fits(&evaluation).await?;
 
         let index = self.register_and_spawn_pending(
             provisional,
@@ -512,17 +746,43 @@ impl SlotScheduler {
         }
     }
 
-    /// Budget preflight: enforces `min_host_ram_gib` first, then
-    /// estimates `recipe` need and rejects when it can never fit
-    /// (alone or alongside protected bytes) under the effective
-    /// live-pool-capped ceiling.
+    /// Budget preflight gate (S-19): evaluates admission through
+    /// the shared core and rejects with the evidenced
+    /// [`RuntimeError::BudgetExceeded`] when the effective need
+    /// (raw estimate + configured headroom, saturating) can never
+    /// fit alongside protected bytes under the effective
+    /// live-pool-capped ceiling. Returns the fitting evaluation
+    /// (its raw need stamps the provisional `Slot`; its effective
+    /// need drives eviction).
     ///
-    /// The host-RAM check runs inside `check_budget`, which
-    /// `ensure_loaded` calls before `build_validated_launch`, so
-    /// a refusal happens pre-launch-build: zero adapter builds
-    /// and zero evictions. Unknown host RAM (`None`) skips the
-    /// check entirely.
-    fn check_budget(&self, recipe: &Recipe) -> Result<u64, RuntimeError> {
+    /// The host-RAM and estimate checks run inside
+    /// `evaluate_admission`, which `ensure_loaded` calls before
+    /// `build_validated_launch`, so a refusal happens
+    /// pre-launch-build: zero adapter builds and zero evictions.
+    /// Unknown host RAM (`None`) skips the check entirely.
+    fn check_budget(&self, recipe: &Recipe) -> Result<AdmissionEvaluation, RuntimeError> {
+        let evaluation = self.evaluate_admission(recipe)?;
+        if evaluation.fits {
+            Ok(evaluation)
+        } else {
+            Err(evaluation.budget_exceeded())
+        }
+    }
+
+    /// The one pure admission evaluation (S-19) behind both
+    /// [`Self::plan_load`] and [`Self::check_budget`]: host-RAM
+    /// preflight, raw estimate, then a retained-map snapshot.
+    /// Reads the map as-is (no prune — see `admission_snapshot`),
+    /// so a fits answer here is exactly the gate's answer over
+    /// the same retained map `ensure_loaded` evaluates after its
+    /// entry-point prune.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InsufficientHostRam`] first, then
+    /// estimate [`RuntimeError::InvalidLaunch`]; budget overflow
+    /// is data (`fits: false`), not an error, at this layer.
+    fn evaluate_admission(&self, recipe: &Recipe) -> Result<AdmissionEvaluation, RuntimeError> {
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
         {
@@ -533,16 +793,42 @@ impl SlotScheduler {
             });
         }
         let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
-        let allocatable = self.allocatable();
-        let used = self.used_bytes_unpruned();
-        if need > allocatable || need > allocatable.saturating_sub(self.protected_used_bytes()) {
-            return Err(RuntimeError::BudgetExceeded {
-                needed_bytes: need,
-                allocatable_bytes: allocatable,
-                used_bytes: used,
-            });
+        Ok(self.admission_snapshot(need, self.allocatable()))
+    }
+
+    /// Retained-map accounting for one admission (S-19): used and
+    /// protected bytes and the full LRU-ordered evictable
+    /// candidate list over the current map, WITHOUT pruning (the
+    /// pure core `plan_load` needs; `ensure_loaded` prunes at its
+    /// entry point before evaluating, so a dead-but-unpruned
+    /// `Slot` still counts here until then). Fits iff the
+    /// effective need (`need + headroom`, saturating) is at most
+    /// `allocatable - protected` (saturating) — i.e. evicting
+    /// every evictable `Slot` would make room; shortfall is the
+    /// saturating remainder. Used also to re-evidence the
+    /// defensive `evict_until_fits` exhaustion refusal over the
+    /// post-eviction map.
+    fn admission_snapshot(&self, need_bytes: u64, allocatable_bytes: u64) -> AdmissionEvaluation {
+        let used_bytes = self.used_bytes_unpruned();
+        let protected_bytes = self.protected_used_bytes();
+        let evictable_lru = self.evictable_candidates();
+        let evictable_bytes = evictable_lru.iter().fold(0_u64, |total, candidate| {
+            total.saturating_add(candidate.estimated_ram_bytes)
+        });
+        let effective_need_bytes = need_bytes.saturating_add(self.headroom_bytes);
+        let available_after_all_eviction = allocatable_bytes.saturating_sub(protected_bytes);
+        AdmissionEvaluation {
+            need_bytes,
+            headroom_bytes: self.headroom_bytes,
+            effective_need_bytes,
+            allocatable_bytes,
+            used_bytes,
+            protected_bytes,
+            evictable_bytes,
+            evictable_lru,
+            fits: effective_need_bytes <= available_after_all_eviction,
+            shortfall_bytes: effective_need_bytes.saturating_sub(available_after_all_eviction),
         }
-        Ok(need)
     }
 
     /// Crash-loop gate (S-03): refuses `slot_id` while its breaker
@@ -638,15 +924,29 @@ impl SlotScheduler {
     }
 
     /// Evicts LRU victims (confirming exit before each removal)
-    /// until `need` fits the allocatable budget.
-    async fn evict_until_fits(&mut self, need: u64, allocatable: u64) -> Result<(), RuntimeError> {
-        while need > allocatable.saturating_sub(self.used_bytes_unpruned()) {
+    /// until the evaluation's effective need fits the allocatable
+    /// budget. Victim choice comes from the same ordered candidate
+    /// list the admission evaluation built (via
+    /// `lru_victim_index` → `evictable_candidates`), so the
+    /// evicted sequence is the planned prefix, in order.
+    async fn evict_until_fits(
+        &mut self,
+        evaluation: &AdmissionEvaluation,
+    ) -> Result<(), RuntimeError> {
+        while evaluation.effective_need_bytes
+            > evaluation
+                .allocatable_bytes
+                .saturating_sub(self.used_bytes_unpruned())
+        {
             let Some(index) = self.lru_victim_index() else {
-                return Err(RuntimeError::BudgetExceeded {
-                    needed_bytes: need,
-                    allocatable_bytes: allocatable,
-                    used_bytes: self.used_bytes_unpruned(),
-                });
+                // Defensive exhaustion (unreachable when the
+                // preflight evaluation passed over the same map):
+                // re-evidence the refusal over the current map
+                // through the shared snapshot instead of a stale
+                // pre-eviction one.
+                return Err(self
+                    .admission_snapshot(evaluation.need_bytes, evaluation.allocatable_bytes)
+                    .budget_exceeded());
             };
             // Confirm exit BEFORE removal: stop() errors with
             // TerminationUnconfirmed while retaining the child, and
@@ -1656,7 +1956,7 @@ impl SlotScheduler {
     }
 
     /// Bytes that can never be evicted right now: pinned Slots plus
-    /// Slots with in-flight requests.
+    /// Slots with in-flight requests and pending starts.
     fn protected_used_bytes(&self) -> u64 {
         self.slots
             .iter()
@@ -1666,18 +1966,35 @@ impl SlotScheduler {
             })
     }
 
+    /// All evictable `Slots` (idle: unpinned, `users == 0`,
+    /// non-pending) in LRU eviction order — oldest
+    /// `last_used_at_unix_ms` first, ties broken by slot id
+    /// (S-19: the single ordering both the admission evaluation
+    /// and the eviction loop consume).
+    fn evictable_candidates(&self) -> Vec<EvictionCandidate> {
+        let mut candidates: Vec<EvictionCandidate> = self
+            .slots
+            .iter()
+            .filter(|managed| !managed.slot.pinned && managed.users == 0 && !managed.pending)
+            .map(|managed| EvictionCandidate {
+                slot_id: managed.slot.id.clone(),
+                estimated_ram_bytes: managed.slot.estimated_ram_bytes,
+                last_used_at_unix_ms: managed.slot.last_used_at_unix_ms,
+            })
+            .collect();
+        candidates.sort_by(|left, right| {
+            left.last_used_at_unix_ms
+                .cmp(&right.last_used_at_unix_ms)
+                .then_with(|| left.slot_id.cmp(&right.slot_id))
+        });
+        candidates
+    }
+
     fn lru_victim_index(&self) -> Option<usize> {
+        let first = self.evictable_candidates().into_iter().next()?;
         self.slots
             .iter()
-            .enumerate()
-            .filter(|(_, managed)| !managed.slot.pinned && managed.users == 0 && !managed.pending)
-            .min_by(|(_, left), (_, right)| {
-                left.slot
-                    .last_used_at_unix_ms
-                    .cmp(&right.slot.last_used_at_unix_ms)
-                    .then_with(|| left.slot.id.cmp(&right.slot.id))
-            })
-            .map(|(index, _)| index)
+            .position(|managed| managed.slot.id == first.slot_id)
     }
 }
 
@@ -2627,6 +2944,36 @@ mod tests {
             .collect()
     }
 
+    /// Retained-map snapshot for S-19 purity assertions:
+    /// (id, `pid`, `last_used`, `pending`, `users`, `pinned`) per
+    /// retained record — deliberately NOT `list_slots()`, which prunes
+    /// dead slots itself and would mask a mutating plan.
+    fn retained_snapshot(
+        scheduler: &SlotScheduler,
+    ) -> Vec<(String, Option<u32>, i64, bool, u32, bool)> {
+        scheduler
+            .slots
+            .iter()
+            .map(|managed| {
+                (
+                    managed.slot.id.clone(),
+                    managed.slot.pid,
+                    managed.slot.last_used_at_unix_ms,
+                    managed.pending,
+                    managed.users,
+                    managed.slot.pinned,
+                )
+            })
+            .collect()
+    }
+
+    fn candidate_ids(plan: &AdmissionPlan) -> Vec<&str> {
+        plan.evictable_lru
+            .iter()
+            .map(|candidate| candidate.slot_id.as_str())
+            .collect()
+    }
+
     async fn pid_gone(pid: u32) -> bool {
         for _ in 0..50 {
             if std::fs::metadata(format!("/proc/{pid}")).is_err() {
@@ -2738,6 +3085,9 @@ mod tests {
             needed_bytes,
             allocatable_bytes,
             used_bytes,
+            protected_bytes,
+            evictable_bytes,
+            shortfall_bytes,
         } = error
         else {
             panic!("expected BudgetExceeded, got {error:?}");
@@ -2745,6 +3095,11 @@ mod tests {
         assert_eq!(needed_bytes, 20 * GIB);
         assert_eq!(allocatable_bytes, 30 * GIB);
         assert_eq!(used_bytes, 20 * GIB);
+        // S-19 evidence: both slots pinned (nothing evictable),
+        // shortfall = need - (allocatable - protected) = 20 - 10.
+        assert_eq!(protected_bytes, 20 * GIB);
+        assert_eq!(evictable_bytes, 0);
+        assert_eq!(shortfall_bytes, 10 * GIB);
         assert_eq!(slot_ids(&mut scheduler), ["a", "b"]);
         assert_eq!(scheduler.used_bytes(), 20 * GIB);
 
@@ -2783,6 +3138,427 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_victim_sequence_matches_ensure_and_mutates_nothing() {
+        // S-19 acceptance: the plan's minimal LRU prefix is
+        // exactly what the subsequent `ensure_loaded` evicts (in
+        // order a sequential `&mut` scheduler can observe: the
+        // prefix set is gone, the retained slot's child lives),
+        // and planning itself changes nothing — retained records
+        // identical, zero adapter builds.
+        let (port, server) = spawn_health_server().await;
+        let builds = Arc::new(AtomicU64::new(0));
+        let mut scheduler =
+            SlotScheduler::new(budget(30 * GIB), counting_factory(Arc::clone(&builds)));
+        let a = load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let b = load_ok(&mut scheduler, "b", 10.0, 2000, port).await;
+        let c = load_ok(&mut scheduler, "c", 10.0, 3000, port).await;
+        let (pid_a, pid_b, pid_c) = (
+            a.pid.expect("a pid"),
+            b.pid.expect("b pid"),
+            c.pid.expect("c pid"),
+        );
+        // Touching `a` makes LRU order b(2000), c(3000), a(4000).
+        assert!(scheduler.touch("a", 4000));
+        builds.store(0, Ordering::SeqCst);
+        let before = retained_snapshot(&scheduler);
+
+        let plan = scheduler.plan_load(&recipe("d", 20.0)).expect("plan for d");
+        assert!(plan.fits, "20 GiB fits a 30 GiB budget");
+        assert_eq!(plan.need_bytes, 20 * GIB);
+        assert_eq!(plan.headroom_bytes, 0);
+        assert_eq!(plan.allocatable_bytes, 30 * GIB);
+        assert_eq!(plan.used_bytes, 30 * GIB);
+        assert_eq!(plan.protected_bytes, 0);
+        assert_eq!(plan.shortfall_bytes, 0);
+        // Minimal prefix: evicting b alone frees only 10 GiB
+        // (20 > 30 - 20), so the victim sequence is [b, c] — a
+        // would survive with 20 GiB free.
+        assert_eq!(candidate_ids(&plan), ["b", "c"]);
+        assert_eq!(plan.evictable_lru[0].estimated_ram_bytes, 10 * GIB);
+        assert_eq!(plan.evictable_lru[0].last_used_at_unix_ms, 2000);
+        assert_eq!(plan.evictable_lru[1].estimated_ram_bytes, 10 * GIB);
+        assert_eq!(plan.evictable_lru[1].last_used_at_unix_ms, 3000);
+        assert_eq!(
+            retained_snapshot(&scheduler),
+            before,
+            "plan must mutate nothing in the retained map"
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            0,
+            "plan must not invoke the adapter factory"
+        );
+
+        load_ok(&mut scheduler, "d", 20.0, 5000, port).await;
+        assert_eq!(slot_ids(&mut scheduler), ["a", "d"]);
+        assert!(pid_gone(pid_b).await, "planned victim b must be evicted");
+        assert!(pid_gone(pid_c).await, "planned victim c must be evicted");
+        assert!(
+            std::fs::metadata(format!("/proc/{pid_a}")).is_ok(),
+            "non-victim a must still be alive"
+        );
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_shortfall_arithmetic_and_ensure_refusal_evidence_match() {
+        // S-19 acceptance: fits=false arithmetic is exact —
+        // shortfall = (need + headroom) - (allocatable -
+        // protected) = 25 - (30 - 10) = 5 GiB — the plan lists
+        // ALL evictable slots as max-reclaimable evidence, and
+        // the following `ensure_loaded` refusal carries the same
+        // numbers with zero evictions (atomicity extended).
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        load_ok(&mut scheduler, "b", 10.0, 2000, port).await;
+        scheduler.pin("a", true).expect("pin a");
+        let before = retained_snapshot(&scheduler);
+
+        let plan = scheduler.plan_load(&recipe("c", 25.0)).expect("plan for c");
+        assert!(!plan.fits, "25 GiB cannot fit next to pinned 10 GiB");
+        assert_eq!(plan.need_bytes, 25 * GIB);
+        assert_eq!(plan.headroom_bytes, 0);
+        assert_eq!(plan.allocatable_bytes, 30 * GIB);
+        assert_eq!(plan.used_bytes, 20 * GIB);
+        assert_eq!(plan.protected_bytes, 10 * GIB);
+        assert_eq!(plan.shortfall_bytes, 5 * GIB);
+        assert_eq!(candidate_ids(&plan), ["b"], "all evictable listed");
+        assert_eq!(plan.evictable_lru[0].estimated_ram_bytes, 10 * GIB);
+        assert_eq!(
+            retained_snapshot(&scheduler),
+            before,
+            "a refused plan still mutates nothing"
+        );
+
+        let error = load_result(
+            &mut scheduler,
+            "c",
+            25.0,
+            3000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("pinned spike must block allocation");
+        let RuntimeError::BudgetExceeded {
+            needed_bytes,
+            allocatable_bytes,
+            used_bytes,
+            protected_bytes,
+            evictable_bytes,
+            shortfall_bytes,
+        } = error
+        else {
+            panic!("expected BudgetExceeded, got {error:?}");
+        };
+        assert_eq!(needed_bytes, plan.need_bytes);
+        assert_eq!(allocatable_bytes, plan.allocatable_bytes);
+        assert_eq!(used_bytes, plan.used_bytes);
+        assert_eq!(protected_bytes, plan.protected_bytes);
+        assert_eq!(evictable_bytes, 10 * GIB);
+        assert_eq!(shortfall_bytes, plan.shortfall_bytes);
+        let message = error.to_string();
+        assert!(
+            message.contains("protected 10737418240 bytes")
+                && message.contains("evictable 10737418240 bytes")
+                && message.contains("shortfall 5368709120 bytes"),
+            "refusal must evidence protected/evictable/shortfall: {message}"
+        );
+        assert_eq!(
+            slot_ids(&mut scheduler),
+            ["a", "b"],
+            "refusal must evict nothing"
+        );
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headroom_flips_a_fitting_boundary_and_saturates() {
+        // S-19: headroom (default 0) joins the effective need in
+        // both plan and gate. Pinned a=10, idle b=10, allocatable
+        // 30: a 10 GiB load fits exactly at headroom 0; +11 GiB
+        // headroom makes the effective 21 exceed the 20 GiB
+        // available after evicting everything evictable.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        assert_eq!(scheduler.headroom_bytes(), 0, "headroom defaults to 0");
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        load_ok(&mut scheduler, "b", 10.0, 2000, port).await;
+        scheduler.pin("a", true).expect("pin a");
+
+        let plan = scheduler
+            .plan_load(&recipe("c", 10.0))
+            .expect("plan at headroom 0");
+        assert!(plan.fits, "10 GiB fits the 20 GiB available");
+        assert_eq!(plan.shortfall_bytes, 0);
+        assert!(plan.evictable_lru.is_empty(), "exact fit needs no eviction");
+
+        scheduler.set_headroom_bytes(11 * GIB);
+        assert_eq!(scheduler.headroom_bytes(), 11 * GIB);
+        let plan = scheduler
+            .plan_load(&recipe("c", 10.0))
+            .expect("plan at 11 GiB headroom");
+        assert!(!plan.fits, "21 GiB effective exceeds 20 GiB available");
+        assert_eq!(plan.need_bytes, 10 * GIB);
+        assert_eq!(plan.headroom_bytes, 11 * GIB);
+        assert_eq!(plan.protected_bytes, 10 * GIB);
+        assert_eq!(plan.shortfall_bytes, GIB);
+        assert_eq!(candidate_ids(&plan), ["b"], "all evictable listed");
+
+        // The gate uses the same effective need; `needed_bytes`
+        // stays the raw estimate (headroom is plan evidence).
+        let error = load_result(
+            &mut scheduler,
+            "c",
+            10.0,
+            3000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("headroom must refuse the gate too");
+        let RuntimeError::BudgetExceeded {
+            needed_bytes,
+            shortfall_bytes,
+            ..
+        } = error
+        else {
+            panic!("expected BudgetExceeded, got {error:?}");
+        };
+        assert_eq!(needed_bytes, 10 * GIB);
+        assert_eq!(shortfall_bytes, GIB);
+        assert_eq!(slot_ids(&mut scheduler), ["a", "b"]);
+
+        // Saturating arithmetic: max headroom cannot wrap the
+        // effective need around into a spurious fit.
+        scheduler.set_headroom_bytes(u64::MAX);
+        let plan = scheduler
+            .plan_load(&recipe("c", 10.0))
+            .expect("plan at max headroom");
+        assert!(!plan.fits);
+        assert_eq!(plan.shortfall_bytes, u64::MAX - 20 * GIB);
+
+        scheduler.set_headroom_bytes(0);
+        load_ok(&mut scheduler, "c", 10.0, 3000, port).await;
+        assert_eq!(slot_ids(&mut scheduler), ["a", "b", "c"]);
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_protected_covers_pinned_in_use_and_pending() {
+        // S-19: protected_bytes is exactly pinned + in-use
+        // (`users > 0`) + pending bytes, and none of them ever
+        // appear as eviction candidates.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(50 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        load_ok(&mut scheduler, "b", 10.0, 2000, port).await;
+        load_ok(&mut scheduler, "c", 10.0, 3000, port).await;
+        scheduler.pin("a", true).expect("pin a");
+        assert!(scheduler.mark_in_use("b"), "b serves an in-flight request");
+        // A pending reservation (fabricated retained record: plan
+        // reads the map as-is, so no starter thread is needed to
+        // pin the accounting).
+        scheduler.slots.push(ManagedSlot {
+            slot: Slot {
+                id: "p".to_string(),
+                recipe_id: "test/p".to_string(),
+                engine: Engine::LlamaCpp,
+                state: SlotState::Pending,
+                pinned: false,
+                estimated_ram_bytes: 10 * GIB,
+                pid: None,
+                last_used_at_unix_ms: 500,
+                stalled: false,
+            },
+            supervisor: None,
+            pending: true,
+            completion: None,
+            control: None,
+            users: 0,
+            started_at_ms: 0,
+            started_instant: Instant::now(),
+            state_rx: None,
+            health_url: None,
+            probe_failures: 0,
+        });
+        let before = retained_snapshot(&scheduler);
+
+        let plan = scheduler.plan_load(&recipe("d", 35.0)).expect("plan for d");
+        assert_eq!(plan.used_bytes, 40 * GIB);
+        assert_eq!(
+            plan.protected_bytes,
+            30 * GIB,
+            "pinned a + in-use b + pending p"
+        );
+        assert!(!plan.fits, "35 GiB exceeds 50 - 30 = 20 GiB available");
+        assert_eq!(plan.shortfall_bytes, 15 * GIB);
+        assert_eq!(
+            candidate_ids(&plan),
+            ["c"],
+            "only the idle unpinned slot is evictable"
+        );
+        assert_eq!(retained_snapshot(&scheduler), before);
+
+        scheduler.slots.retain(|managed| managed.slot.id != "p");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_surfaces_preflight_errors_with_zero_builds() {
+        // S-19 divergences pinned: host-RAM refusal and estimate
+        // validation are `Err` from plan (same classes as the
+        // gate), budget overflow is `fits: false` data, and no
+        // path invokes the adapter factory.
+        let builds = Arc::new(AtomicU64::new(0));
+        let scheduler = SlotScheduler::with_host_memory(
+            budget(100 * GIB),
+            counting_factory(Arc::clone(&builds)),
+            Some(64 * GIB),
+            Some(64),
+        );
+
+        let big = recipe_with_min("big", 10.0, 128);
+        let error = scheduler
+            .plan_load(&big)
+            .expect_err("128 GiB minimum cannot plan on a 64 GiB host");
+        let RuntimeError::InsufficientHostRam {
+            recipe_id,
+            min_host_ram_gib,
+            host_ram_gib,
+        } = &error
+        else {
+            panic!("expected InsufficientHostRam, got {error:?}");
+        };
+        assert_eq!(recipe_id, &big.id);
+        assert_eq!(*min_host_ram_gib, 128);
+        assert_eq!(*host_ram_gib, 64);
+
+        let error = scheduler
+            .plan_load(&recipe("nan", f64::NAN))
+            .expect_err("NaN estimate must be InvalidLaunch");
+        assert!(
+            matches!(error, RuntimeError::InvalidLaunch(_)),
+            "got {error:?}"
+        );
+
+        let plan = scheduler
+            .plan_load(&recipe("ok", 10.0))
+            .expect("plan on empty scheduler");
+        assert!(plan.fits);
+        assert_eq!(plan.need_bytes, 10 * GIB);
+        assert_eq!(plan.used_bytes, 0);
+        assert_eq!(
+            plan.evictable_lru.len(),
+            0,
+            "empty scheduler has no candidates"
+        );
+
+        assert_eq!(builds.load(Ordering::SeqCst), 0, "plan never builds");
+        assert!(scheduler.slots.is_empty(), "plan never registers");
+    }
+
+    #[tokio::test]
+    async fn plan_budgets_a_new_load_even_for_a_running_recipe() {
+        // S-19 already-loaded decision (documented on
+        // `plan_load`): no slot id in the signature, so plan
+        // budgets a NEW Slot for the recipe — need is the raw
+        // estimate (never 0), and a same-recipe running Slot
+        // participates normally (here: as the eviction victim a
+        // differently-keyed load would take).
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let plan = scheduler
+            .plan_load(&recipe("a", 10.0))
+            .expect("plan for running recipe");
+        assert!(plan.fits);
+        assert_eq!(plan.need_bytes, 10 * GIB);
+        assert_eq!(plan.used_bytes, 10 * GIB);
+        assert!(plan.evictable_lru.is_empty(), "10 fits beside 10 used");
+        unload_all(&mut scheduler).await;
+
+        let mut tight = SlotScheduler::new(budget(20 * GIB), fake_factory());
+        load_ok(&mut tight, "a", 10.0, 1000, port).await;
+        let plan = tight
+            .plan_load(&recipe("a", 15.0))
+            .expect("plan for running recipe under tight budget");
+        assert!(plan.fits);
+        assert_eq!(candidate_ids(&plan), ["a"]);
+        assert_eq!(plan.evictable_lru[0].last_used_at_unix_ms, 1000);
+        unload_all(&mut tight).await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_counts_dead_but_unpruned_slots_until_next_prune() {
+        // S-19 retained-map contract: killing the child does not
+        // change the plan until a mutating entry point prunes —
+        // plan still accounts the dead slot (and lists it as the
+        // victim a load would need), and the map still retains it
+        // afterwards. The next prune (`used_bytes`) removes it.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let a = load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid_a = a.pid.expect("a pid");
+        sigkill_pid(pid_a).await;
+        // The killed child is a zombie until a prune polls
+        // (reaps) it — `/proc` still exists, so `pid_gone` alone
+        // cannot prove death without mutating the scheduler.
+        // Detect the zombie state directly instead.
+        let mut dead = false;
+        for _ in 0..50 {
+            match std::fs::read_to_string(format!("/proc/{pid_a}/stat")) {
+                Err(_) => {
+                    dead = true;
+                    break;
+                }
+                Ok(stat) => {
+                    let is_zombie = stat
+                        .rsplit(')')
+                        .next()
+                        .is_some_and(|rest| rest.trim_start().starts_with('Z'));
+                    if is_zombie {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead, "child must be dead (zombie or reaped)");
+
+        let plan = scheduler
+            .plan_load(&recipe("b", 25.0))
+            .expect("plan over dead-but-retained slot");
+        assert_eq!(plan.used_bytes, 10 * GIB, "dead slot still accounted");
+        assert!(plan.fits, "25 GiB fits after evicting the dead slot");
+        assert_eq!(candidate_ids(&plan), ["a"]);
+        assert_eq!(
+            retained_snapshot(&scheduler).len(),
+            1,
+            "plan must not prune the dead slot"
+        );
+
+        assert_eq!(scheduler.used_bytes(), 0, "next prune removes it");
+        assert_eq!(
+            retained_snapshot(&scheduler).len(),
+            0,
+            "prune must remove the dead record"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn need_exceeding_allocatable_is_rejected_immediately() {
         let (port, server) = spawn_health_server().await;
         let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
@@ -2801,6 +3577,9 @@ mod tests {
             needed_bytes,
             allocatable_bytes,
             used_bytes,
+            protected_bytes,
+            evictable_bytes,
+            shortfall_bytes,
         } = error
         else {
             panic!("expected BudgetExceeded, got {error:?}");
@@ -2808,6 +3587,11 @@ mod tests {
         assert_eq!(needed_bytes, 31 * GIB);
         assert_eq!(allocatable_bytes, 30 * GIB);
         assert_eq!(used_bytes, 0);
+        // S-19 evidence on an empty scheduler: nothing protected
+        // or evictable; shortfall is the whole overshoot.
+        assert_eq!(protected_bytes, 0);
+        assert_eq!(evictable_bytes, 0);
+        assert_eq!(shortfall_bytes, GIB);
         assert_eq!(scheduler.list_slots().len(), 0);
 
         server.abort();
@@ -2960,12 +3744,24 @@ mod tests {
             .await
             .expect_err("need above the capped ceiling must be rejected");
             let RuntimeError::BudgetExceeded {
-                allocatable_bytes, ..
+                needed_bytes,
+                allocatable_bytes,
+                protected_bytes,
+                evictable_bytes,
+                shortfall_bytes,
+                ..
             } = error
             else {
                 panic!("expected BudgetExceeded, got {error:?}");
             };
             assert_eq!(allocatable_bytes, expected_ceiling);
+            // S-19 evidence on the empty scheduler: the whole
+            // overshoot above the capped ceiling is the shortfall.
+            let expected_needed = estimated_bytes(rejected_ram_gib).expect("fixture GiB estimate");
+            assert_eq!(needed_bytes, expected_needed);
+            assert_eq!(protected_bytes, 0);
+            assert_eq!(evictable_bytes, 0);
+            assert_eq!(shortfall_bytes, expected_needed - expected_ceiling);
             assert_eq!(scheduler.list_slots().len(), 0);
 
             load_ok(&mut scheduler, "fits", fits_ram_gib, 2000, port).await;

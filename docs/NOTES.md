@@ -3997,6 +3997,87 @@ of that file are blocked in this environment by a secrets
 scanner; the edit was made against narrow grep-verified
 fixture lines).
 
+## S-19 — admission plan (dry-run) + headroom + evidenced refusal
+
+`SlotScheduler::plan_load(&self, recipe) -> Result<AdmissionPlan,
+RuntimeError>` (strixd-runtime, exported with `EvictionCandidate`)
+is a pure dry-run of the `ensure_loaded` budget gate, Hal0
+`plan_admission` adapted to strixd's stronger preflight atomicity
+(nothing is evicted on refusal, as before).
+
+**One evaluation core.** `check_budget` and `plan_load` both run
+`evaluate_admission` → `admission_snapshot` over the retained
+`Slot` map: host-RAM preflight (S-02) and the `Recipe` estimate
+first (the only `Err` classes plan returns — `InsufficientHostRam`,
+estimate `InvalidLaunch`), then used/protected bytes and the full
+LRU-ordered evictable candidate list from the single
+`evictable_candidates()` ordering (`last_used_at_unix_ms` asc,
+slot-id tie-break) that the eviction loop's `lru_victim_index`
+now also consumes. The planned victim sequence therefore cannot
+drift from the evictions over the same retained map ensure
+evaluates after its entry prune (dead-unpruned slots count
+until pruned): when the plan fits, `evictable_lru` is
+the minimal prefix the eviction loop would take (same stop
+condition simulated over a shrinking used total); `ensure_loaded`
+evicts exactly that prefix, in order. When it does not fit, the
+list is ALL evictable slots (maximum reclaimable evidence).
+
+**Formula (exact).** Effective need = `need + headroom`
+(saturating; `need` is the raw `Recipe` estimate and stays the
+`needed_bytes` stamped on slots and refusals). Protected =
+pinned + in-use (`users > 0`) + pending bytes; evictable +
+protected partition used. Fits iff `effective_need <= allocatable
+- protected` (saturating; `allocatable` is the S-02 live-pool
+capped ceiling); `shortfall = effective_need - (allocatable -
+protected)`, saturating, `0` iff fits. (The issue's shorthand
+"need+headroom−allocatable−evictable" omits the used term; the
+predicate-derived form above is what the tests pin numerically —
+e.g. pinned 10 + need 25 over 30 allocatable ⇒ shortfall 5, not
+0.) `RuntimeError::BudgetExceeded` gained `protected_bytes`,
+`evictable_bytes`, `shortfall_bytes` (Display appends them after
+the previously pinned prefix; the gateway's generic
+`Backend(message)` mapping is unchanged, so 503 bodies carry the
+evidence automatically).
+
+**Headroom.** Scheduler field, default 0, set via
+`with_headroom_bytes` builder / `set_headroom_bytes` setter,
+reported on every plan as `headroom_bytes`. Gateway construction
+is deliberately NOT wired this issue (settings seam later); the
+scheduler API is the seam.
+
+**Documented divergences (plan vs gate).**
+
+- Dead slots: plan reads the retained map WITHOUT pruning
+  (purity: polling a child reaps it, and no clock proves death),
+  so a dead-but-unpruned `Slot` still counts in used/protected/
+  evictable until the next mutating entry point prunes it —
+  pinned by `plan_counts_dead_but_unpruned_slots_until_next_prune`
+  (zombie detection via `/proc/<pid>/stat` because `/proc` exists
+  until reaped). Rejected the `now_ms` variant: death is not
+  clock-derivable.
+- No adapter factory call (zero builds asserted): launch-build
+  screening (`build_validated_launch` InvalidLaunch classes) and
+  the crash-loop breaker gate remain `ensure_loaded`-only
+  refusals; a `fits: true` plan is budget-admissible, not a
+  launch-validity guarantee. Plan mirrors the gate's
+  factory-free preflight subset in the gate's own order.
+- No slot id in the signature ⇒ the already-loaded idempotent
+  path is not detected: plan budgets a NEW `Slot` for the
+  recipe (need = raw estimate, never 0; a same-recipe running
+  `Slot` participates normally as protected/evictable, exactly
+  as a load under a different slot id treats it) — pinned by
+  `plan_budgets_a_new_load_even_for_a_running_recipe`.
+
+**Tests.** Existing `BudgetExceeded` destructures extended (not
+weakened: pinned-block 20/20/0/10 GiB split, empty-scheduler
+31 GiB overshoot = 1 GiB shortfall, capped-ceiling loop
+shortfall = need − ceiling). New: plan==ensure victim sequence
++ purity (retained snapshot + zero builds), shortfall arithmetic
++ refusal evidence equality, headroom boundary flip (exact-fit
+at 0 → refuse at +11 GiB) + `u64::MAX` saturation, protected =
+pinned+in-use+pending exactly, preflight `Err` classes with zero
+builds, already-loaded semantics, dead-unpruned retention.
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11
