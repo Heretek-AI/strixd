@@ -3662,3 +3662,184 @@ gates (`fmt --check`, clippy `-D warnings`, `cargo test
 host's PATH — see the commit message / PR for the verbatim trimmed
 output. `dpkg-deb` is also absent on this host, which is why the
 package gate parses the ar/tar with stdlib python instead.
+
+## S-16 (#41, strixd slice) — signed channel manifests: cosign keyless bundles, authenticate-before-parse, `verify-channel` verb
+
+Scope: strixd repo only (this change). The sibling slice it mirrors
+is `strixd-runners` PRs #25/#28 (S-43 catalog signing harness +
+nightly/promote wiring; read read-only from
+`origin/feat/issue-16-sign-runners-catalog` and
+`origin/feat/issue-16-signing-wiring`). Hal0 evidence (cosign
+keyless `sign-blob --bundle`, self-verify under production identity
+pinning, manifest authenticated before parsing at
+`updater.py:125,1066`) is taken from the consolidated synthesis
+(`/tmp/opencode/hal0-report-evidence/SYNTHESIS-Hal0-to-Strixd.md`
+S-16 section) and the issue text: no Hal0 checkout exists on this
+host, and no Hal0 file was re-read here — flagged, not fabricated.
+
+**Identity (confirmed Depth-0 decision, implemented exactly):**
+single program identity — cosign **3.1.7** keyless
+`sign-blob --bundle` (bundles only; Rekor entry inside the bundle
+survives certificate expiry; **no** legacy `.sig`/`.crt` pair),
+issuer `https://token.actions.githubusercontent.com`, core subject
+exactly
+`repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main`.
+Same bundle format and verifier pattern as the runners sibling
+(`sign-blob --bundle` + `verify-blob --bundle
+--certificate-identity … --certificate-oidc-issuer …`, pinned
+identity, self-verify before publish/commit).
+
+**Ref/subject mechanics — the one forced design consequence
+(flagged prominently):** a tag-push run of `release.yml` has
+`ref=refs/tags/<tag>`, so its OIDC subject would be
+`…release.yml@refs/tags/<tag>` and the pinned `@refs/heads/main`
+verifier would reject anything it signed; signing there is
+therefore *worse than useless* (a plausible-looking bundle under
+the wrong identity). The runners workflows sign in-line because
+they run on `main` themselves (schedule/dispatch). For strixd the
+mirror is: tag push builds/publishes unsigned (S-15, unchanged);
+the new `sign-channel` job runs **only on `workflow_dispatch`
+dispatched from `main`** (`github.ref == 'refs/heads/main'`, tag
+via the existing `tag` input), where the subject is exactly the
+pinned identity. That dispatch's publish job is the S-15
+idempotent path (identical assets → skip) when the tag push
+already published, or the create path when dispatched first —
+either way one operator action (`workflow_dispatch` from `main`
+with the tag) completes a signed release, and *no* deviation from
+the confirmed subject was needed. `workflow_run` was considered
+and rejected: a `workflow_run`-triggered signing job would live in
+a differently-named workflow (wrong subject) or a second
+self-triggered `release.yml` run (loop machinery, policy re-entry
+for an event shape the policy job does not speak) — strictly more
+fragile than the dispatch, which reuses the whole S-15 chain.
+
+**Channel manifests (`scripts/release-manifest.py`, stdlib only;
+`packaging/release-manifest.schema.json`, draft 2020-12,
+`additionalProperties: false`):** one manifest per release for the
+Channel it moves — stable → `stable.json`, preview →
+`nightly.json` (the S-15 `preview` pointer *is* this program's
+nightly Channel file; the glossary's `Channel` term is the
+runners.json promotion tier, a different axis, and no new term is
+introduced). Only the moved pointer's manifest is generated per
+release; the other Channel's file is a different release's asset.
+One refinement, required for the dispatch flow above: a stable
+tag equal to the current line (`pointer_reason ==
+"already-current"`, `pointer=None`) **is** signable into
+`stable.json`. Without it the primary flow could never sign: by
+dispatch time the tag push has already made the tag current, so
+policy reads it as already-current. An older-line backport
+(`pointer_reason == "older-line"`) still generates **no**
+manifest by design (it moves no pointer). Fields: `schema_version`
+(manifest format, `1`), `version` (tag), `channel`
+(`stable|nightly`), `url_deb`/`url_rpm` (exact predictable
+`…/releases/download/<tag>/<asset>` URLs for `release.yml`'s
+`strixd_<version>_amd64.deb` / `strixd_<version>-1.x86_64.rpm`
+naming), `signer_identity`/`signer_issuer` (the pinned constants),
+`min_schema_version` (`SCHEMA_FLOOR` imported from
+`release-policy.py` — one floor, drift-checked by the release
+ritual), `upgrade_from` (stable: highest strictly older stable
+tag; nightly: newest-created older preview; else `null`), and
+`published_at` (the release API's `published_at`, so idempotent
+re-dispatches regenerate byte-identical manifests — deliberate,
+see the upload step). **Deviation from the issue sketch:**
+`sha256` is split into `sha256_deb` + `sha256_rpm`. One field
+cannot name two different digests; with no legacy consumers a
+clean dual-field schema beats an ambiguous sentinel. The
+generator computes both digests from the *downloaded published*
+asset bytes (never a local build) and fails closed on wrong
+asset names, missing assets, non-tag `upgrade_from`, or a
+non-RFC-3339 `published_at`.
+
+**`release.yml` changes:** (a) S-15 publish preflight tolerates
+exactly the four S-16 channel-asset names as remote-only extras
+(the sign job appends them after publish; anything else extra,
+anything missing, or any digest mismatch still fails pre-upload)
+— the comment and the embedded python both say so. (b) New
+`sign-channel` job (`contents: write` + `id-token: write`, nothing
+else): decide eligibility from the policy outputs via
+`release-manifest.channel_file_for_policy` (unit-tested); download
+the published assets by tag and re-authenticate their digests
+against `SHA256SUMS.txt` *and* the API before generating/signing
+anything; generate the manifest; install pinned cosign; `sign-blob
+--bundle … --yes`; self-verify under the pinned identity; upload
+append-only (**no `--clobber`**: an existing pair must verify and
+match the regenerated manifest byte-for-byte or the job fails —
+bundle bytes are *kept*, since each signing mints a fresh
+ephemeral certificate/Rekor entry, so they differ per signing by
+design while manifest bytes are the identity); then commit
+`packaging/channel/<channel>.json{,.bundle}` to `main` with the
+sibling's bot pattern (`[skip ci]`, token-URL push) — **committed
+beside the catalogs, mirroring the runners**, as Depth-0 directed
+for the dispatch-on-main case. Signing tooling is checked out
+from `main` (the dispatch ref); artifact bytes/digests always
+come from the published release. (c) `verify-published` (the S-15
+TODO replaced): still `contents: read` only, now also `needs`
+`sign-channel` and runs when it succeeded *or was skipped*
+(tag-push runs: digest verification only, with a loud
+::notice:: that signing is pending dispatch). When a manifest is
+present it is **authenticated before parsing** (`cosign verify-blob`
+with the pinned identity/issuer), then parsed and cross-checked:
+policy channel file, `version == tag`, exact expected URLs,
+recomputed deb/rpm digests vs `sha256_deb`/`sha256_rpm`, pinned
+signer fields, schema version/floor sanity. Its SHA256SUMS
+expectation now excludes the appended channel pair (still
+API-digest-checked). A manifest without a bundle, two channel
+files, a manifest on a no-pointer release, wrong identity, or any
+tamper fails the job non-zero.
+
+**cosign pin provenance (re-verified here, not copied):** cosign
+3.1.7 `cosign-linux-amd64`
+`51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe`
+and `cosign-linux-arm64`
+`c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977`
+were downloaded from `sigstore/cosign` releases and matched
+against the official `cosign_checksums.txt` on this host
+(2026-12-21); the full hashes are pinned in both workflow install
+steps with a provenance comment. Flags were taken from the
+downloaded binary's `--help` (`sign-blob --bundle/--yes`,
+`verify-blob --bundle/--certificate-identity/
+--certificate-oidc-issuer`), never guessed. Local tamper proof
+with a throwaway local key pair in `.scratch` (offline bundle,
+`--rekor-threshold=0` equivalent): verify of the untampered blob
+→ `Verified OK`; 1-byte-appended copy → exit 1
+(`invalid signature …`); keyless verify of the local-key bundle →
+exit 1. Keyless signing itself needs GitHub OIDC and cannot be
+exercised locally; the committed regression is the CLI shim suite
+below, and the first real signed publish proof is CI/manual on
+the first dispatched tag.
+
+**CLI (`crates/strixd-cli`):** new read-only `verify-channel`
+subcommand (`--manifest` required, `--bundle` defaulting to
+`<manifest>.bundle`, `--identity`/`--issuer` defaulting to the
+pinned constants, `--cosign-bin`/`$STRIXD_COSIGN_BIN`, `--json`).
+It invokes `cosign verify-blob` by explicit argv (no shell), and
+**only on success reads and parses the manifest**, then validates:
+schema version, tag shape, channel, exact expected asset URLs for
+`version`, lowercase 64-hex digests, pinned signer fields
+(`deny_unknown_fields` mirrors `additionalProperties: false`), and
+`min_schema_version <= strixd_store::schema_version()` — the CLI
+already depends on `strixd-store`, so no new crate edge beyond
+adding the `serde` derive dep it already uses transitively via
+the workspace. Missing cosign is a clean error naming the install
+hint; any auth failure exits non-zero *as an auth failure* (tested:
+invalid-JSON manifest + failing shim reports authentication, not
+parsing). Deliberately **not** folded into `doctor`: doctor is
+host diagnostics (sysfs/config), `verify-channel` is artifact
+authentication — different inputs, different failure meanings;
+the issue allowed either placement. Unit tests use a generated
+shim `cosign` (argv assertions incl. the exact pinned identity/
+issuer, exit-code plumbing, wrong-identity rejection, post-auth
+digest-floor/unknown-field rejections) because CI has no
+real-Rekor fixtures offline.
+
+**Verification (this host):** python unittests (81: S-15 suites +
+manifest channel selection incl. already-current/older-line,
+previous-tag selection, build/validate tamper cases, schema-file
+pins, CLI gates), `cargo fmt --check`, clippy `-D warnings`,
+`cargo test --workspace` (incl. the 6 `verify-channel` tests),
+`cargo deny check`, `actionlint` clean on `release.yml` (after
+fixing its two shellcheck notes), plus the local-cosign tamper
+proof above. Not verified: a real keyless sign/verify round-trip
+(needs a main-branch dispatch), and `verify-published` against a
+live signed release — both are first-tag CI/manual events, stated
+here rather than claimed.

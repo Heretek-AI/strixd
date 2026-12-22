@@ -50,6 +50,31 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Authenticate a signed channel manifest (`stable.json` /
+    /// `nightly.json`) against its cosign bundle BEFORE parsing it,
+    /// then validate its fields (read-only; S-16).
+    VerifyChannel {
+        /// Path to the channel manifest JSON to authenticate.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Path to the cosign bundle (default: `<manifest>.bundle`).
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Expected keyless certificate identity (default: the
+        /// single pinned strixd release identity).
+        #[arg(long, default_value = CHANNEL_SIGNER_IDENTITY)]
+        identity: String,
+        /// Expected OIDC issuer (default: GitHub Actions).
+        #[arg(long, default_value = CHANNEL_SIGNER_ISSUER)]
+        issuer: String,
+        /// cosign binary to invoke (default: `$STRIXD_COSIGN_BIN`,
+        /// else `cosign` from `PATH`).
+        #[arg(long)]
+        cosign_bin: Option<String>,
+        /// Print the verification summary as pretty JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the exact host setup commands (dry-run unless `--apply` runs them).
     Setup {
         /// Execute the printed commands after showing them.
@@ -759,6 +784,333 @@ async fn run_serve(bind: &str) -> Result<()> {
     Ok(())
 }
 
+/// Pinned cosign keyless identity for strixd channel manifests
+/// (S-16, issue #41): the single program identity, confirmed
+/// 2026-12-21. Bundles only (`sign-blob --bundle`); no legacy
+/// `.sig`/`.crt`. The same constants are pinned in
+/// `scripts/release-manifest.py` and `release.yml`.
+pub(crate) const CHANNEL_SIGNER_IDENTITY: &str =
+    "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main";
+
+/// Pinned OIDC issuer for the keyless certificates above.
+pub(crate) const CHANNEL_SIGNER_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// Parsed channel-manifest shape (`packaging/release-manifest.schema.json`).
+/// Unknown fields are rejected: the schema sets
+/// `additionalProperties: false`, and a verifier must not silently
+/// ignore fields a future format may make load-bearing.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelManifest {
+    schema_version: u32,
+    version: String,
+    channel: String,
+    url_deb: String,
+    url_rpm: String,
+    sha256_deb: String,
+    sha256_rpm: String,
+    signer_identity: String,
+    signer_issuer: String,
+    min_schema_version: u32,
+    upgrade_from: Option<String>,
+    published_at: String,
+}
+
+/// Default bundle path for `verify-channel`: `<manifest>.bundle`
+/// (the name the release workflow uploads beside `stable.json` /
+/// `nightly.json`).
+fn default_bundle_path(manifest: &Path) -> PathBuf {
+    let mut os = manifest.as_os_str().to_owned();
+    os.push(".bundle");
+    PathBuf::from(os)
+}
+
+/// Release-download base every manifest URL must use (the URLs are
+/// derived from `version` and compared exactly, so a look-alike
+/// host or path can never validate).
+const CHANNEL_RELEASE_BASE: &str = "https://github.com/Heretek-AI/strixd/releases/download";
+
+/// Expected `(url_deb, url_rpm)` for a manifest `version` tag,
+/// mirroring `release.yml`'s asset naming
+/// (`strixd_<version>_amd64.deb`, `strixd_<version>-1.x86_64.rpm`
+/// with `version` the tag without its leading `v`).
+fn expected_asset_urls(version: &str) -> (String, String) {
+    let bare = version.strip_prefix('v').unwrap_or(version);
+    (
+        format!("{CHANNEL_RELEASE_BASE}/{version}/strixd_{bare}_amd64.deb"),
+        format!("{CHANNEL_RELEASE_BASE}/{version}/strixd_{bare}-1.x86_64.rpm"),
+    )
+}
+
+/// Light tag-shape check for manifest `version` / `upgrade_from`:
+/// `vX.Y.Z` or `vX.Y.Z-(alpha|beta|rc).N`, ASCII digits, no leading
+/// zeros (mirrors the S-15 grammar in `scripts/release-policy.py`;
+/// no regex dependency in this crate).
+fn is_release_tag_shape(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('v') else {
+        return false;
+    };
+    let (core, suffix) = match rest.split_once('-') {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (rest, None),
+    };
+    let numeric = |part: &str| -> bool {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    let mut components = core.split('.');
+    let shaped =
+        (0..3).all(|_| components.next().is_some_and(numeric)) && components.next().is_none();
+    if !shaped {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(suffix) => {
+            let Some((stage, seq)) = suffix.split_once('.') else {
+                return false;
+            };
+            matches!(stage, "alpha" | "beta" | "rc") && numeric(seq)
+        }
+    }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates an AUTHENTICATED manifest (authentication happens in
+/// [`run_verify_channel`] before this is ever called): shape,
+/// exact asset URLs for `version`, digest formats, pinned signer
+/// fields, and the Tier Store schema floor.
+fn validate_channel_manifest(
+    manifest: &ChannelManifest,
+    expected_identity: &str,
+    expected_issuer: &str,
+) -> Result<()> {
+    if manifest.schema_version != 1 {
+        bail!(
+            "channel manifest schema_version {} is not supported (expected 1)",
+            manifest.schema_version
+        );
+    }
+    if !is_release_tag_shape(&manifest.version) {
+        bail!(
+            "channel manifest version {:?} is not a release tag (vX.Y.Z[-(alpha|beta|rc).N])",
+            manifest.version
+        );
+    }
+    if !matches!(manifest.channel.as_str(), "stable" | "nightly") {
+        bail!(
+            "channel manifest channel {:?} is not stable|nightly",
+            manifest.channel
+        );
+    }
+    let (expected_deb, expected_rpm) = expected_asset_urls(&manifest.version);
+    if manifest.url_deb != expected_deb {
+        bail!(
+            "channel manifest url_deb {:?} does not match expected {expected_deb:?} for version {:?}",
+            manifest.url_deb,
+            manifest.version
+        );
+    }
+    if manifest.url_rpm != expected_rpm {
+        bail!(
+            "channel manifest url_rpm {:?} does not match expected {expected_rpm:?} for version {:?}",
+            manifest.url_rpm,
+            manifest.version
+        );
+    }
+    if !is_sha256_hex(&manifest.sha256_deb) {
+        bail!(
+            "channel manifest sha256_deb {:?} is not a lowercase sha256 hex digest",
+            manifest.sha256_deb
+        );
+    }
+    if !is_sha256_hex(&manifest.sha256_rpm) {
+        bail!(
+            "channel manifest sha256_rpm {:?} is not a lowercase sha256 hex digest",
+            manifest.sha256_rpm
+        );
+    }
+    if manifest.signer_identity != expected_identity {
+        bail!(
+            "channel manifest signer_identity {:?} != expected {expected_identity:?}",
+            manifest.signer_identity
+        );
+    }
+    if manifest.signer_issuer != expected_issuer {
+        bail!(
+            "channel manifest signer_issuer {:?} != expected {expected_issuer:?}",
+            manifest.signer_issuer
+        );
+    }
+    let current_schema = strixd_store::schema_version();
+    if manifest.min_schema_version > current_schema {
+        bail!(
+            "channel manifest min_schema_version {} exceeds this host's Tier Store schema_version {current_schema}; refusing",
+            manifest.min_schema_version
+        );
+    }
+    if let Some(upgrade_from) = &manifest.upgrade_from {
+        if !is_release_tag_shape(upgrade_from) {
+            bail!("channel manifest upgrade_from {upgrade_from:?} is not a release tag");
+        }
+        if upgrade_from == &manifest.version {
+            bail!("channel manifest upgrade_from must not be the version itself");
+        }
+    }
+    if manifest.published_at.is_empty() {
+        bail!("channel manifest published_at is empty");
+    }
+    Ok(())
+}
+
+/// Authenticates then validates a channel manifest (S-16).
+///
+/// Authenticate-before-parse (Hal0 `updater.py` discipline): the
+/// manifest bytes are handed to `cosign verify-blob` with the
+/// pinned identity/issuer and are only read and parsed after that
+/// succeeds. cosign is invoked by explicit argv (no shell); a
+/// missing binary is a clean error naming the install hint.
+fn run_verify_channel(
+    manifest_path: &Path,
+    bundle_path: &Path,
+    identity: &str,
+    issuer: &str,
+    cosign_bin: &str,
+) -> Result<Value> {
+    if !manifest_path.is_file() {
+        bail!("channel manifest not found: {}", manifest_path.display());
+    }
+    if !bundle_path.is_file() {
+        bail!(
+            "channel manifest bundle not found: {} (refusing to parse an unauthenticated manifest)",
+            bundle_path.display()
+        );
+    }
+    let output = std::process::Command::new(cosign_bin)
+        .args([
+            "verify-blob",
+            "--bundle",
+            &bundle_path.to_string_lossy(),
+            "--certificate-identity",
+            identity,
+            "--certificate-oidc-issuer",
+            issuer,
+            &manifest_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "cosign not found or not executable: {cosign_bin} ({error}); \
+                 install cosign 3.x (see packaging/release-manifest.schema.json / \
+                 .github/workflows/release.yml pinned install) or pass --cosign-bin"
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let tail: String = stderr
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        bail!(
+            "channel manifest authentication failed: cosign verify-blob exited {}: {tail}",
+            output.status
+        );
+    }
+    // Authenticated: only now may the manifest be read and parsed.
+    let raw = std::fs::read_to_string(manifest_path).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot read channel manifest {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: ChannelManifest = serde_json::from_str(&raw).map_err(|error| {
+        anyhow::anyhow!(
+            "channel manifest is not valid JSON for the S-16 schema (after authentication): {error}"
+        )
+    })?;
+    validate_channel_manifest(&manifest, identity, issuer)?;
+    Ok(json!({
+        "ok": true,
+        "authenticated": true,
+        "version": manifest.version,
+        "channel": manifest.channel,
+        "url_deb": manifest.url_deb,
+        "url_rpm": manifest.url_rpm,
+        "sha256_deb": manifest.sha256_deb,
+        "sha256_rpm": manifest.sha256_rpm,
+        "signer_identity": manifest.signer_identity,
+        "signer_issuer": manifest.signer_issuer,
+        "min_schema_version": manifest.min_schema_version,
+        "upgrade_from": manifest.upgrade_from,
+        "published_at": manifest.published_at,
+    }))
+}
+
+/// `verify-channel` command body: resolves the bundle/cosign
+/// defaults, runs the authenticate-then-validate flow, and prints
+/// the summary as JSON or one human line.
+#[allow(clippy::fn_params_excessive_bools)]
+fn run_verify_channel_command(
+    manifest: &Path,
+    bundle: Option<PathBuf>,
+    identity: &str,
+    issuer: &str,
+    cosign_bin: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let bundle = bundle.unwrap_or_else(|| default_bundle_path(manifest));
+    let env_cosign_bin = std::env::var("STRIXD_COSIGN_BIN").ok();
+    let cosign_bin = cosign_bin.or(env_cosign_bin.as_deref()).unwrap_or("cosign");
+    let summary = run_verify_channel(manifest, &bundle, identity, issuer, cosign_bin)?;
+    if json {
+        print_json(&summary)?;
+    } else {
+        println!(
+            "ok: {} ({}) authenticated for identity {}; version {} channel {} min_schema_version {}",
+            manifest.display(),
+            bundle.display(),
+            summary["signer_identity"].as_str().unwrap_or_default(),
+            summary["version"].as_str().unwrap_or_default(),
+            summary["channel"].as_str().unwrap_or_default(),
+            summary["min_schema_version"]
+        );
+    }
+    Ok(())
+}
+
+/// `setup` command body: print the plan, optionally execute it.
+/// The target account is resolved BEFORE any host change: the
+/// dry-run keeps the `<user>` placeholder, but `--apply` never
+/// runs tee/modprobe ahead of a doomed usermod.
+async fn run_setup(apply: bool) -> Result<()> {
+    let user = std::env::var("USER").unwrap_or_default();
+    if apply && user.trim().is_empty() {
+        bail!("--apply requires a target account: set USER (dry-run shows the placeholder plan)");
+    }
+    let plan = strixd_sysfs::setup_plan(&user);
+    print_setup_plan(&plan);
+    if apply {
+        println!("--apply: executing the commands printed above");
+        execute_setup_plan(&plan).await?;
+    } else {
+        println!("dry-run: re-run with --apply to execute these exact commands");
+    }
+    Ok(())
+}
+
 fn run_doctor(json: bool) -> Result<()> {
     // `doctor` command body (config-aware `O_DIRECT` probe).
     // Config load so the `O_DIRECT` probe sees the configured
@@ -806,25 +1158,22 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Serve { bind } => run_serve(&bind).await?,
         Command::Doctor { json } => run_doctor(json)?,
-        Command::Setup { apply } => {
-            let user = std::env::var("USER").unwrap_or_default();
-            // Resolve the target account BEFORE any host change: the
-            // dry-run keeps the `<user>` placeholder, but `--apply`
-            // never runs tee/modprobe ahead of a doomed usermod.
-            if apply && user.trim().is_empty() {
-                bail!(
-                    "--apply requires a target account: set USER (dry-run shows the placeholder plan)"
-                );
-            }
-            let plan = strixd_sysfs::setup_plan(&user);
-            print_setup_plan(&plan);
-            if apply {
-                println!("--apply: executing the commands printed above");
-                execute_setup_plan(&plan).await?;
-            } else {
-                println!("dry-run: re-run with --apply to execute these exact commands");
-            }
-        }
+        Command::VerifyChannel {
+            manifest,
+            bundle,
+            identity,
+            issuer,
+            cosign_bin,
+            json,
+        } => run_verify_channel_command(
+            &manifest,
+            bundle,
+            &identity,
+            &issuer,
+            cosign_bin.as_deref(),
+            json,
+        )?,
+        Command::Setup { apply } => run_setup(apply).await?,
         Command::Models => {
             let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
             print_json(&api.get_json("/v1/models").await?)?;
@@ -1170,5 +1519,255 @@ mod tests {
         assert_eq!(parse_retention_value(Some("0"), 90), 90);
         assert_eq!(parse_retention_value(Some("-3"), 90), 90);
         assert_eq!(parse_retention_value(Some(""), 90), 90);
+    }
+
+    fn valid_manifest_json(min_schema_version: u32) -> String {
+        format!(
+            r#"{{
+  "schema_version": 1,
+  "version": "v1.2.3",
+  "channel": "stable",
+  "url_deb": "https://github.com/Heretek-AI/strixd/releases/download/v1.2.3/strixd_1.2.3_amd64.deb",
+  "url_rpm": "https://github.com/Heretek-AI/strixd/releases/download/v1.2.3/strixd_1.2.3-1.x86_64.rpm",
+  "sha256_deb": "{}",
+  "sha256_rpm": "{}",
+  "signer_identity": "{CHANNEL_SIGNER_IDENTITY}",
+  "signer_issuer": "{CHANNEL_SIGNER_ISSUER}",
+  "min_schema_version": {min_schema_version},
+  "upgrade_from": "v1.2.2",
+  "published_at": "2026-12-21T12:00:00Z"
+}}"#,
+            "a".repeat(64),
+            "b".repeat(64)
+        )
+    }
+
+    #[cfg(unix)]
+    fn write_cosign_shim(
+        dir: &Path,
+        exit_code: i32,
+        reject_wrong_identity: bool,
+    ) -> (PathBuf, PathBuf) {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        let args_path = dir.join("cosign-args.txt");
+        let shim_path = dir.join("cosign-shim");
+        let mut script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            args_path.display()
+        );
+        if reject_wrong_identity {
+            let _ = write!(
+                script,
+                "for a in \"$@\"; do if [ \"$a\" = '{CHANNEL_SIGNER_IDENTITY}' ]; then exit 0; fi; done\nexit 1\n"
+            );
+        } else {
+            let _ = writeln!(script, "exit {exit_code}");
+        }
+        std::fs::write(&shim_path, script).expect("write cosign shim");
+        let mut perms = std::fs::metadata(&shim_path)
+            .expect("shim metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim_path, perms).expect("chmod cosign shim");
+        (shim_path, args_path)
+    }
+
+    #[test]
+    fn verify_channel_expected_urls_and_tag_shape() {
+        let (deb, rpm) = expected_asset_urls("v1.4.0-rc.1");
+        assert_eq!(
+            deb,
+            "https://github.com/Heretek-AI/strixd/releases/download/v1.4.0-rc.1/strixd_1.4.0-rc.1_amd64.deb"
+        );
+        assert_eq!(
+            rpm,
+            "https://github.com/Heretek-AI/strixd/releases/download/v1.4.0-rc.1/strixd_1.4.0-rc.1-1.x86_64.rpm"
+        );
+        assert!(is_release_tag_shape("v1.2.3"));
+        assert!(is_release_tag_shape("v1.4.0-rc.1"));
+        assert!(!is_release_tag_shape("1.2.3"));
+        assert!(!is_release_tag_shape("v01.2.3"));
+        assert!(!is_release_tag_shape("v1.2.3+build"));
+        assert!(!is_release_tag_shape("v1.2"));
+        assert!(is_sha256_hex(&"a".repeat(64)));
+        assert!(!is_sha256_hex(&"A".repeat(64)));
+        assert_eq!(
+            default_bundle_path(Path::new("stable.json")),
+            PathBuf::from("stable.json.bundle")
+        );
+        assert_eq!(
+            CHANNEL_SIGNER_IDENTITY,
+            "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
+        );
+        assert_eq!(
+            CHANNEL_SIGNER_ISSUER,
+            "https://token.actions.githubusercontent.com"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_authenticates_before_parsing() {
+        let dir = unique_temp_dir("verify-auth-first");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        std::fs::write(&manifest, "{not json").expect("write manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, args_path) = write_cosign_shim(&dir, 3, false);
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect_err("failing cosign must fail verification");
+        let message = error.to_string();
+        assert!(message.contains("authentication failed"), "{message}");
+        assert!(!message.contains("not valid JSON"), "{message}");
+        let argv = std::fs::read_to_string(&args_path).expect("read shim argv");
+        let lines: Vec<&str> = argv.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "verify-blob",
+                "--bundle",
+                bundle.to_string_lossy().as_ref(),
+                "--certificate-identity",
+                CHANNEL_SIGNER_IDENTITY,
+                "--certificate-oidc-issuer",
+                CHANNEL_SIGNER_ISSUER,
+                manifest.to_string_lossy().as_ref(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_wrong_identity_fails() {
+        let dir = unique_temp_dir("verify-wrong-id");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        std::fs::write(
+            &manifest,
+            valid_manifest_json(strixd_store::schema_version()),
+        )
+        .expect("write manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, _) = write_cosign_shim(&dir, 0, true);
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            "repo:evil/x:.github/workflows/release.yml@refs/heads/main",
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect_err("wrong identity must fail authentication");
+        assert!(
+            error.to_string().contains("authentication failed"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_valid_manifest_passes_after_auth() {
+        let dir = unique_temp_dir("verify-ok");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        std::fs::write(
+            &manifest,
+            valid_manifest_json(strixd_store::schema_version()),
+        )
+        .expect("write manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, _) = write_cosign_shim(&dir, 0, false);
+        let summary = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect("authenticated valid manifest verifies");
+        assert_eq!(summary["ok"], json!(true));
+        assert_eq!(summary["version"], json!("v1.2.3"));
+        assert_eq!(summary["channel"], json!("stable"));
+        assert_eq!(summary["sha256_deb"], json!("a".repeat(64)));
+        assert_eq!(summary["upgrade_from"], json!("v1.2.2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_rejects_bad_digest_and_floor_after_auth() {
+        let dir = unique_temp_dir("verify-bad-fields");
+        let (shim, _) = write_cosign_shim(&dir, 0, false);
+
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        let bad_digest = valid_manifest_json(strixd_store::schema_version())
+            .replace(&"a".repeat(64), &"Z".repeat(64));
+        std::fs::write(&manifest, &bad_digest).expect("write manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect_err("bad digest format must fail post-auth validation");
+        assert!(error.to_string().contains("sha256_deb"), "{error}");
+
+        let too_new = valid_manifest_json(strixd_store::schema_version() + 1);
+        std::fs::write(&manifest, &too_new).expect("rewrite manifest");
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect_err("min_schema_version above host must fail");
+        assert!(error.to_string().contains("min_schema_version"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_rejects_unknown_field_and_missing_cosign() {
+        let dir = unique_temp_dir("verify-extra-missing");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        let with_extra = valid_manifest_json(strixd_store::schema_version())
+            .replace("\"published_at\"", "\"surprise\": 1, \"published_at\"");
+        std::fs::write(&manifest, &with_extra).expect("write manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, _) = write_cosign_shim(&dir, 0, false);
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect_err("unknown manifest field must fail parsing");
+        assert!(error.to_string().contains("not valid JSON"), "{error}");
+
+        let missing = dir.join("no-such-cosign");
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &missing.to_string_lossy(),
+        )
+        .expect_err("missing cosign must be a clean error");
+        assert!(error.to_string().contains("cosign not found"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
