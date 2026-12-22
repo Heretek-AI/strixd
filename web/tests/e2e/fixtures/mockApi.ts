@@ -5,16 +5,24 @@ import type {
   ChatRecord,
   DoctorReport,
   DownloadRecord,
+  deleteChat,
+  deletePrompt,
   GateReport,
   getRoutes,
   getRunners,
   getSlotLogs,
   getSlots,
   PromptRecord,
+  pinSlot,
   Recipe,
   Slot,
   TelemetrySnapshot,
+  unloadSlot,
 } from "../../../src/api";
+
+type PinAck = Awaited<ReturnType<typeof pinSlot>>;
+type UnloadAck = Awaited<ReturnType<typeof unloadSlot>>;
+type DeleteAck = Awaited<ReturnType<typeof deleteChat> | ReturnType<typeof deletePrompt>>;
 
 // S-21 route-mock layer (issue #46): network-level `page.route`
 // stubs only — no in-page application mock. Every endpoint the
@@ -315,11 +323,16 @@ export async function installMockApi(
 
   const handleSlotActions: MockRouteHandler = async (ctx) => {
     if (segIs(ctx, "slots", 5) && ctx.seg[4] === "pin" && ctx.method === "POST") {
-      await fulfillJson(ctx.route, { id: ctx.seg[3] ?? "", pinned: ctx.body?.pinned ?? true });
+      const pinAck: PinAck = {
+        id: ctx.seg[3] ?? "",
+        pinned: typeof ctx.body?.pinned === "boolean" ? ctx.body.pinned : true,
+      };
+      await fulfillJson(ctx.route, pinAck);
       return true;
     }
     if (segIs(ctx, "slots", 4) && ctx.method === "DELETE") {
-      await fulfillJson(ctx.route, { id: ctx.seg[3] ?? "", unloaded: true });
+      const unloadAck: UnloadAck = { id: ctx.seg[3] ?? "", unloaded: true };
+      await fulfillJson(ctx.route, unloadAck);
       return true;
     }
     return false;
@@ -347,8 +360,12 @@ export async function installMockApi(
         alias: strField(ctx.body, "alias") ?? "",
         recipe_ids: Array.isArray(ctx.body?.recipe_ids) ? ctx.body.recipe_ids : [],
       };
-      routes.push(created as RouteList[number]);
-      await fulfillJson(ctx.route, created);
+      const createdRoute: RouteList[number] = {
+        alias: created.alias,
+        recipe_ids: created.recipe_ids as string[],
+      };
+      routes.push(createdRoute);
+      await fulfillJson(ctx.route, createdRoute);
       return true;
     }
     return false;
@@ -468,7 +485,8 @@ export async function installMockApi(
     if (index >= 0) {
       chats.splice(index, 1);
     }
-    await fulfillJson(ctx.route, { id: chatId, deleted: true });
+    const chatDeleteAck: DeleteAck = { id: chatId, deleted: true };
+    await fulfillJson(ctx.route, chatDeleteAck);
     return true;
   };
 
@@ -521,7 +539,8 @@ export async function installMockApi(
       return true;
     }
     if (ctx.method === "DELETE") {
-      await fulfillJson(ctx.route, { id: promptId, deleted: true });
+      const promptDeleteAck: DeleteAck = { id: promptId, deleted: true };
+      await fulfillJson(ctx.route, promptDeleteAck);
       return true;
     }
     return false;

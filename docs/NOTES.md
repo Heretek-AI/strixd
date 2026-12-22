@@ -4188,3 +4188,23 @@ are not committed (tracked `.gitkeep` restored after build's
 **Gates.** `cd web && bun run lint` clean (25 files),
 `bun test` 48 pass, `bun run build` green, `fallow dead-code
 --no-cache` no issues. No Rust files changed.
+
+## S-21 (#46) — Playwright smoke harness (route-mocks only)
+
+Chromium-only `web/tests/e2e/` harness against the production
+build via `vite preview` (shipped artefact, hashed assets;
+rationale in `web/tests/e2e/README.md`). All gateway traffic is
+stubbed at the network layer (`page.route`) with `src/api.ts`-
+typed payloads; there is no in-page application mock and no
+production/test-keyed code path. Telemetry needed no shim:
+production telemetry is an authenticated `fetch` stream, so a
+fulfilled SSE body suffices. Auto-guard fails specs on console
+errors, page errors, off-origin requests, and unmocked gateway
+calls (one narrow, URL-bound allowlist for Chromium's own 500
+resource report on injected failures). Two viewport projects
+(1440×900, 390×844), workers 1, retries 0, screenshots/traces
+only on failure; whole suite ~15s locally incl. build. Specs
+are named `*.e2e.ts` because `bun test` discovers `*.spec.*`.
+`@playwright/test` is pinned exactly (1.66.1); the browser
+binary is installed machine-locally / in CI
+(`playwright install --with-deps chromium`) and never committed.

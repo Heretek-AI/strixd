@@ -40,10 +40,18 @@ captured a deliberate `console.error`.
 
 One narrow allowlist exists: Chromium's browser-generated
 `Failed to load resource: … status of 500` report for a
-deliberately injected failure (`failRoute`). The mock layer
-answers everything else 200 (404 only for unmocked paths, caught
-by the unmocked-list assert), so that pattern can only match the
-injection itself; app `console.error` calls still trip the guard.
+deliberately injected failure (`failRoute`), bound to both the
+exact message text **and** an `/api/v1/` or `/v1/` pathname on
+the resource URL (so a preview-server 500 on a static asset
+cannot hide behind it). The mock layer answers everything
+else 200 (404 only for unmocked paths, caught by the
+unmocked-list assert); app `console.error` calls still trip
+the guard.
+
+Specs are named `*.e2e.ts`, not `*.spec.ts`: `bun test`
+discovers `*.spec.*` files, so the Playwright config sets
+`testMatch` for the `.e2e.ts` suffix to keep the two runners
+from claiming each other's files.
 
 ## Mock layer
 

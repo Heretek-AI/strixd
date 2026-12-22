@@ -29,15 +29,22 @@ export function attachGuard(page: Page, baseOrigin: string): GuardCollector {
     }
     const text = message.text();
     // Narrow allowlist: Chromium's own "Failed to load resource"
-    // report for a deliberately injected 500 (`failRoute`). The
-    // mock layer answers every other request 200 (404 only for
-    // unmocked paths, which the unmocked-list assert catches), so
-    // this pattern can only match the injection itself — app
-    // `console.error` calls and other resource failures still trip.
+    // report for a deliberately injected 500 (`failRoute`),
+    // bound to BOTH the exact message text AND an /api/v1/ or
+    // /v1/ pathname on the resource URL — a preview-server 500
+    // on a static asset cannot hide behind this. App
+    // `console.error` calls and other resource failures trip.
+    let resourcePath = "";
+    try {
+      resourcePath = new URL(message.location().url).pathname;
+    } catch {
+      resourcePath = "";
+    }
     if (
       /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/.test(
         text,
-      )
+      ) &&
+      (resourcePath.startsWith("/api/v1/") || resourcePath.startsWith("/v1/"))
     ) {
       return;
     }
