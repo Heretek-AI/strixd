@@ -29,6 +29,101 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # Pinned cargo-deny 0.20.2, SHA-256 verified (nfpm-style; see release.yml).
+      # Source: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-<arch>-unknown-linux-musl.tar.gz
+      # Pinned hashes match the upstream `.tar.gz.sha256` assets of the 0.20.2 release.
+      - name: Install cargo-deny 0.20.2 (SHA-256 verified)
+        env:
+          CARGO_DENY_VERSION: "0.20.2"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+              sum="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+              ;;
+            aarch64 | arm64)
+              asset="cargo-deny-${CARGO_DENY_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+              sum="995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+            -o "$tmp/cargo-deny.tar.gz" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/cargo-deny.tar.gz" -C "$tmp"
+          sudo install -m 0755 "$tmp/${asset%.tar.gz}/cargo-deny" /usr/local/bin/cargo-deny
+          cargo-deny --version
+
+      # Blocking gate (this job is named "..., deny"): advisories+bans+licenses+sources.
+      # The fleet dead-code-and-deps reusable workflow also runs cargo-deny, but
+      # non-blocking (blocking:false) and unpinned; this pinned step is the gate.
+      - name: Cargo deny (advisories, bans, licenses, sources)
+        run: cargo deny check
+
+  shellcheck:
+    name: ShellCheck (tracked shell scripts)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pinned ShellCheck v0.11.0, SHA-256 verified (nfpm-style; see release.yml).
+      # Source: https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.<arch>.tar.xz
+      # koalaman publishes no checksum file; pinned hashes were computed from
+      # the release assets and re-verified against a second download.
+      - name: Install ShellCheck v0.11.0 (SHA-256 verified)
+        env:
+          SHELLCHECK_VERSION: "v0.11.0"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+              sum="8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+              ;;
+            aarch64 | arm64)
+              asset="shellcheck-${SHELLCHECK_VERSION}.linux.aarch64.tar.xz"
+              sum="12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+            -o "$tmp/shellcheck.tar.xz" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$tmp/shellcheck.tar.xz" -C "$tmp"
+          sudo install -m 0755 "$tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
+
+      # Scope: every tracked *.sh in this repo (git ls-files), so future
+      # packaging/*.sh or scripts/*.sh are covered automatically. Sibling
+      # repos' runners/*/build.sh are gated by their own repos' CI.
+      - name: ShellCheck tracked *.sh
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r -d '' f; do files+=("$f"); done \
+            < <(git ls-files -z -- '*.sh')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No tracked *.sh files; skipping ShellCheck."
+            exit 0
+          fi
+          printf '%s\n' "${files[@]}"
+          shellcheck "${files[@]}"
+
   web:
     name: WebUI typecheck, build, test, fallow
     runs-on: ubuntu-24.04

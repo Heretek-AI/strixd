@@ -9,8 +9,11 @@
 #     Set LEFTHOOK_STRICT=0 only as an explicit local opt-out; CI still enforces every gate
 #     and the anti-bypass CI step refuses merges that skipped gates.
 #   * An installed tool that fails always fails the job, except the checks explicitly
-#     documented below as advisory (fallow/cargo-fallow/cargo-machete/cargo-deny/qlty on pre-push).
+#     documented below as advisory (fallow/cargo-fallow/cargo-machete/qlty on pre-push).
 #     fallow-dead-code stays advisory unless FALLOW_BLOCKING=1 ratchets it to a hard gate.
+#     cargo-deny (pre-push) is NOT advisory: when installed it fails on a nonzero
+#     `cargo deny check` exit; CI enforces the same gate with a pinned binary
+#     (.github/workflows/ci.yml, rust job).
 min_version: 2.2.4
 
 pre-commit:
@@ -174,7 +177,11 @@ pre-push:
           if [ "${LEFTHOOK_STRICT:-1}" != "0" ]; then echo "ERROR: required tool missing (set LEFTHOOK_STRICT=0 only to explicitly skip local gates; CI still enforces them)." >&2; exit 1; fi
           exit 0
         fi
-        cargo deny check || echo "WARN: cargo-deny reported Rust dependency policy findings (advisory)."
+        # Blocking when installed (warning-only findings exit 0 and still pass).
+        # Missing binary: warn above, then fail closed unless LEFTHOOK_STRICT=0.
+        # CI (.github/workflows/ci.yml rust job) installs pinned cargo-deny 0.20.2
+        # (SHA-256 verified) and is the enforcing gate regardless of local installs.
+        cargo deny check
 
     - name: cargo-fallow
       run: |

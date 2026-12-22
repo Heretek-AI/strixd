@@ -3364,6 +3364,116 @@ non-security-critical — deliberately unlike the fail-loud
 `STRIXD_ALLOWED_ORIGINS`); prune failures warn and never block
 boot; pruned count logs at `info`. No metrics (S-37).
 
+## S-13 (#39, strixd slice) — named gates made real: pinned cargo-deny in CI + ShellCheck scope
+
+Scope: strixd repo only. Sibling slices (Python validator tests in
+strixd-runners/strixd-recipes; `runners/*/build.sh` shellcheck) are
+separate issues and were not touched.
+
+**Reusable-workflow findings (read before duplicating):** the local
+`dead-code-and-deps.yml`/`code-quality.yml`/`hygiene.yml` are thin
+callers of `Heretek-AI/.github` reusables pinned at
+`d83e83a385e803588b3d9db161b72e1da8c92830`. Reading
+`dead-code-and-deps.yml` at that SHA: its `rust-hygiene` job installs
+with unpinned `cargo install --locked cargo-machete cargo-deny` and
+runs `cargo deny check` with
+`continue-on-error: ${{ needs.detect.outputs.blocking != 'true' }}` —
+and this repo's caller passes `blocking: false`, so that deny run is
+advisory-only (the PASS seen in PR checks never blocked a merge).
+code-quality (aislop) and hygiene (zizmor/typos) run no deny and no
+shellcheck. **Overlap decision:** keep the reusable as the fleet
+advisory scan; add the blocking, pinned deny step to the inline rust
+job named "Rust fmt, clippy, test, deny" in `ci.yml` (flipping the
+reusable to `blocking: true` would also harden deptry/skylos/fallow/
+gdstyle fleet behaviour — out of scope here). Duplication is
+intentional: advisory scan vs merge gate, different pinning.
+
+**Pinned cargo-deny (rust job, after Test):** version 0.20.2 (the
+locally verified baseline; latest upstream is 0.22.3 — not adopted,
+0.20.2 is proven green on this lockfile/config). nfpm-style
+SHA-verified install copied from `release.yml`:
+
+- x86_64: `cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz`
+  sha256 `9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f`
+- aarch64: `cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz`
+  sha256 `995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d`
+- Source: `https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/<asset>`
+  (recorded in the workflow comment). Both hashes match the upstream
+  `.tar.gz.sha256` release assets byte-for-byte (downloaded and
+  compared); the workflow verifies with `sha256sum -c` before install
+  and fails closed on mismatch/unknown arch. Step: `cargo deny check`
+  (advisories+bans+licenses+sources).
+
+**deny.toml hygiene:** no policy change — `ignore = []` stays empty
+(green without exemptions), `multiple-versions = "warn"` stays warn,
+license allow-list unchanged. Rationale comments added in-file:
+MPL-2.0/CC0-1.0 produce 2 `license-not-encountered` warnings (exit 0);
+kept because transitive deps can appear under feature/target variance
+and pruning risks a red gate for no security gain. 11 duplicate-crate
+warnings (windows-sys ×3, getrandom ×3, syn, hashbrown, …) are
+transitive and exit 0. Verified exit codes locally with the pinned
+binary: full check and each section (advisories/bans/licenses/sources)
+exit 0, final line `advisories ok, bans ok, licenses ok, sources ok`.
+
+**Lefthook:** pre-push `cargo-deny` job no longer swallows failures
+(`|| echo WARN` removed) — when cargo-deny is installed it fails on a
+nonzero `cargo deny check` (warning-only findings exit 0, so dev loops
+are unaffected). Missing binary keeps the documented house policy:
+WARN + fail-closed unless `LEFTHOOK_STRICT=0`; CI is the enforcing
+gate either way. Header advisory list updated to drop cargo-deny.
+Note lefthook.yml is fleet-synced from Heretek-AI/.github — mirror
+this change upstream so org-sync does not revert it.
+
+**ShellCheck (this repo's scope):** tracked `*.sh` =
+`.claude/hooks/{post-edit-format,pre-bash-guard,pre-edit-guard,stop-verify-gate}.sh`
+only (no `packaging/*.sh`, no `scripts/` in this repo today). New
+`shellcheck` job in `ci.yml`: pinned ShellCheck v0.11.0 (same version
+as local), nfpm-style SHA-verified install — x86_64
+`shellcheck-v0.11.0.linux.x86_64.tar.xz` sha256
+`8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198`,
+aarch64 sha256
+`12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588`
+(koalaman publishes no checksum file; hashes computed from the
+release assets and re-verified on a second download — identical).
+Run step enumerates `git ls-files -z -- '*.sh'` so future
+`packaging/*.sh`/`scripts/*.sh` are covered automatically, and skips
+cleanly if the set is ever empty. Lefthook pre-commit already had a
+blocking shellcheck job (`glob: "*.sh"`, staged files) — unchanged.
+
+**Seeded-error proofs (local, not committed):**
+
+- Bad license: doctored copy of deny.toml with `MIT` removed from
+  `allow`, run with the pinned binary
+  (`cargo-deny --config <copy> check licenses`) ⇒ exit 4,
+  `error[rejected]: failed to satisfy license requirements` …,
+  final line `licenses FAILED`. The CI step runs the same
+  `cargo deny check`, so this fails CI by construction.
+- Shell error: appended `echo $SEEDED_UNQUOTED` to
+  `.claude/hooks/pre-edit-guard.sh`, ran the CI-equivalent
+  pinned-shellcheck loop over `git ls-files '*.sh'` ⇒ exit 1
+  (SC2086/SC2317); reverted with `git checkout`.
+
+**Local gates (verbatim, trimmed):**
+
+```
+$ actionlint            # (all workflows, incl. edited ci.yml)
+actionlint_exit:0
+$ lefthook validate
+All good
+$ printf ... | sha256sum -c -   # both pinned tarballs, workflow shape
+...cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz: OK
+...shellcheck-v0.11.0.linux.x86_64.tar.xz: OK
+$ .scratch pinned cargo-deny check   (and local cargo deny check)
+advisories ok, bans ok, licenses ok, sources ok   (exit 0)
+$ cargo fmt --all -- --check  → fmt_exit:0
+$ cargo clippy --workspace --all-targets -- -D warnings  → clippy_exit:0
+$ cargo test --workspace  → test_exit:0
+```
+
+tombi/taplo not installed locally, so the deny.toml comment edit was
+not tombi-verified; comments are plain TOML comments and
+`cargo deny check` re-verified green on the edited file.
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11
