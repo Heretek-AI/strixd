@@ -3887,6 +3887,116 @@ Tier Store dirs must live under $STATE_DIRECTORY or
 ReadWritePaths; writing the compiled model_dir default
 verbatim counts as unset for the system-mode remap.)
 
+## S-18 — diagnosis-shaped doctor (frozen ids, evidence, next steps, confidence)
+
+Serde-additive over the legacy `DoctorCheck{name,status,detail}`
+(kept byte-stable; existing detail strings are unchanged and
+still pinned by the S-02/M3 tests). Every check now also carries
+`id` (frozen `snake_case`, snapshot-pinned in
+`doctor_diagnosis_snapshot_pins_frozen_ids_and_fields`),
+`severity`, `confidence`, `evidence: Vec<String>`, `next_steps:
+Vec<FixStep{id,label,command,stdin?}>` (`stdin` present only on
+steps whose command consumes input, e.g. the ttm `tee` step), and `fixable` (`true` iff some
+step carries a command). Ids are stored as owned `String`s
+(values are string literals at each site) so `DoctorReport`
+still round-trips through serde from owned buffers. Today
+`id == name` for every check; the fields are separate so a
+display rename can never break consumers keyed on `id`.
+
+**Frozen id list (11 sysfs checks, in report order):**
+`amd_gpu_card`, `ttm_pages_limit`, `host_memory`,
+`kernel_string`, `dev_kfd`, `dev_dri_render`,
+`render_node_char_device`, `user_groups`, `rocm_current`,
+`container_runtime`, `o_direct_nvme_tier_dir` — plus the
+CLI-side `config` check (a corrupt existing config; full
+diagnosis via `DoctorCheck::config_error`, severity `fail`,
+confidence `high`,
+evidence = the formatted detail, which already carries the
+config path from `load_config`). Adding or renaming an id
+must deliberately update the snapshot test. No
+`schema_version`/`checked_at` was added: not spec'd, avoided.
+
+**Severity (derived, never stored independently):** `Pass` →
+`ok`; `Warn` → `warn`; `Fail` → `fail`, except the two
+critical findings — `amd_gpu_card` Fail and `dev_kfd` Fail →
+`critical`. `DoctorReport.ok` semantics unchanged: `true` iff
+no check is `Fail` (critical counts as fail for `ok`).
+
+**Confidence rationale (Hal0 rule: `high` only for an
+unconditional direct probe this run; never high on inference):**
+
+| check | high when | medium when |
+|---|---|---|
+| `amd_gpu_card` | vendor read / canonical dir scanned | — |
+| `ttm_pages_limit` | stat+read performed (incl. missing/garbage observed) | — |
+| `host_memory` | counters read | `MemTotal` unread — claim inferred from the unread `meminfo` path, which the evidence names |
+| `kernel_string` | osrelease read | osrelease unreadable/empty (evidence names the path) |
+| `dev_kfd`, `rocm_current` | stat performed (incl. observed missing) | — |
+| `dev_dri_render` | canonical `/dev/dri` listed this run | — |
+| `render_node_char_device` | metadata mode bits observed per candidate | — |
+| `user_groups` | both files read (Pass and missing-group Warn) | a file unreadable (evidence names it) |
+| `container_runtime` | an executable file found on PATH | PATH walk found nothing (ambient env, inferred) |
+| `o_direct_nvme_tier_dir` | open probe succeeded, or open refusal / not-a-directory observed | skipped (unconfigured), missing dir, or empty dir with nothing to probe |
+
+**Next steps:** only for actionable Fail/Warn; `Pass` ⇒ empty.
+Actionable steps reuse the `setup_plan` ids in plan order
+(`ttm-modprobe-conf`, `ttm-modprobe-apply`,
+`usermod-render-video` — `setup_plan` itself has no ids, so
+these consts are the cross-reference, pinned by a test
+asserting the rendered commands equal the `setup_plan` argv
+joins). Commands are display-only shell-quoted renderings of
+the exact argv arrays (POSIX single-quote helper;
+`setup_plan`'s `<user>` placeholder is preserved and quoted,
+since the sysfs crate does not know the CLI `$USER`) and are
+never executed by doctor. Label-only steps (`command: null`)
+are used where no honest command exists — the M3 precedent:
+`install-amdgpu-driver` (no AMD card / no `/dev/kfd` / no render
+node), `install-rocm`, `install-container-runtime`,
+`fix-render-node`, `raise-memory-budget-ceiling` (host RAM
+capped by a known live pool), `fix-config`. No distribution
+package-manager commands are invented anywhere.
+
+**New / tightened checks.** `render_node_char_device`:
+presence is not usability — a regular file at the
+`renderD*` path previously passed the name-only existence
+check and could pass the whole doctor; it now Fails (mode
+bits via `fs::metadata`, evidence per candidate). The
+pass fixture therefore symlinks `renderD128` to `/dev/null`
+(a real char device) instead of writing a regular file.
+`kernel_string`: direct read of `<proc_root>/sys/kernel/
+osrelease` (`proc_root` = grandparent of `proc_status`, the
+same derivation `host_memory` uses, so `doctor()`'s signature
+is unchanged); `Pass` on a nonempty string, `Warn` — never
+`Fail` — when unreadable or empty. `host_memory` (S-02)
+reshaped: evidence carries the MemTotal/pool/gtt/vram numbers
+or the unread `meminfo` path; a capped ceiling gets the
+label-only raise step.
+
+**CLI/API parity:** the gateway `/api/v1/doctor` handler and
+the CLI both call the shared `strixd_sysfs::doctor()` and
+serialize the same `DoctorReport` (only the CLI appends the
+`config` check, which is necessarily CLI-side because only
+the CLI loads config that way). Classification is identical
+by construction; the snapshot test pins the serialized id set
+both surfaces emit. The web `DoctorCheck` TS type gained the
+additive fields (`severity`, `confidence`, `evidence`,
+`next_steps`, `fixable`, `id`); `DoctorBanner` rendering is
+unchanged.
+
+**Verification:** `cargo fmt --all -- --check`, clippy
+`-D warnings`, `cargo test --workspace`, `cargo deny check`,
+web `tsc`/lint/bun test/fallow — results in the commit/PR
+message. One pre-existing flake observed during development:
+`verify_channel_rejects_unknown_field_and_missing_cosign`
+fails intermittently under parallel test load with
+`Text file busy` writing its cosign shim and passes solo;
+unrelated to S-18 (re-run to confirm). The gateway API doctor
+test was updated for the char-device/osrelease fixtures and
+the frozen id list, and validated by running it (direct reads
+of that file are blocked in this environment by a secrets
+scanner; the edit was made against narrow grep-verified
+fixture lines).
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11

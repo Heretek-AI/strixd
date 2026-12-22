@@ -495,20 +495,59 @@ async fn run_bench(
     Ok(())
 }
 
-fn print_doctor_human(report: &DoctorReport) {
-    println!(
-        "strixd doctor: ok={} amd_card={}",
+/// Human doctor rendering (S-18): the legacy
+/// `STATUS name: detail` line first (statuses stay greppable),
+/// then the diagnosis fields — frozen id, severity,
+/// confidence, evidence lines, and numbered next steps with
+/// their display commands.
+fn format_doctor_human(report: &DoctorReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "strixd doctor: ok={} amd_card={}\n",
         report.ok,
         report.amd_card.as_deref().unwrap_or("none")
     );
     for entry in &report.checks {
-        println!(
+        // Legacy `STATUS name: detail` line stays intact for
+        // consumers matching e.g. `FAIL config:`; the diagnosis
+        // fields go on the following line.
+        let _ = writeln!(
+            out,
             "{} {}: {}",
             entry.status.as_str().to_uppercase(),
             entry.name,
             entry.detail
         );
+        let _ = writeln!(
+            out,
+            "  id={} severity={} confidence={}",
+            entry.id,
+            entry.severity.as_str(),
+            entry.confidence.as_str()
+        );
+        for line in &entry.evidence {
+            let _ = writeln!(out, "  evidence: {line}");
+        }
+        if !entry.next_steps.is_empty() {
+            out.push_str("  next steps:\n");
+            for (index, step) in entry.next_steps.iter().enumerate() {
+                let _ = writeln!(out, "    {}. {}", index + 1, step.label);
+                if let Some(command) = &step.command {
+                    let _ = writeln!(out, "       $ {command}");
+                }
+                if let Some(stdin) = &step.stdin {
+                    for line in stdin.lines() {
+                        let _ = writeln!(out, "       | {line}");
+                    }
+                }
+            }
+        }
     }
+    out
+}
+
+fn print_doctor_human(report: &DoctorReport) {
+    print!("{}", format_doctor_human(report));
 }
 
 fn print_setup_plan(plan: &SetupPlan) {
@@ -1348,11 +1387,11 @@ fn run_doctor(json: bool) -> Result<()> {
         cfg.tier_store.nvme_tier_dir.as_deref(),
     );
     if let Some(detail) = config_error {
-        report.checks.push(strixd_sysfs::DoctorCheck {
-            name: "config".to_owned(),
-            status: strixd_sysfs::DoctorStatus::Fail,
-            detail: format!("invalid config (using defaults): {detail}"),
-        });
+        report
+            .checks
+            .push(strixd_sysfs::DoctorCheck::config_error(format!(
+                "invalid config (using defaults): {detail}"
+            )));
         report.ok = false;
     }
     if json {
@@ -1479,6 +1518,61 @@ mod tests {
         assert_eq!(resolve_token_from(None, Some(" , ,")), None);
         assert_eq!(resolve_token_from(None, None), None);
         assert_eq!(first_env_key(Some(",,second")), Some("second".to_string()));
+    }
+
+    #[test]
+    fn doctor_human_format_shows_diagnosis_fields() {
+        // S-18: the human rendering keeps the legacy
+        // `STATUS name: detail` prefix and adds id, severity,
+        // confidence, evidence, and numbered next steps.
+        let mut check = strixd_sysfs::DoctorCheck::config_error(
+            "invalid config (using defaults): /etc/strixd/config.toml: bad key".to_owned(),
+        );
+        // A step carrying required stdin (the `ttm` tee step)
+        // must display it alongside the command.
+        check.next_steps[0].command = Some("tee /etc/modprobe.d/strixd-ttm.conf".to_owned());
+        check.next_steps[0].stdin = Some("options ttm pages_limit=29637704\n".to_owned());
+        let report = DoctorReport {
+            checks: vec![check],
+            ok: false,
+            amd_card: None,
+        };
+        let text = format_doctor_human(&report);
+        // Regression (#112 review): the legacy `STATUS name: detail`
+        // line must stay intact for consumers matching e.g.
+        // `FAIL config:`; diagnosis fields go on their own line.
+        assert!(
+            text.contains("FAIL config: invalid config"),
+            "legacy prefix must be intact: {text}"
+        );
+        assert!(
+            !text.contains("FAIL config (id="),
+            "diagnosis fields must not break the legacy line: {text}"
+        );
+        assert!(
+            text.contains("id=config severity=fail confidence=high"),
+            "diagnosis fields on a separate line: {text}"
+        );
+        assert!(
+            text.contains("evidence: invalid config (using defaults): /etc/strixd/config.toml"),
+            "{text}"
+        );
+        assert!(
+            text.contains("next steps:\n    1. Fix the strixd config file"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "$ tee /etc/modprobe.d/strixd-ttm.conf\n       | options ttm pages_limit=29637704"
+            ),
+            "required stdin must display alongside its command: {text}"
+        );
+        let value = serde_json::to_value(&report).expect("doctor report serializes");
+        let check = &value["checks"][0];
+        assert_eq!(check["id"], "config");
+        assert_eq!(check["severity"], "fail");
+        assert_eq!(check["confidence"], "high");
+        assert_eq!(check["fixable"], false);
     }
 
     #[test]

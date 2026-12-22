@@ -200,7 +200,15 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
     root.write("sys/class/drm/card1/device/vendor", "0x1002\n");
     root.write("sys/module/ttm/parameters/pages_limit", "29637704\n");
     root.write("dev/kfd", "");
+    // S-18: the render node must be a char device (symlink to
+    // /dev/null), not a regular file at the renderD128 path.
+    root.mkdir("dev/dri");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/dev/null", root.path.join("dev/dri/renderD128"))
+        .expect("symlink renderD128 fixture to /dev/null");
+    #[cfg(not(unix))]
     root.write("dev/dri/renderD128", "");
+    root.write("proc/sys/kernel/osrelease", "6.12.0-test\n");
     root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
     root.write(
         "etc/group",
@@ -228,6 +236,30 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true, "doctor body: {body}");
     assert_eq!(body["amd_card"], "card1");
+    // S-18: the API emits the frozen shared-`doctor()` id list
+    // (CLI/API classification identical by construction).
+    let api_ids: Vec<&str> = body["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .map(|check| check["id"].as_str().expect("check id"))
+        .collect();
+    assert_eq!(
+        api_ids,
+        vec![
+            "amd_gpu_card",
+            "ttm_pages_limit",
+            "host_memory",
+            "kernel_string",
+            "dev_kfd",
+            "dev_dri_render",
+            "render_node_char_device",
+            "user_groups",
+            "rocm_current",
+            "container_runtime",
+            "o_direct_nvme_tier_dir",
+        ]
+    );
     handle.abort();
 
     // Empty fixture tree: every required check fails, endpoint

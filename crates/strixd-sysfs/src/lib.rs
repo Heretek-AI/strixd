@@ -484,12 +484,139 @@ impl std::fmt::Display for DoctorStatus {
     }
 }
 
-/// A single named doctor check with a machine-readable status.
+/// Severity of a doctor check (S-18): derived from the check
+/// status, with `Critical` reserved for the two findings that
+/// mean the host fundamentally cannot run Runners on the AMD
+/// GPU — no AMD card, or no `/dev/kfd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorSeverity {
+    Ok,
+    Warn,
+    Fail,
+    Critical,
+}
+
+impl DoctorSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// How directly a doctor check observed what it claims (S-18,
+/// after Hal0's rule: `high` only for an unconditional direct
+/// probe performed this run). `High` means the path was read,
+/// statted, listed, or opened this run and the claim rests on
+/// that observation (including an error observed from the exact
+/// path attempted). `Medium` means the claim is inferred from
+/// an absence (a counter file that could not be read, a `PATH`
+/// walk that found nothing, an empty probe directory). `Low`
+/// is reserved for claims with no usable observation at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl DoctorConfidence {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// One actionable step attached to a doctor check (S-18). The
+/// `command`, when present, is a display-only shell-quoted
+/// rendering of the exact argv array (see the `setup_plan`
+/// precedent) — doctor never executes it. `stdin`, when
+/// present, is the input that command requires (mirroring
+/// `SetupCommand::stdin`, e.g. the `ttm` modprobe content fed
+/// to `tee`), displayed alongside the command so an operator
+/// sees the full step; serialized only when present and
+/// defaulted on decode for older payloads. Label-only steps
+/// deliberately carry no command: distribution package steps
+/// are omitted rather than invented (see `docs/NOTES.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixStep {
+    pub id: String,
+    pub label: String,
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
+}
+
+/// Step ids shared with [`setup_plan`] (same order): the `tee`
+/// write of the `ttm` modprobe configuration.
+pub const SETUP_STEP_TTM_CONF: &str = "ttm-modprobe-conf";
+/// Step id shared with [`setup_plan`]: applying the `ttm`
+/// module parameters via `modprobe`.
+pub const SETUP_STEP_TTM_APPLY: &str = "ttm-modprobe-apply";
+/// Step id shared with [`setup_plan`]: adding the user to the
+/// `render` and `video` groups.
+pub const SETUP_STEP_USER_GROUPS: &str = "usermod-render-video";
+
+/// A single named doctor check with a machine-readable status
+/// and a diagnosis shape (S-18, serde-additive over the legacy
+/// `name`/`status`/`detail` fields, which are unchanged).
+///
+/// `id` is a stable `snake_case` identifier, frozen forever once
+/// shipped (snapshot-pinned in tests); today it equals `name`
+/// for every check, but the fields are separate so a display
+/// rename can never break consumers keyed on `id`. `severity`
+/// is derived from `status` (see [`DoctorSeverity`]);
+/// `confidence` records how directly the check observed its
+/// claim (see [`DoctorConfidence`]); `evidence` lists the paths
+/// read and values observed this run; `next_steps` is empty for
+/// `Pass` checks and for findings with no honest fix step;
+/// `fixable` is `true` exactly when a next step carries a
+/// command. Ids are stored as owned `String`s so the report
+/// round-trips through serde from owned buffers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorCheck {
     pub name: String,
+    pub id: String,
     pub status: DoctorStatus,
+    pub severity: DoctorSeverity,
+    pub confidence: DoctorConfidence,
     pub detail: String,
+    pub evidence: Vec<String>,
+    pub next_steps: Vec<FixStep>,
+    pub fixable: bool,
+}
+
+impl DoctorCheck {
+    /// The CLI-side `config` check (S-18): a corrupt existing
+    /// config file becomes a full diagnosis (`Fail`/`fail`,
+    /// `high` confidence — the parse error was observed this
+    /// run, and its text carries the config path), replacing
+    /// the defaults the CLI then runs with.
+    #[must_use]
+    pub fn config_error(detail: String) -> Self {
+        diagnosed(
+            "config",
+            DoctorStatus::Fail,
+            DoctorConfidence::High,
+            detail.clone(),
+            vec![detail],
+            vec![fix_step(
+                "fix-config",
+                "Fix the strixd config file, then re-run doctor",
+                None,
+            )],
+        )
+    }
 }
 
 /// Read-only host-readiness report produced by [`doctor`].
@@ -504,11 +631,147 @@ pub struct DoctorReport {
     pub amd_card: Option<String>,
 }
 
-fn check(name: &str, status: DoctorStatus, detail: String) -> DoctorCheck {
+/// Map a check outcome to its severity (S-18): `Pass` → `ok`,
+/// `Warn` → `warn`, `Fail` → `fail`, except the two critical
+/// findings — no AMD card (`amd_gpu_card`) and no `/dev/kfd`
+/// (`dev_kfd`) — which are `critical`.
+fn severity_for(id: &str, status: DoctorStatus) -> DoctorSeverity {
+    match status {
+        DoctorStatus::Pass => DoctorSeverity::Ok,
+        DoctorStatus::Warn => DoctorSeverity::Warn,
+        DoctorStatus::Fail if matches!(id, "amd_gpu_card" | "dev_kfd") => DoctorSeverity::Critical,
+        DoctorStatus::Fail => DoctorSeverity::Fail,
+    }
+}
+
+fn fix_step(id: &str, label: &str, command: Option<String>) -> FixStep {
+    FixStep {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        command,
+        stdin: None,
+    }
+}
+
+/// Quote one argv element for display: bare when it consists
+/// only of shell-safe characters, single-quoted otherwise
+/// (POSIX style, embedded quotes escaped). Display only —
+/// doctor never executes the rendered string.
+fn shell_quote_arg(arg: &str) -> String {
+    let bare = !arg.is_empty()
+        && arg.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'=' | b'+' | b'%' | b'@'
+                )
+        });
+    if bare {
+        arg.to_owned()
+    } else if arg.is_empty() {
+        "''".to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn shell_join(argv: &[&str]) -> String {
+    argv.iter()
+        .map(|arg| shell_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Build a check with every diagnosis field set explicitly at
+/// the call site (no lazy defaults): severity is derived from
+/// the frozen id + status, `fixable` from whether any step
+/// carries a command.
+fn diagnosed(
+    id: &'static str,
+    status: DoctorStatus,
+    confidence: DoctorConfidence,
+    detail: String,
+    evidence: Vec<String>,
+    next_steps: Vec<FixStep>,
+) -> DoctorCheck {
+    let fixable = next_steps.iter().any(|step| step.command.is_some());
     DoctorCheck {
-        name: name.to_owned(),
+        name: id.to_owned(),
+        id: id.to_owned(),
         status,
+        severity: severity_for(id, status),
+        confidence,
         detail,
+        evidence,
+        next_steps,
+        fixable,
+    }
+}
+
+/// The `setup_plan` `ttm` steps (ids in plan order; commands
+/// rendered from the same argv arrays `setup_plan` builds).
+fn ttm_fix_steps() -> Vec<FixStep> {
+    // The `tee` step must carry the stdin `setup_plan` feeds it:
+    // displayed alone, `tee <file>` just waits for input.
+    let mut ttm_conf = fix_step(
+        SETUP_STEP_TTM_CONF,
+        "Write /etc/modprobe.d/strixd-ttm.conf with \"options ttm pages_limit=29637704\" (run tee with privileges to write /etc)",
+        Some(shell_join(&["tee", "/etc/modprobe.d/strixd-ttm.conf"])),
+    );
+    ttm_conf.stdin = Some(MODPROBE_TTM_CONTENT.to_owned());
+    vec![
+        ttm_conf,
+        fix_step(
+            SETUP_STEP_TTM_APPLY,
+            "Apply the ttm module parameters (requires privileges; reboot may be required if ttm is already loaded)",
+            Some(shell_join(&["modprobe", "ttm"])),
+        ),
+    ]
+}
+
+/// The `setup_plan` group-addition step. The argv keeps the
+/// `<user>` placeholder `setup_plan` uses for an unknown user:
+/// doctor runs in the sysfs crate and does not know the CLI
+/// `$USER`, so the placeholder is shown verbatim.
+fn user_group_fix_steps() -> Vec<FixStep> {
+    vec![fix_step(
+        SETUP_STEP_USER_GROUPS,
+        "Add <user> to the render and video groups (requires privileges)",
+        Some(shell_join(&["usermod", "-aG", "render,video", "<user>"])),
+    )]
+}
+
+/// Label-only step for a missing AMD driver path: no command is
+/// invented for distribution package managers (M3 precedent).
+fn install_amdgpu_step() -> FixStep {
+    fix_step(
+        "install-amdgpu-driver",
+        "Install the AMDGPU driver for the AMD GPU and reboot if required; no command provided (distribution package steps are omitted deliberately \u{2014} see docs/NOTES.md)",
+        None,
+    )
+}
+
+fn is_char_device(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        metadata.file_type().is_char_device()
+    }
+    #[cfg(not(unix))]
+    {
+        !metadata.is_file() && !metadata.is_dir()
+    }
+}
+
+fn mode_octal(metadata: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{:#o}", metadata.mode())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{:?}", metadata.file_type())
     }
 }
 
@@ -592,43 +855,76 @@ fn check_ttm_pages_limit(sys_root: &Path) -> DoctorCheck {
         .join("parameters")
         .join("pages_limit");
     match fs::metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => check(
+        Err(error) if error.kind() == io::ErrorKind::NotFound => diagnosed(
             "ttm_pages_limit",
             DoctorStatus::Fail,
+            DoctorConfidence::High,
             format!(
                 "missing {} (TTM module parameter not present)",
                 path.display()
             ),
+            vec![format!("stat {} failed: {error}", path.display())],
+            ttm_fix_steps(),
         ),
-        Err(error) => check(
+        Err(error) => diagnosed(
             "ttm_pages_limit",
             DoctorStatus::Fail,
+            DoctorConfidence::High,
             format!("cannot stat {}: {error}", path.display()),
+            vec![format!("stat {} failed: {error}", path.display())],
+            ttm_fix_steps(),
         ),
         Ok(_) => match read_u64(&path) {
-            Some(value) if value >= EXPECTED_TTM_PAGES_LIMIT => check(
+            Some(value) if value >= EXPECTED_TTM_PAGES_LIMIT => diagnosed(
                 "ttm_pages_limit",
                 DoctorStatus::Pass,
+                DoctorConfidence::High,
                 format!("pages_limit={value} meets expected {EXPECTED_TTM_PAGES_LIMIT}"),
+                vec![format!("{} = {value}", path.display())],
+                Vec::new(),
             ),
-            Some(value) => check(
+            Some(value) => diagnosed(
                 "ttm_pages_limit",
                 DoctorStatus::Warn,
+                DoctorConfidence::High,
                 format!("pages_limit={value} is below expected {EXPECTED_TTM_PAGES_LIMIT}"),
+                vec![format!("{} = {value}", path.display())],
+                ttm_fix_steps(),
             ),
-            None => check(
+            None => diagnosed(
                 "ttm_pages_limit",
                 DoctorStatus::Fail,
+                DoctorConfidence::High,
                 format!("{} is not a numeric pages_limit value", path.display()),
+                vec![format!(
+                    "{} is not a numeric pages_limit value",
+                    path.display()
+                )],
+                ttm_fix_steps(),
             ),
         },
     }
 }
 
-/// S-02 minimal doctor check: the host-memory counters behind
-/// the effective `Memory Budget` ceiling. The full doctor shape
-/// is a later issue (S-18); this check only surfaces
-/// known-vs-unknown. Unknown host RAM (`Warn`, never `Fail`)
+/// First `host_memory` Warn evidence line: the measured
+/// sub-`GiB` `MemTotal` when it read, else the unread path.
+fn host_memory_meminfo_evidence(host: &HostMemory, meminfo: &Path) -> String {
+    match host.mem_total_bytes.filter(|value| *value > 0) {
+        Some(mem_total) => format!("MemTotal {mem_total} bytes (from {})", meminfo.display()),
+        None => format!(
+            "{} unreadable or missing (MemTotal unknown)",
+            meminfo.display()
+        ),
+    }
+}
+
+/// S-02 doctor check: the host-memory counters behind the
+/// effective `Memory Budget` ceiling, reshaped as a diagnosis
+/// by S-18 (evidence names the counters read — on `Warn`, the
+/// measured sub-`GiB` `MemTotal` or the unread `meminfo` path —
+/// and a label-only next step when
+/// the ceiling is capped by a known live pool). Unknown host
+/// RAM (`Warn`, never `Fail`)
 /// skips `min_host_ram_gib` enforcement — never a silent 0 —
 /// and the detail says what the ceiling actually is: capped by
 /// the live pool when a finite `cgroup` (or sub-`GiB` `MemTotal`)
@@ -655,9 +951,10 @@ fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
             (pool_bytes % GIB_BYTES) * 10 / GIB_BYTES
         );
         let mem_total_bytes = host.host_ram_bytes().unwrap_or(0);
-        check(
+        diagnosed(
             "host_memory",
             DoctorStatus::Pass,
+            DoctorConfidence::High,
             format!(
                 "host RAM {host_gib} GiB (MemTotal {mem_total_bytes} bytes), \
                      live pool {pool_bytes} bytes \
@@ -667,6 +964,21 @@ fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
                 host.vram_total_bytes
                     .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
             ),
+            vec![
+                format!(
+                    "MemTotal {mem_total_bytes} bytes (from {})",
+                    proc_root.join("meminfo").display()
+                ),
+                format!("live pool {pool_bytes} bytes{pool_note}"),
+                format!(
+                    "gtt_total={} vram_total={}",
+                    host.gtt_total_bytes
+                        .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                    host.vram_total_bytes
+                        .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                ),
+            ],
+            Vec::new(),
         )
     } else {
         // Host RAM unknown, but the ceiling may still be
@@ -696,92 +1008,403 @@ fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
                          and min_host_ram_gib enforcement is skipped"
                 .to_owned(),
         };
-        check("host_memory", DoctorStatus::Warn, detail)
+        // Unknown whole-GiB RAM: `medium` confidence. The
+        // evidence names what actually happened — a sub-GiB
+        // MemTotal that DID read reports its measured bytes;
+        // only a genuinely unavailable MemTotal is called
+        // unreadable/missing — plus any counter that did read
+        // (the finite cgroup limit / live pool capping the
+        // ceiling).
+        let mut evidence = vec![host_memory_meminfo_evidence(
+            &host,
+            &proc_root.join("meminfo"),
+        )];
+        if let Some(cgroup) = host.cgroup_limit_bytes {
+            evidence.push(format!("cgroup_limit_bytes = {cgroup}"));
+        }
+        if let Some(pool_bytes) = host.live_pool_bytes() {
+            evidence.push(format!("live pool {pool_bytes} bytes"));
+        }
+        // When a pool is known the ceiling is capped; offer a
+        // label-only step (no command is invented for raising a
+        // cgroup limit or adding host RAM).
+        let next_steps = if host.live_pool_bytes().is_some() {
+            vec![fix_step(
+                "raise-memory-budget-ceiling",
+                "Raise the Memory Budget ceiling source (finite cgroup memory limit or host RAM) so the live pool grows; no command provided",
+                None,
+            )]
+        } else {
+            Vec::new()
+        };
+        diagnosed(
+            "host_memory",
+            DoctorStatus::Warn,
+            DoctorConfidence::Medium,
+            detail,
+            evidence,
+            next_steps,
+        )
     }
 }
 
-fn check_present(name: &str, path: &Path, present_detail: &str) -> DoctorCheck {
+fn check_present(
+    id: &'static str,
+    path: &Path,
+    present_detail: &str,
+    fail_steps: Vec<FixStep>,
+) -> DoctorCheck {
     match fs::metadata(path) {
-        Ok(_) => check(name, DoctorStatus::Pass, present_detail.to_owned()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => check(
-            name,
-            DoctorStatus::Fail,
-            format!("missing {}", path.display()),
+        Ok(_) => diagnosed(
+            id,
+            DoctorStatus::Pass,
+            DoctorConfidence::High,
+            present_detail.to_owned(),
+            vec![format!("{} present (stat ok)", path.display())],
+            Vec::new(),
         ),
-        Err(error) => check(
-            name,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => diagnosed(
+            id,
             DoctorStatus::Fail,
+            DoctorConfidence::High,
+            format!("missing {}", path.display()),
+            vec![format!("{} missing (stat: {error})", path.display())],
+            fail_steps,
+        ),
+        Err(error) => diagnosed(
+            id,
+            DoctorStatus::Fail,
+            DoctorConfidence::High,
             format!("cannot stat {}: {error}", path.display()),
+            vec![format!("stat {} failed: {error}", path.display())],
+            fail_steps,
         ),
     }
 }
 
 fn check_render_devices(dev_root: &Path) -> DoctorCheck {
     let dri_dir = dev_root.join("dri");
-    let mut found: Vec<String> = fs::read_dir(&dri_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    fs::metadata(path).is_ok()
-                        && path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-                })
-                .filter_map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // `found` stays stat-filtered (a dangling symlink is not a
+    // usable device and must not Pass), but unstatable
+    // `renderD*` names are collected separately so the Fail
+    // evidence lists them instead of falsely claiming there
+    // are no entries at all.
+    let mut found: Vec<String> = Vec::new();
+    let mut unstatable: Vec<String> = Vec::new();
+    let mut list_error: Option<io::Error> = None;
+    match fs::read_dir(&dri_dir) {
+        Ok(entries) => {
+            // Record per-entry listing errors (first one wins)
+            // instead of discarding them via `flatten()`; an
+            // empty result then reports the error rather than
+            // absent entries. Iteration continues past errors.
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        if list_error.is_none() {
+                            list_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let Some(name) = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                if !name.starts_with("renderD") {
+                    continue;
+                }
+                match fs::metadata(&path) {
+                    Ok(_) => found.push(name),
+                    Err(error) => {
+                        unstatable.push(format!("cannot stat {}: {error}", path.display()));
+                    }
+                }
+            }
+        }
+        Err(error) => list_error = Some(error),
+    }
     found.sort();
+    unstatable.sort();
     if found.is_empty() {
-        check(
+        // A failed listing never reached the entries: report
+        // the listing error, not absent entries.
+        let evidence = if let Some(error) = list_error {
+            vec![format!("cannot list {}: {error}", dri_dir.display())]
+        } else if unstatable.is_empty() {
+            vec![format!("no renderD* entries under {}", dri_dir.display())]
+        } else {
+            let mut evidence = vec![format!(
+                "{} renderD* entr{} present but unstatable under {}",
+                unstatable.len(),
+                if unstatable.len() == 1 { "y" } else { "ies" },
+                dri_dir.display()
+            )];
+            evidence.extend(unstatable);
+            evidence
+        };
+        diagnosed(
             "dev_dri_render",
             DoctorStatus::Fail,
+            DoctorConfidence::High,
             format!("no renderD* device under {}", dri_dir.display()),
+            evidence,
+            vec![install_amdgpu_step()],
         )
     } else {
-        check(
+        diagnosed(
             "dev_dri_render",
             DoctorStatus::Pass,
+            DoctorConfidence::High,
             format!("found {}", found.join(", ")),
+            vec![format!("{}: {}", dri_dir.display(), found.join(", "))],
+            Vec::new(),
         )
     }
 }
 
-fn check_user_groups(proc_status: &Path, group_path: &Path) -> DoctorCheck {
-    match user_group_names(proc_status, group_path) {
-        Some(names) => {
-            let missing: Vec<&str> = ["render", "video"]
-                .into_iter()
-                .filter(|required| !names.iter().any(|name| name == required))
-                .collect();
-            if missing.is_empty() {
-                check(
-                    "user_groups",
-                    DoctorStatus::Pass,
-                    format!("user is in render and video groups ({})", names.join(", ")),
+/// `renderD*` entries under `dri_dir` (name filter only),
+/// plus the first listing error when `read_dir` fails or an
+/// entry errors mid-iteration (iteration continues past it).
+fn render_d_candidates(dri_dir: &Path) -> (Vec<PathBuf>, Option<io::Error>) {
+    match fs::read_dir(dri_dir) {
+        Ok(entries) => {
+            let mut candidates = Vec::new();
+            let mut list_error = None;
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let path = entry.path();
+                        if path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+                        {
+                            candidates.push(path);
+                        }
+                    }
+                    Err(error) => {
+                        if list_error.is_none() {
+                            list_error = Some(error);
+                        }
+                    }
+                }
+            }
+            (candidates, list_error)
+        }
+        Err(error) => (Vec::new(), Some(error)),
+    }
+}
+
+/// S-18 tightening: a render node must be a character device,
+/// not merely a `renderD*` name (presence is not usability —
+/// a regular file at that path previously passed the whole
+/// doctor). Mode bits come from the `fs::metadata` taken this
+/// run, so both outcomes are `high` confidence.
+fn check_render_node_char_device(dev_root: &Path) -> DoctorCheck {
+    let dri_dir = dev_root.join("dri");
+    // Filter by name only: the loop below records each
+    // `fs::metadata` error (dangling symlink ⇒ `cannot stat`,
+    // no char device ⇒ Fail), so a stat filter here would
+    // silently drop the very entries the evidence must name.
+    let (mut candidates, list_error) = render_d_candidates(&dri_dir);
+    candidates.sort_by_key(|path| {
+        path.file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    });
+    if candidates.is_empty() {
+        // A failed listing never reached the entries: report
+        // the listing error, not absent entries.
+        let evidence = match list_error {
+            Some(error) => vec![format!("cannot list {}: {error}", dri_dir.display())],
+            None => vec![format!("no renderD* entries under {}", dri_dir.display())],
+        };
+        return diagnosed(
+            "render_node_char_device",
+            DoctorStatus::Fail,
+            DoctorConfidence::High,
+            format!("no renderD* device under {} to inspect", dri_dir.display()),
+            evidence,
+            vec![install_amdgpu_step()],
+        );
+    }
+    let mut evidence: Vec<String> = Vec::new();
+    let mut char_device: Option<PathBuf> = None;
+    for path in &candidates {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        match fs::metadata(path) {
+            Ok(metadata) if is_char_device(&metadata) => {
+                evidence.push(format!(
+                    "{} is a character device (mode {})",
+                    path.display(),
+                    mode_octal(&metadata)
+                ));
+                if char_device.is_none() {
+                    char_device = Some(path.clone());
+                }
+            }
+            Ok(metadata) => {
+                evidence.push(format!(
+                    "{} is not a character device (mode {}, found {})",
+                    path.display(),
+                    mode_octal(&metadata),
+                    name
+                ));
+            }
+            Err(error) => {
+                evidence.push(format!("cannot stat {}: {error}", path.display()));
+            }
+        }
+    }
+    match char_device {
+        Some(path) => {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            diagnosed(
+                "render_node_char_device",
+                DoctorStatus::Pass,
+                DoctorConfidence::High,
+                format!("found char device {name}"),
+                evidence,
+                Vec::new(),
+            )
+        }
+        None => diagnosed(
+            "render_node_char_device",
+            DoctorStatus::Fail,
+            DoctorConfidence::High,
+            format!(
+                "no character-device render node under {} (found: {})",
+                dri_dir.display(),
+                candidates
+                    .iter()
+                    .filter_map(|path| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            evidence,
+            vec![fix_step(
+                "fix-render-node",
+                "Ensure the AMD DRM driver provides a real /dev/dri/renderD* character device (created by devtmpfs/udev); no command provided",
+                None,
+            )],
+        ),
+    }
+}
+
+/// S-18 kernel-string check: a direct read of
+/// `<proc_root>/sys/kernel/osrelease`, where `proc_root` is the
+/// grandparent of `proc_status` (normally `/proc` from
+/// `/proc/self/status`), so `doctor()`'s signature is unchanged.
+/// Informational only: `Pass` when a nonempty string reads,
+/// `Warn` (never `Fail`) when it does not.
+fn check_kernel_string(proc_status: &Path) -> DoctorCheck {
+    let proc_root = proc_status
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| proc_status.to_path_buf(), Path::to_path_buf);
+    let path = proc_root.join("sys").join("kernel").join("osrelease");
+    match fs::read_to_string(&path) {
+        Err(error) => diagnosed(
+            "kernel_string",
+            DoctorStatus::Warn,
+            DoctorConfidence::Medium,
+            format!("cannot read {}: {error}", path.display()),
+            vec![format!("{} unreadable: {error}", path.display())],
+            Vec::new(),
+        ),
+        Ok(content) => {
+            let version = content.trim();
+            if version.is_empty() {
+                diagnosed(
+                    "kernel_string",
+                    DoctorStatus::Warn,
+                    DoctorConfidence::Medium,
+                    format!("{} is empty (no kernel string)", path.display()),
+                    vec![format!("{} is empty", path.display())],
+                    Vec::new(),
                 )
             } else {
-                check(
-                    "user_groups",
-                    DoctorStatus::Warn,
-                    format!(
-                        "missing group(s) {}; groups: {}",
-                        missing.join(", "),
-                        names.join(", ")
-                    ),
+                diagnosed(
+                    "kernel_string",
+                    DoctorStatus::Pass,
+                    DoctorConfidence::High,
+                    format!("kernel osrelease={version}"),
+                    vec![format!("{} = {version}", path.display())],
+                    Vec::new(),
                 )
             }
         }
-        None => check(
+    }
+}
+
+fn check_user_groups(proc_status: &Path, group_path: &Path) -> DoctorCheck {
+    if let Some(names) = user_group_names(proc_status, group_path) {
+        let missing: Vec<&str> = ["render", "video"]
+            .into_iter()
+            .filter(|required| !names.iter().any(|name| name == required))
+            .collect();
+        let mut evidence = vec![format!(
+            "groups {} (from {} and {})",
+            names.join(", "),
+            proc_status.display(),
+            group_path.display()
+        )];
+        if missing.is_empty() {
+            diagnosed(
+                "user_groups",
+                DoctorStatus::Pass,
+                DoctorConfidence::High,
+                format!("user is in render and video groups ({})", names.join(", ")),
+                evidence,
+                Vec::new(),
+            )
+        } else {
+            evidence.push(format!("missing group(s): {}", missing.join(", ")));
+            diagnosed(
+                "user_groups",
+                DoctorStatus::Warn,
+                DoctorConfidence::High,
+                format!(
+                    "missing group(s) {}; groups: {}",
+                    missing.join(", "),
+                    names.join(", ")
+                ),
+                evidence,
+                user_group_fix_steps(),
+            )
+        }
+    } else {
+        // At least one of the two files did not read: name
+        // the unreadable path(s) in the evidence. The claim
+        // is inferred from that absence, hence `medium`.
+        let mut evidence: Vec<String> = Vec::new();
+        if fs::read_to_string(proc_status).is_err() {
+            evidence.push(format!("{} unreadable", proc_status.display()));
+        }
+        if fs::read_to_string(group_path).is_err() {
+            evidence.push(format!("{} unreadable", group_path.display()));
+        }
+        if evidence.is_empty() {
+            evidence.push("cannot determine user groups from status or group database".to_owned());
+        }
+        diagnosed(
             "user_groups",
             DoctorStatus::Warn,
+            DoctorConfidence::Medium,
             "cannot determine user groups (unreadable status or group database)".to_owned(),
-        ),
+            evidence,
+            Vec::new(),
+        )
     }
 }
 
@@ -805,28 +1428,53 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn check_container_runtime(path_dirs: &[PathBuf]) -> DoctorCheck {
     let mut found: Vec<String> = Vec::new();
+    let mut evidence: Vec<String> = Vec::new();
     for name in ["podman", "docker"] {
-        let located = path_dirs.iter().any(|dir| {
-            // The candidate is built from the injected `PATH` entry and a
-            // fixed binary name, then probed with `fs::metadata`; no shell
-            // is ever spawned.
-            is_executable_file(&dir.join(name))
-        });
-        if located {
+        // The candidate is built from the injected `PATH` entry and a
+        // fixed binary name, then probed with `fs::metadata`; no shell
+        // is ever spawned.
+        if let Some(dir) = path_dirs
+            .iter()
+            .find(|dir| is_executable_file(&dir.join(name)))
+        {
             found.push(name.to_owned());
+            evidence.push(format!("{name} executable at {}", dir.join(name).display()));
         }
     }
     if found.is_empty() {
-        check(
+        // Absence across an ambient `PATH` walk is inferred,
+        // not observed at one canonical path: `medium`.
+        let searched = if path_dirs.is_empty() {
+            "(PATH is empty)".to_owned()
+        } else {
+            path_dirs
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        diagnosed(
             "container_runtime",
             DoctorStatus::Warn,
+            DoctorConfidence::Medium,
             "neither podman nor docker found on PATH (container Runners unavailable)".to_owned(),
+            vec![format!(
+                "searched PATH directories for podman/docker executables: {searched}"
+            )],
+            vec![fix_step(
+                "install-container-runtime",
+                "Install podman or docker and ensure the executable is on PATH; no command provided (distribution package steps are omitted deliberately \u{2014} see docs/NOTES.md)",
+                None,
+            )],
         )
     } else {
-        check(
+        diagnosed(
             "container_runtime",
             DoctorStatus::Pass,
+            DoctorConfidence::High,
             format!("found executable(s): {}", found.join(", ")),
+            evidence,
+            Vec::new(),
         )
     }
 }
@@ -860,27 +1508,43 @@ fn open_o_direct(_path: &Path) -> io::Result<fs::File> {
 
 fn check_o_direct(nvme_tier_dir: Option<&Path>) -> DoctorCheck {
     let Some(dir) = nvme_tier_dir else {
-        return check(
+        return diagnosed(
             "o_direct_nvme_tier_dir",
             DoctorStatus::Warn,
+            DoctorConfidence::Medium,
             "no nvme_tier_dir configured (Tier Store O_DIRECT probe skipped)".to_owned(),
+            vec!["nvme_tier_dir not configured".to_owned()],
+            Vec::new(),
         );
     };
     match fs::metadata(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => check(
+        Err(error) if error.kind() == io::ErrorKind::NotFound => diagnosed(
             "o_direct_nvme_tier_dir",
             DoctorStatus::Warn,
+            DoctorConfidence::Medium,
             format!("nvme_tier_dir {} does not exist", dir.display()),
+            vec![format!("{} does not exist", dir.display())],
+            Vec::new(),
         ),
-        Err(error) => check(
+        Err(error) => diagnosed(
             "o_direct_nvme_tier_dir",
             DoctorStatus::Warn,
+            DoctorConfidence::Medium,
             format!("cannot stat nvme_tier_dir {}: {error}", dir.display()),
+            vec![format!("cannot stat {}: {error}", dir.display())],
+            Vec::new(),
         ),
-        Ok(metadata) if !metadata.is_dir() => check(
+        Ok(metadata) if !metadata.is_dir() => diagnosed(
             "o_direct_nvme_tier_dir",
             DoctorStatus::Warn,
+            DoctorConfidence::High,
             format!("nvme_tier_dir {} is not a directory", dir.display()),
+            vec![format!(
+                "{} is not a directory (mode {})",
+                dir.display(),
+                mode_octal(&metadata)
+            )],
+            Vec::new(),
         ),
         Ok(_) => {
             let mut files: Vec<PathBuf> = fs::read_dir(dir)
@@ -897,11 +1561,20 @@ fn check_o_direct(nvme_tier_dir: Option<&Path>) -> DoctorCheck {
                     .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
             });
             let Some(probe) = files.into_iter().next() else {
-                return check(
+                // Nothing to probe: inferred from the empty
+                // listing, so `medium` (unlike an observed open
+                // refusal below, which is `high`).
+                return diagnosed(
                     "o_direct_nvme_tier_dir",
                     DoctorStatus::Warn,
+                    DoctorConfidence::Medium,
                     "no regular file in nvme_tier_dir to probe (doctor creates no files)"
                         .to_owned(),
+                    vec![format!(
+                        "{} contains no regular file to probe",
+                        dir.display()
+                    )],
+                    Vec::new(),
                 );
             };
             let probe_name = probe.file_name().map_or_else(
@@ -909,15 +1582,24 @@ fn check_o_direct(nvme_tier_dir: Option<&Path>) -> DoctorCheck {
                 |name| name.to_string_lossy().into_owned(),
             );
             match open_o_direct(&probe) {
-                Ok(_file) => check(
+                Ok(_file) => diagnosed(
                     "o_direct_nvme_tier_dir",
                     DoctorStatus::Pass,
+                    DoctorConfidence::High,
                     format!("O_DIRECT open succeeded on existing file {probe_name}"),
+                    vec![format!("O_DIRECT open succeeded on {}", probe.display())],
+                    Vec::new(),
                 ),
-                Err(error) => check(
+                Err(error) => diagnosed(
                     "o_direct_nvme_tier_dir",
                     DoctorStatus::Warn,
+                    DoctorConfidence::High,
                     format!("O_DIRECT probe on {probe_name} unsupported or failed: {error}"),
+                    vec![format!(
+                        "O_DIRECT open on {} failed: {error}",
+                        probe.display()
+                    )],
+                    Vec::new(),
                 ),
             }
         }
@@ -931,8 +1613,15 @@ fn check_o_direct(nvme_tier_dir: Option<&Path>) -> DoctorCheck {
 /// `opt_root` typically `/opt`. `proc_status` typically
 /// `/proc/self/status`, `group_path` typically `/etc/group`, and
 /// `path_dirs` is the split `PATH` used for the `podman`/`docker` probe.
-/// The report is strictly read-only, creates no files, spawns no
-/// subprocesses, and never panics on a non-AMD host.
+/// The kernel-string check reads `sys/kernel/osrelease` under the
+/// `proc` root derived from `proc_status` (its grandparent), as
+/// the host-memory check derives its `meminfo` root. Every check
+/// carries the S-18 diagnosis shape (`id`, `severity`,
+/// `confidence`, `evidence`, `next_steps`, `fixable`) alongside
+/// the legacy `name`/`status`/`detail`; the frozen id list, in
+/// order, is pinned by a snapshot test. The report is strictly
+/// read-only, creates no files, spawns no subprocesses, and
+/// never panics on a non-AMD host.
 #[must_use]
 pub fn doctor(
     sys_root: &Path,
@@ -948,29 +1637,53 @@ pub fn doctor(
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
     });
-    let amd_check = match &amd_card {
-        Some(name) => check(
+    let amd_check = match (&amd_card, &amd_card_path) {
+        (Some(name), Some(path)) => diagnosed(
             "amd_gpu_card",
             DoctorStatus::Pass,
+            DoctorConfidence::High,
             format!("found AMD card {name} (vendor {AMD_VENDOR_ID})"),
+            vec![format!(
+                "{} = {AMD_VENDOR_ID}",
+                path.join("device").join("vendor").display()
+            )],
+            Vec::new(),
         ),
-        None => check(
+        _ => diagnosed(
             "amd_gpu_card",
             DoctorStatus::Fail,
+            DoctorConfidence::High,
             "no AMD DRM card found (vendor 0x1002)".to_owned(),
+            vec![format!(
+                "no card* under {} with vendor {AMD_VENDOR_ID}",
+                sys_root.join("class").join("drm").display()
+            )],
+            vec![install_amdgpu_step()],
         ),
     };
     let checks = vec![
         amd_check,
         check_ttm_pages_limit(sys_root),
         check_host_memory(sys_root, proc_status),
-        check_present("dev_kfd", &dev_root.join("kfd"), "/dev/kfd exists"),
+        check_kernel_string(proc_status),
+        check_present(
+            "dev_kfd",
+            &dev_root.join("kfd"),
+            "/dev/kfd exists",
+            vec![install_amdgpu_step()],
+        ),
         check_render_devices(dev_root),
+        check_render_node_char_device(dev_root),
         check_user_groups(proc_status, group_path),
         check_present(
             "rocm_current",
             &opt_root.join("strixd").join("rocm").join("current"),
             "/opt/strixd/rocm/current exists",
+            vec![fix_step(
+                "install-rocm",
+                "Install ROCm so the current symlink exists; no command provided (distribution package steps are omitted deliberately \u{2014} see docs/NOTES.md)",
+                None,
+            )],
         ),
         check_container_runtime(path_dirs),
         check_o_direct(nvme_tier_dir),
@@ -1242,7 +1955,18 @@ mod tests {
             &format!("{EXPECTED_TTM_PAGES_LIMIT}\n"),
         );
         root.write("dev/kfd", "");
+        // A real character device behind the renderD128 name
+        // (S-18): symlink to /dev/null on Unix so the metadata
+        // mode bits are a char device; a regular file here is
+        // exactly the presence-is-not-usability case the new
+        // `render_node_char_device` check rejects.
+        root.mkdir("dev/dri");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/null", root.path.join("dev/dri/renderD128"))
+            .expect("symlink renderD128 fixture to /dev/null");
+        #[cfg(not(unix))]
         root.write("dev/dri/renderD128", "");
+        root.write("proc/sys/kernel/osrelease", "6.12.0-test\n");
         root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
         root.write(
             "proc/meminfo",
@@ -1300,7 +2024,7 @@ mod tests {
         let report = run_doctor(&fixture);
         assert_eq!(report.amd_card.as_deref(), Some("card1"));
         assert!(report.ok, "checks: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 9);
+        assert_eq!(report.checks.len(), 11);
         for entry in &report.checks {
             assert_eq!(
                 entry.status,
@@ -1309,7 +2033,251 @@ mod tests {
                 entry.name,
                 entry.detail
             );
+            // S-18: a Pass check carries a full diagnosis —
+            // severity ok, no steps, not fixable, evidence of
+            // what was directly observed.
+            assert_eq!(entry.severity, DoctorSeverity::Ok, "{}", entry.name);
+            assert_eq!(entry.id, entry.name, "{}", entry.name);
+            assert!(!entry.evidence.is_empty(), "{}", entry.name);
+            assert!(entry.next_steps.is_empty(), "{}", entry.name);
+            assert!(!entry.fixable, "{}", entry.name);
         }
+    }
+
+    /// S-18 snapshot: the frozen doctor id list (in order) and
+    /// the diagnosis field presence in the serialized JSON.
+    /// Adding or renaming a check must deliberately update
+    /// this test — ids are a frozen contract for CLI, gateway
+    /// `/api/v1/doctor`, and web consumers alike.
+    #[test]
+    fn doctor_diagnosis_snapshot_pins_frozen_ids_and_fields() {
+        let fixture = pass_fixture();
+        let report = run_doctor(&fixture);
+        let ids: Vec<&str> = report
+            .checks
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "amd_gpu_card",
+                "ttm_pages_limit",
+                "host_memory",
+                "kernel_string",
+                "dev_kfd",
+                "dev_dri_render",
+                "render_node_char_device",
+                "user_groups",
+                "rocm_current",
+                "container_runtime",
+                "o_direct_nvme_tier_dir",
+            ]
+        );
+        // CLI/API parity by construction: both call this same
+        // `doctor()` (the gateway handler serializes it
+        // verbatim), so the serialized ids are the contract.
+        let value = serde_json::to_value(&report).expect("doctor report serializes");
+        let checks = value["checks"].as_array().expect("checks array");
+        assert_eq!(checks.len(), ids.len());
+        for (entry, serialized) in report.checks.iter().zip(checks) {
+            assert_eq!(serialized["id"], entry.id);
+            assert_eq!(serialized["severity"], "ok");
+            assert_eq!(serialized["confidence"], entry.confidence.as_str());
+            assert_eq!(serialized["fixable"], entry.fixable);
+            assert!(serialized["evidence"].is_array());
+            assert!(serialized["next_steps"].is_array());
+            assert!(
+                serialized["name"]
+                    .as_str()
+                    .is_some_and(|name| name == entry.name)
+            );
+            assert!(
+                serialized["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail == entry.detail)
+            );
+        }
+        // Every pass-fixture observation was direct this run.
+        for entry in &report.checks {
+            assert_eq!(entry.confidence, DoctorConfidence::High, "{}", entry.name);
+        }
+    }
+
+    #[test]
+    fn doctor_render_node_regular_file_fails_char_device_check() {
+        // Regression for the S-18 tightening: a regular file at
+        // the renderD128 path passed the legacy name-only
+        // existence check (and the whole doctor). Presence is
+        // not usability — the char-device check must Fail.
+        let fixture = pass_fixture();
+        let render = fixture.dev.join("dri/renderD128");
+        fs::remove_file(&render).expect("remove render symlink fixture");
+        fs::write(&render, "not a device\n").expect("write regular render fixture");
+        let report = run_doctor(&fixture);
+        assert_eq!(
+            check_named(&report, "dev_dri_render").status,
+            DoctorStatus::Pass,
+            "existence by name still passes"
+        );
+        let entry = check_named(&report, "render_node_char_device");
+        assert_eq!(entry.status, DoctorStatus::Fail);
+        assert_eq!(entry.severity, DoctorSeverity::Fail);
+        assert_eq!(entry.confidence, DoctorConfidence::High);
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("not a character device")),
+            "evidence must name the mode observation: {:?}",
+            entry.evidence
+        );
+        assert!(!entry.fixable);
+        assert_eq!(entry.next_steps[0].id, "fix-render-node");
+        assert_eq!(entry.next_steps[0].command, None);
+        assert!(!report.ok, "a Fail must fail the report");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_dangling_render_symlink_evidence_lists_entry_and_cannot_stat() {
+        // Regression (#112 review): a dangling renderD128 symlink
+        // is listed by read_dir but removed by a stat filter
+        // before error recording, so both render checks falsely
+        // claimed "no renderD* entries under …". Evidence must
+        // list the entry and the cannot-stat error; the Fail
+        // classification is unchanged.
+        let fixture = pass_fixture();
+        let render = fixture.dev.join("dri/renderD128");
+        fs::remove_file(&render).expect("remove render symlink fixture");
+        std::os::unix::fs::symlink("nonexistent-render-target", &render)
+            .expect("write dangling render symlink fixture");
+        let report = run_doctor(&fixture);
+        for name in ["dev_dri_render", "render_node_char_device"] {
+            let entry = check_named(&report, name);
+            assert_eq!(entry.status, DoctorStatus::Fail, "{name}");
+            assert!(
+                entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("renderD128") && line.contains("cannot stat")),
+                "{name} evidence must list entry + cannot-stat: {:?}",
+                entry.evidence
+            );
+            assert!(
+                !entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("no renderD* entries under")),
+                "{name} evidence must not falsely claim no entries: {:?}",
+                entry.evidence
+            );
+        }
+        assert!(!report.ok, "a Fail must fail the report");
+    }
+
+    #[test]
+    fn doctor_render_checks_report_dri_listing_error_not_absent_entries() {
+        // Regression (#112 review round 2): when `read_dir` on
+        // dev/dri itself fails (here: dri is a regular file),
+        // both render checks discarded the error and evidence
+        // falsely claimed "no renderD* entries under …" for a
+        // directory that was never listed. Evidence must carry
+        // the listing error; Fail status and detail unchanged.
+        let fixture = pass_fixture();
+        fs::remove_dir_all(fixture.dev.join("dri")).expect("remove dri fixture");
+        fs::write(fixture.dev.join("dri"), "not a directory\n").expect("write dri file");
+        let report = run_doctor(&fixture);
+        for name in ["dev_dri_render", "render_node_char_device"] {
+            let entry = check_named(&report, name);
+            assert_eq!(entry.status, DoctorStatus::Fail, "{name}");
+            assert!(
+                entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("cannot list") && line.contains("dev/dri")),
+                "{name} evidence must carry the listing error: {:?}",
+                entry.evidence
+            );
+            assert!(
+                !entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("no renderD* entries under")),
+                "{name} evidence must not claim absent entries: {:?}",
+                entry.evidence
+            );
+        }
+        assert!(!report.ok, "a Fail must fail the report");
+    }
+
+    #[test]
+    fn doctor_kernel_string_passes_on_read_and_warns_when_unreadable() {
+        let fixture = pass_fixture();
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "kernel_string");
+        assert_eq!(entry.status, DoctorStatus::Pass);
+        assert_eq!(entry.confidence, DoctorConfidence::High);
+        assert!(
+            entry.detail.contains("6.12.0-test"),
+            "detail must carry the observed string: {}",
+            entry.detail
+        );
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("osrelease") && line.contains("6.12.0-test")),
+            "evidence must name path and value: {:?}",
+            entry.evidence
+        );
+
+        // Unreadable ⇒ Warn, never Fail, never auto-Pass, and
+        // the report stays ok on an otherwise passing host.
+        let osrelease = fixture.root.path.join("proc/sys/kernel/osrelease");
+        fs::remove_file(&osrelease).expect("remove osrelease fixture");
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "kernel_string");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert_eq!(entry.severity, DoctorSeverity::Warn);
+        assert_eq!(entry.confidence, DoctorConfidence::Medium);
+        assert!(
+            entry.evidence.iter().any(|line| line.contains("osrelease")),
+            "evidence must name the unread path: {:?}",
+            entry.evidence
+        );
+        assert!(report.ok, "a Warn must not fail the report");
+
+        // Empty content is also Warn, never a Pass.
+        fixture.root.write("proc/sys/kernel/osrelease", "  \n");
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "kernel_string");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert!(report.ok);
+    }
+
+    #[test]
+    fn doctor_config_error_check_shape_is_a_full_diagnosis() {
+        let entry = DoctorCheck::config_error(
+            "invalid config (using defaults): /etc/strixd/config.toml: bad key".to_owned(),
+        );
+        assert_eq!(entry.id, "config");
+        assert_eq!(entry.name, "config");
+        assert_eq!(entry.status, DoctorStatus::Fail);
+        assert_eq!(entry.severity, DoctorSeverity::Fail);
+        assert_eq!(entry.confidence, DoctorConfidence::High);
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("/etc/strixd/config.toml")),
+            "evidence must carry the config path: {:?}",
+            entry.evidence
+        );
+        assert_eq!(entry.next_steps.len(), 1);
+        assert_eq!(entry.next_steps[0].id, "fix-config");
+        assert_eq!(entry.next_steps[0].command, None);
+        assert!(!entry.fixable);
     }
 
     #[test]
@@ -1319,9 +2287,23 @@ mod tests {
         fs::remove_dir_all(fixture.dev.join("dri")).expect("remove dri fixture");
         let report = run_doctor(&fixture);
         assert!(!report.ok);
-        assert_eq!(check_named(&report, "dev_kfd").status, DoctorStatus::Fail);
+        let kfd = check_named(&report, "dev_kfd");
+        assert_eq!(kfd.status, DoctorStatus::Fail);
+        // S-18: no /dev/kfd is one of the two critical findings.
+        assert_eq!(kfd.severity, DoctorSeverity::Critical);
+        assert_eq!(kfd.next_steps[0].id, "install-amdgpu-driver");
+        assert_eq!(kfd.next_steps[0].command, None);
+        assert!(!kfd.fixable);
         assert_eq!(
             check_named(&report, "dev_dri_render").status,
+            DoctorStatus::Fail
+        );
+        assert_eq!(
+            check_named(&report, "dev_dri_render").severity,
+            DoctorSeverity::Fail
+        );
+        assert_eq!(
+            check_named(&report, "render_node_char_device").status,
             DoctorStatus::Fail
         );
     }
@@ -1333,20 +2315,53 @@ mod tests {
             .root
             .write("sys/module/ttm/parameters/pages_limit", "1000\n");
         let report = run_doctor(&fixture);
+        let entry = check_named(&report, "ttm_pages_limit");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert_eq!(entry.severity, DoctorSeverity::Warn);
+        assert_eq!(entry.confidence, DoctorConfidence::High);
+        // S-18: the actionable steps reuse the setup_plan ids
+        // (in plan order) with commands rendered from the same
+        // argv arrays setup_plan builds.
+        let step_ids: Vec<&str> = entry
+            .next_steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(step_ids, vec![SETUP_STEP_TTM_CONF, SETUP_STEP_TTM_APPLY]);
+        let plan = setup_plan("<user>");
         assert_eq!(
-            check_named(&report, "ttm_pages_limit").status,
-            DoctorStatus::Warn
+            entry.next_steps[0].command.as_deref(),
+            Some(plan.commands[0].argv.join(" ").as_str())
         );
+        assert_eq!(
+            entry.next_steps[1].command.as_deref(),
+            Some(plan.commands[1].argv.join(" ").as_str())
+        );
+        // Regression (#112 review): the tee step must carry the
+        // required stdin (same content `setup_plan` feeds it), or
+        // an operator running the displayed command waits on
+        // stdin instead of getting the promised configuration.
+        let step0 = serde_json::to_value(&entry.next_steps[0]).expect("step serializes");
+        assert_eq!(
+            step0["stdin"].as_str(),
+            Some(MODPROBE_TTM_CONTENT),
+            "ttm conf step must carry its required stdin: {step0}"
+        );
+        assert_eq!(
+            step0["stdin"].as_str(),
+            plan.commands[0].stdin.as_deref(),
+            "doctor stdin must mirror setup_plan stdin"
+        );
+        assert!(entry.fixable);
         assert!(report.ok, "a Warn must not fail the report");
 
         fixture
             .root
             .write("sys/module/ttm/parameters/pages_limit", "many\n");
         let report = run_doctor(&fixture);
-        assert_eq!(
-            check_named(&report, "ttm_pages_limit").status,
-            DoctorStatus::Fail
-        );
+        let entry = check_named(&report, "ttm_pages_limit");
+        assert_eq!(entry.status, DoctorStatus::Fail);
+        assert_eq!(entry.severity, DoctorSeverity::Fail);
 
         fs::remove_file(fixture.sys.join("module/ttm/parameters/pages_limit"))
             .expect("remove pages_limit fixture");
@@ -1376,9 +2391,20 @@ mod tests {
         );
         assert_eq!(report.amd_card, None);
         assert!(!report.ok);
-        assert_eq!(
-            check_named(&report, "amd_gpu_card").status,
-            DoctorStatus::Fail
+        let amd = check_named(&report, "amd_gpu_card");
+        assert_eq!(amd.status, DoctorStatus::Fail);
+        // S-18: no AMD card is critical, with a label-only
+        // driver-install step (no distro command invented).
+        assert_eq!(amd.severity, DoctorSeverity::Critical);
+        assert_eq!(amd.next_steps[0].id, "install-amdgpu-driver");
+        assert_eq!(amd.next_steps[0].command, None);
+        assert!(!amd.fixable);
+        assert!(
+            amd.evidence
+                .iter()
+                .any(|line| line.contains("class/drm") && line.contains("0x1002")),
+            "evidence must name the searched dir: {:?}",
+            amd.evidence
         );
         assert_eq!(
             check_named(&report, "o_direct_nvme_tier_dir").status,
@@ -1428,10 +2454,41 @@ mod tests {
         fs::remove_file(fixture.bin.join("podman")).expect("remove podman fixture");
         fixture.root.write("bin/docker", "not executable\n");
         let report = run_doctor(&fixture);
-        assert_eq!(
-            check_named(&report, "container_runtime").status,
-            DoctorStatus::Warn
+        let entry = check_named(&report, "container_runtime");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert_eq!(entry.severity, DoctorSeverity::Warn);
+        // Inferred from the PATH walk finding nothing: medium.
+        assert_eq!(entry.confidence, DoctorConfidence::Medium);
+        assert!(
+            entry.evidence.iter().any(|line| line.contains("PATH")),
+            "evidence must name the searched PATH: {:?}",
+            entry.evidence
         );
+        assert_eq!(entry.next_steps[0].id, "install-container-runtime");
+        assert_eq!(entry.next_steps[0].command, None);
+        assert!(!entry.fixable);
+    }
+
+    #[test]
+    fn doctor_warns_missing_groups_with_usermod_step() {
+        let fixture = pass_fixture();
+        // Drop `video` (39) from the user's groups.
+        fixture
+            .root
+            .write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 \n");
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "user_groups");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert_eq!(entry.confidence, DoctorConfidence::High);
+        assert_eq!(entry.next_steps.len(), 1);
+        assert_eq!(entry.next_steps[0].id, SETUP_STEP_USER_GROUPS);
+        // The `<user>` placeholder is preserved and shell-quoted.
+        assert_eq!(
+            entry.next_steps[0].command.as_deref(),
+            Some("usermod -aG render,video '<user>'")
+        );
+        assert!(entry.fixable);
+        assert!(report.ok, "a Warn must not fail the report");
     }
 
     #[test]
@@ -1672,6 +2729,18 @@ mod tests {
             "with no pool known the ceiling really is unchanged: {}",
             entry.detail
         );
+        // S-18: an unread counter is Warn with the unread path
+        // in the evidence and never high confidence.
+        assert_eq!(entry.id, "host_memory");
+        assert_eq!(entry.severity, DoctorSeverity::Warn);
+        assert_eq!(entry.confidence, DoctorConfidence::Medium);
+        assert!(
+            entry.evidence.iter().any(|line| line.contains("meminfo")),
+            "evidence must name the unread path: {:?}",
+            entry.evidence
+        );
+        assert!(entry.next_steps.is_empty(), "no pool known, no step");
+        assert!(!entry.fixable);
         assert!(report.ok, "a Warn must not fail the report");
     }
 
@@ -1731,6 +2800,26 @@ mod tests {
             entry.detail.contains("capped by live pool 536870912 bytes"),
             "detail must report the tiny live pool: {}",
             entry.detail
+        );
+        // Regression (#112 review): MemTotal DID read (sub-GiB),
+        // so evidence must report the measured bytes, not claim
+        // meminfo unreadable/missing. `MemTotal 536870912 bytes`
+        // (not mere live-pool mention) pins this.
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("MemTotal 536870912 bytes")),
+            "evidence must report measured sub-GiB MemTotal: {:?}",
+            entry.evidence
+        );
+        assert!(
+            !entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("unreadable or missing")),
+            "readable sub-GiB MemTotal must not be called unreadable: {:?}",
+            entry.evidence
         );
         assert!(report.ok, "a Warn must not fail the report");
     }

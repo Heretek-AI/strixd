@@ -2,8 +2,12 @@
 //
 // Field names mirror the Rust serde structs exactly:
 // - DoctorReport / DoctorCheck: crates/strixd-sysfs/src/lib.rs
-//   (`checks:[{name,status,detail}]`, `ok`, `amd_card`); `status`
-//   serializes as `pass`/`warn`/`fail` (snake_case enum).
+//   (`checks:[{name,id,status,severity,confidence,detail,evidence,
+//   next_steps,fixable}]`, `ok`, `amd_card`); `status` serializes
+//   as `pass`/`warn`/`fail`, `severity` as
+//   `ok`/`warn`/`fail`/`critical`, `confidence` as
+//   `high`/`medium`/`low` (S-18 diagnosis shape, additive over
+//   the legacy name/status/detail fields).
 // - TelemetrySnapshot: crates/strixd-sysfs/src/lib.rs (all fields
 //   `Option<...>`, serialized as `null` when absent).
 // - Slot / Recipe / Route / RunnerManifest: crates/strixd-core/src/lib.rs
@@ -14,10 +18,26 @@
 
 export type ChannelName = "nightly" | "verified";
 
+interface DoctorFixStep {
+  id: string;
+  label: string;
+  command: string | null;
+  // Required stdin for `command`, present only on steps whose
+  // command consumes input (e.g. the ttm `tee` step); omitted
+  // otherwise.
+  stdin?: string;
+}
+
 interface DoctorCheck {
   name: string;
+  id: string;
   status: "pass" | "warn" | "fail";
+  severity: "ok" | "warn" | "fail" | "critical";
+  confidence: "high" | "medium" | "low";
   detail: string;
+  evidence: string[];
+  next_steps: DoctorFixStep[];
+  fixable: boolean;
 }
 
 export interface DoctorReport {
