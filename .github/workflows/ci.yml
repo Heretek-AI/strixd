@@ -241,23 +241,49 @@ jobs:
             echo "ERROR: README EnvironmentFile example has an inline comment systemd would treat as a filename" >&2
             exit 1
           fi
-          # PR #111 review round 3 (migration runbook): snapshot in a
-          # private temp dir from the XDG-effective source guarded by
-          # an existence test, installed with the state directory's
-          # service ownership after removing db+wal+shm together.
+          # PR #111 review round 3+4 (migration runbook): snapshot in
+          # a private temp dir from the XDG-effective source guarded
+          # by an existence test; .backup fed on stdin with .bail on
+          # and a dot-command-escaped path (argv/.backup-string forms
+          # break on whitespace in TMPDIR); fail-fast before removal;
+          # destination backup glob expanded inside sudo sh -c into a
+          # rollback dir outside \$snapdir; ownership via sudo stat
+          # -Lc %u/%g (dereferenced numeric IDs, not the symlink's);
+          # config source via the CLI XDG_CONFIG_HOME rule.
           grep -Fq 'src="${XDG_DATA_HOME:-$HOME/.local/share}/strixd/strixd.db"' README.md
           grep -Fq 'test -f "$src"' README.md
           grep -Fq 'snapdir="$(mktemp -d)"' README.md
-          grep -Fq 'sqlite3 "$src" ".backup $snapdir/strixd.db"' README.md
+          grep -Fq "printf '.bail on\\n.backup %s\\n' \"\$snapq\" | sqlite3 \"\$src\" || exit 1" README.md
+          grep -Fq 'test -s "$snap"' README.md
+          grep -Fq 'destbak="$(mktemp -d)"' README.md
+          grep -Fq "sudo sh -c 'cp -a /var/lib/strixd/strixd.db* \"\$1/\"' _ \"\$destbak\"" README.md
           grep -Fq '/var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm' README.md
-          grep -Fq 'stat -c %U /var/lib/strixd' README.md
-          grep -Fq 'stat -c %G /var/lib/strixd' README.md
+          grep -Fq 'sudo stat -Lc %u /var/lib/strixd' README.md
+          grep -Fq 'sudo stat -Lc %g /var/lib/strixd' README.md
+          grep -Fq 'cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"' README.md
+          grep -Fq 'test -f "$cfg"' README.md
           if grep -Fq 'sqlite3 ~/.local/share/strixd/strixd.db' README.md; then
             echo "ERROR: README migration backup ignores \$XDG_DATA_HOME (CLI uses it ahead of ~/.local/share)" >&2
             exit 1
           fi
           if grep -Fq '".backup /tmp/strixd.db"' README.md; then
             echo "ERROR: README migration snapshot goes to a world-accessible path instead of a mktemp -d directory" >&2
+            exit 1
+          fi
+          if grep -Fq 'sqlite3 "$src" ".backup' README.md; then
+            echo "ERROR: README .backup as a command-string argument breaks on whitespace in the snapshot path (use stdin + .bail on)" >&2
+            exit 1
+          fi
+          if grep -Fq 'sudo cp -a /var/lib/strixd/strixd.db*' README.md; then
+            echo "ERROR: README destination backup glob expands in the unprivileged shell (use sudo sh -c)" >&2
+            exit 1
+          fi
+          if grep -Eq 'stat -c %(U|G) /var/lib/strixd' README.md; then
+            echo "ERROR: README ownership lookup reads the /var/lib/strixd symlink itself (use sudo stat -Lc %u/%g)" >&2
+            exit 1
+          fi
+          if grep -Fq '~/.config/strixd/config.toml /etc/strixd/config.toml' README.md; then
+            echo "ERROR: README config source ignores \$XDG_CONFIG_HOME (CLI uses it ahead of ~/.config)" >&2
             exit 1
           fi
 

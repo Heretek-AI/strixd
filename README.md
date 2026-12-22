@@ -85,13 +85,26 @@ Safe sequence:
    database and silently back up nothing. Put the snapshot in a
    private temporary directory (`mktemp -d` is `0700`): under a
    typical `umask 022` a snapshot in a world-accessible directory is
-   created world-readable, and it can contain chat messages/prompts:
+   created world-readable, and it can contain chat messages/prompts.
+   Feed `.backup` on stdin with `.bail on`: the sqlite3 CLI splits
+   dot-command arguments on whitespace, so an unquoted snapshot path
+   breaks whenever `$TMPDIR` (hence the `mktemp -d` path) contains a
+   space; shell quoting alone does not survive this second parse, so
+   the path is double-quoted for the dot-command parser with `\` and
+   `"` escaped (a single-quoted filename cannot be escaped this way,
+   which is why the fixed `strixd.db` name under the temp dir plus
+   double-quoting is used). `.bail on` makes a failed backup exit
+   non-zero, and the `test -s` check refuses to continue without a
+   snapshot — **do not proceed to step 3 if this step fails**:
 
     ```sh
     src="${XDG_DATA_HOME:-$HOME/.local/share}/strixd/strixd.db"
     test -f "$src" || { echo "no user-mode database at $src" >&2; exit 1; }
     snapdir="$(mktemp -d)"
-    sqlite3 "$src" ".backup $snapdir/strixd.db"
+    snap="$snapdir/strixd.db"
+    snapq="\"$(printf '%s' "$snap" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+    printf '.bail on\n.backup %s\n' "$snapq" | sqlite3 "$src" || exit 1
+    test -s "$snap" || { echo "snapshot creation failed: $snap" >&2; exit 1; }
     ```
 
 2. Stop the system service if it is installed and running
@@ -102,21 +115,34 @@ Safe sequence:
    database close/checkpoint), and a stale destination WAL replayed
    over an imported main file would resurrect old destination rows.
    Back up `/var/lib/strixd/strixd.db` and its `-wal`/`-shm` sidecars
-   if present, remove all three files together, then install the
-   snapshot **with the state directory's service ownership**: the
-   unit runs as a `DynamicUser` named `strixd`
-   (`User=`/`Group=strixd`), so a root-copied file would be
-   root-owned, and systemd does not re-own files beneath an
-   already-correctly-owned state directory — the service could then
-   not open the database for writing. Take the effective owner from
-   the state directory itself (or use `-o strixd -g strixd`):
+   (if any exist) to a rollback directory **outside** `$snapdir` —
+   step 1's cleanup deletes `$snapdir`, so a rollback copy there
+   would be discarded with the snapshot — then remove all three
+   files together. Two hazards shape the commands: your shell
+   expands `strixd.db*` *before* `sudo` runs, and the state
+   directory sits behind `/var/lib/private` (the `DynamicUser`
+   symlink), which unprivileged users cannot traverse — so the glob
+   must expand inside the privileged shell (`sudo sh -c '...'` with
+   the destination passed as `$1`), and removal must only run after
+   the backup succeeded. Ownership likewise: with
+   `DynamicUser=yes`, `/var/lib/strixd` is a symlink into
+   `/var/lib/private`, so a plain `stat` reads the link's (root)
+   ownership; use `sudo stat -Lc %u/%g` to dereference and take
+   numeric IDs, which also survive the dynamic account disappearing
+   while the service is stopped. Install the snapshot with the state
+   directory's effective service ownership — a root-copied file
+   would be root-owned, systemd does not re-own files beneath an
+   already-correctly-owned state directory, and the service could
+   then not open the database for writing:
 
     ```sh
-    sudo cp -a /var/lib/strixd/strixd.db* "$snapdir/dest-backup/"  # if present
+    destbak="$(mktemp -d)"
+    sudo sh -c 'cp -a /var/lib/strixd/strixd.db* "$1/"' _ "$destbak"  # nothing to back up if no db yet
     sudo rm -f /var/lib/strixd/strixd.db /var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm
-    sudo install -o "$(stat -c %U /var/lib/strixd)" -g "$(stat -c %G /var/lib/strixd)" -m 0644 \
-      "$snapdir/strixd.db" /var/lib/strixd/strixd.db
-    sudo install -m 0644 ~/.config/strixd/config.toml /etc/strixd/config.toml  # if present
+    sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0644 \
+      "$snap" /var/lib/strixd/strixd.db
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"
+    test -f "$cfg" && sudo install -m 0644 "$cfg" /etc/strixd/config.toml  # optional
     ```
 
     Remove the snapshot (it holds the full database contents) once
