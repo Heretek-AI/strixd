@@ -82,6 +82,24 @@ jobs:
       - name: Python unit tests (release-policy, check-gate-report)
         run: python3 -m unittest discover -s scripts/tests
 
+  drift:
+    name: Cross-repo drift (glossary hash, Engine set, ADR refs)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # S-24: pinned GLOSSARY hash + pinned Engine set + ADR
+      # citation/index integrity. Sibling checkouts are absent
+      # in CI, so --ci enforces the pinned comparisons; the
+      # local three-repo layout additionally cross-checks the
+      # sibling copies when present.
+      - name: Drift checks (S-24)
+        run: python3 scripts/check-drift.py --all --ci
+
   shellcheck:
     name: ShellCheck (tracked shell scripts)
     runs-on: ubuntu-24.04
