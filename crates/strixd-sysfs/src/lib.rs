@@ -1094,7 +1094,20 @@ fn check_render_devices(dev_root: &Path) -> DoctorCheck {
     let mut list_error: Option<io::Error> = None;
     match fs::read_dir(&dri_dir) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            // Record per-entry listing errors (first one wins)
+            // instead of discarding them via `flatten()`; an
+            // empty result then reports the error rather than
+            // absent entries. Iteration continues past errors.
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        if list_error.is_none() {
+                            list_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 let Some(name) = path
                     .file_name()
@@ -1155,20 +1168,33 @@ fn check_render_devices(dev_root: &Path) -> DoctorCheck {
 }
 
 /// `renderD*` entries under `dri_dir` (name filter only),
-/// plus the listing error when `read_dir` itself fails.
+/// plus the first listing error when `read_dir` fails or an
+/// entry errors mid-iteration (iteration continues past it).
 fn render_d_candidates(dri_dir: &Path) -> (Vec<PathBuf>, Option<io::Error>) {
     match fs::read_dir(dri_dir) {
-        Ok(entries) => (
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-                })
-                .collect(),
-            None,
-        ),
+        Ok(entries) => {
+            let mut candidates = Vec::new();
+            let mut list_error = None;
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let path = entry.path();
+                        if path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+                        {
+                            candidates.push(path);
+                        }
+                    }
+                    Err(error) => {
+                        if list_error.is_none() {
+                            list_error = Some(error);
+                        }
+                    }
+                }
+            }
+            (candidates, list_error)
+        }
         Err(error) => (Vec::new(), Some(error)),
     }
 }
