@@ -22,7 +22,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -36,7 +36,7 @@ use strixd_store::{
     Store, StoreError, new_record_id,
 };
 
-use super::{GatewayError, GatewayState, SlotBackend, WebAssets};
+use super::{GatewayError, GatewayState, SlotBackend, WebAssets, is_loopback_bind};
 
 /// Default `SSE` telemetry tick interval (tests override to `50ms`).
 pub const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -217,6 +217,38 @@ async fn health() -> Json<Value> {
         "service": "strixd",
         "version": env!("CARGO_PKG_VERSION"),
         "embedded_ui": has_ui,
+    }))
+}
+
+/// `GET /api/v1/auth/status` (S-08): bind/auth posture for the
+/// `WebUI` (which otherwise renders a LAN `401` as a dead page).
+///
+/// Public by design (classified `Public` in
+/// [`crate::authz::ROUTE_CLASSES`] and wired outside the auth
+/// layer in `lib.rs`): the payload carries no secrets — only
+/// `bind_loopback`, `auth_required` (whether a credential is
+/// required from this bind: `false` on loopback, `true` on
+/// non-loopback binds, which refuse to start without a
+/// credential), and `presented_tier` (see [`crate::authz`] for
+/// the tier semantics: a missing or invalid presented key is
+/// `unauthenticated`, never a distinct error, and key material
+/// is never echoed).
+pub(crate) async fn auth_status(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let bind_loopback = is_loopback_bind(&state.bind);
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(super::bearer_token)
+        .filter(|token| !token.is_empty())
+        .map(ToString::to_string);
+    let presented_tier = super::presented_tier_for_state(&state, presented.as_deref()).await;
+    Json(json!({
+        "bind_loopback": bind_loopback,
+        "auth_required": !bind_loopback,
+        "presented_tier": presented_tier.as_str(),
     }))
 }
 

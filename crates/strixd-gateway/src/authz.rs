@@ -1,0 +1,764 @@
+//! Route classification for the gateway (S-08, issue #34).
+//!
+//! [`ROUTE_CLASSES`] is the static, ordered `(method?, path-pattern)`
+//! → [`RouteClass`] table consulted by the crate-root `require_auth`
+//! middleware. Hal0's precedent is an ordered rule list where an
+//! unclassified request falls to the most restrictive class
+//! (`security/exposure.py` ordered `RULES`, unclassified → admin);
+//! here an unclassified `(method, path)` likewise classifies as
+//! [`RouteClass::ManagementWrite`] (deny-by-default). A CI ratchet
+//! test in this module scans the `.route(...)` registrations in
+//! `lib.rs`/`api.rs` and fails when a registered route (or table
+//! entry) has no counterpart, so a new route cannot ship
+//! unclassified.
+//!
+//! Credential requirement today is deliberately one-bit and
+//! EXACTLY preserves the pre-S-08 behavior:
+//!
+//! * `Public` — never requires a credential (loopback or LAN).
+//! * `Inference`, `Management`, `ManagementWrite` — on a loopback
+//!   bind every request passes; on a non-loopback bind a valid
+//!   bearer credential is required (in-memory API key, store-backed
+//!   API key, or the UI token presented as a bearer credential).
+//!
+//! The `Management` / `ManagementWrite` split is
+//! classification-only groundwork for S-40 (credential tiers and
+//! rotation): mutating management routes are already labelled
+//! `ManagementWrite`, but S-08 does NOT implement tiers — a valid
+//! `Inference`-tier credential today still satisfies any
+//! non-`Public` class. S-40 consumes this split.
+//!
+//! # Method sensitivity and the `HEAD`/`OPTIONS` audit
+//!
+//! Current behavior (pre-S-08 layering, preserved here):
+//!
+//! * The auth middleware is a router layer on the `/v1/*` and
+//!   `/api/v1/*` routers, so it runs before method routing:
+//!   `HEAD`/`OPTIONS` (and any other method) on a protected path
+//!   requires a credential on a non-loopback bind and answers
+//!   `401` without one (then `405` with one for `OPTIONS`, which
+//!   no route registers). Classification preserves this: `HEAD`
+//!   follows the `GET` entry (axum `get(...)` routes also serve
+//!   `HEAD`), while `OPTIONS` matches no method-specific entry
+//!   and falls to the `ManagementWrite` prefix/default — i.e. it
+//!   still needs a credential on LAN under the auth layer.
+//! * `/healthz` and the SPA fallback sit OUTSIDE the auth layers:
+//!   `HEAD /healthz` follows its `GET` handler with no credential,
+//!   `OPTIONS` answers `405` publicly, and non-`GET` SPA fallback
+//!   requests answer the handler's `404` publicly.
+//! * `GET /api/v1/auth/status` is `Public` by table entry and is
+//!   wired outside the auth layer in `lib.rs`, so its `HEAD`
+//!   form is answered by the `GET` handler publicly too.
+//!
+//! # Auth-status tier semantics (S-08)
+//!
+//! `GET /api/v1/auth/status` reports which credential tier the
+//! request presented, without ever echoing key material:
+//!
+//! * loopback bind → [`PresentedTier::Loopback`] (the bypass is
+//!   the identity; a presented credential is not consulted).
+//! * non-loopback + presented credential matching an in-memory
+//!   or store-backed API key → [`PresentedTier::ApiKey`].
+//! * non-loopback + presented credential matching the UI token
+//!   → [`PresentedTier::UiToken`].
+//! * otherwise (missing or invalid credential, including a
+//!   store-lookup failure) → [`PresentedTier::Unauthenticated`].
+//!   An invalid presented key is therefore indistinguishable
+//!   from no key: the status surface exposes no existence oracle
+//!   beyond the tier enum.
+//!
+//! When the same presented string matches both an API key and
+//! the UI token, the tier is `ApiKey` (API-key sets are checked
+//! first; see [`presented_tier_for`]).
+
+use axum::http::Method;
+
+/// Authorization class of a gateway route (S-08).
+///
+/// Ordered by increasing restrictiveness for documentation
+/// purposes only: today the credential requirement is one-bit
+/// (`Public` open, everything else credential-gated on LAN
+/// binds — see the module docs). The `ManagementWrite` split is
+/// groundwork for the S-40 tiers, not an S-08 behavior change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteClass {
+    /// No credential ever required (`/healthz`, SPA fallback,
+    /// `GET /api/v1/auth/status`).
+    Public,
+    /// `/v1/*` inference surface (`/v1/models`,
+    /// `/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
+    Inference,
+    /// Read-only management surface (`GET /api/v1/*` reads and
+    /// streams: `Slot`/`Recipe`/`Runner`/`Route` listings,
+    /// telemetry and log `SSE` streams, chats/prompts/benchmarks
+    /// reads, health/doctor).
+    Management,
+    /// Mutating management surface (`POST`/`PUT`/`DELETE`
+    /// `/api/v1/*`). Classification-only in S-08; S-40 tiers
+    /// build on this split. Also the deny-by-default class for
+    /// unclassified `(method, path)` pairs.
+    ManagementWrite,
+}
+
+impl RouteClass {
+    /// Whether this class requires a valid bearer credential on
+    /// a non-loopback bind under today's one-bit behavior.
+    /// Loopback binds never require credentials for any class.
+    #[must_use]
+    pub const fn requires_credential(self) -> bool {
+        !matches!(self, Self::Public)
+    }
+}
+
+/// One ordered row of [`ROUTE_CLASSES`]: an optional method
+/// (`None` matches any method), an axum-style path pattern
+/// (`{param}` matches one segment, `{*wildcard}` matches the
+/// remaining segments), and the class it assigns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteClassEntry {
+    /// Method this entry applies to, or `None` for any method.
+    /// A `GET` entry also matches `HEAD` (axum `get(...)` routes
+    /// serve `HEAD`); see the module docs.
+    pub method: Option<Method>,
+    /// Axum-style path pattern.
+    pub pattern: &'static str,
+    /// Class assigned when this entry is the first match.
+    pub class: RouteClass,
+}
+
+/// Static route-class table (S-08), consulted in order: the
+/// first entry whose method and pattern match wins.
+///
+/// Order is load-bearing:
+///
+/// 1. Specific `Public`/`Inference`/`Management`/
+///    `ManagementWrite` entries for every registered route.
+/// 2. Prefix deny entries (`/api/v1/{*path}`, `/v1/{*path}` →
+///    `ManagementWrite`) so unknown or wrong-method API paths
+///    classify most-restrictively instead of falling through to
+///    the SPA rule.
+/// 3. The SPA fallback rule (`GET /{*path}` → `Public`) last.
+///
+/// Anything matching nothing classifies as `ManagementWrite`
+/// (see [`classify_route`]).
+/// Method discriminator for [`ROUTE_RUNS`] (`Method` itself
+/// is not `Copy`, so runs store this tag and
+/// [`build_route_classes`] maps it back per row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodTag {
+    Any,
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+impl MethodTag {
+    fn method(self) -> Option<Method> {
+        match self {
+            Self::Any => None,
+            Self::Get => Some(Method::GET),
+            Self::Post => Some(Method::POST),
+            Self::Put => Some(Method::PUT),
+            Self::Delete => Some(Method::DELETE),
+        }
+    }
+}
+
+/// One `(method, class)` run of pattern literals in table
+/// order. Grouped so `ROUTE_CLASSES` stays token-lean
+/// (Sonar duplication) without changing any entry or order —
+/// first-match classification depends on that order.
+struct RouteRun {
+    method: MethodTag,
+    class: RouteClass,
+    patterns: &'static [&'static str],
+}
+
+/// Grouped runs in exact table order: specific entries, then
+/// prefix deny-by-default entries, then the SPA fallback last.
+static ROUTE_RUNS: &[RouteRun] = &[
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Public,
+        patterns: &["/healthz", "/api/v1/auth/status"],
+    },
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Inference,
+        patterns: &["/v1/models"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::Inference,
+        patterns: &["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    },
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Management,
+        patterns: &[
+            "/api/v1/health",
+            "/api/v1/doctor",
+            "/api/v1/telemetry/stream",
+            "/api/v1/slots",
+            "/api/v1/slots/{id}/logs",
+            "/api/v1/recipes",
+            "/api/v1/runners",
+            "/api/v1/routes",
+            "/api/v1/routes/{alias}",
+            "/api/v1/downloads",
+            "/api/v1/chats",
+            "/api/v1/chats/{id}",
+            "/api/v1/chats/{id}/messages",
+            "/api/v1/prompts",
+            "/api/v1/prompts/{id}",
+            "/api/v1/benchmarks",
+            "/api/v1/benchmarks/{id}",
+        ],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/slots/{id}/pin"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/slots/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/routes", "/api/v1/downloads", "/api/v1/chats"],
+    },
+    RouteRun {
+        method: MethodTag::Put,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/chats/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/chats/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/chats/{id}/messages", "/api/v1/prompts"],
+    },
+    RouteRun {
+        method: MethodTag::Put,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/prompts/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/prompts/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/benchmarks/gate-report", "/api/v1/benchmarks"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/benchmarks/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Any,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/{*path}", "/v1/{*path}"],
+    },
+    RouteRun {
+        method: MethodTag::Get,
+        class: RouteClass::Public,
+        patterns: &["/{*path}"],
+    },
+];
+
+fn build_route_classes() -> Vec<RouteClassEntry> {
+    let mut out = Vec::with_capacity(40);
+    for run in ROUTE_RUNS {
+        for pattern in run.patterns {
+            out.push(RouteClassEntry {
+                method: run.method.method(),
+                pattern,
+                class: run.class,
+            });
+        }
+    }
+    out
+}
+
+/// The route-class table (S-08), built once from
+/// [`ROUTE_RUNS`] preserving run/row order exactly.
+pub static ROUTE_CLASSES: std::sync::LazyLock<Vec<RouteClassEntry>> =
+    std::sync::LazyLock::new(build_route_classes);
+
+fn method_matches(entry_method: Option<&Method>, request_method: &Method) -> bool {
+    match entry_method {
+        None => true,
+        // axum `get(...)` routes also serve `HEAD`, so a `GET`
+        // table entry classifies `HEAD` requests on the same
+        // path (preserves the pre-S-08 layer behavior).
+        Some(&Method::GET) => *request_method == Method::GET || *request_method == Method::HEAD,
+        Some(method) => request_method == method,
+    }
+}
+
+fn path_matches(pattern: &str, path: &str) -> bool {
+    let pattern_segments: Vec<&str> = pattern.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    for (index, segment) in pattern_segments.iter().enumerate() {
+        if segment.starts_with("{*") && segment.ends_with('}') {
+            // Trailing wildcard: matches zero or more remaining
+            // segments (only used as the final segment).
+            return true;
+        }
+        let Some(actual) = path_segments.get(index) else {
+            return false;
+        };
+        if segment.starts_with('{') && segment.ends_with('}') {
+            if actual.is_empty() {
+                return false;
+            }
+        } else if *segment != *actual {
+            return false;
+        }
+    }
+    pattern_segments.len() == path_segments.len()
+}
+
+/// Classifies `(method, path)` against [`ROUTE_CLASSES`]: the
+/// first matching entry wins.
+///
+/// Unclassified pairs deny by default as
+/// [`RouteClass::ManagementWrite`] (the most restrictive class),
+/// mirroring Hal0's unclassified→admin rule.
+#[must_use]
+pub fn classify_route(method: &Method, path: &str) -> RouteClass {
+    for entry in ROUTE_CLASSES.iter() {
+        if method_matches(entry.method.as_ref(), method) && path_matches(entry.pattern, path) {
+            return entry.class;
+        }
+    }
+    RouteClass::ManagementWrite
+}
+
+/// Credential tier a request presented, as reported by
+/// `GET /api/v1/auth/status` (`presented_tier`).
+///
+/// This is a tier LABEL only: it never carries key material, and
+/// `Unauthenticated` covers both a missing credential and an
+/// invalid one (no existence oracle — see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresentedTier {
+    /// Loopback bind: the request passed via the loopback
+    /// bypass without any credential check.
+    Loopback,
+    /// No credential presented, an invalid credential, or a
+    /// credential-store lookup failure (fail-closed).
+    Unauthenticated,
+    /// Presented credential matched an API key (in-memory or
+    /// store-backed).
+    ApiKey,
+    /// Presented credential matched the UI token.
+    UiToken,
+}
+
+impl PresentedTier {
+    /// Wire value of this tier in the auth-status payload.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loopback => "loopback",
+            Self::Unauthenticated => "unauthenticated",
+            Self::ApiKey => "api_key",
+            Self::UiToken => "ui_token",
+        }
+    }
+}
+
+/// Maps validation outcomes to a [`PresentedTier`].
+///
+/// Precedence: loopback bypass first (a presented credential is
+/// not consulted on a loopback bind), then `ApiKey` over
+/// `UiToken` when the same presented string matches both.
+#[must_use]
+pub const fn presented_tier_for(
+    bind_loopback: bool,
+    api_key_valid: bool,
+    ui_token_valid: bool,
+) -> PresentedTier {
+    if bind_loopback {
+        PresentedTier::Loopback
+    } else if api_key_valid {
+        PresentedTier::ApiKey
+    } else if ui_token_valid {
+        PresentedTier::UiToken
+    } else {
+        PresentedTier::Unauthenticated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn classify(method: &Method, path: &str) -> RouteClass {
+        classify_route(method, path)
+    }
+
+    #[test]
+    fn public_routes_classify_public() {
+        assert_eq!(classify(&Method::GET, "/healthz"), RouteClass::Public);
+        assert_eq!(
+            classify(&Method::GET, "/api/v1/auth/status"),
+            RouteClass::Public
+        );
+        // SPA fallback: root, client-side routes and assets.
+        assert_eq!(classify(&Method::GET, "/"), RouteClass::Public);
+        assert_eq!(
+            classify(&Method::GET, "/some/spa/route"),
+            RouteClass::Public
+        );
+        assert_eq!(
+            classify(&Method::GET, "/assets/index-abc123.js"),
+            RouteClass::Public
+        );
+        assert!(!RouteClass::Public.requires_credential());
+    }
+
+    #[test]
+    fn inference_routes_classify_inference() {
+        assert_eq!(classify(&Method::GET, "/v1/models"), RouteClass::Inference);
+        assert_eq!(
+            classify(&Method::POST, "/v1/chat/completions"),
+            RouteClass::Inference
+        );
+        assert_eq!(
+            classify(&Method::POST, "/v1/responses"),
+            RouteClass::Inference
+        );
+        assert_eq!(
+            classify(&Method::POST, "/v1/messages"),
+            RouteClass::Inference
+        );
+    }
+
+    #[test]
+    fn management_reads_classify_management_writes_classify_management_write() {
+        // Reads (incl. the telemetry/log SSE streams) are
+        // `Management`; mutating methods on the same paths are
+        // `ManagementWrite` (method-sensitive split).
+        let management = [
+            (Method::GET, "/api/v1/health"),
+            (Method::GET, "/api/v1/doctor"),
+            (Method::GET, "/api/v1/telemetry/stream"),
+            (Method::GET, "/api/v1/slots"),
+            (Method::GET, "/api/v1/slots/slot-1/logs"),
+            (Method::GET, "/api/v1/recipes"),
+            (Method::GET, "/api/v1/runners"),
+            (Method::GET, "/api/v1/routes"),
+            (Method::GET, "/api/v1/routes/my-model"),
+            (Method::GET, "/api/v1/downloads"),
+            (Method::GET, "/api/v1/chats"),
+            (Method::GET, "/api/v1/chats/chat-1"),
+            (Method::GET, "/api/v1/chats/chat-1/messages"),
+            (Method::GET, "/api/v1/prompts"),
+            (Method::GET, "/api/v1/prompts/prompt-1"),
+            (Method::GET, "/api/v1/benchmarks"),
+            (Method::GET, "/api/v1/benchmarks/bench-1"),
+        ];
+        for (method, path) in management {
+            assert_eq!(
+                classify(&method, path),
+                RouteClass::Management,
+                "{method} {path}"
+            );
+        }
+        let management_write = [
+            (Method::POST, "/api/v1/slots/slot-1/pin"),
+            (Method::DELETE, "/api/v1/slots/slot-1"),
+            (Method::POST, "/api/v1/routes"),
+            (Method::POST, "/api/v1/downloads"),
+            (Method::POST, "/api/v1/chats"),
+            (Method::PUT, "/api/v1/chats/chat-1"),
+            (Method::DELETE, "/api/v1/chats/chat-1"),
+            (Method::POST, "/api/v1/chats/chat-1/messages"),
+            (Method::POST, "/api/v1/prompts"),
+            (Method::PUT, "/api/v1/prompts/prompt-1"),
+            (Method::DELETE, "/api/v1/prompts/prompt-1"),
+            (Method::POST, "/api/v1/benchmarks/gate-report"),
+            (Method::POST, "/api/v1/benchmarks"),
+            (Method::DELETE, "/api/v1/benchmarks/bench-1"),
+        ];
+        for (method, path) in management_write {
+            assert_eq!(
+                classify(&method, path),
+                RouteClass::ManagementWrite,
+                "{method} {path}"
+            );
+        }
+        // Explicit S-08 acceptance spot-checks on the table
+        // itself (classification groundwork for S-40).
+        for (method, pattern) in [
+            (Method::DELETE, "/api/v1/slots/{id}"),
+            (Method::POST, "/api/v1/routes"),
+        ] {
+            assert!(
+                ROUTE_CLASSES
+                    .iter()
+                    .any(|entry| entry.method == Some(method.clone())
+                        && entry.pattern == pattern
+                        && entry.class == RouteClass::ManagementWrite),
+                "table must carry {method} {pattern} as ManagementWrite"
+            );
+        }
+    }
+
+    #[test]
+    fn unclassified_routes_deny_by_default_as_management_write() {
+        // Unknown API paths and wrong-method hits on known paths
+        // classify most-restrictively, never as the SPA rule.
+        for (method, path) in [
+            (Method::GET, "/api/v1/unknown"),
+            (Method::POST, "/api/v1/unknown"),
+            (Method::GET, "/v1/unknown"),
+            (Method::POST, "/v1/unknown"),
+            (Method::GET, "/v1/chat/completions"),
+            (Method::DELETE, "/v1/models"),
+            (Method::DELETE, "/api/v1/routes"),
+            (Method::PUT, "/api/v1/slots"),
+            (Method::GET, "/api/v1/slots/slot-1/pin"),
+            // Non-GET SPA paths are not the public fallback; the
+            // fallback handler itself answers 404 (see docs).
+            (Method::POST, "/some/spa/route"),
+            (Method::DELETE, "/"),
+        ] {
+            assert_eq!(
+                classify(&method, path),
+                RouteClass::ManagementWrite,
+                "{method} {path}"
+            );
+        }
+        assert!(RouteClass::ManagementWrite.requires_credential());
+        assert!(RouteClass::Inference.requires_credential());
+        assert!(RouteClass::Management.requires_credential());
+    }
+
+    #[test]
+    fn head_follows_get_options_falls_to_deny_by_default() {
+        // HEAD is served by axum `get(...)` routes, so it takes
+        // the GET entry's class (audit in the module docs).
+        assert_eq!(classify(&Method::HEAD, "/healthz"), RouteClass::Public);
+        assert_eq!(classify(&Method::HEAD, "/v1/models"), RouteClass::Inference);
+        assert_eq!(
+            classify(&Method::HEAD, "/api/v1/auth/status"),
+            RouteClass::Public
+        );
+        assert_eq!(
+            classify(&Method::HEAD, "/api/v1/slots"),
+            RouteClass::Management
+        );
+        assert_eq!(classify(&Method::HEAD, "/"), RouteClass::Public);
+        // OPTIONS: no route registers it. On protected paths
+        // the prefix/default class keeps the pre-S-08 behavior
+        // (credential required under the auth layer, then 405);
+        // on `/healthz` it stays outside the layer (405 public).
+        assert_eq!(
+            classify(&Method::OPTIONS, "/v1/models"),
+            RouteClass::ManagementWrite
+        );
+        assert_eq!(
+            classify(&Method::OPTIONS, "/api/v1/slots"),
+            RouteClass::ManagementWrite
+        );
+        assert_eq!(
+            classify(&Method::OPTIONS, "/api/v1/auth/status"),
+            RouteClass::ManagementWrite
+        );
+    }
+
+    #[test]
+    fn presented_tier_matrix() {
+        // Loopback precedence: presented credentials are not
+        // consulted on a loopback bind.
+        assert_eq!(
+            presented_tier_for(true, false, false),
+            PresentedTier::Loopback
+        );
+        assert_eq!(
+            presented_tier_for(true, true, true),
+            PresentedTier::Loopback
+        );
+        assert_eq!(
+            presented_tier_for(false, false, false),
+            PresentedTier::Unauthenticated
+        );
+        assert_eq!(
+            presented_tier_for(false, true, false),
+            PresentedTier::ApiKey
+        );
+        assert_eq!(
+            presented_tier_for(false, false, true),
+            PresentedTier::UiToken
+        );
+        // Same string matching both: API key wins (documented).
+        assert_eq!(presented_tier_for(false, true, true), PresentedTier::ApiKey);
+        assert_eq!(PresentedTier::Loopback.as_str(), "loopback");
+        assert_eq!(PresentedTier::Unauthenticated.as_str(), "unauthenticated");
+        assert_eq!(PresentedTier::ApiKey.as_str(), "api_key");
+        assert_eq!(PresentedTier::UiToken.as_str(), "ui_token");
+    }
+
+    #[test]
+    fn no_duplicate_method_pattern_classification() {
+        let mut seen: BTreeMap<(String, &'static str), RouteClass> = BTreeMap::new();
+        for entry in ROUTE_CLASSES.iter() {
+            let method = entry
+                .method
+                .as_ref()
+                .map_or_else(|| "*".to_string(), ToString::to_string);
+            if let Some(existing) = seen.insert((method.clone(), entry.pattern), entry.class) {
+                panic!(
+                    "duplicate ROUTE_CLASSES entry for {method} {}: \
+                     {existing:?} vs {:?} (same pattern twice — fix the table)",
+                    entry.pattern, entry.class
+                );
+            }
+        }
+    }
+
+    /// Extracts `(pattern, methods)` per `.route("...", ...)`
+    /// registration from production source (text before the
+    /// first `#[cfg(test)]`, so test fixtures are excluded — the
+    /// S-06 parity-scan convention). The method segment runs to
+    /// the next `.route(` or a router-level terminator
+    /// (`.layer(`/`.merge(`/`.fallback(`/`.with_state(`).
+    fn registered_route_specs(source: &str) -> BTreeSet<(String, Method)> {
+        let production = source
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("source text splits at the test module");
+        let starts: Vec<usize> = production
+            .match_indices(".route(")
+            .map(|(index, _)| index)
+            .collect();
+        let mut specs = BTreeSet::new();
+        for (position, start) in starts.iter().enumerate() {
+            let end = starts
+                .get(position + 1)
+                .copied()
+                .unwrap_or(production.len());
+            let segment = &production[*start..end];
+            let after_open = segment
+                .split_once(".route(")
+                .map(|(_, rest)| rest)
+                .expect("segment starts at .route(");
+            let after_open = after_open.trim_start();
+            let path_literal = after_open
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+                .expect("route registration opens with a path literal");
+            assert!(
+                path_literal.starts_with('/'),
+                "route pattern must be absolute: {path_literal}"
+            );
+            let rest = &after_open[path_literal.len() + 1..];
+            let mut method_text_end = rest.len();
+            for terminator in [".layer(", ".merge(", ".fallback(", ".with_state("] {
+                if let Some(at) = rest.find(terminator) {
+                    method_text_end = method_text_end.min(at);
+                }
+            }
+            let method_text = &rest[..method_text_end];
+            for (token, method) in [
+                ("get(", Method::GET),
+                ("post(", Method::POST),
+                ("put(", Method::PUT),
+                ("delete(", Method::DELETE),
+                ("patch(", Method::PATCH),
+            ] {
+                if method_text.contains(token) {
+                    specs.insert((path_literal.to_string(), method));
+                }
+            }
+        }
+        specs
+    }
+
+    /// CI ratchet (S-08), source-scan parity in the S-06 style:
+    /// every `.route(...)` registration in `lib.rs`/`api.rs`
+    /// must have a `(method, pattern)` row in `ROUTE_CLASSES`,
+    /// and every method-specific, non-wildcard table row must
+    /// correspond to a registration (no stale rows). Adding a
+    /// route without a table row — or a table row for a route
+    /// that does not exist — fails here. Wildcard rows (the
+    /// prefix-deny entries and the SPA catch-all) are exempt
+    /// from the reverse direction by construction and are
+    /// covered by the classification tests above instead.
+    #[test]
+    fn every_registered_route_is_classified_and_vice_versa() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut registered: BTreeSet<(String, Method)> = BTreeSet::new();
+        for relative in ["src/lib.rs", "src/api.rs"] {
+            let path = manifest_dir.join(relative);
+            let source = fs::read_to_string(&path).unwrap_or_else(|error| {
+                panic!("ratchet scan target {relative} unreadable: {error}")
+            });
+            for spec in registered_route_specs(&source) {
+                assert!(
+                    registered.insert(spec.clone()),
+                    "duplicate registration in scan: {spec:?}"
+                );
+            }
+        }
+        assert!(
+            !registered.is_empty(),
+            "ratchet scan found no routes — parser or paths broke"
+        );
+        let table: BTreeSet<(String, Method)> = ROUTE_CLASSES
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .method
+                    .clone()
+                    .map(|method| (entry.pattern.to_string(), method))
+            })
+            .collect();
+        for (pattern, method) in &registered {
+            assert!(
+                table.contains(&(pattern.clone(), method.clone())),
+                "unclassified route registered: {method} {pattern} — \
+                 add a ROUTE_CLASSES row in authz.rs (S-08 ratchet)"
+            );
+        }
+        for entry in ROUTE_CLASSES.iter() {
+            let Some(method) = &entry.method else {
+                continue;
+            };
+            if entry.pattern.contains('*') {
+                continue;
+            }
+            assert!(
+                registered.contains(&(entry.pattern.to_string(), method.clone())),
+                "stale ROUTE_CLASSES row: {method} {} ({:?}) has no \
+                 matching .route(...) registration",
+                entry.pattern,
+                entry.class
+            );
+        }
+        // Ordering guard: prefix-deny rows precede the SPA
+        // catch-all, and the catch-all is last.
+        let last = ROUTE_CLASSES.iter().last().expect("table is non-empty");
+        assert_eq!(last.pattern, "/{*path}");
+        assert_eq!(last.class, RouteClass::Public);
+    }
+}

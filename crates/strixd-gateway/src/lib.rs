@@ -19,9 +19,20 @@
 //! require `Authorization: Bearer <key>` on `/v1/*` and on the
 //! M9 management API (`/api/v1/*`, see [`api`]). For M9 the UI
 //! token is also accepted as a bearer credential on the API
-//! (the same `presented_key_valid` check); a dedicated UI-token
+//! (the same credential check); a dedicated UI-token
 //! scheme is a possible M10 refinement. `/healthz` stays public
 //! for liveness probes.
+//!
+//! Since S-08 the middleware consults the static route-class
+//! table ([`authz::ROUTE_CLASSES`]) first: `Public` routes
+//! (`/healthz`, the SPA fallback and `GET /api/v1/auth/status`)
+//! never require a credential, every other class preserves the
+//! historical one-bit behavior exactly (loopback pass;
+//! non-loopback requires a valid bearer key or UI token). The
+//! `Management`/`ManagementWrite` split is classification-only
+//! groundwork for the S-40 tiers. Unclassified routes deny by
+//! default as `ManagementWrite`; a CI ratchet in [`authz`] fails
+//! when a registered route has no table row.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -58,11 +69,13 @@ use tracing::warn;
 
 pub mod anthropic;
 pub mod api;
+pub mod authz;
 
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
 };
 pub use api::SysfsRoots;
+pub use authz::{PresentedTier, RouteClass, classify_route};
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -1486,27 +1499,47 @@ fn api_key_hashes(api_keys: &[ApiKeyConfig]) -> Vec<String> {
         .collect()
 }
 
-fn presented_key_valid(
-    presented: Option<&str>,
-    api_keys: &[ApiKeyConfig],
-    ui_token: Option<&str>,
-) -> bool {
-    let Some(presented) = presented else {
-        return false;
-    };
+/// Whether `presented` matches any in-memory API key hash.
+/// Every key is compared (no early exit) so the position of a
+/// match does not leak through timing.
+fn api_key_match(presented: &str, api_keys: &[ApiKeyConfig]) -> bool {
     let candidate_hash = sha256_hex(presented);
     let mut valid = false;
     for stored in api_key_hashes(api_keys) {
-        // Compare every key (no early exit) so the position of a
-        // match does not leak through timing.
         valid |= constant_time_eq(candidate_hash.as_bytes(), stored.as_bytes());
     }
-    if let Some(token) = ui_token
-        && !token.is_empty()
-    {
-        valid |= constant_time_eq(presented.as_bytes(), token.as_bytes());
-    }
     valid
+}
+
+/// Whether `presented` matches the configured UI token.
+fn ui_token_match(presented: &str, ui_token: Option<&str>) -> bool {
+    match ui_token {
+        Some(token) if !token.is_empty() => {
+            constant_time_eq(presented.as_bytes(), token.as_bytes())
+        }
+        _ => false,
+    }
+}
+
+/// Credential tier presented to `state` (S-08 auth-status):
+/// loopback bypass first, then in-memory/store API key, then
+/// UI token. Store lookup failures fail closed to
+/// `Unauthenticated` (see `store_key_valid`). Tier semantics
+/// and precedence live in [`authz`].
+pub(crate) async fn presented_tier_for_state(
+    state: &GatewayState,
+    presented: Option<&str>,
+) -> PresentedTier {
+    if is_loopback_bind(&state.bind) {
+        return PresentedTier::Loopback;
+    }
+    let Some(presented) = presented else {
+        return PresentedTier::Unauthenticated;
+    };
+    let in_memory = api_key_match(presented, &state.api_keys);
+    let stored = store_key_valid(state, Some(presented)).await;
+    let ui = ui_token_match(presented, state.ui_token.as_deref());
+    authz::presented_tier_for(false, in_memory || stored, ui)
 }
 
 /// Builds [`ApiKeyConfig`]s from plaintext bearer keys.
@@ -2199,7 +2232,7 @@ async fn store_key_valid(state: &GatewayState, presented: Option<&str>) -> bool 
 
 /// Extracts the token from an `Authorization` header value,
 /// accepting the `Bearer` scheme case-insensitively (RFC 6750).
-fn bearer_token(value: &str) -> Option<&str> {
+pub(crate) fn bearer_token(value: &str) -> Option<&str> {
     let mut parts = value.trim().splitn(2, char::is_whitespace);
     let scheme = parts.next()?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -2213,6 +2246,17 @@ async fn require_auth(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    // S-08: the static route-class table decides whether a
+    // credential is required at all. `Public` passes outright;
+    // every other class (including the deny-by-default
+    // `ManagementWrite` for unclassified routes) preserves the
+    // historical one-bit behavior below exactly — the
+    // Management/ManagementWrite split is classification-only
+    // groundwork for S-40 (see `authz`).
+    let class = classify_route(request.method(), request.uri().path());
+    if !class.requires_credential() {
+        return next.run(request).await;
+    }
     if is_loopback_bind(&state.bind) {
         return next.run(request).await;
     }
@@ -2222,10 +2266,10 @@ async fn require_auth(
         .and_then(|value| value.to_str().ok())
         .and_then(bearer_token)
         .filter(|token| !token.is_empty());
-    if presented_key_valid(presented, &state.api_keys, state.ui_token.as_deref()) {
-        return next.run(request).await;
-    }
-    if store_key_valid(&state, presented).await {
+    let in_memory_valid = presented.is_some_and(|token| {
+        api_key_match(token, &state.api_keys) || ui_token_match(token, state.ui_token.as_deref())
+    });
+    if in_memory_valid || store_key_valid(&state, presented).await {
         return next.run(request).await;
     }
     // `/v1/messages` clients get the `Anthropic` error envelope
@@ -2247,12 +2291,15 @@ pub fn build_router() -> Router {
 
 /// Builds the full gateway router for `state`.
 ///
-/// `/healthz` is always public. The auth middleware applies to
-/// `/v1/*` and to the management API (`/api/v1/*`, see [`api`]):
-/// loopback binds pass through, non-loopback binds require a
-/// valid bearer key (in-memory or store-backed) or the UI token
-/// presented as a bearer credential. Unmatched non-API `GET`s
-/// fall back to the embedded `WebUI` SPA (`index.html`).
+/// `/healthz` and `GET /api/v1/auth/status` are always public
+/// (the status surface carries no secrets; see [`api`]). The
+/// auth middleware applies to `/v1/*` and to the management API
+/// (`/api/v1/*`, see [`api`]) and consults
+/// [`authz::ROUTE_CLASSES`] (S-08): loopback binds pass through,
+/// non-loopback binds require a valid bearer key (in-memory or
+/// store-backed) or the UI token presented as a bearer
+/// credential. Unmatched non-API `GET`s fall back to the
+/// embedded `WebUI` SPA (`index.html`).
 pub fn build_router_with_state(state: &GatewayState) -> Router {
     let v1 = Router::new()
         .route("/v1/models", get(list_models))
@@ -2264,8 +2311,15 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());
+    // The auth-status surface is public (outside the auth
+    // layer) but its handler reads gateway state, so it gets
+    // its own `with_state` router before merging.
+    let status = Router::new()
+        .route("/api/v1/auth/status", get(api::auth_status))
+        .with_state(state.clone());
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(status)
         .merge(v1)
         .merge(api::router(state))
         .fallback(api::spa_fallback)
