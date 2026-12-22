@@ -3662,3 +3662,14 @@ gates (`fmt --check`, clippy `-D warnings`, `cargo test
 host's PATH — see the commit message / PR for the verbatim trimmed
 output. `dpkg-deb` is also absent on this host, which is why the
 package gate parses the ar/tar with stdlib python instead.
+
+**WAIVER GRANTED (user decision 2026-12-21, relayed via
+Depth-0):** the literal acceptance criterion "upstream
+`redaction_shapes.json` corpus passes" is waived for S-11
+closure. Substitute evidence: this authored pattern-family
+corpus, the packed/escaped/glued-prefix regressions, the
+reviewer-re-timed quadratic fix (16.5s → ~3.8ms on the 200k
+input), and the final-round packed-`client_id` idempotency +
+escaped-quote name fixes. The upstream corpus is NOT claimed
+to pass; the waiver is terminal for this criterion (not a
+deferral). Recorded on PR #106 and issue #37.
