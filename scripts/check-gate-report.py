@@ -172,11 +172,12 @@ def _collect_rows(document: dict, errors: list[str]) -> list[dict] | None:
         if result not in ("pass", "fail"):
             errors.append('verified-gate report: result must be "pass" or "fail"')
         named = _named_checks(document, errors)
-        if named:
-            return named
-        if isinstance(runner_id, str) and runner_id and result in ("pass", "fail"):
-            return [{"name": runner_id, "status": result}]
-        return []
+        synthesized = (
+            [{"name": runner_id, "status": result}]
+            if isinstance(runner_id, str) and runner_id and result in ("pass", "fail")
+            else []
+        )
+        return synthesized + named
     return None
 
 

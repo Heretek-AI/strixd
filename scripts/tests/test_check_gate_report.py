@@ -290,6 +290,27 @@ class SiblingShapeTests(unittest.TestCase):
         result = run_checker(document, "--require", "bench-hardware")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_sibling_fail_result_with_passing_named_checks_fails(self):
+        # Regression (S-15 review, medium): the synthesized
+        # {runner_id, result} row must survive alongside named
+        # checks -- a sibling "fail" result can never exit 0 just
+        # because metrics.checks rows pass.
+        document = self.sibling(
+            result="fail",
+            metrics={"checks": [{"name": "cargo-test", "status": "pass"}]},
+        )
+        result = run_checker(document, "--require", "cargo-test")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("failed row", result.stderr)
+
+    def test_sibling_pass_result_with_passing_named_checks_passes(self):
+        document = self.sibling(
+            result="pass",
+            metrics={"checks": [{"name": "cargo-test", "status": "pass"}]},
+        )
+        result = run_checker(document, "--require", "cargo-test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_sibling_metrics_checks_skipped_required_fails(self):
         document = self.sibling(
             metrics={"checks": [{"name": "cargo-test", "status": "skip"}]}

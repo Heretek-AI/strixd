@@ -94,6 +94,9 @@ class GrammarInvalidTests(unittest.TestCase):
         "",  # empty
         "release-1.2.3",  # prefixed
         "v1.2.3 ",  # trailing whitespace
+        "v1٢.3.4",  # non-ASCII (Arabic-Indic) digit: semver is ASCII-only
+        "v١.2.3",  # non-ASCII leading digit
+        "v1.2.3-rc.١",  # non-ASCII digit in the sequence number
     ]
 
     def test_invalid_tags_rejected_naming_grammar(self):
@@ -213,6 +216,21 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("vX.Y.Z", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_huge_digit_tag_is_clean_grammar_error_not_traceback(self):
+        # Regression (S-15 review, low): Python's int digit limit
+        # raises ValueError on a 5000-digit component; the CLI must
+        # surface the grammar reason on stderr (exit 1), never a
+        # traceback.
+        huge = "v" + "1" * 5000 + ".2.3"
+        with self.assertRaises(InvalidTagError):
+            ReleasePolicy.from_tag(huge)
+        with self.assertRaises(InvalidTagError):
+            ReleasePolicy.from_tag("v1.2.3-rc." + "9" * 5000)
+        result = run_cli("--check", huge)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("vX.Y.Z", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_plain_mode_invalid_tag_exits_nonzero_with_reason(self):
         result = run_cli("1.2.3")

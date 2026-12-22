@@ -10,8 +10,10 @@ error names this grammar):
     vX.Y.Z                      stable
     vX.Y.Z-(alpha|beta|rc).N    preview (GitHub prerelease)
 
-* ``X``, ``Y``, ``Z`` and ``N`` are decimal integers with no leading
-  zeros (semver clean: ``0`` itself is allowed, ``01`` is not).
+* ``X``, ``Y``, ``Z`` and ``N`` are ASCII decimal integers with no
+  leading zeros (semver clean: ``0`` itself is allowed, ``01`` is
+  not; non-ASCII digits are rejected, never normalized). Absurdly
+  long digit strings are a grammar error, not a traceback.
 * Build metadata (``v1.2.3+build``) is REJECTED, not stripped: two
   distinct tags could otherwise carry the same packaged version
   (``STRIXD_VERSION`` derives from the tag in ``release.yml``), which
@@ -69,7 +71,7 @@ GRAMMAR = "vX.Y.Z[-(alpha|beta|rc).N] with no leading zeros; build metadata is r
 # release-check.sh schema-floor gate fails closed on drift.
 SCHEMA_FLOOR = 3
 
-_NUM = r"(0|[1-9]\d*)"
+_NUM = r"(0|[1-9][0-9]*)"
 _STABLE_RE = re.compile(rf"^v(?P<major>{_NUM})\.(?P<minor>{_NUM})\.(?P<patch>{_NUM})$")
 _PREVIEW_RE = re.compile(
     rf"^v(?P<major>{_NUM})\.(?P<minor>{_NUM})\.(?P<patch>{_NUM})"
@@ -90,11 +92,21 @@ def _grammar_error(value: str, what: str) -> InvalidTagError:
     )
 
 
-def _tuple_of(match: re.Match) -> tuple[int, int, int]:
+def _int_component(text: str, value: str, what: str) -> int:
+    # int() accepts non-ASCII digits (the regexes now forbid them)
+    # and raises ValueError past Python's digit limit (3.11+): map
+    # both onto the grammar error instead of leaking a traceback.
+    try:
+        return int(text)
+    except ValueError:
+        raise _grammar_error(value, what) from None
+
+
+def _tuple_of(match: re.Match, value: str, what: str) -> tuple[int, int, int]:
     return (
-        int(match.group("major")),
-        int(match.group("minor")),
-        int(match.group("patch")),
+        _int_component(match.group("major"), value, what),
+        _int_component(match.group("minor"), value, what),
+        _int_component(match.group("patch"), value, what),
     )
 
 
@@ -108,7 +120,7 @@ def parse_current_stable(value: str) -> tuple[int, int, int]:
     match = _CURRENT_RE.fullmatch(value)
     if match is None:
         raise _grammar_error(value, "current stable version")
-    return _tuple_of(match)
+    return _tuple_of(match, value, "current stable version")
 
 
 @dataclass(frozen=True)
@@ -158,7 +170,7 @@ class ReleasePolicy:
                 is_stable=False,
                 is_prerelease=True,
                 prerelease_stage=preview.group("stage"),
-                prerelease_seq=int(preview.group("seq")),
+                prerelease_seq=_int_component(preview.group("seq"), tag, "release tag"),
                 pointer="preview",
                 pointer_reason="preview",
                 github_latest=False,
@@ -167,7 +179,7 @@ class ReleasePolicy:
 
         stable = _STABLE_RE.fullmatch(tag)
         if stable is not None:
-            base_tuple = _tuple_of(stable)
+            base_tuple = _tuple_of(stable, tag, "release tag")
             base = ".".join(str(part) for part in base_tuple)
             if current_tuple is None:
                 pointer: str | None = "stable"

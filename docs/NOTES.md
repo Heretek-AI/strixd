@@ -3498,7 +3498,10 @@ carry the eligibility decision into `gh release create` flags.
 **Policy grammar decisions (`scripts/release-policy.py`, stdlib
 only):** stable `vX.Y.Z`; preview `vX.Y.Z-(alpha|beta|rc).N` (the
 accepted suffix set; `alpha.0` valid). All numeric components
-reject leading zeros (semver). Build metadata (`v1.2.3+build`) is
+reject leading zeros (semver) and are ASCII-only (`[0-9]`;
+non-ASCII digits rejected, never normalized); absurdly long digit
+strings are a clean grammar error, never an int-overflow
+traceback. Build metadata (`v1.2.3+build`) is
 REJECTED, not stripped — two tags could otherwise share one
 packaged `STRIXD_VERSION` and defeat version equality, which is
 the point of the module. `-nightly.*`/`-dev.*` are rejected for
@@ -3517,8 +3520,12 @@ decides idempotent-skip vs fail; the policy layer never moves a
 pointer onto the same version). `current_stable=None` (not told)
 keeps a stable tag pointer-eligible (Hal0 precedent); the workflow
 always supplies the line when releases exist (highest stable tag
-by numeric tuple via the policy module itself — release-list order
-is creation order, so a later-created backport must not win).
+by numeric tuple via the policy module itself over
+`gh release list --limit 1000` — release-list order is creation
+order, so a later-created backport must not win; residual: beyond
+1000 release creations the true maximum could fall outside the
+window and mis-set `--latest` on an older-line publish — revisit
+with pagination if the release count ever approaches that).
 `current_stable` itself must be a clean final `X.Y.Z` (leading `v`
 allowed); a prerelease current line is an error.
 `SCHEMA_FLOOR = 3` duplicates `schema_version()` in
