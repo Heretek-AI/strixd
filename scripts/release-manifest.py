@@ -69,7 +69,12 @@ from pathlib import Path
 # --- Pinned signing identity (S-16; confirmed 2026-12-21) ----------
 # The single program identity, shared in pattern/bundle format with
 # strixd-runners (S-43). cosign keyless sign-blob --bundle only.
-SIGNER_IDENTITY = "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
+# This is the Fulcio certificate URI SAN (cosign verify-blob
+# --certificate-identity matches the SAN, which Fulcio sets to the
+# GitHub job-workflow URL), NOT the OIDC `repo:...` subject claim.
+SIGNER_IDENTITY = (
+    "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
+)
 SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
 
 MANIFEST_SCHEMA_VERSION = 1
@@ -126,49 +131,56 @@ def channel_file_for_policy(policy: dict) -> str | None:
     raise ManifestError(f"unknown release channel: {channel!r}")
 
 
-def _version_tuple(tag: str) -> tuple[int, int, int]:
-    policy = release_policy.ReleasePolicy.from_tag(tag)
-    return tuple(int(part) for part in policy.base_version.split("."))
+def _previous_in_creation_order(
+    tag: str, tags_creation_order, is_eligible
+) -> str | None:
+    """First eligible tag created before *tag*, or ``None``.
 
-
-def previous_stable_tag(tag: str, stable_tags) -> str | None:
-    """Highest stable tag strictly older than *tag*, or ``None``."""
-    target = _version_tuple(tag)
-    best: str | None = None
-    best_tuple: tuple[int, int, int] | None = None
-    for candidate in stable_tags:
+    *tags_creation_order* is ``gh release list`` output (newest
+    created first). Entries created after *tag* (those listed
+    before it) are skipped: the predecessor boundary is fixed at
+    *tag*'s creation, so a backport published later can never
+    change an already-signed release's ``upgrade_from`` on
+    redispatch. If *tag* is absent from the list the boundary
+    cannot be established and ``None`` is returned.
+    """
+    seen_target = False
+    for candidate in tags_creation_order:
+        if candidate == tag:
+            seen_target = True
+            continue
+        if not seen_target:
+            continue
         try:
             policy = release_policy.ReleasePolicy.from_tag(candidate)
         except release_policy.InvalidTagError:
             continue
-        if not policy.is_stable or policy.tag == tag:
-            continue
-        candidate_tuple = _version_tuple(policy.tag)
-        if candidate_tuple >= target:
-            continue
-        if best_tuple is None or candidate_tuple > best_tuple:
-            best = policy.tag
-            best_tuple = candidate_tuple
-    return best
+        if is_eligible(policy):
+            return policy.tag
+    return None
+
+
+def previous_stable_tag(tag: str, stable_tags_creation_order) -> str | None:
+    """Stable tag created immediately before *tag*, or ``None``.
+
+    Creation-order boundary (see :func:`_previous_in_creation_order`):
+    stable across redispatches even when an older-line backport is
+    published after *tag*.
+    """
+    return _previous_in_creation_order(
+        tag, stable_tags_creation_order, lambda policy: policy.is_stable
+    )
 
 
 def previous_preview_tag(tag: str, preview_tags_creation_order) -> str | None:
-    """Newest-created preview tag other than *tag*, or ``None``.
+    """Preview tag created immediately before *tag*, or ``None``.
 
-    ``gh release list`` output is creation order (newest first), so
-    the first entry that parses as a preview and is not *tag* is the
-    previous nightly-Channel release.
+    Same creation-order boundary as :func:`previous_stable_tag`:
+    previews created after *tag* are skipped, never selected.
     """
-    for candidate in preview_tags_creation_order:
-        if candidate == tag:
-            continue
-        try:
-            policy = release_policy.ReleasePolicy.from_tag(candidate)
-        except release_policy.InvalidTagError:
-            continue
-        if policy.channel == "preview":
-            return policy.tag
-    return None
+    return _previous_in_creation_order(
+        tag, preview_tags_creation_order, lambda policy: policy.channel == "preview"
+    )
 
 
 def asset_filenames(version: str) -> tuple[str, str]:

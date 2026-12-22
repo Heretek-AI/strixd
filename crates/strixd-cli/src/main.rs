@@ -791,9 +791,11 @@ async fn run_serve(bind: &str) -> Result<()> {
 /// (S-16, issue #41): the single program identity, confirmed
 /// 2026-12-21. Bundles only (`sign-blob --bundle`); no legacy
 /// `.sig`/`.crt`. The same constants are pinned in
-/// `scripts/release-manifest.py` and `release.yml`.
+/// `scripts/release-manifest.py` and `release.yml`. This is the
+/// Fulcio certificate URI SAN (cosign `--certificate-identity`
+/// matches the SAN), not the OIDC `repo:...` subject claim.
 pub(crate) const CHANNEL_SIGNER_IDENTITY: &str =
-    "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main";
+    "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main";
 
 /// Pinned OIDC issuer for the keyless certificates above.
 pub(crate) const CHANNEL_SIGNER_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -1617,7 +1619,7 @@ mod tests {
         );
         assert_eq!(
             CHANNEL_SIGNER_IDENTITY,
-            "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
+            "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
         );
         assert_eq!(
             CHANNEL_SIGNER_ISSUER,

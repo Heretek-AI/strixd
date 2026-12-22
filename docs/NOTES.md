@@ -3683,7 +3683,10 @@ single program identity — cosign **3.1.7** keyless
 survives certificate expiry; **no** legacy `.sig`/`.crt` pair),
 issuer `https://token.actions.githubusercontent.com`, core subject
 exactly
-`repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main`.
+`https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main`
+(the Fulcio certificate URI SAN, which is what cosign
+`--certificate-identity` matches; the `repo:…` spelling is the
+GitHub OIDC subject claim, not the SAN — corrected in review).
 Same bundle format and verifier pattern as the runners sibling
 (`sign-blob --bundle` + `verify-blob --bundle
 --certificate-identity … --certificate-oidc-issuer …`, pinned
@@ -3737,8 +3740,10 @@ manifest by design (it moves no pointer). Fields: `schema_version`
 naming), `signer_identity`/`signer_issuer` (the pinned constants),
 `min_schema_version` (`SCHEMA_FLOOR` imported from
 `release-policy.py` — one floor, drift-checked by the release
-ritual), `upgrade_from` (stable: highest strictly older stable
-tag; nightly: newest-created older preview; else `null`), and
+ritual), `upgrade_from` (both channels: the eligible tag created
+immediately before this tag — a creation-order boundary fixed at
+this tag's creation, so later backports cannot change it on
+redispatch; else `null`), and
 `published_at` (the release API's `published_at`, so idempotent
 re-dispatches regenerate byte-identical manifests — deliberate,
 see the upload step). **Deviation from the issue sketch:**

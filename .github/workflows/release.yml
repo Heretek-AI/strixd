@@ -587,7 +587,11 @@ jobs:
               errors.append("SHA256SUMS.txt missing from the published asset set")
           else:
               for line in sums_path.read_text(encoding="utf-8").splitlines():
-                  match = re.fullmatch(r"([0-9a-f]{64})[ *](.+)", line)
+                  # sha256sum emits "<digest>  <name>" (text) or
+                  # "<digest> *<name>" (binary): consume BOTH
+                  # delimiter chars (space + marker), or the
+                  # captured filename gains a leading space/'*'.
+                  match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
                   if match is None:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
@@ -709,7 +713,7 @@ jobs:
           manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
           cosign sign-blob --bundle "$manifest.bundle" --yes "$manifest" >/dev/null
           cosign verify-blob --bundle "$manifest.bundle" \
-            --certificate-identity 'repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main' \
+            --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "$manifest"
           echo "signed and self-verified: $CHANNEL_FILE (+ bundle)"
@@ -742,7 +746,7 @@ jobs:
               --pattern "$CHANNEL_FILE" --pattern "$CHANNEL_FILE.bundle" \
               --dir "$existing_dir"
             cosign verify-blob --bundle "$existing_dir/$CHANNEL_FILE.bundle" \
-              --certificate-identity 'repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main' \
+              --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "$existing_dir/$CHANNEL_FILE"
             if ! cmp -s "$manifest" "$existing_dir/$CHANNEL_FILE"; then
@@ -1022,7 +1026,7 @@ jobs:
           manifest_path = verify_dir / channel_file
           bundle_path = verify_dir / (channel_file + ".bundle")
 
-          identity = "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
+          identity = "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
           result = subprocess.run(
               [
                   "cosign",

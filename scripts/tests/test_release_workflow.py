@@ -172,19 +172,25 @@ class VerifyStepTests(unittest.TestCase):
         # Regression (S-15 review): sha256sum writes two delimiter
         # characters (space + text/binary marker). A single-char
         # class leaves a leading space/'*' in the captured filename.
+        # Regression (S-16 review): EVERY SHA256SUMS parser in the
+        # workflow must consume both characters (the sign-channel
+        # parser captured ' strixd'); sha256sum never emits a lone
+        # single-space delimiter, so both forms are two characters.
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        found = re.search(r're\.fullmatch\(r"([^"]+)"', workflow)
-        self.assertIsNotNone(found, "verify step regex not found")
-        pattern = found.group(1)
-        compiled = re.compile(pattern)
+        patterns = re.findall(r're\.fullmatch\(r"([^"]+)"', workflow)
+        self.assertGreaterEqual(
+            len(patterns), 2, "expected sign + verify SHA256SUMS parsers"
+        )
         digest = "a" * 64
-        for line, filename in (
-            (f"{digest}  strixd", "strixd"),  # text mode: two spaces
-            (f"{digest} *strixd", "strixd"),  # binary mode: space + '*'
-        ):
-            parsed = compiled.fullmatch(line)
-            self.assertIsNotNone(parsed, line)
-            self.assertEqual(parsed.group(2), filename, line)
+        for pattern in patterns:
+            compiled = re.compile(pattern)
+            for line, filename in (
+                (f"{digest}  strixd", "strixd"),  # text mode: two spaces
+                (f"{digest} *strixd", "strixd"),  # binary mode: space + '*'
+            ):
+                parsed = compiled.fullmatch(line)
+                self.assertIsNotNone(parsed, f"{pattern}: {line}")
+                self.assertEqual(parsed.group(2), filename, f"{pattern}: {line}")
 
     def test_verify_block_accepts_correct_publication(self):
         block = _extract_verify_block(WORKFLOW.read_text(encoding="utf-8"))
