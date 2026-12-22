@@ -13,15 +13,23 @@ A versioned, ROCm-pinned packaged build of an **Engine** — published as a nati
 _Avoid_: Image, binary, build
 
 **Recipe**:
-A declarative model definition that binds model weights (and optional overlays, drafters, vision encoders, or NVMe engrams) to an **Engine**, expected unified-RAM footprint, and launch flags.
+A declarative model definition that binds model weights (and optional overlays, drafters, vision encoders, or NVMe engrams) to an **Engine** and its expected unified-RAM footprint.
 _Avoid_: Pack, profile, model config
+
+**Tune**:
+A reusable, named launch configuration — context length and launch flags — bound to a **Recipe** by an **Assignment**; the same **Recipe** under different **Tunes** runs differently.
+_Avoid_: Profile, preset
+
+**Assignment**:
+A persistent, named binding of a **Recipe** to a **Tune** (with placement intent such as pinning); a **Route** alias resolves through exactly one **Assignment**, and swapping the **Recipe** or **Tune** behind the name leaves clients untouched.
+_Avoid_: Slot (a live process, not the persistent binding), binding
 
 **Slot**:
 A live, supervised **Engine** process or container actively serving a loaded **Recipe** within the host's unified-RAM budget.
 _Avoid_: Instance, worker, pod
 
 **Route**:
-A stable API model alias exposed on the `/v1/*` gateway that maps incoming inference requests to one or more **Recipes**.
+A stable API model alias exposed on the `/v1/*` gateway that maps incoming inference requests to one **Assignment**.
 _Avoid_: Endpoint, mapping
 
 **Channel**:
