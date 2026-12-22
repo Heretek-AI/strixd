@@ -4317,3 +4317,18 @@ for Depth-0/user (sentinel home, tune engine constraint,
 override granularity, `/v1/models` identity, catalog embedding,
 toggle names). Gate: `check-drift --all`, scripts unittest,
 cargo test — see commit report.
+
+**Acceptance (2026-12-22, user decision via Depth-0):**
+ADR-0005 flipped Proposed → Accepted with all six open
+questions resolved to the ADR recommendations (sentinel home
+= Tune; `Tune.engine` nullable-any; `extra_args` override =
+replace-whole-vector; `/v1/models` identity = Assignment
+name; `tunes[]` embedded in `catalog.v2`; reserved toggle
+names `vision`/`speculation`/`enable_thinking` adopted now,
+semantics per-Engine in S-26/S-27). The §4 glossary diff is
+applied verbatim to `GLOSSARY.md` (Recipe slimmed; Tune and
+Assignment added; Route → one Assignment; Slot unchanged)
+and the drift pin in `scripts/check-drift.py` updated in
+lockstep (`ce55f6f1…c04e`); sibling repos receive identical
+text via their leads (Depth-0 relay; not edited here). S-25,
+S-26, and S-27 are unblocked.

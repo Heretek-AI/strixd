@@ -1,13 +1,19 @@
 # Assignment and Tune ownership: slim Recipe, persistent binding, live Slot
 
-Status: Proposed
+Status: Accepted (2026-12-22, user decision via Depth-0)
 Amends: —
 Supersedes: —
 
-> Spike record (S-58, issue #77). **Proposed**, not Accepted:
-> acceptance is the Depth-0/user decision this document is for.
-> `GLOSSARY.md` stays byte-identical (pinned hash untouched);
-> §4 carries the exact proposed text. No code accompanies it.
+> Spike record (S-58, issue #77). Accepted 2026-12-22 by user
+> decision relayed via Depth-0, with all six open questions
+> resolved to the recommendations below (sentinel home = Tune;
+> `Tune.engine` nullable-any; `extra_args` override =
+> replace-whole-vector; `/v1/models` identity = Assignment
+> name; `tunes[]` embedded in `catalog.v2`; reserved toggle
+> names `vision`/`speculation`/`enable_thinking` adopted now,
+> semantics per-Engine in S-26/S-27). The §4 glossary diff is
+> applied identically in this change (pin updated in
+> lockstep). No code accompanies this ADR.
 > Hal0 evidence is cited by path in the pinned Hal0 tree
 > (`docs/adr/0029-profile-centric-config.md`,
 > `docs/adr/0045-slots-carry-a-sparse-tune-override-table.md`).
@@ -288,11 +294,11 @@ records at cutover (release-note it).
 6. Adopt Hal0 toggle names (`vision`, `speculation`,
    `enable_thinking`) now, or derive per-Engine in S-26/27?
 
-## Proposed glossary diff
+## Glossary diff (applied on acceptance)
 
-Exact proposed text, **not applied here** — applied identically
-in all three repos with the pin updated in lockstep only if
-accepted. Slot shown unchanged for completeness.
+Exact text, applied identically in all three repos with the
+pin updated in lockstep (2026-12-22). Slot shown unchanged
+for completeness.
 
 ```diff
  **Recipe**:
