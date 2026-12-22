@@ -139,6 +139,176 @@ jobs:
           printf '%s\n' "${files[@]}"
           shellcheck "${files[@]}"
 
+  # S-17 acceptance: CI asserts nfpm package contents (binary +
+  # unit paths) on every PR, without a full release. A placeholder
+  # payload stands in for the binary — nfpm packages whatever bytes
+  # are at ./target/release/strixd, and this job asserts PATHS and
+  # maintainer scripts, not binary content. The real binary is
+  # packaged by release.yml on tags.
+  package-contents:
+    name: Package contents (nfpm deb+rpm paths, S-17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pinned nfpm 2.49.2, SHA-256 verified (same pin/hashes as release.yml).
+      - name: Install nfpm 2.49.2 (SHA-256 verified)
+        env:
+          NFPM_VERSION: "2.49.2"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+              sum="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+              ;;
+            aarch64 | arm64)
+              asset="nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz"
+              sum="c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+            -o "$tmp/nfpm.tar.gz" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/nfpm.tar.gz" -C "$tmp" nfpm
+          sudo install -m 0755 "$tmp/nfpm" /usr/local/bin/nfpm
+          nfpm --version
+
+      - name: Build deb+rpm with placeholder payload and assert contents
+        env:
+          STRIXD_VERSION: "0.0.0"
+        run: |
+          set -euo pipefail
+          # rpm query tools for the .rpm assertions below.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm > /dev/null
+          mkdir -p target/release "$RUNNER_TEMP/pkg"
+          printf '#!/bin/sh\nexit 0\n' > target/release/strixd
+          chmod +x target/release/strixd
+          nfpm pkg --config packaging/nfpm.yaml --packager deb \
+            --target "$RUNNER_TEMP/pkg/strixd.deb"
+          nfpm pkg --config packaging/nfpm.yaml --packager rpm \
+            --target "$RUNNER_TEMP/pkg/strixd.rpm"
+
+          echo "== .deb file list"
+          dpkg-deb -c "$RUNNER_TEMP/pkg/strixd.deb" | tee "$RUNNER_TEMP/pkg/deb-list.txt"
+          grep -Fq "./usr/bin/strixd" "$RUNNER_TEMP/pkg/deb-list.txt"
+          grep -Fq "./usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"
+          if grep -Fq "usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"; then
+            echo "ERROR: .deb still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
+            exit 1
+          fi
+
+          echo "== .deb maintainer scripts (postinst/prerm/postrm must drive systemctl)"
+          mkdir -p "$RUNNER_TEMP/pkg/deb-control"
+          dpkg-deb -e "$RUNNER_TEMP/pkg/strixd.deb" "$RUNNER_TEMP/pkg/deb-control"
+          for script in postinst prerm postrm; do
+            test -f "$RUNNER_TEMP/pkg/deb-control/$script"
+            grep -Fq "systemctl" "$RUNNER_TEMP/pkg/deb-control/$script"
+            echo "deb $script: present, drives systemctl"
+          done
+          # PR #111 review: deb start/stop must route through the
+          # policy-rc.d-aware helper when present (direct systemctl
+          # bypasses an operator denial); the systemctl fallback
+          # stays for rpm hosts without the helper.
+          grep -Fq "deb-systemd-invoke restart strixd.service" "$RUNNER_TEMP/pkg/deb-control/postinst"
+          grep -Fq "deb-systemd-invoke start strixd.service" "$RUNNER_TEMP/pkg/deb-control/postinst"
+          grep -Fq "deb-systemd-invoke stop strixd.service" "$RUNNER_TEMP/pkg/deb-control/prerm"
+          grep -Fq "systemctl start strixd.service" "$RUNNER_TEMP/pkg/deb-control/postinst"
+          grep -Fq "systemctl stop strixd.service" "$RUNNER_TEMP/pkg/deb-control/prerm"
+          echo "deb maintainer scripts: policy-aware helper routing present, systemctl fallback kept"
+          # PR #111 review (systemd minimum): the unit sets the
+          # directory env vars explicitly and documents >= 244,
+          # and the README EnvironmentFile example carries no
+          # inline comment (systemd only ignores lines whose
+          # first character is #).
+          grep -Fq "Environment=STATE_DIRECTORY=/var/lib/strixd" packaging/strixd.service
+          grep -Fq "Environment=CONFIGURATION_DIRECTORY=/etc/strixd" packaging/strixd.service
+          grep -Fq "systemd ≥ 244" README.md
+          if grep -Eq 'EnvironmentFile=/etc/strixd/strixd\.env[[:space:]]+#' README.md; then
+            echo "ERROR: README EnvironmentFile example has an inline comment systemd would treat as a filename" >&2
+            exit 1
+          fi
+          # PR #111 review round 3+4 (migration runbook): snapshot in
+          # a private temp dir from the XDG-effective source guarded
+          # by an existence test; .backup fed on stdin with .bail on
+          # and a dot-command-escaped path (argv/.backup-string forms
+          # break on whitespace in TMPDIR); fail-fast before removal;
+          # destination backup glob expanded inside sudo sh -c into a
+          # rollback dir outside \$snapdir; ownership via sudo stat
+          # -Lc %u/%g (dereferenced numeric IDs, not the symlink's);
+          # config source via the CLI XDG_CONFIG_HOME rule.
+          grep -Fq 'src="${XDG_DATA_HOME:-$HOME/.local/share}/strixd/strixd.db"' README.md
+          grep -Fq 'test -f "$src"' README.md
+          grep -Fq 'snapdir="$(mktemp -d)"' README.md
+          grep -Fq "printf '.bail on\\n.backup %s\\n' \"\$snapq\" | sqlite3 \"\$src\" || exit 1" README.md
+          grep -Fq 'test -s "$snap"' README.md
+          grep -Fq 'destbak="$(mktemp -d)"' README.md
+          grep -Fq "for f in /var/lib/strixd/strixd.db*; do [ -e \"\$f\" ] || continue; cp -a \"\$f\" \"\$1/\" || exit 1; done" README.md
+          grep -Fq "destination backup failed; keeping \$destbak, not removing anything" README.md
+          grep -Fq "install failed; keep \$snapdir and do not start the service" README.md
+          grep -Fq '/var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm' README.md
+          grep -Fq 'sudo stat -Lc %u /var/lib/strixd' README.md
+          grep -Fq 'sudo stat -Lc %g /var/lib/strixd' README.md
+          grep -Fq 'cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"' README.md
+          grep -Fq 'test -f "$cfg"' README.md
+          if grep -Fq 'sqlite3 ~/.local/share/strixd/strixd.db' README.md; then
+            echo "ERROR: README migration backup ignores \$XDG_DATA_HOME (CLI uses it ahead of ~/.local/share)" >&2
+            exit 1
+          fi
+          if grep -Fq '".backup /tmp/strixd.db"' README.md; then
+            echo "ERROR: README migration snapshot goes to a world-accessible path instead of a mktemp -d directory" >&2
+            exit 1
+          fi
+          if grep -Fq 'sqlite3 "$src" ".backup' README.md; then
+            echo "ERROR: README .backup as a command-string argument breaks on whitespace in the snapshot path (use stdin + .bail on)" >&2
+            exit 1
+          fi
+          if grep -Fq 'sudo cp -a /var/lib/strixd/strixd.db*' README.md; then
+            echo "ERROR: README destination backup glob expands in the unprivileged shell (use sudo sh -c)" >&2
+            exit 1
+          fi
+          if grep -Fq "sudo sh -c 'cp -a /var/lib/strixd/strixd.db* \"\$1/\"' _ \"\$destbak\"" README.md; then
+            echo "ERROR: README destination backup is ungated (rm would run after a failed cp) and fails fresh installs" >&2
+            exit 1
+          fi
+          if grep -Eq 'stat -c %(U|G) /var/lib/strixd' README.md; then
+            echo "ERROR: README ownership lookup reads the /var/lib/strixd symlink itself (use sudo stat -Lc %u/%g)" >&2
+            exit 1
+          fi
+          if grep -Fq '~/.config/strixd/config.toml /etc/strixd/config.toml' README.md; then
+            echo "ERROR: README config source ignores \$XDG_CONFIG_HOME (CLI uses it ahead of ~/.config)" >&2
+            exit 1
+          fi
+
+          echo "== .rpm file list"
+          rpm -qpl "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-list.txt"
+          grep -Fxq "/usr/bin/strixd" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          grep -Fxq "/usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          if grep -Fxq "/usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"; then
+            echo "ERROR: .rpm still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
+            exit 1
+          fi
+
+          echo "== .rpm scriptlets (must drive systemctl)"
+          rpm -qp --scripts "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          grep -Fq "systemctl enable strixd.service" "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          grep -Fq "systemctl stop strixd.service" "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          grep -Fq "systemctl daemon-reload" "$RUNNER_TEMP/pkg/rpm-scripts.txt"
+          echo "package contents OK: /usr/bin/strixd + /usr/lib/systemd/system/strixd.service in deb+rpm, no user unit, maintainer scripts drive systemctl"
+
   web:
     name: WebUI typecheck, build, test, fallow
     runs-on: ubuntu-24.04

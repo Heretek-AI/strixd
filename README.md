@@ -7,6 +7,163 @@ Linux-native Rust AI inference control plane, OpenAI/Anthropic `/v1/*` gateway, 
 - [`Heretek-AI/strixd-runners`](https://github.com/Heretek-AI/strixd-runners) — Nightly ROCm (`TheRock gfx1151`) `.deb`, `.rpm`, and GHCR OCI **Runner** builds and `runners.json` registry.
 - [`Heretek-AI/strixd-recipes`](https://github.com/Heretek-AI/strixd-recipes) — Declarative model **Recipes** for `libosmos`, `project-maya`, `gufo`, `crucible-strix-halo`, and `llama.cpp`.
 
+## Service (systemd)
+
+Installing the `.deb`/`.rpm` package installs a **system service**
+(`/usr/lib/systemd/system/strixd.service`, `WantedBy=multi-user.target`)
+and enables and starts it from the package maintainer scripts — on a
+systemd host, `systemctl is-active strixd` reports `active` right after
+installation, with zero manual edits. On hosts without systemd (some
+containers/LXC), the maintainer scripts are guarded no-ops and the
+install still succeeds; start the service by your environment's means.
+
+The service runs as a systemd `DynamicUser` named `strixd` (no static
+account is created; needs systemd ≥ 244 — the release the man page
+annotates for `$STATE_DIRECTORY` / `$CONFIGURATION_DIRECTORY`, which
+the CLI honors ahead of the XDG/HOME paths; the unit also sets those
+variables explicitly) with `SupplementaryGroups=render video` for
+`/dev/kfd` and `/dev/dri` access. Paths under the system service:
+
+| Purpose | Path |
+| --- | --- |
+| Config | `/etc/strixd/config.toml` (created by you; missing file = built-in defaults) |
+| Database | `/var/lib/strixd/strixd.db` |
+| Tier Store `model_dir` (when unset in config; writing the compiled default `.local/share/strixd/models` verbatim counts as unset) | `/var/lib/strixd/models` |
+
+> **Loopback by default:** the service binds `127.0.0.1:8080` only.
+> Exposing the gateway on the LAN requires an explicit bind override
+> *and* bearer auth — the gateway refuses to start keyless on a
+> non-loopback bind:
+>
+> ```ini
+> # systemctl edit strixd
+> [Service]
+> ExecStart=
+> ExecStart=/usr/bin/strixd serve --bind 0.0.0.0:8080
+> # STRIXD_API_KEYS=… (root-only)
+> EnvironmentFile=/etc/strixd/strixd.env
+> ```
+
+> **Container mode limitation:** `execution_mode = "container"`
+> (rootless podman by default) is **not supported** under this
+> `DynamicUser` system service — the dynamic user has no
+> subuid/subgid ranges, no logind runtime dir or writable HOME,
+> and `NoNewPrivileges` blocks setuid `newuidmap`/`newgidmap`,
+> so container Slot loads fail at runtime while the service
+> itself stays active. Use native mode under the system service,
+> or run user-mode (below) for container launches.
+
+Explicit Tier Store paths (`model_dir`, `nvme_tier_dir`) must
+live under `/var/lib/strixd` (the unit's writable state
+directory) or be allow-listed via a `ReadWritePaths=` drop-in;
+`ProtectSystem=strict` otherwise makes them read-only at
+runtime.
+
+Development/user-mode runs are unchanged: invoking `strixd serve`
+directly still uses `~/.config/strixd/config.toml` and
+`~/.local/share/strixd/strixd.db` (with `$XDG_CONFIG_HOME` /
+`$XDG_DATA_HOME` respected). The systemd-provided
+`$CONFIGURATION_DIRECTORY` / `$STATE_DIRECTORY` take precedence only
+when systemd sets them.
+
+Migration note: this system service is the fresh-install path. Data
+from an earlier user-mode run (`~/.config/strixd`, `~/.local/share/strixd`)
+is **not** migrated automatically and keeps working in user mode; copy
+it manually if you want the service to pick it up. Do **not** copy the
+database files while either daemon is running: the store uses SQLite
+WAL (`journal_mode=WAL`), so committed records can live only in
+`strixd.db-wal` until a checkpoint/close, and the package auto-starts
+the destination service, whose open database must not be overwritten.
+Safe sequence:
+
+1. Stop the user-mode `strixd serve` process, then take a consistent
+   snapshot with a SQLite backup (it reads through any WAL an abrupt
+   stop left behind). Resolve the source with the CLI's own rule —
+   `$XDG_DATA_HOME/strixd/strixd.db` when `$XDG_DATA_HOME` is set,
+   else `~/.local/share/strixd/strixd.db` — and require it to exist
+   first: opening a missing path would make SQLite create an empty
+   database and silently back up nothing. Put the snapshot in a
+   private temporary directory (`mktemp -d` is `0700`): under a
+   typical `umask 022` a snapshot in a world-accessible directory is
+   created world-readable, and it can contain chat messages/prompts.
+   Feed `.backup` on stdin with `.bail on`: the sqlite3 CLI splits
+   dot-command arguments on whitespace, so an unquoted snapshot path
+   breaks whenever `$TMPDIR` (hence the `mktemp -d` path) contains a
+   space; shell quoting alone does not survive this second parse, so
+   the path is double-quoted for the dot-command parser with `\` and
+   `"` escaped (a single-quoted filename cannot be escaped this way,
+   which is why the fixed `strixd.db` name under the temp dir plus
+   double-quoting is used). `.bail on` makes a failed backup exit
+   non-zero, and the `test -s` check refuses to continue without a
+   snapshot — **do not proceed to step 3 if this step fails**:
+
+    ```sh
+    src="${XDG_DATA_HOME:-$HOME/.local/share}/strixd/strixd.db"
+    test -f "$src" || { echo "no user-mode database at $src" >&2; exit 1; }
+    snapdir="$(mktemp -d)"
+    snap="$snapdir/strixd.db"
+    snapq="\"$(printf '%s' "$snap" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+    printf '.bail on\n.backup %s\n' "$snapq" | sqlite3 "$src" || exit 1
+    test -s "$snap" || { echo "snapshot creation failed: $snap" >&2; exit 1; }
+    ```
+
+2. Stop the system service if it is installed and running
+   (`sudo systemctl stop strixd`) — the package enables and starts it.
+   Keep both daemons stopped throughout the replacement.
+3. Clear the old destination database state: stopping does not
+   guarantee `strixd.db-wal` disappears (there is no signal-driven
+   database close/checkpoint), and a stale destination WAL replayed
+   over an imported main file would resurrect old destination rows.
+   Back up `/var/lib/strixd/strixd.db` and its `-wal`/`-shm` sidecars
+   (if any exist) to a rollback directory **outside** `$snapdir` —
+   step 1's cleanup deletes `$snapdir`, so a rollback copy there
+   would be discarded with the snapshot — then remove all three
+   files together. Two hazards shape the commands: your shell
+   expands `strixd.db*` *before* `sudo` runs, and the state
+   directory sits behind `/var/lib/private` (the `DynamicUser`
+   symlink), which unprivileged users cannot traverse — so the glob
+   must expand inside the privileged shell (`sudo sh -c '...'` with
+   the destination passed as `$1`), and removal must only run after
+   the backup succeeded. Ownership likewise: with
+   `DynamicUser=yes`, `/var/lib/strixd` is a symlink into
+   `/var/lib/private`, so a plain `stat` reads the link's (root)
+   ownership; use `sudo stat -Lc %u/%g` to dereference and take
+   numeric IDs, which also survive the dynamic account disappearing
+   while the service is stopped. Install the snapshot with the state
+   directory's effective service ownership — a root-copied file
+   would be root-owned, systemd does not re-own files beneath an
+   already-correctly-owned state directory, and the service could
+   then not open the database for writing:
+
+    ```sh
+    destbak="$(mktemp -d)"
+    sudo sh -c 'for f in /var/lib/strixd/strixd.db*; do [ -e "$f" ] || continue; cp -a "$f" "$1/" || exit 1; done' _ "$destbak" \
+      || { echo "destination backup failed; keeping $destbak, not removing anything" >&2; exit 1; }
+    sudo rm -f /var/lib/strixd/strixd.db /var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm
+    sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0644 \
+      "$snap" /var/lib/strixd/strixd.db \
+      || { echo "install failed; keep $snapdir and do not start the service" >&2; exit 1; }
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"
+    test -f "$cfg" && sudo install -m 0644 "$cfg" /etc/strixd/config.toml  # optional
+    ```
+
+    The `[ -e "$f" ] || continue` loop handles the fresh-install
+    case (no destination database yet: the unmatched glob must not
+    fail the backup), while `cp ... || exit 1` inside plus the outer
+    `|| exit 1` gate stop the whole sequence on a real backup
+    failure, before `rm` can delete the originals without a rollback
+    copy. Likewise the snapshot `install` is gated: if it fails, the
+    destination database is already removed, so stop — keep
+    `$snapdir` (step 1's `rm -rf` below would destroy the only
+    snapshot) and re-run from step 1; the source at `$src` is
+    untouched.
+
+    Remove the snapshot (it holds the full database contents) only
+    once the install above succeeded: `rm -rf "$snapdir"`.
+4. Start the system service (`sudo systemctl start strixd`) only after
+   the copy **and** the install succeeded. Never start it after a
+   failed step 3 — it would come up on an empty database.
+
 ## Quick Start (Development)
 
 ```bash

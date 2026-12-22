@@ -19,7 +19,21 @@ contents:
     dst: /usr/bin/strixd
     file_info:
       mode: 0755
+  # S-17: system service (was /usr/lib/systemd/user/). The unit
+  # uses DynamicUser= + StateDirectory/ConfigurationDirectory;
+  # the maintainer scripts below enable/start it on install, so
+  # no static account or sysusers fragment is needed.
   - src: ./packaging/strixd.service
-    dst: /usr/lib/systemd/user/strixd.service
+    dst: /usr/lib/systemd/system/strixd.service
     file_info:
       mode: 0644
+
+# Maintainer scripts (deb postinst/prerm/postrm, rpm
+# %post/%preun/%postun — same nfpm `scripts:` keys, verified
+# against nfpm 2.49.2 configuration docs). All three are
+# fail-soft and idempotent: guarded on systemctl + a running
+# systemd, and they always exit 0.
+scripts:
+  postinstall: ./packaging/scripts/postinstall.sh
+  preremove: ./packaging/scripts/preremove.sh
+  postremove: ./packaging/scripts/postremove.sh
