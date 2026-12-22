@@ -604,6 +604,70 @@ impl RecipeComponent {
     }
 }
 
+/// Provenance of a `Recipe`'s `estimated_ram_gib` footprint:
+/// measured on hardware, vendor-declared, or estimated (the default
+/// when absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FootprintSource {
+    Measured,
+    Vendor,
+    #[default]
+    Estimated,
+}
+
+impl FootprintSource {
+    /// Snake-case name used in `strixd.recipe.v1` files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Vendor => "vendor",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
+/// Strict `YYYY-MM-DD` calendar-date check mirroring the sibling
+/// Python validator (`_valid_measured_on`): exactly ten characters
+/// with `-` separators, year `0001..9999`, month `1..12`, and a day
+/// valid for the month including the leap-year rule (divisible by 4,
+/// except by 100 unless by 400) — matching `datetime.date.fromisoformat`.
+fn is_valid_measured_on(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    // All non-separator bytes are ASCII digits, so slicing is safe.
+    let Ok(year) = value[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u32>() else {
+        return false;
+    };
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=max_day).contains(&day)
+}
+
 /// Expected unified-RAM footprint of a `Recipe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -615,6 +679,49 @@ pub struct RecipeMemory {
     /// only: never clamps `context_length`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_assumption: Option<u64>,
+    /// Provenance of `estimated_ram_gib`; `estimated` when absent.
+    #[serde(default)]
+    pub source: FootprintSource,
+    /// ISO calendar date (`YYYY-MM-DD`) the footprint was measured
+    /// at. Required when `source` is `measured`; validated whenever
+    /// present. A valid date alongside a non-`measured` source is
+    /// allowed (mirroring the sibling validator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_on: Option<String>,
+}
+
+impl RecipeMemory {
+    fn validate(&self) -> Result<(), CoreError> {
+        if !self.estimated_ram_gib.is_finite() || self.estimated_ram_gib <= 0.0 {
+            return Err(validation(
+                "recipe memory.estimated_ram_gib must be a positive finite number".to_string(),
+            ));
+        }
+        if self.min_host_ram_gib == 0 {
+            return Err(validation(
+                "recipe memory.min_host_ram_gib must be greater than 0".to_string(),
+            ));
+        }
+        if self.context_assumption == Some(0) {
+            return Err(validation(
+                "recipe memory.context_assumption must be greater than 0".to_string(),
+            ));
+        }
+        if let Some(measured_on) = &self.measured_on
+            && !is_valid_measured_on(measured_on)
+        {
+            return Err(validation(format!(
+                "recipe memory.measured_on must be a YYYY-MM-DD date: {measured_on}"
+            )));
+        }
+        if self.source == FootprintSource::Measured && self.measured_on.is_none() {
+            return Err(validation(
+                "recipe memory.measured_on is required when memory.source is 'measured'"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Launch flags handed to the `Engine` serving a `Recipe`.
@@ -681,21 +788,7 @@ impl Recipe {
                 "recipe context_length must be greater than 0".to_string(),
             ));
         }
-        if !self.memory.estimated_ram_gib.is_finite() || self.memory.estimated_ram_gib <= 0.0 {
-            return Err(validation(
-                "recipe memory.estimated_ram_gib must be a positive finite number".to_string(),
-            ));
-        }
-        if self.memory.min_host_ram_gib == 0 {
-            return Err(validation(
-                "recipe memory.min_host_ram_gib must be greater than 0".to_string(),
-            ));
-        }
-        if self.memory.context_assumption == Some(0) {
-            return Err(validation(
-                "recipe memory.context_assumption must be greater than 0".to_string(),
-            ));
-        }
+        self.memory.validate()?;
         for arg in &self.launch.extra_args {
             if arg.is_empty() {
                 return Err(validation(format!(
@@ -1504,6 +1597,166 @@ sha256 = "{sha}"
         );
         let reparsed = Recipe::from_toml(&serialized).expect("round-tripped recipe");
         assert_eq!(reparsed, recipe);
+    }
+
+    fn recipe_with_memory_fragment(fragment: &str) -> String {
+        LIBOSMOS_RECIPE_TOML.replace(
+            "min_host_ram_gib = 32",
+            &format!("min_host_ram_gib = 32\n{fragment}"),
+        )
+    }
+
+    #[test]
+    fn recipe_absent_source_defaults_to_estimated() {
+        let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        assert_eq!(recipe.memory.source, FootprintSource::Estimated);
+        assert_eq!(recipe.memory.source.as_str(), "estimated");
+        assert_eq!(recipe.memory.measured_on, None);
+        recipe.validate().expect("absent source validates");
+    }
+
+    #[test]
+    fn recipe_parses_estimated_and_vendor_sources() {
+        for (fragment, expected) in [
+            ("source = \"estimated\"", FootprintSource::Estimated),
+            ("source = \"vendor\"", FootprintSource::Vendor),
+        ] {
+            let raw = recipe_with_memory_fragment(fragment);
+            let recipe = Recipe::from_toml(&raw).expect("valid source");
+            assert_eq!(recipe.memory.source, expected);
+            assert_eq!(recipe.memory.source.as_str(), expected.as_str());
+        }
+    }
+
+    #[test]
+    fn recipe_parses_measured_source_with_valid_date_and_round_trips() {
+        let raw =
+            recipe_with_memory_fragment("source = \"measured\"\nmeasured_on = \"2024-02-29\"");
+        let recipe = Recipe::from_toml(&raw).expect("valid measured source");
+        assert_eq!(recipe.memory.source, FootprintSource::Measured);
+        assert_eq!(recipe.memory.measured_on.as_deref(), Some("2024-02-29"));
+        recipe.validate().expect("measured with date validates");
+        let serialized = toml::to_string(&recipe).expect("recipe serializes");
+        assert!(
+            serialized.contains("source = \"measured\""),
+            "serialized recipe missing source: {serialized}"
+        );
+        assert!(
+            serialized.contains("measured_on = \"2024-02-29\""),
+            "serialized recipe missing measured_on: {serialized}"
+        );
+        let reparsed = Recipe::from_toml(&serialized).expect("round-tripped recipe");
+        assert_eq!(reparsed, recipe);
+    }
+
+    #[test]
+    fn recipe_rejects_measured_source_without_date_via_validate() {
+        let mut recipe = Recipe::from_toml(&recipe_with_memory_fragment(
+            "source = \"measured\"\nmeasured_on = \"2024-02-29\"",
+        ))
+        .expect("valid measured source");
+        recipe.memory.measured_on = None;
+        let err = recipe
+            .validate()
+            .expect_err("measured without date should fail");
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "measured without date should fail validation, got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("recipe memory.measured_on is required when memory.source is 'measured'"),
+            "unexpected error: {err}"
+        );
+        let err = Recipe::from_toml(&recipe_with_memory_fragment("source = \"measured\""))
+            .expect_err("measured without date should fail parsing");
+        assert!(
+            err.to_string()
+                .contains("recipe memory.measured_on is required when memory.source is 'measured'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn recipe_rejects_invalid_measured_on_dates() {
+        // Mirrors sibling `_valid_measured_on` (regex + fromisoformat):
+        // leap/non-leap Feb 29, century rule, month 13, day 00, bad
+        // separators, non-digits, wrong lengths, non-calendar days.
+        let invalid = [
+            "2023-02-29",
+            "1900-02-29",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-01-00",
+            "2026-04-31",
+            "0000-01-01",
+            "2026/01/15",
+            "2026-1-15",
+            "2026-01-5",
+            "abcd-01-15",
+            "2026-01-1x",
+            "2026-01-15 ",
+            "",
+        ];
+        for value in invalid {
+            for source in ["measured", "estimated", "vendor"] {
+                let fragment = format!("source = \"{source}\"\nmeasured_on = \"{value}\"");
+                let err = Recipe::from_toml(&recipe_with_memory_fragment(&fragment))
+                    .expect_err(&format!("measured_on {value:?} ({source}) should fail"));
+                assert!(
+                    matches!(err, CoreError::Validation(_)),
+                    "measured_on {value:?} ({source}) should fail validation, got: {err}"
+                );
+                assert!(
+                    err.to_string()
+                        .contains("recipe memory.measured_on must be a YYYY-MM-DD date"),
+                    "measured_on {value:?} ({source}) unexpected error: {err}"
+                );
+            }
+        }
+        // Leap-year-valid (div-400) and boundary dates pass.
+        for value in ["2000-02-29", "2024-02-29", "0001-01-01", "9999-12-31"] {
+            let fragment = format!("source = \"measured\"\nmeasured_on = \"{value}\"");
+            let recipe = Recipe::from_toml(&recipe_with_memory_fragment(&fragment))
+                .unwrap_or_else(|e| panic!("measured_on {value} should parse: {e}"));
+            assert_eq!(recipe.memory.measured_on.as_deref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn recipe_allows_valid_measured_on_with_non_measured_source() {
+        // Sibling validator: a present-but-valid date is accepted for
+        // any source; only an invalid date errors.
+        for fragment in [
+            "source = \"estimated\"\nmeasured_on = \"2026-01-15\"",
+            "source = \"vendor\"\nmeasured_on = \"2026-01-15\"",
+            "measured_on = \"2026-01-15\"",
+        ] {
+            let recipe = Recipe::from_toml(&recipe_with_memory_fragment(fragment))
+                .unwrap_or_else(|e| panic!("valid measured_on ({fragment}) should parse: {e}"));
+            assert_eq!(recipe.memory.measured_on.as_deref(), Some("2026-01-15"));
+            recipe.validate().expect("valid measured_on validates");
+        }
+    }
+
+    #[test]
+    fn recipe_footprint_source_serialization_round_trips() {
+        // Absent on the wire defaults to Estimated; serializing the
+        // default emits source = "estimated" and re-parses equal.
+        let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        let serialized = toml::to_string(&recipe).expect("recipe serializes");
+        assert!(
+            serialized.contains("source = \"estimated\""),
+            "serialized recipe missing default source: {serialized}"
+        );
+        assert!(
+            !serialized.contains("measured_on"),
+            "absent measured_on must be omitted: {serialized}"
+        );
+        let reparsed = Recipe::from_toml(&serialized).expect("round-tripped recipe");
+        assert_eq!(reparsed, recipe);
+        assert_eq!(FootprintSource::default(), FootprintSource::Estimated);
+        assert_eq!(FootprintSource::Measured.as_str(), "measured");
     }
 
     #[test]

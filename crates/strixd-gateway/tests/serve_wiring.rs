@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, MemoryBudget, Recipe, RecipeArtifact, RecipeCatalog, RecipeLaunch,
-    RecipeMemory, Route, TierStore,
+    ArtifactTier, Engine, FootprintSource, MemoryBudget, Recipe, RecipeArtifact, RecipeCatalog,
+    RecipeLaunch, RecipeMemory, Route, TierStore,
 };
 use strixd_gateway::{
     FIRST_SLOT_PORT, GatewayState, SchedulerBackend, SlotBackend, UnavailableBackend,
@@ -308,6 +308,8 @@ fn fake_recipe() -> Recipe {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
             context_assumption: None,
+            source: FootprintSource::default(),
+            measured_on: None,
         },
         launch: RecipeLaunch::default(),
         artifacts: vec![RecipeArtifact {

@@ -624,7 +624,7 @@ pub fn adapter_for(engine: Engine) -> Box<dyn EngineAdapter> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strixd_core::{RecipeLaunch, RecipeMemory};
+    use strixd_core::{FootprintSource, RecipeLaunch, RecipeMemory};
 
     fn recipe(engine: Engine) -> Recipe {
         Recipe {
@@ -639,6 +639,8 @@ mod tests {
                 estimated_ram_gib: 10.0,
                 min_host_ram_gib: 32,
                 context_assumption: None,
+                source: FootprintSource::default(),
+                measured_on: None,
             },
             launch: RecipeLaunch {
                 extra_args: vec!["--extra-test".to_string()],

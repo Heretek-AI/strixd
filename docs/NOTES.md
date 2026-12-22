@@ -2081,3 +2081,38 @@ as `Some(4096)`. Core regression tests cover present-valid
 (parse+validate+round-trip), zero rejected via `validate()`, and
 absent (parses, validates, omitted on round-trip).
 
+## S-39 strixd mirror (recipes PR #18) — footprint provenance `source`/`measured_on`
+
+Verified read-only against sibling
+`origin/feat/issue-11-footprint-provenance`: schema
+`memory.source` enum `{measured,vendor,estimated}` (default
+`estimated`) and `memory.measured_on` pattern
+`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`, required iff `source == measured`
+(schema `allOf` if/then); Python `_valid_measured_on` additionally
+requires a calendar-valid date via `datetime.date.fromisoformat`
+(rejects `2023-02-29`, month 13, day 00, year 0000; accepts leap
+`2024-02-29`/`2000-02-29`), and validates `measured_on` whenever
+present — a present-but-valid date with a non-`measured` source is
+allowed (verified against the sibling validator logic). All 19
+sibling **Recipe**s are backfilled `source = "estimated"`. No
+naming mismatch (`memory.source`, `memory.measured_on`); `peak_*`
+fields are excluded from the sibling diff and not mirrored.
+
+Decision: `FootprintSource::{Measured,Vendor,Estimated}`
+(`#[serde(rename_all = "snake_case")]`, `Default = Estimated`,
+`as_str()` mirroring `Engine`/`Channel`) in `strixd-core`;
+`RecipeMemory.source: FootprintSource` (`#[serde(default)]`,
+serializes as `"estimated"`) and
+`measured_on: Option<String>` (`default` + skip-if-none). `Recipe::
+validate()` hand-rolls the strict calendar check (`is_valid_measured_on`:
+ten chars, `-` separators, digits, year 0001..9999, month 1..12,
+day valid for month incl. the div-4/100/400 leap rule): invalid
+date rejected whenever present (any source, mirroring Python);
+`measured` without a date rejected naming the field. Executed
+check: a throwaway test (run, then removed) parsed all 19 TOMLs
+from the sibling branch (via `git archive` to gitignored
+`.scratch/`) through `Recipe::from_toml` — 19/19 passed, all
+`source = "estimated"`, including the turboderp-artifact
+representative (`flash-next-exl3-4.05bpw`). Web `RecipeMemory`
+gains additive `source?`/`measured_on?`.
+
