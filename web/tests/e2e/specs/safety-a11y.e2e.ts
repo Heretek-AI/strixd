@@ -192,7 +192,7 @@ test("route-create and download-create submits arm before firing", async ({ page
   await page.getByRole("button", { name: "Create Route", exact: true }).click();
   await page.getByRole("button", { name: "Create Route fast2?", exact: true }).click();
   expect(mockApi.createdRouteAliases).toEqual(["fast2"]);
-  await expect(page.getByText("fast2", { exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "fast2" }).first()).toBeVisible();
 
   await page
     .getByRole("link", { name: "Models & Recipes", exact: true })
