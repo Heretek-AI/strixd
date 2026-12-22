@@ -283,6 +283,41 @@ class ValidateManifestTests(unittest.TestCase):
         with self.assertRaises(release_manifest.ManifestError):
             release_manifest.validate_manifest(manifest)
 
+    def test_min_schema_version_zero_rejected(self):
+        # Regression (S-16 fix round): schema minimum is 1; the
+        # generator never emits 0, so this pins validator
+        # defense-in-depth against hand-crafted manifests.
+        manifest = self.valid()
+        manifest["min_schema_version"] = 0
+        with self.assertRaises(release_manifest.ManifestError) as caught:
+            release_manifest.validate_manifest(manifest)
+        self.assertIn("min_schema_version", str(caught.exception))
+
+    def test_nightly_channel_on_stable_version_rejected(self):
+        manifest = self.valid()  # v1.2.3, channel stable
+        manifest["channel"] = "nightly"
+        with self.assertRaises(release_manifest.ManifestError) as caught:
+            release_manifest.validate_manifest(manifest)
+        self.assertIn("channel", str(caught.exception))
+        self.assertIn("v1.2.3", str(caught.exception))
+
+    def test_stable_channel_on_preview_version_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = build(Path(tmp), "v1.4.0-rc.1", upgrade_from=None)
+        self.assertEqual(manifest["channel"], "nightly")
+        release_manifest.validate_manifest(manifest)  # valid pair passes
+        manifest["channel"] = "stable"
+        with self.assertRaises(release_manifest.ManifestError) as caught:
+            release_manifest.validate_manifest(manifest)
+        self.assertIn("channel", str(caught.exception))
+
+    def test_unparseable_version_rejected(self):
+        manifest = self.valid()
+        manifest["version"] = "not-a-tag"
+        with self.assertRaises(release_manifest.ManifestError) as caught:
+            release_manifest.validate_manifest(manifest)
+        self.assertIn("version", str(caught.exception))
+
 
 class SchemaFileTests(unittest.TestCase):
     def test_schema_parses_and_pins_identity(self):

@@ -61,10 +61,13 @@ enum Command {
         #[arg(long)]
         bundle: Option<PathBuf>,
         /// Expected keyless certificate identity (default: the
-        /// single pinned strixd release identity).
+        /// single pinned strixd release identity). WARNING: overriding
+        /// this — or `--issuer` — weakens the production pin; only for
+        /// local/test proofs against non-production bundles.
         #[arg(long, default_value = CHANNEL_SIGNER_IDENTITY)]
         identity: String,
-        /// Expected OIDC issuer (default: GitHub Actions).
+        /// Expected OIDC issuer (default: GitHub Actions). WARNING:
+        /// overriding weakens the production pin (see `--identity`).
         #[arg(long, default_value = CHANNEL_SIGNER_ISSUER)]
         issuer: String,
         /// cosign binary to invoke (default: `$STRIXD_COSIGN_BIN`,
@@ -910,6 +913,19 @@ fn validate_channel_manifest(
             manifest.channel
         );
     }
+    // Channel/version coherence (post-auth defense-in-depth; the
+    // generator never emits incoherent pairs): a stable tag belongs
+    // to the stable channel, a preview (suffixed) tag to nightly.
+    // In a shape-valid tag a `-` only occurs in the preview suffix,
+    // so its absence is exactly the S-15 stable grammar.
+    let version_is_stable = !manifest.version.contains('-');
+    if version_is_stable != (manifest.channel == "stable") {
+        bail!(
+            "channel manifest channel {:?} is incoherent with version {:?} (stable tags require channel \"stable\"; preview tags require channel \"nightly\")",
+            manifest.channel,
+            manifest.version
+        );
+    }
     let (expected_deb, expected_rpm) = expected_asset_urls(&manifest.version);
     if manifest.url_deb != expected_deb {
         bail!(
@@ -948,6 +964,9 @@ fn validate_channel_manifest(
             "channel manifest signer_issuer {:?} != expected {expected_issuer:?}",
             manifest.signer_issuer
         );
+    }
+    if manifest.min_schema_version == 0 {
+        bail!("channel manifest min_schema_version 0 is invalid (schema minimum 1)");
     }
     let current_schema = strixd_store::schema_version();
     if manifest.min_schema_version > current_schema {
@@ -1734,6 +1753,63 @@ mod tests {
         )
         .expect_err("min_schema_version above host must fail");
         assert!(error.to_string().contains("min_schema_version"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_rejects_floor_zero_and_channel_incoherence() {
+        // Regression (S-16 fix round): post-auth defense-in-depth.
+        // The generator never emits these shapes; a hand-crafted but
+        // validly-signed manifest must still not validate.
+        let dir = unique_temp_dir("verify-floor-incoherent");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("nightly.json.bundle");
+        let (shim, _) = write_cosign_shim(&dir, 0, false);
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let verify = |json_text: &str| {
+            std::fs::write(&manifest, json_text).expect("write manifest");
+            run_verify_channel(
+                &manifest,
+                &bundle,
+                CHANNEL_SIGNER_IDENTITY,
+                CHANNEL_SIGNER_ISSUER,
+                &shim.to_string_lossy(),
+            )
+        };
+
+        let floor_zero = valid_manifest_json(0);
+        let error = verify(&floor_zero).expect_err("min_schema_version 0 must fail");
+        assert!(error.to_string().contains("min_schema_version"), "{error}");
+
+        let nightly_on_stable = valid_manifest_json(strixd_store::schema_version())
+            .replace("\"channel\": \"stable\"", "\"channel\": \"nightly\"");
+        let error =
+            verify(&nightly_on_stable).expect_err("nightly channel on stable v1.2.3 must fail");
+        assert!(error.to_string().contains("channel"), "{error}");
+        assert!(error.to_string().contains("v1.2.3"), "{error}");
+
+        let rc_manifest = |channel: &str| {
+            valid_manifest_json(strixd_store::schema_version())
+                .replace("v1.2.3", "v1.4.0-rc.1")
+                .replace("strixd_1.2.3", "strixd_1.4.0-rc.1")
+                .replace(
+                    "\"channel\": \"stable\"",
+                    &format!("\"channel\": \"{channel}\""),
+                )
+        };
+        let error = verify(&rc_manifest("stable"))
+            .expect_err("stable channel on preview v1.4.0-rc.1 must fail");
+        assert!(error.to_string().contains("channel"), "{error}");
+        assert!(error.to_string().contains("v1.4.0-rc.1"), "{error}");
+        // The coherent preview pair passes (§valid stable pair is
+        // covered by verify_channel_valid_manifest_passes_after_auth).
+        verify(&rc_manifest("nightly")).expect("nightly channel on v1.4.0-rc.1 passes");
+
+        let garbage = valid_manifest_json(strixd_store::schema_version())
+            .replace("\"version\": \"v1.2.3\"", "\"version\": \"garbage\"");
+        let error = verify(&garbage).expect_err("unparseable version must fail");
+        assert!(error.to_string().contains("version"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

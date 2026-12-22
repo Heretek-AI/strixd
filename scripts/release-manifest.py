@@ -310,6 +310,16 @@ def validate_manifest(manifest: dict) -> None:
     if manifest["channel"] not in ("stable", "nightly"):
         raise ManifestError(f"channel {manifest['channel']!r} not in stable|nightly")
     policy = release_policy.ReleasePolicy.from_tag(version)
+    # Channel/version coherence (post-auth defense-in-depth; the
+    # generator never emits incoherent pairs): stable tags are the
+    # stable channel, preview tags the nightly channel -- decided
+    # by the S-15 policy parser itself, the single grammar.
+    expected_channel = "stable" if policy.is_stable else "nightly"
+    if manifest["channel"] != expected_channel:
+        raise ManifestError(
+            f"channel {manifest['channel']!r} is incoherent with version "
+            f"{version!r} (expected {expected_channel!r})"
+        )
     deb_name, rpm_name = asset_filenames(policy.version)
     expected_deb = release_url(version, deb_name)
     expected_rpm = release_url(version, rpm_name)

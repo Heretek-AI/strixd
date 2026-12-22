@@ -276,19 +276,24 @@ jobs:
       #   * any differing digest, missing/extra asset, missing remote
       #     digest, or non-404 API failure -> FAIL before upload.
       # Assets are never overwritten in place.
-      # S-16 tolerance: the sign-channel job APPENDS the signed
-      # channel manifest pair (<channel>.json + .bundle) to an
+      # S-16 tolerance: the sign-channel job APPENDS this release's
+      # signed channel pair (<channel>.json + .bundle) to an
       # already-published release after this job runs, so a
       # re-dispatch of an already-signed release legitimately sees
-      # those four names as remote-only extras. Exactly that set --
-      # and nothing else -- is tolerated here; the sign job owns
-      # its own verify-or-refuse logic for the pair (never
-      # overwritten there either).
+      # that pair as remote-only extras. ONLY the expected pair for
+      # THIS release's policy channel is tolerated: the other
+      # channel's pair, or any channel asset on a no-pointer
+      # release, still fails here. The sign job owns its own
+      # verify-or-refuse logic for the pair (never overwritten
+      # there either).
       - name: Collision preflight (immutable publication)
         id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
+          POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
+          POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
         run: |
           set -euo pipefail
           files=()
@@ -338,18 +343,23 @@ jobs:
                   continue
               name, digest = line.split("\t", 1)
               local[name] = digest
-          channel_assets = {
-              "stable.json",
-              "nightly.json",
-              "stable.json.bundle",
-              "nightly.json.bundle",
-          }
+          # Expected signed pair for THIS release's policy channel
+          # only (S-16 fix round): preview -> nightly pair; stable
+          # pointer/already-current -> stable pair; no-pointer
+          # (older-line) -> empty (no channel asset is tolerated).
+          if os.environ.get("POLICY_CHANNEL") == "preview":
+              expected_pair = {"nightly.json", "nightly.json.bundle"}
+          elif os.environ.get("POLICY_POINTER") == "stable" or os.environ.get("POLICY_POINTER_REASON") == "already-current":
+              expected_pair = {"stable.json", "stable.json.bundle"}
+          else:
+              expected_pair = set()
           only_remote = set(remote) - set(local)
           only_local = set(local) - set(remote)
-          if only_local or not only_remote <= channel_assets:
+          if only_local or not only_remote <= expected_pair:
               print(
                   f"ERROR: asset set differs (only-remote={sorted(only_remote)}, "
-                  f"only-local={sorted(only_local)}); refusing to upload",
+                  f"only-local={sorted(only_local)}, "
+                  f"tolerated channel pair={sorted(expected_pair)}); refusing to upload",
                   file=sys.stderr,
               )
               sys.exit(1)
@@ -572,9 +582,17 @@ jobs:
                   errors.append(f"published asset missing: {name}")
                   continue
               actual = hashlib.sha256(path.read_bytes()).hexdigest()
-              if name in sums and sums[name] != actual:
+              # Fail closed on a MISSING entry too, not only a
+              # mismatching one: signing must never proceed on
+              # assets whose digests were not checked against both
+              # SHA256SUMS.txt and the release API.
+              if name not in sums:
+                  errors.append(f"{name}: no SHA256SUMS.txt entry; refusing to sign unchecked assets")
+              elif sums[name] != actual:
                   errors.append(f"{name}: sha256 {actual} != SHA256SUMS.txt {sums[name]}")
-              if name in api_digests and api_digests[name] != actual:
+              if name not in api_digests:
+                  errors.append(f"{name}: no release API digest; refusing to sign unchecked assets")
+              elif api_digests[name] != actual:
                   errors.append(f"{name}: sha256 {actual} != API digest {api_digests[name]}")
           if errors:
               for error in errors:
@@ -776,6 +794,9 @@ jobs:
       - name: Recompute digests and compare (SHA256SUMS + API digests)
         env:
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
+          POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
+          POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -820,18 +841,22 @@ jobs:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
                   sums[match.group(2)] = match.group(1)
-          # S-16: the signed channel pair is appended after publish
-          # and is not listed in SHA256SUMS.txt (which covers the
-          # build assets only); its API digests are still checked in
-          # the loop below, and the pair is authenticated by the
-          # cosign step that follows.
-          channel_assets = {
-              "stable.json",
-              "nightly.json",
-              "stable.json.bundle",
-              "nightly.json.bundle",
-          }
-          expected_sums = set(downloaded) - {"SHA256SUMS.txt"} - channel_assets
+          # S-16: THIS release's expected signed channel pair is
+          # appended after publish and is not listed in
+          # SHA256SUMS.txt (which covers the build assets only);
+          # its API digests are still checked in the loop below, and
+          # the pair is authenticated by the cosign step that
+          # follows. Only the expected pair is excluded here: the
+          # OTHER channel's pair (or any channel asset on a
+          # no-pointer release) stays in expected_sums and fails
+          # the SHA256SUMS set equality below as an unexpected asset.
+          if os.environ.get("POLICY_CHANNEL") == "preview":
+              expected_pair = {"nightly.json", "nightly.json.bundle"}
+          elif os.environ.get("POLICY_POINTER") == "stable" or os.environ.get("POLICY_POINTER_REASON") == "already-current":
+              expected_pair = {"stable.json", "stable.json.bundle"}
+          else:
+              expected_pair = set()
+          expected_sums = set(downloaded) - {"SHA256SUMS.txt"} - expected_pair
           if set(sums) != expected_sums:
               errors.append(
                   f"SHA256SUMS.txt/downloaded set mismatch: "
@@ -915,40 +940,57 @@ jobs:
 
           verify_dir = Path(os.environ["RUNNER_TEMP"]) / "verify-published"
           tag = os.environ["RELEASE_TAG"]
-          present = [name for name in ("stable.json", "nightly.json") if (verify_dir / name).is_file()]
-          if not present:
-              print(
-                  "::notice::No signed channel manifest on this release (signing runs in the "
-                  "main-branch dispatch sign-channel job); digest verification above stands."
-              )
-              sys.exit(0)
-          if len(present) > 1:
-              print(f"ERROR: release carries multiple channel manifests: {present}", file=sys.stderr)
-              sys.exit(1)
-          channel_file = present[0]
-          manifest_path = verify_dir / channel_file
-          bundle_path = verify_dir / (channel_file + ".bundle")
-          if not bundle_path.is_file():
-              print(f"ERROR: {channel_file} present without its .bundle; refusing to parse", file=sys.stderr)
-              sys.exit(1)
 
+          # Expected pair for THIS release, from policy (S-16 fix
+          # round): preview -> nightly pair; stable pointer /
+          # already-current -> stable pair; older-line -> none.
           expected_file = None
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_file = "nightly.json"
           elif os.environ.get("POLICY_POINTER") == "stable" or os.environ.get("POLICY_POINTER_REASON") == "already-current":
               expected_file = "stable.json"
-          if expected_file is not None and channel_file != expected_file:
+          expected_pair = (
+              {expected_file, expected_file + ".bundle"} if expected_file else set()
+          )
+          all_channel_assets = {
+              "stable.json",
+              "nightly.json",
+              "stable.json.bundle",
+              "nightly.json.bundle",
+          }
+          downloaded_names = {p.name for p in verify_dir.iterdir() if p.is_file()}
+          unexpected = sorted(downloaded_names & (all_channel_assets - expected_pair))
+          if unexpected:
               print(
-                  f"ERROR: channel manifest {channel_file} does not match policy channel file {expected_file}",
+                  f"ERROR: unexpected channel asset(s) {unexpected} for {tag} "
+                  f"(expected pair: {sorted(expected_pair)}); refusing",
                   file=sys.stderr,
               )
               sys.exit(1)
           if expected_file is None:
               print(
-                  f"ERROR: release moves no channel pointer but carries {channel_file}; refusing",
+                  "::notice::Release moves no channel pointer; no signed channel manifest "
+                  "expected. Digest verification above stands."
+              )
+              sys.exit(0)
+          has_manifest = (verify_dir / expected_file).is_file()
+          has_bundle = (verify_dir / (expected_file + ".bundle")).is_file()
+          if not has_manifest and not has_bundle:
+              print(
+                  "::notice::No signed channel manifest on this release (signing runs in the "
+                  "main-branch dispatch sign-channel job); digest verification above stands."
+              )
+              sys.exit(0)
+          if has_manifest != has_bundle:
+              print(
+                  f"ERROR: partial signed channel pair for {tag} "
+                  f"({expected_file} present={has_manifest}, bundle present={has_bundle}); refusing to parse",
                   file=sys.stderr,
               )
               sys.exit(1)
+          channel_file = expected_file
+          manifest_path = verify_dir / channel_file
+          bundle_path = verify_dir / (channel_file + ".bundle")
 
           identity = "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
           result = subprocess.run(

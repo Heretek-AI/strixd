@@ -3843,3 +3843,29 @@ proof above. Not verified: a real keyless sign/verify round-trip
 (needs a main-branch dispatch), and `verify-published` against a
 live signed release — both are first-tag CI/manual events, stated
 here rather than claimed.
+
+**S-16 reviewer fix round (post-auth completeness hardenings; the
+primary cosign authentication was intact throughout):** (1) Both
+validators now reject `min_schema_version == 0` (schema minimum 1;
+Python already did — verified live pre-fix and now pinned by a
+regression test — the CLI hole is fixed) and require channel/version
+coherence: stable tag ⇔ `channel: "stable"`, preview tag ⇔
+`"nightly"`, decided by the S-15 policy parser in Python and by the
+stable-grammar shape in Rust, plus rejection of unparseable
+versions in both. The generator never emits these shapes; the
+validators remain defense-in-depth against hand-crafted manifests.
+(2) The sign job's digest authentication now fails closed on a
+*missing* `SHA256SUMS.txt` or API entry for the deb/rpm (previously
+only a mismatching entry failed). (3) Channel-asset tolerance is
+scoped to **this release's expected pair** derived from policy, in
+both the publish preflight and `verify-published` (digest step and
+auth step alike): the other channel's pair, a stray single file of
+either pair, or any channel asset on a no-pointer release fails;
+either file of the expected pair present requires both, cosign-
+verified, before parsing; both absent remains the tag-push
+digest-only path. `--identity`/`--issuer` help text now warns that
+overrides weaken the production pin (local/test proofs only).
+Regression coverage: CLI shim tests (floor-0, nightly-on-stable,
+stable-on-rc, garbage version, coherent pairs pass) and mirrored
+Python unittests; workflow embedded-Python scenario simulations
+(stub cosign) for the pair logic. Full gates re-run green.
