@@ -78,8 +78,22 @@ Safe sequence:
 
 1. Stop the user-mode `strixd serve` process, then take a consistent
    snapshot with a SQLite backup (it reads through any WAL an abrupt
-   stop left behind), e.g.
-   `sqlite3 ~/.local/share/strixd/strixd.db ".backup /tmp/strixd.db"`.
+   stop left behind). Resolve the source with the CLI's own rule —
+   `$XDG_DATA_HOME/strixd/strixd.db` when `$XDG_DATA_HOME` is set,
+   else `~/.local/share/strixd/strixd.db` — and require it to exist
+   first: opening a missing path would make SQLite create an empty
+   database and silently back up nothing. Put the snapshot in a
+   private temporary directory (`mktemp -d` is `0700`): under a
+   typical `umask 022` a snapshot in a world-accessible directory is
+   created world-readable, and it can contain chat messages/prompts:
+
+    ```sh
+    src="${XDG_DATA_HOME:-$HOME/.local/share}/strixd/strixd.db"
+    test -f "$src" || { echo "no user-mode database at $src" >&2; exit 1; }
+    snapdir="$(mktemp -d)"
+    sqlite3 "$src" ".backup $snapdir/strixd.db"
+    ```
+
 2. Stop the system service if it is installed and running
    (`sudo systemctl stop strixd`) — the package enables and starts it.
    Keep both daemons stopped throughout the replacement.
@@ -89,8 +103,24 @@ Safe sequence:
    over an imported main file would resurrect old destination rows.
    Back up `/var/lib/strixd/strixd.db` and its `-wal`/`-shm` sidecars
    if present, remove all three files together, then install the
-   snapshot as `/var/lib/strixd/strixd.db` and copy the config to
-   `/etc/strixd/config.toml`.
+   snapshot **with the state directory's service ownership**: the
+   unit runs as a `DynamicUser` named `strixd`
+   (`User=`/`Group=strixd`), so a root-copied file would be
+   root-owned, and systemd does not re-own files beneath an
+   already-correctly-owned state directory — the service could then
+   not open the database for writing. Take the effective owner from
+   the state directory itself (or use `-o strixd -g strixd`):
+
+    ```sh
+    sudo cp -a /var/lib/strixd/strixd.db* "$snapdir/dest-backup/"  # if present
+    sudo rm -f /var/lib/strixd/strixd.db /var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm
+    sudo install -o "$(stat -c %U /var/lib/strixd)" -g "$(stat -c %G /var/lib/strixd)" -m 0644 \
+      "$snapdir/strixd.db" /var/lib/strixd/strixd.db
+    sudo install -m 0644 ~/.config/strixd/config.toml /etc/strixd/config.toml  # if present
+    ```
+
+    Remove the snapshot (it holds the full database contents) once
+    installed: `rm -rf "$snapdir"`.
 4. Start the system service (`sudo systemctl start strixd`) only after
    the copy is complete.
 
