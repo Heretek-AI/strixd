@@ -5,8 +5,8 @@
 //! loopback `http://` only, never a downgrade redirect).
 
 use std::path::Path;
-use std::time::Duration;
 
+use strixd_core::budget::{UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_READ_IDLE};
 use strixd_core::{Channel, Engine, RunnerEntry, RunnerManifest, RunnerRelease};
 
 use crate::downloader::{redirect_policy, sha256_hex, validate_download_url};
@@ -47,17 +47,18 @@ impl RunnerRegistryClient {
         Self { client }
     }
 
-    /// Creates a client mirroring the downloader policy: 10-second
-    /// connect timeout, 30-second read timeout, and the shared
-    /// no-downgrade redirect policy.
+    /// Creates a client mirroring the downloader policy: the
+    /// shared upstream connect/read-idle budgets
+    /// (`strixd_core::budget`, S-06) and the shared no-downgrade
+    /// redirect policy.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Http`] when the client cannot be built.
     pub fn with_default_client() -> Result<Self, RuntimeError> {
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .read_timeout(UPSTREAM_READ_IDLE)
             .redirect(redirect_policy())
             .build()?;
         Ok(Self { client })

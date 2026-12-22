@@ -2696,3 +2696,119 @@ the next tick sweeps that death's `running` row while recording
 nothing new itself; self-`exit(3)` child tombstones with
 `exit_code = Some(3)`; in-use (`mark_in_use`) ticks accrue no
 probe streak.
+
+## S-06 (issue #32) — single lifecycle-budget constants + legal-transition guard
+
+Hal0 pattern adopted (derivation only, read at
+`/tmp/opencode/hal0-next2/src/hal0/slot_lifecycle_budget.py` and
+`slots/state.py` legal map): one budget module because client and
+server numbers drifted, a pure `slot_lifecycle_timeout_s(loads,
+unloads)` derivation from per-phase primitives, and a legal-
+transition map enforced by the manager. Hal0's values (180s
+health, 930s load) are NOT imported; every strixd value below is
+the pre-existing audited literal, centralized unchanged.
+
+### Audit (non-test sources) → budget constants
+
+New module `crates/strixd-core/src/budget.rs` (`pub mod budget`
+in core `lib.rs`), owning `_S` seconds constants plus `Duration`
+forms:
+
+| Site (pre-S-06 literal) | Constant |
+|---|---|
+| supervisor `SlotLaunch::new` health 300s / poll 1s; gateway worker copy of the same pair passed to `ensure_loaded` | `HEALTH_TIMEOUT_S`/`HEALTH_INTERVAL_S` (+ `Duration` forms) |
+| supervisor `STOP_GRACE` 5s TERM→KILL grace | `STOP_GRACE_S` |
+| supervisor `REAP_TIMEOUT` 5s (`wait_bounded`) | `REAP_WAIT_S` |
+| supervisor `PUMP_DRAIN_TIMEOUT` 2s | `PUMP_DRAIN_TIMEOUT_S` |
+| supervisor health client timeout+connect 2s/2s | `HEALTH_REQUEST_TIMEOUT_S` (both calls) |
+| supervisor `DEFAULT_SENTINEL_TIMEOUT` 30s (S-04) | `SENTINEL_TIMEOUT_S` (supervisor keeps a `pub(crate)` alias) |
+| scheduler `WATCHDOG_PROBE_TIMEOUT` 2s (S-05) | `WATCHDOG_PROBE_TIMEOUT_S`; the 3-strike count stays scheduler watchdog policy |
+| scheduler starter-stop ack wait 30s | `Duration::from_secs(lifecycle_timeout_s(0, 1))` — identical value |
+| gateway `SchedulerBackend` `Drop` ack 35s / done 40s | derived: `lifecycle_timeout_s(0, 1) + STOP_GRACE` (=35s), plus `REAP_WAIT` (=40s) — identical values |
+| gateway upstream client connect 10s / read 30s; runtime downloader + registry clients (same copy) | `UPSTREAM_CONNECT_TIMEOUT_S` / `UPSTREAM_READ_IDLE_S` |
+| supervisor container terminate call bound 10s | `TERMINATE_CALL_TIMEOUT_S` |
+| supervisor native `kill` call bound 2s | `SIGNAL_CALL_TIMEOUT_S` |
+| CLI (`strixd-cli/src/main.rs`) | no duration literals exist (grep-verified); its `reqwest::Client::new()` stays intentionally unbounded — a total client timeout would change long-generation behavior, so no value is wired there |
+
+Derivation (pure, saturating): `LOAD_BUDGET_S = HEALTH_TIMEOUT_S
++ SENTINEL_TIMEOUT_S` (330s — readiness shares the health window,
+the sentinel runs on its own bound after it) and
+`UNLOAD_BUDGET_S = TERMINATE_CALL_TIMEOUT_S + STOP_GRACE_S +
+TERMINATE_CALL_TIMEOUT_S + REAP_WAIT_S` (30s: TERM call, grace,
+KILL call, reap). `lifecycle_timeout_s(loads, unloads)` sums
+them; `lifecycle_timeout_s(0, 1) = 30` is exactly the historical
+scheduler ack bound.
+
+Boundary, explicit: S-03 crash-loop breaker constants
+(`30_000`/`300_000` ms, park-after, parked retry-after) stay in
+the scheduler — breaker policy, not `Slot` lifecycle time. The
+gateway watchdog tick interval (3s, `DEFAULT_WATCHDOG_INTERVAL`)
+stays gateway worker cadence. Local poll cadences stay local
+(supervisor exit poll 50ms, scheduler pending/control polls
+10ms/200ms, scheduler log-reply wait 2s, gateway telemetry clamp
+10ms): they bound polls, not lifecycle phases.
+
+### Parity test
+
+`budget::tests::lifecycle_literals_live_only_in_budget_module`
+(core): scans the non-test prefix (up to the first
+`#[cfg(test)]`) of supervisor/scheduler/gateway-lib/CLI-main
+plus runtime downloader/registry, resolved via
+`CARGO_MANIFEST_DIR`, `fs::metadata`-checked fail-loud (never
+skipped), forbidding the centralized literal spellings per file
+(the 2s spelling is banned only where no legitimate local 2s
+remains — the scheduler's log-reply bound is the documented
+exception). Test fixtures keep their short test durations by
+construction (scan truncation). Proof during development: a
+temporary `Duration::from_secs(300)` const added to
+`supervisor.rs` made the test fail with "`supervisor.rs`
+re-declares lifecycle literal `from_secs(300)`"; reverted after
+capturing the failure, test green again.
+
+### Legal-transition guard
+
+`SlotState::can_transition(to)` + `SlotState::transition(to,
+force) -> Result<SlotState, CoreError>` in core, with
+`Slot::transition(&mut self, to, force)` applying it to a record
+(illegal unforced moves return `CoreError::Validation` naming
+both states and change nothing). Table derived from every
+production assignment site audited (supervisor
+start/spawn-error/early-exit/health-timeout/readiness/sentinel/
+poll-exit/stop; scheduler outcome installs, retained-failure
+installs, pending snapshot sync):
+
+- `Pending -> Starting`
+- `Starting -> Warming | Running | Failed` (health-only launches
+  skip `Warming` — observed at the supervisor success site)
+- `Warming -> Running | Failed`
+- `Running -> Stopping | Failed` (unexpected child exit via poll)
+- `Stopping -> Stopped`
+- `Failed -> Stopping` (retrying stop of a retained child)
+- `Stopped ->` terminal; self-transitions are not transitions
+
+Production sites now go through the guard: supervisor
+`set_state(state, force)` (warn-logs and refuses illegal moves,
+physical cleanup continues; the launch-record `Starting` entry
+is refused with `InvalidLaunch` before spawn) and scheduler
+`transition_slot_state` / `sync_snapshot_state` helpers. The
+snapshot helper replays the un-emitted initial `Starting` step
+(`Pending -> Starting -> Warming/Failed`) because the supervisor
+assigns `Starting` directly without a sink emission — the
+record still only traverses legal edges. The ONLY force site is
+the supervisor stop completion: after the child exit is
+confirmed/reaped, `Stopped` is forced so a drifted record
+(e.g. poll-stamped `Failed`) cannot strand a reaped `Slot`.
+Proven at the real call site by
+`stop_with_drifted_state_forces_stopped_after_confirmed_exit`
+(record drifted to `Pending` mid-life; stop still reaps the
+child and lands on `Stopped`). Direct test-fixture assignments
+in test code are untouched (they construct drift/fixtures).
+
+Exhaustive test: `slot_state_transition_table_is_exhaustive`
+asserts all 49 (from, to) pairs against an explicit expected
+matrix written in the test (independent of the impl match), plus
+forced-transition landing and error-message naming; derivation
+and value pins live in `budget.rs` tests. Store-row string
+states (`failed`/`running` in `strixd-store`/gateway
+reconciliation) are persisted-record reconciliation, not
+`SlotState` lifecycle moves, and are out of scope.

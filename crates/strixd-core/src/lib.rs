@@ -6,6 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod budget;
+
 /// Schema identifier stamped on every `runners.json` manifest.
 pub const RUNNERS_SCHEMA: &str = "strixd.runners.v1";
 
@@ -1002,6 +1004,59 @@ impl SlotState {
             Self::Failed => "failed",
         }
     }
+
+    /// Whether the legal lifecycle permits `self -> to` (S-06).
+    ///
+    /// Derived from the actual supervisor/scheduler lifecycle:
+    /// `Pending -> Starting` (spawn), `Starting -> Warming`
+    /// (layered readiness, S-04) or straight to `Running`
+    /// (health-only launches), any live phase (`Starting`,
+    /// `Warming`, `Running`) -> `Failed` (spawn/health/readiness
+    /// failure, unexpected child exit), `Running -> Stopping`
+    /// (stop), `Failed -> Stopping` (retrying the stop of a
+    /// retained child after unconfirmed termination), and
+    /// `Stopping -> Stopped` (confirmed stop completion).
+    /// `Stopped` is terminal, and re-applying the current state
+    /// is not a transition. Anything else is illegal unless a
+    /// caller forces it at a confirmed-cleanup site (see
+    /// [`SlotState::transition`]).
+    #[must_use]
+    pub const fn can_transition(self, to: Self) -> bool {
+        match self {
+            Self::Pending => matches!(to, Self::Starting),
+            Self::Starting => matches!(to, Self::Warming | Self::Running | Self::Failed),
+            Self::Warming => matches!(to, Self::Running | Self::Failed),
+            Self::Running => matches!(to, Self::Stopping | Self::Failed),
+            Self::Stopping => matches!(to, Self::Stopped),
+            Self::Stopped => false,
+            Self::Failed => matches!(to, Self::Stopping),
+        }
+    }
+
+    /// Moves to `to` when the transition is legal, or unconditionally
+    /// when `force` is set (S-06).
+    ///
+    /// `force` is reserved for confirmed-cleanup sites: the caller
+    /// has physically confirmed the outcome (e.g. the supervisor
+    /// reaped the child), so a drifted record state must not strand
+    /// the `Slot` in a non-terminal state. It is never a license to
+    /// skip lifecycle phases on spec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Validation`] naming both states when
+    /// the transition is illegal and `force` is false.
+    pub fn transition(self, to: Self, force: bool) -> Result<Self, CoreError> {
+        if force || self.can_transition(to) {
+            Ok(to)
+        } else {
+            Err(validation(format!(
+                "illegal slot state transition: {} -> {}",
+                self.as_str(),
+                to.as_str()
+            )))
+        }
+    }
 }
 
 /// A live, supervised `Engine` process or container serving a loaded
@@ -1079,6 +1134,21 @@ pub struct SlotTombstone {
 }
 
 impl Slot {
+    /// Moves this `Slot` to `to` under the legal-transition guard
+    /// (S-06): see [`SlotState::can_transition`] for the table and
+    /// [`SlotState::transition`] for the `force` contract reserved
+    /// for confirmed-cleanup sites.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Validation`] naming both states when
+    /// the transition is illegal and `force` is false; the `Slot`
+    /// state is unchanged in that case.
+    pub fn transition(&mut self, to: SlotState, force: bool) -> Result<(), CoreError> {
+        self.state = self.state.transition(to, force)?;
+        Ok(())
+    }
+
     /// Checks the invariants a `Slot` record must satisfy.
     pub fn validate(&self) -> Result<(), CoreError> {
         if is_blank_or_whitespace(&self.id) {
@@ -1384,6 +1454,82 @@ revision = "art/1.0"
         // latent API trap for "unknown" — it must behave like
         // `None`, never zero the ceiling.
         assert_eq!(budget.allocatable_capped(Some(0)), allocatable);
+    }
+
+    #[test]
+    fn slot_state_transition_table_is_exhaustive() {
+        // S-06 expected table, written out in full (rows = from,
+        // cols = to, order Pending/Starting/Warming/Running/
+        // Stopping/Stopped/Failed) so the guard cannot drift
+        // without this matrix failing. Self-transitions are not
+        // transitions; Stopped is terminal.
+        let states = [
+            SlotState::Pending,
+            SlotState::Starting,
+            SlotState::Warming,
+            SlotState::Running,
+            SlotState::Stopping,
+            SlotState::Stopped,
+            SlotState::Failed,
+        ];
+        let expected: [[bool; 7]; 7] = [
+            // to: Pending Starting Warming Running Stopping Stopped Failed
+            [false, true, false, false, false, false, false], // Pending
+            [false, false, true, true, false, false, true],   // Starting
+            [false, false, false, true, false, false, true],  // Warming
+            [false, false, false, false, true, false, true],  // Running
+            [false, false, false, false, false, true, false], // Stopping
+            [false, false, false, false, false, false, false], // Stopped
+            [false, false, false, false, true, false, false], // Failed
+        ];
+        for (row, from) in states.iter().enumerate() {
+            for (col, to) in states.iter().enumerate() {
+                let legal = expected[row][col];
+                assert_eq!(from.can_transition(*to), legal, "{from:?} -> {to:?}");
+                match from.transition(*to, false) {
+                    Ok(next) => {
+                        assert!(legal, "{from:?} -> {to:?} must be refused unforced");
+                        assert_eq!(next, *to);
+                    }
+                    Err(error) => {
+                        assert!(!legal, "{from:?} -> {to:?} must be legal unforced");
+                        let message = error.to_string();
+                        assert!(
+                            message.contains(from.as_str()) && message.contains(to.as_str()),
+                            "error must name both states: {message}"
+                        );
+                    }
+                }
+                // Forced transitions always land on the target;
+                // force is the confirmed-cleanup escape hatch.
+                assert_eq!(from.transition(*to, true).ok(), Some(*to));
+            }
+        }
+    }
+
+    #[test]
+    fn slot_transition_applies_guard_and_force() {
+        let mut slot = Slot {
+            id: "slot-1".to_string(),
+            recipe_id: "test/model".to_string(),
+            engine: Engine::LlamaCpp,
+            state: SlotState::Pending,
+            pinned: false,
+            estimated_ram_bytes: 1024,
+            pid: None,
+            last_used_at_unix_ms: 1_700_000_000_000,
+            stalled: false,
+        };
+        assert!(slot.transition(SlotState::Running, false).is_err());
+        assert_eq!(slot.state, SlotState::Pending);
+        slot.transition(SlotState::Starting, false)
+            .expect("Pending -> Starting is legal");
+        assert_eq!(slot.state, SlotState::Starting);
+        // Drifted-record rescue at a confirmed-cleanup site:
+        // force lands on Stopped from any state.
+        slot.transition(SlotState::Stopped, true)
+            .expect("forced transition lands on the target");
+        assert_eq!(slot.state, SlotState::Stopped);
     }
 
     #[test]
