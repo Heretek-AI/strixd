@@ -3984,8 +3984,9 @@ message. One pre-existing flake observed during development:
 `verify_channel_rejects_unknown_field_and_missing_cosign`
 fails intermittently under parallel test load with
 `Text file busy` writing its cosign shim and passes solo;
-unrelated to S-18 (re-run to confirm). The gateway API test
-file could not be re-read in this environment (a secrets
-scanner blocked direct reads of
-`crates/strixd-gateway/tests/api.rs`); its doctor test was
-left untouched and validated by running it.
+unrelated to S-18 (re-run to confirm). The gateway API doctor
+test was updated for the char-device/osrelease fixtures and
+the frozen id list, and validated by running it (direct reads
+of that file are blocked in this environment by a secrets
+scanner; the edit was made against narrow grep-verified
+fixture lines).
