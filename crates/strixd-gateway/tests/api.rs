@@ -422,6 +422,88 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
 }
 
 #[tokio::test]
+async fn slot_logs_stream_redacts_secrets_on_read() {
+    // S-11: engine stdout lines carrying secrets are masked
+    // (prefix-preserved) in the SSE payload; the secret bodies
+    // never reach the wire.
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![sample_slot("slot-1", false)])
+            .with_logs(vec![
+                "HF_TOKEN=supersecretvalue1".to_string(),
+                "dial postgres://dbuser:s3cr3tpass@db.internal/app".to_string(),
+                "plain ready line".to_string(),
+            ]),
+    );
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{base}/api/v1/slots/slot-1/logs"))
+        .send()
+        .await
+        .expect("logs request");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut stream = response.bytes_stream();
+    let mut prefix = String::new();
+    while prefix.matches("data:").count() < 3 {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("log line within timeout")
+            .expect("log stream item")
+            .expect("log chunk");
+        prefix.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    drop(stream);
+    handle.abort();
+    assert!(
+        !prefix.contains("supersecretvalue1"),
+        "secret must not reach the wire: {prefix}"
+    );
+    assert!(
+        !prefix.contains("s3cr3tpass"),
+        "url password must not reach the wire: {prefix}"
+    );
+    assert!(
+        prefix.contains("HF_TOKEN=***REDACTED***"),
+        "prefix-preserved mask expected: {prefix}"
+    );
+    assert!(
+        prefix.contains("postgres://dbuser:***REDACTED***@db.internal/app"),
+        "url user preserved, password masked: {prefix}"
+    );
+    assert!(prefix.contains("plain ready line"), "prefix: {prefix}");
+}
+
+#[tokio::test]
+async fn slots_echo_redacts_tombstone_last_error() {
+    // S-11 echo choke point: a secret embedded in free-text
+    // `last_error` (innocent key name) is text-scanned on the way out.
+    let backend = Arc::new(MockBackend::empty().with_tombstones(vec![SlotTombstone {
+        slot_id: "slot-dead".to_string(),
+        recipe_id: Some("recipes/test".to_string()),
+        pid: Some(4243),
+        last_error: "child exited after HF_TOKEN=txtsecretvalue1".to_string(),
+        died_at_ms: 1_700_000_500_000,
+        exit_code: Some(1),
+        exit_signal: None,
+        exit_status: Some("exit status: 1".to_string()),
+        flap_count: 1,
+    }]));
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    handle.abort();
+    assert_eq!(status, 200);
+    let tombstone = &body["tombstones"][0];
+    assert_eq!(
+        tombstone["last_error"], "child exited after HF_TOKEN=***REDACTED***",
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
 async fn slots_list_carries_stalled_flag_and_tombstones() {
     // S-05 API shape: envelope `{slots, tombstones}`; a hung-but-
     // accepting `Slot` carries additive `stalled: true` (healthy

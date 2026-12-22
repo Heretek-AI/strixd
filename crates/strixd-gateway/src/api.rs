@@ -29,6 +29,7 @@ use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
+use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
 use strixd_core::{ArtifactTier, Channel, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
@@ -284,15 +285,18 @@ fn not_found(message: &str) -> Response {
 }
 
 fn backend_error(error: &GatewayError) -> Response {
-    match error {
-        GatewayError::SlotNotFound(slot_id) => not_found(&format!("slot {slot_id} not found")),
-        _ => api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &format!("backend unavailable: {error}"),
-            "server_error",
-            "backend_unavailable",
-        ),
+    if let GatewayError::SlotNotFound(slot_id) = error {
+        return not_found(&format!("slot {slot_id} not found"));
     }
+    // S-11: the message we synthesize from backend error text is
+    // scanned; management envelope shape unchanged.
+    let message = redact_log_line(&format!("backend unavailable: {error}"));
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &message,
+        "server_error",
+        "backend_unavailable",
+    )
 }
 
 fn require_store(state: &GatewayState) -> Result<Store, Response> {
@@ -314,23 +318,33 @@ fn store_failure(error: &StoreError) -> Response {
             "invalid_request_error",
             "invalid_benchmark_measurement",
         ),
-        StoreError::Sqlite(inner) if inner.to_string().contains("FOREIGN KEY") => api_error(
-            StatusCode::BAD_REQUEST,
-            &format!("foreign key violation: {error}"),
-            "invalid_request_error",
-            "foreign_key_violation",
-        ),
-        _ => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("store error: {error}"),
-            "server_error",
-            "store_error",
-        ),
+        StoreError::Sqlite(inner) if inner.to_string().contains("FOREIGN KEY") => {
+            let message = redact_log_line(&format!("foreign key violation: {error}"));
+            api_error(
+                StatusCode::BAD_REQUEST,
+                &message,
+                "invalid_request_error",
+                "foreign_key_violation",
+            )
+        }
+        _ => {
+            let message = redact_log_line(&format!("store error: {error}"));
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &message,
+                "server_error",
+                "store_error",
+            )
+        }
     }
 }
 
 fn json_array<T: Serialize>(values: Vec<T>) -> Response {
-    let value = serde_json::to_value(values).unwrap_or(Value::Array(Vec::new()));
+    // S-11: management-list echoes pass through key-name redaction
+    // (`list_routes`, `list_recipes`); shapes are unchanged for
+    // non-sensitive keys.
+    let mut value = serde_json::to_value(values).unwrap_or(Value::Array(Vec::new()));
+    redact_config(&mut value);
     Json(value).into_response()
 }
 
@@ -384,6 +398,10 @@ pub(crate) async fn auth_status(
     }))
 }
 
+// S-11 inventory: the doctor report is sysfs-derived (devices,
+// memory, paths) and carries no secret-shaped values today — no
+// redaction applied here; revisit if a field ever echoes
+// user-supplied text.
 async fn doctor(State(state): State<GatewayState>) -> Response {
     // Short synchronous filesystem reads (the same reads the CLI
     // `doctor` command performs); acceptable on a management
@@ -449,11 +467,16 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
     let tombstones = state.backend.tombstones().await;
     let slots_value = serde_json::to_value(&slots).unwrap_or(Value::Array(Vec::new()));
     let tombstones_value = serde_json::to_value(&tombstones).unwrap_or(Value::Array(Vec::new()));
-    Json(json!({
+    // S-11: tombstone `last_error` is free text from a dead `Slot` —
+    // text-scan string values first (secret under an innocent key),
+    // then key-name projection.
+    let mut value = json!({
         "slots": slots_value,
         "tombstones": tombstones_value,
-    }))
-    .into_response()
+    });
+    redact_text_tree(&mut value);
+    redact_config(&mut value);
+    Json(value).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -528,10 +551,13 @@ struct LogStreamState {
 }
 
 /// One SSE log frame: `data: {"slot_id":...,"line":...}`.
+/// S-11: `Slot` log lines are `Engine` stdout and may carry
+/// environment values or keys — redact on READ here, the single
+/// choke point covering both the initial snapshot and polled lines.
 fn log_line_payload(slot_id: &str, line: &str) -> String {
     format!(
         "data: {}\n\n",
-        serde_json::json!({"slot_id": slot_id, "line": line})
+        serde_json::json!({"slot_id": slot_id, "line": redact_log_line(line)})
     )
 }
 
@@ -569,7 +595,60 @@ async fn pull_log_lines(
 }
 
 async fn list_recipes(State(state): State<GatewayState>) -> Response {
-    json_array(state.backend.recipes().await)
+    // S-11 (LOW5): recipe echoes carry free-text arrays
+    // (`launch.extra_args` can hold `--api-key …`, artifact `source`
+    // a URL with userinfo) under innocent key names — text-scan
+    // string values in addition to key-name projection.
+    let mut value =
+        serde_json::to_value(state.backend.recipes().await).unwrap_or(Value::Array(Vec::new()));
+    redact_text_tree(&mut value);
+    redact_config(&mut value);
+    redact_secret_argv(&mut value);
+    Json(value).into_response()
+}
+
+/// S-11 (LOW5): argv arrays split a flag and its value into separate
+/// string elements (`["--api-key", "SECRET"]`), which per-string
+/// text scanning cannot see together. Mask the element following a
+/// secret-flag element (no `=` in the flag element; `--flag=value`
+/// single elements are already handled by the text scan).
+fn redact_secret_argv(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                if key == "extra_args"
+                    && let Value::Array(args) = entry
+                {
+                    let mut index = 0;
+                    while index + 1 < args.len() {
+                        let is_secret_flag = matches!(
+                            &args[index],
+                            Value::String(flag)
+                            if flag.starts_with("--")
+                                && !flag.contains('=')
+                                && ["secret", "token", "password", "pass", "api-key", "apikey", "private-key"]
+                                    .iter()
+                                    .any(|word| flag.to_ascii_lowercase().contains(word))
+                        );
+                        if is_secret_flag {
+                            args[index + 1] = Value::String(MASK.to_string());
+                            index += 2;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                } else {
+                    redact_secret_argv(entry);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_secret_argv(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -613,7 +692,7 @@ async fn list_runners(
         Err(error) => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &format!("runners client unavailable: {error}"),
+                &redact_log_line(&format!("runners client unavailable: {error}")),
                 "server_error",
                 "runners_unavailable",
             );
@@ -624,7 +703,7 @@ async fn list_runners(
         Err(error) => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &format!("failed to fetch runners manifest: {error}"),
+                &redact_log_line(&format!("failed to fetch runners manifest: {error}")),
                 "server_error",
                 "runners_unavailable",
             );
@@ -650,7 +729,11 @@ async fn list_runners(
         "verified" => entry.channels.verified.is_some(),
         _ => entry.channels.nightly.is_some(),
     });
-    let value = serde_json::to_value(&manifest).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(&manifest).unwrap_or(Value::Null);
+    // S-11 (LOW5): runner URLs are free-text values under innocent
+    // keys — text-scan in addition to key-name projection.
+    redact_text_tree(&mut value);
+    redact_config(&mut value);
     Json(value).into_response()
 }
 
@@ -661,7 +744,8 @@ async fn list_routes(State(state): State<GatewayState>) -> Response {
 async fn get_route(State(state): State<GatewayState>, Path(alias): Path<String>) -> Response {
     match state.find_route(&alias) {
         Some(route) => {
-            let value = serde_json::to_value(&route).unwrap_or(Value::Null);
+            let mut value = serde_json::to_value(&route).unwrap_or(Value::Null);
+            redact_config(&mut value);
             Json(value).into_response()
         }
         None => not_found(&format!("route {alias} not found")),
@@ -866,7 +950,8 @@ async fn create_route(State(state): State<GatewayState>, body: Bytes) -> Respons
             ));
         }
     }
-    let value = serde_json::to_value(&route).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(&route).unwrap_or(Value::Null);
+    redact_config(&mut value);
     created_json(value)
 }
 
@@ -980,6 +1065,16 @@ async fn settle_route_rollback(
     state.remove_route(&expected.alias);
 }
 
+/// Download echo with text redaction (S-11): the caller-supplied
+/// `source` URL can carry userinfo credentials
+/// (`https://user:pass@host/…`) — innocent key name, secret-shaped
+/// value, so the text tree scan (not key-name projection) applies.
+fn redacted_download_json(record: &DownloadRecord) -> Value {
+    let mut value = download_json(record);
+    redact_text_tree(&mut value);
+    value
+}
+
 fn download_json(record: &DownloadRecord) -> Value {
     json!({
         "id": record.id,
@@ -1002,7 +1097,7 @@ async fn list_downloads(State(state): State<GatewayState>) -> Response {
     };
     match store.list_downloads().await {
         Ok(records) => {
-            let values: Vec<Value> = records.iter().map(download_json).collect();
+            let values: Vec<Value> = records.iter().map(redacted_download_json).collect();
             Json(Value::Array(values)).into_response()
         }
         Err(error) => store_failure(&error),
@@ -1154,7 +1249,7 @@ async fn create_download(State(state): State<GatewayState>, body: Bytes) -> Resp
             }
         }
     });
-    created_json(download_json(&response_record))
+    created_json(redacted_download_json(&response_record))
 }
 
 async fn download_to_tier(
@@ -1216,7 +1311,10 @@ fn prompt_json(record: &PromptRecord) -> Value {
 }
 
 fn benchmark_json(record: &BenchmarkRecord) -> Value {
-    json!({
+    // S-11 (LOW4): `report_json` is a stored JSON string re-echoed
+    // here; text-scan the whole echo (idempotent — rows stored by
+    // `create_gate_report` are already redacted at write time).
+    let mut value = json!({
         "id": record.id,
         "recipe_id": record.recipe_id,
         "route": record.route,
@@ -1229,7 +1327,9 @@ fn benchmark_json(record: &BenchmarkRecord) -> Value {
         "created_at": record.created_at,
         "notes": record.notes,
         "report_json": record.report_json,
-    })
+    });
+    redact_text_tree(&mut value);
+    value
 }
 
 #[derive(Debug, Deserialize)]
@@ -1822,6 +1922,13 @@ async fn create_gate_report(State(state): State<GatewayState>, body: Bytes) -> R
     if let Some(metrics) = &request.metrics {
         document["metrics"] = metrics.clone();
     }
+    // S-11 (LOW4): the document echoes caller-supplied `url` (may
+    // carry userinfo — text scan), `hardware` and `metrics`
+    // (arbitrary objects may hold bare secrets under secret-named
+    // keys — key projection — or secret-shaped strings). Redact
+    // BEFORE both the stored `report_json` string and the response.
+    redact_text_tree(&mut document);
+    redact_config(&mut document);
 
     if let Some(store) = state.store.clone()
         && let Some(engine) = gate_report_engine(&request)

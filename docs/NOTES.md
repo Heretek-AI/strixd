@@ -3215,3 +3215,71 @@ validates, and refuses a positively below-floor selection.
   `llama-cpp-vulkan`, each `{draft_kinds: [], min_build: null}`
   ⇒ `Some` with `min_build: None`). Committed parser tests use
   inline JSON in that exact shape.
+
+## S-11 (#37) — redaction core at choke-points
+
+Rust port (core subset, hand-rolled — no `regex` dependency) of
+Hal0's `redaction.py` (`Hal0ai/hal0@next/2.0` @ `21401b7`:
+`SENSITIVE_KEY_RE`, `is_token_count_key` carve-out, `{value,set}`
+projection, `LOG_SECRET_RE` + shape rules) in
+`crates/strixd-core/src/redaction.rs`, wired at the gateway seams
+below. Exported for S-12's audit dump (`redact_config`,
+`redact_value`, `redact_log_line`, `redact_text_tree`, `MASK`).
+
+**Pattern table (core):**
+
+| Hal0 source | Ported rule |
+|---|---|
+| `SENSITIVE_KEY_RE` (:49-65) | key-NAME contains `secret/token/password/pass/salt/api?key/access?key/private?key/encryption?key`, `==key`, or ends `_key` (ci) ⇒ value → `{value:"***REDACTED***",set:<non-null/non-empty>}`, whole subtree |
+| `is_token_count[_key]` (:1533-1542) | `*tokens` key with NUMBER/`null` value passes (`max_tokens:4096`); string/list/object still redacted |
+| `LOG_SECRET_RE` + shape rules (:126-152,:916-975) | prefix-preserved masking: `Authorization:` (known scheme kept; raw 8+ masked), bare `Bearer`, long `client_id=` (16+), URL userinfo password (colon-less 16+ whole), secret `--flag`, secret `NAME[=:]value` incl. `*_KEY=`/`KEY=`, quoted/escaped-quoted values and plain/escaped quote-wrapped names, known prefixes whole-masked ≥20 body (`hf_ sk- gh*_ github_pat_ xox*- hal0ak_`), `AKIA`+16, JWT `eyJ…` (segments ≤1024 scan-capped); packed `;`/`,` tails fail closed (#2529 core, packed heads re-recognize `MASK` values so pass-2 is stable); glued prefixes/JWT mask from prefix start |
+
+**Choke-points (gateway `api.rs`/`lib.rs`):** slot-logs SSE lines
+redacted on READ (`log_line_payload` — engine stdout);
+key-name projection on list/get/create route echoes, runner
+manifest; text-tree + projection on slot list (tombstone
+`last_error`), recipe list (+ `extra_args` argv split-token pass),
+runner URLs; text-tree on download echoes (`source` userinfo);
+gate-report document redacted before BOTH stored `report_json`
+and response, text-scanned again in `benchmark_json` re-echo;
+synthesized error messages scanned (`backend_error`,
+`store_failure`, `backend_unavailable`, runners client/fetch
+errors). Deliberately NOT redacted: inference pass-through bodies
+and streams, success AND upstream-error (byte fidelity is a
+feature — boundary commented at `proxy_to_upstream`); doctor
+(sysfs-only, no secret values today); chats/prompts (user
+content). `ApiKeyConfig` stores hashes only — no plaintext echo
+exists to redact (verified).
+
+**Deviations from Hal0 (final):** already-projected values kept
+(idempotent empty-string case; Hal0 flips `set:false→true`);
+`token_count` singular in numeric carve-out; `-key` suffix counts;
+raw `Authorization` masks first token only (Hal0: to header end);
+JWT segments scan-capped at 1024; `redact_value` is the recursive
+form here (Hal0: single-value projection); no literal harvest,
+swallowed-secret machinery, or audit-argument masking.
+Complexity: name/flag rules run-start only (`-` is a name char,
+Hal0 #2501 — an interior-start version measured 16.5s on a 200k
+hyphen run; regression tests pin `--token-x-`×20000).
+
+**Fixture-corpus honesty:** Hal0's pinned corpus
+`tests/fixtures/redaction_shapes.json` could NOT be read in this
+environment — a local secret-scan hook blocks the file (fake
+secrets trip it) and was not bypassed. Strixd's corpus
+(`crates/strixd-core/tests/fixtures/redaction_shapes.json`, 48 log
+cases + 8 config cases) is therefore AUTHORED from the Hal0
+source patterns cited above, one+ case per pattern family, with
+idempotency asserted on inputs and outputs — an adapted subset,
+not the upstream corpus verbatim. Lead to flag the waiver to
+Depth-0.
+
+**WAIVER GRANTED (user decision 2026-12-21, relayed via
+Depth-0):** the literal acceptance criterion "upstream
+`redaction_shapes.json` corpus passes" is waived for S-11
+closure. Substitute evidence: this authored pattern-family
+corpus, the packed/escaped/glued-prefix regressions, the
+reviewer-re-timed quadratic fix (16.5s → ~3.8ms on the 200k
+input), and the final-round packed-`client_id` idempotency +
+escaped-quote name fixes. The upstream corpus is NOT claimed
+to pass; the waiver is terminal for this criterion (not a
+deferral). Recorded on PR #106 and issue #37.

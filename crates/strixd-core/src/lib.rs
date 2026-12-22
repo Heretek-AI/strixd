@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod budget;
+pub mod redaction;
+
+pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
 
 /// Schema identifier stamped on every `runners.json` manifest.
 pub const RUNNERS_SCHEMA: &str = "strixd.runners.v1";

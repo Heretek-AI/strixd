@@ -1,0 +1,86 @@
+{
+  "log_lines": [
+    { "input": "HF_TOKEN=hf_secretvalue123", "expected": "HF_TOKEN=***REDACTED***" },
+    { "input": "Bearer abcdef123456token", "expected": "Bearer ***REDACTED***" },
+    { "input": "Authorization: Bearer abcdef123456token", "expected": "Authorization: Bearer ***REDACTED***" },
+    { "input": "Authorization: Basic dXNlcjpwYXNzd29yZA==", "expected": "Authorization: Basic ***REDACTED***" },
+    { "input": "postgres://dbuser:s3cr3tpass@db.internal:5432/app", "expected": "postgres://dbuser:***REDACTED***@db.internal:5432/app" },
+    { "input": "https://user:passw0rd@example.invalid/file.gguf", "expected": "https://user:***REDACTED***@example.invalid/file.gguf" },
+    { "input": "llama-server --api-key zsecret999 --port 8080", "expected": "llama-server --api-key ***REDACTED*** --port 8080" },
+    { "input": "run --token=toksecretvalue1 now", "expected": "run --token=***REDACTED*** now" },
+    { "input": "HAL0_ADMIN_KEY=adminkeyvalue1", "expected": "HAL0_ADMIN_KEY=***REDACTED***" },
+    { "input": "KEY=barekeyvalue123", "expected": "KEY=***REDACTED***" },
+    { "input": "loaded model, max_tokens=4096 prompt_tokens=128", "expected": "loaded model, max_tokens=4096 prompt_tokens=128" },
+    { "input": "tokenizer=model/tokenizer.json token_count=5", "expected": "tokenizer=model/tokenizer.json token_count=5" },
+    { "input": "api_token: abcdefgh12345678", "expected": "api_token: ***REDACTED***" },
+    { "input": "{\"apiKey\": \"jsonsecretvalue1\"}", "expected": "{\"apiKey\": \"***REDACTED***\"}" },
+    { "input": "client_id=0123456789abcdef0123 connected", "expected": "client_id=***REDACTED*** connected" },
+    { "input": "client_id=anonymous connected", "expected": "client_id=anonymous connected" },
+    { "input": "upstream returned hf_0123456789abcdefghij0123456789", "expected": "upstream returned ***REDACTED***" },
+    { "input": "key sk-0123456789abcdefghij0123456789 end", "expected": "key ***REDACTED*** end" },
+    { "input": "ghp_0123456789abcdefghij0123456789", "expected": "***REDACTED***" },
+    { "input": "aws AKIAIOSFODNN7EXAMPLE leaked", "expected": "aws ***REDACTED*** leaked" },
+    { "input": "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345 done", "expected": "jwt ***REDACTED*** done" },
+    { "input": "password=hunter2secret", "expected": "password=***REDACTED***" },
+    { "input": "db-password: p4ssw0rdvalue", "expected": "db-password: ***REDACTED***" },
+    { "input": "two packed HF_TOKEN=firstsecret1;Bearer secondtokenvalue", "expected": "two packed HF_TOKEN=***REDACTED***;Bearer ***REDACTED***" },
+    { "input": "no secrets on this plain line", "expected": "no secrets on this plain line" },
+    { "input": "Authorization: denied-access-42 refused", "expected": "Authorization: ***REDACTED*** refused" },
+    { "input": "https://0123456789abcdef0123456789@example.invalid/x", "expected": "https://***REDACTED***@example.invalid/x" },
+    { "input": "HF_TOKEN_FILE=/run/keys/hf and HF_TOKEN=realvalue123", "expected": "HF_TOKEN_FILE=/run/keys/hf and HF_TOKEN=***REDACTED***" },
+    { "input": "passed=12 failed=0 checks ok", "expected": "passed=12 failed=0 checks ok" },
+    { "input": "-HF_TOKEN=xsecretvalue1", "expected": "-HF_TOKEN=***REDACTED***" },
+    { "input": "--HF_TOKEN=xsecretvalue1", "expected": "--HF_TOKEN=***REDACTED***" },
+    { "input": "my-secret-field=xsecretvalue1", "expected": "my-secret-field=***REDACTED***" },
+    { "input": "Authorization: Bearer \\\"escsecret99\\\"", "expected": "Authorization: Bearer \\\"***REDACTED***\\\"" },
+    { "input": "Authorization: Bearer \"plainsecret99\"", "expected": "Authorization: Bearer \"***REDACTED***\"" },
+    { "input": "HF_TOKEN=abcpart1;defsecretpart", "expected": "HF_TOKEN=***REDACTED***" },
+    { "input": "HF_TOKEN=abcpart1,defsecretpart rest", "expected": "HF_TOKEN=***REDACTED*** rest" },
+    { "input": "HF_TOKEN=abcpart1;other=plainvalue", "expected": "HF_TOKEN=***REDACTED***" },
+    { "input": "xeyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345 done", "expected": "x***REDACTED*** done" },
+    { "input": "prefixhf_0123456789abcdefghij0123456789 end", "expected": "prefix***REDACTED*** end" },
+    { "input": "hal0ak_0123456789abcdefghij0123456789", "expected": "***REDACTED***" },
+    { "input": "HF_TOKEN=abc;client_id=0123456789abcdef", "expected": "HF_TOKEN=***REDACTED***;client_id=***REDACTED***" },
+    { "input": "HF_TOKEN=abc;Bearer toksecret123", "expected": "HF_TOKEN=***REDACTED***;Bearer ***REDACTED***" },
+    { "input": "HF_TOKEN=abc;--api-key zzzsecret999", "expected": "HF_TOKEN=***REDACTED***;--api-key ***REDACTED***" },
+    { "input": "HF_TOKEN=abc;other_token=zzzsecret999", "expected": "HF_TOKEN=***REDACTED***;other_token=***REDACTED***" },
+    { "input": "\\\"HF_TOKEN\\\": \\\"jsonescsecret\\\"", "expected": "\\\"HF_TOKEN\\\": \\\"***REDACTED***\\\"" },
+    { "input": "\\\"password\\\": \\\"pwsecret99\\\"", "expected": "\\\"password\\\": \\\"***REDACTED***\\\"" },
+    { "input": "\\\"HF_TOKEN\\\"=escnamesecret9", "expected": "\\\"HF_TOKEN\\\"=***REDACTED***" },
+    { "input": "\\\"tokenizer\\\": \\\"model/tokenizer.json\\\"", "expected": "\\\"tokenizer\\\": \\\"model/tokenizer.json\\\"" }
+  ],
+  "configs": [
+    {
+      "input": { "max_tokens": 4096, "model": "muse" },
+      "expected": { "max_tokens": 4096, "model": "muse" }
+    },
+    {
+      "input": { "api_key": "sekrit", "label": "laptop" },
+      "expected": { "api_key": { "value": "***REDACTED***", "set": true }, "label": "laptop" }
+    },
+    {
+      "input": { "db_password": "" },
+      "expected": { "db_password": { "value": "***REDACTED***", "set": false } }
+    },
+    {
+      "input": { "client_secret": null },
+      "expected": { "client_secret": { "value": "***REDACTED***", "set": false } }
+    },
+    {
+      "input": { "HF_TOKEN": "hf_val", "nested": { "access_key": "akval", "keep": 1 }, "list": [{ "private_key": "pkval" }, 7] },
+      "expected": { "HF_TOKEN": { "value": "***REDACTED***", "set": true }, "nested": { "access_key": { "value": "***REDACTED***", "set": true }, "keep": 1 }, "list": [{ "private_key": { "value": "***REDACTED***", "set": true } }, 7] }
+    },
+    {
+      "input": { "api_tokens": ["cred-one", "cred-two"], "prompt_tokens": 128, "max_tokens": "4096" },
+      "expected": { "api_tokens": { "value": "***REDACTED***", "set": true }, "prompt_tokens": 128, "max_tokens": { "value": "***REDACTED***", "set": true } }
+    },
+    {
+      "input": { "token_count": 42, "salt": "salty", "KEY_ROTATION_DAYS": 90 },
+      "expected": { "token_count": 42, "salt": { "value": "***REDACTED***", "set": true }, "KEY_ROTATION_DAYS": 90 }
+    },
+    {
+      "input": { "credentials": { "password": "p4ss" } },
+      "expected": { "credentials": { "password": { "value": "***REDACTED***", "set": true } } }
+    }
+  ]
+}
