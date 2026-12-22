@@ -133,6 +133,13 @@ export interface Recipe {
 
 interface Route {
   alias: string;
+  assignment_name: string;
+  recipe_id?: string;
+  legacy_recipe_ids_json?: string;
+}
+
+interface CreateRouteInput {
+  alias: string;
   recipe_ids: string[];
 }
 
@@ -580,7 +587,9 @@ export function getRoutes(): Promise<Route[]> {
   return request<Route[]>("routes", []);
 }
 
-export function createRoute(route: Route): Promise<Route> {
+export function createRoute(route: CreateRouteInput): Promise<Route> {
+  // One-release legacy shape: the API derives an implicit
+  // Assignment (name := alias) from recipe_ids (S-25).
   return request<Route>("routes", [], {
     method: "POST",
     body: JSON.stringify({ alias: route.alias, recipe_ids: route.recipe_ids }),

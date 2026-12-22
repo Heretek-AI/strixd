@@ -1342,12 +1342,166 @@ impl Slot {
     }
 }
 
-/// A stable API model alias on the `/v1/*` gateway mapping to one or more
-/// `Recipes`.
+/// One persistent `Assignment` (S-25, ADR-0005 Q3): the durable
+/// binding of a stable operator-chosen name to the `Recipe` file it
+/// runs (plus reserved `Tune`/`priority` seams). Distinct from a
+/// live `Slot`: a `Slot` is spawned *from* an `Assignment` and stays
+/// derivable/disposable; swapping `recipe_id` behind the same
+/// `Assignment` name leaves every `Route` alias and client model
+/// name untouched. Identity derives from `name`, so a rename is
+/// delete+create, never a relabel under a live `Slot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub name: String,
+    pub recipe_id: String,
+    /// `Tune` id bound at this site (S-26 contract, ADR-0005 Q3):
+    /// shape-only here (`^[a-z0-9][a-z0-9._-]*$`); resolution and
+    /// existence are the file catalog's job, applied by S-26. `None`
+    /// during migration means the legacy tune.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tune_ref: Option<String>,
+    /// Per-`Assignment` launch mode override; `None` = the
+    /// backend's configured default mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ExecutionMode>,
+    /// Persistent pin intent mirroring live `Slot.pinned`: a pinned
+    /// `Assignment`'s `Slot` is re-pinned on (re)load and exempt
+    /// from LRU eviction.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Reserved for S-31 priority tiers: any `i64` is accepted and
+    /// carries no semantics yet (ADR-0005 Q3 assigns none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+}
+
+impl Assignment {
+    /// Checks the invariants an `Assignment` must satisfy.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.name.is_empty()
+            || self.name.chars().count() > 128
+            || self
+                .name
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(validation(
+                "assignment name must be a non-empty string without whitespace or control \
+                 characters, at most 128 characters"
+                    .to_string(),
+            ));
+        }
+        if is_blank_or_whitespace(&self.recipe_id) {
+            return Err(validation(format!(
+                "assignment {} recipe_id must be a non-empty string without whitespace",
+                self.name
+            )));
+        }
+        if let Some(tune_ref) = &self.tune_ref
+            && !is_tune_ref_shape(tune_ref)
+        {
+            return Err(validation(format!(
+                "assignment {} tune_ref must match ^[a-z0-9][a-z0-9._-]*$",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Hand-checked `^[a-z0-9][a-z0-9._-]*$` tune-id shape (S-26
+/// contract; no regex dependency in core). Shape only: whether the
+/// named `Tune` exists is the file catalog's resolution job.
+fn is_tune_ref_shape(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    bytes.all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    })
+}
+
+/// Wire shape accepted for a `Route` during the one-release
+/// `recipe_ids` deprecation (S-25, ADR-0005 Q3): either the new
+/// `{alias, assignment_name}` form or the legacy
+/// `{alias, recipe_ids}` form. Conversion lives in
+/// `Route`'s `Deserialize` impl (via `TryFrom`); the legacy
+/// `recipe_ids[0]` is NOT stored on `Route` — it becomes the
+/// auto-created `Assignment`'s recipe at the backfill/API layer —
+/// and `recipe_ids[1..]` rides one release in
+/// `legacy_recipe_ids_json` (ignored/deprecated, then dropped).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteLegacy {
+    alias: String,
+    #[serde(default)]
+    assignment_name: Option<String>,
+    #[serde(default)]
+    recipe_ids: Option<Vec<String>>,
+    #[serde(default)]
+    legacy_recipe_ids_json: Option<String>,
+}
+
+/// A stable API model alias on the `/v1/*` gateway naming one
+/// persistent `Assignment` (S-25, ADR-0005 Q3; one `Assignment` per
+/// `Route`, many `Route`s may name one `Assignment`).
+///
+/// `recipe_ids` was replaced (S-34): resolution only ever read
+/// `.first()`, so the list implied a fallback that never happened.
+/// Deserialization still accepts the legacy `{alias, recipe_ids}`
+/// payload for one release (see [`RouteLegacy`]); serialization
+/// emits only the new shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Route {
     pub alias: String,
-    pub recipe_ids: Vec<String>,
+    pub assignment_name: String,
+    /// Deprecated tail of a legacy `recipe_ids` list (`[1..]`),
+    /// preserved one release by the backfill/API layer; ignored by
+    /// resolution and dropped at the next break.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_recipe_ids_json: Option<String>,
+}
+
+impl TryFrom<RouteLegacy> for Route {
+    type Error = CoreError;
+
+    fn try_from(legacy: RouteLegacy) -> Result<Self, CoreError> {
+        // Assignment name defaults to the alias (the backfill
+        // naming rule); an explicit `legacy_recipe_ids_json`
+        // (new-form round-trip) wins over deriving one from a
+        // legacy `recipe_ids` tail.
+        let legacy_recipe_ids_json = match legacy.legacy_recipe_ids_json {
+            Some(json) => Some(json),
+            None => match legacy.recipe_ids.as_deref() {
+                Some(ids) if ids.len() > 1 => {
+                    let tail = serde_json::to_string(&ids[1..])
+                        .map_err(|error| validation(error.to_string()))?;
+                    Some(tail)
+                }
+                _ => None,
+            },
+        };
+        Ok(Self {
+            assignment_name: legacy
+                .assignment_name
+                .unwrap_or_else(|| legacy.alias.clone()),
+            alias: legacy.alias,
+            legacy_recipe_ids_json,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for Route {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let legacy = RouteLegacy::deserialize(deserializer)?;
+        Route::try_from(legacy).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Route {
@@ -1358,26 +1512,11 @@ impl Route {
                 "route alias must be a non-empty string without whitespace".to_string(),
             ));
         }
-        if self.recipe_ids.is_empty() {
+        if is_blank_or_whitespace(&self.assignment_name) {
             return Err(validation(format!(
-                "route {} must reference at least one recipe",
+                "route {} must name an assignment",
                 self.alias
             )));
-        }
-        let mut seen: HashSet<&str> = HashSet::new();
-        for recipe_id in &self.recipe_ids {
-            if is_blank_or_whitespace(recipe_id) {
-                return Err(validation(format!(
-                    "route {} recipe ids must be non-empty strings without whitespace",
-                    self.alias
-                )));
-            }
-            if !seen.insert(recipe_id.as_str()) {
-                return Err(validation(format!(
-                    "route {} has duplicate recipe id: {recipe_id}",
-                    self.alias
-                )));
-            }
         }
         Ok(())
     }
@@ -2649,13 +2788,57 @@ sha256 = "{sha}"
 
         let mut route = Route {
             alias: "strixd/muse-glimmer".to_string(),
-            recipe_ids: vec!["libosmos/muse-glimmer-1.5".to_string()],
+            assignment_name: "strixd/muse-glimmer".to_string(),
+            legacy_recipe_ids_json: None,
         };
         assert!(route.validate().is_ok());
-        route.recipe_ids.clear();
+        route.assignment_name = " ".to_string();
         assert!(route.validate().is_err());
-        route.recipe_ids = vec!["a/b".to_string(), "a/b".to_string()];
+        route.assignment_name = "ok".to_string();
+        route.alias = String::new();
         assert!(route.validate().is_err());
+
+        // S-25 legacy wire compat: `{alias, recipe_ids}` derives
+        // assignment := alias, tail [1..] preserved, [0] not stored.
+        let legacy: Route = serde_json::from_str(r#"{"alias":"a","recipe_ids":["r1","r2","r3"]}"#)
+            .expect("legacy route parses");
+        assert_eq!(legacy.assignment_name, "a");
+        assert_eq!(
+            legacy.legacy_recipe_ids_json.as_deref(),
+            Some(r#"["r2","r3"]"#)
+        );
+        let legacy_one: Route = serde_json::from_str(r#"{"alias":"a","recipe_ids":["r1"]}"#)
+            .expect("single-recipe legacy route parses");
+        assert_eq!(legacy_one.assignment_name, "a");
+        assert_eq!(legacy_one.legacy_recipe_ids_json, None);
+        let new_form: Route = serde_json::from_str(r#"{"alias":"a","assignment_name":"shared"}"#)
+            .expect("new-form route parses");
+        assert_eq!(new_form.assignment_name, "shared");
+
+        let assignment = Assignment {
+            name: "shared".to_string(),
+            recipe_id: "libosmos/muse-glimmer-1.5".to_string(),
+            tune_ref: Some("tune.default-1".to_string()),
+            execution_mode: Some(ExecutionMode::Container),
+            pinned: true,
+            priority: Some(-7),
+        };
+        assert!(assignment.validate().is_ok());
+        let mut bad = assignment.clone();
+        bad.name = "has space".to_string();
+        assert!(bad.validate().is_err());
+        bad = assignment.clone();
+        bad.name = "x".repeat(129);
+        assert!(bad.validate().is_err());
+        bad = assignment.clone();
+        bad.recipe_id = " ".to_string();
+        assert!(bad.validate().is_err());
+        bad = assignment.clone();
+        bad.tune_ref = Some("Bad Tune".to_string());
+        assert!(bad.validate().is_err());
+        bad = assignment.clone();
+        bad.tune_ref = Some("-leading-dash".to_string());
+        assert!(bad.validate().is_err());
 
         let mut api_key = ApiKeyConfig {
             id: "laptop".to_string(),

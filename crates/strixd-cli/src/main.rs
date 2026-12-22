@@ -640,6 +640,7 @@ fn build_scheduler_backend(
     routes: Vec<Route>,
     recipes: HashMap<String, Recipe>,
     model_paths: HashMap<String, PathBuf>,
+    assignments: HashMap<String, strixd_core::Assignment>,
     store: Option<Store>,
 ) -> SchedulerBackend {
     let host_memory = strixd_sysfs::HostMemoryReader::live().read();
@@ -668,7 +669,7 @@ fn build_scheduler_backend(
             );
         }
     }
-    SchedulerBackend::with_mode_and_store_and_host_memory(
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
@@ -679,12 +680,34 @@ fn build_scheduler_backend(
         config.default_channel,
         store,
         Some(host_memory),
+        assignments,
     )
 }
 
-/// Loads persisted `Route`s for boot. Unreadable or invalid rows
-/// are skipped with a warning (one corrupt row must not brick
-/// boot); a store read failure likewise yields no routes.
+/// Loads persisted `Assignment`s for boot (by name). A store read
+/// failure yields none with a warning (routes naming them then
+/// fail resolution with a typed backend error, never silently).
+async fn persisted_assignments(store: &Store) -> HashMap<String, strixd_core::Assignment> {
+    match store.list_assignments().await {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| {
+                let assignment = strixd_gateway::assignment_from_record(&record);
+                (assignment.name.clone(), assignment)
+            })
+            .collect(),
+        Err(error) => {
+            warn!(error = %error, "failed to load persisted assignments at boot; starting with none");
+            HashMap::new()
+        }
+    }
+}
+
+/// Loads persisted `Route`s for boot (post-backfill shape, S-25).
+/// Rows still carrying NULL `assignment_name` (skipped by the
+/// backfill as broken legacy rows) are skipped with a warning;
+/// unreadable/invalid rows likewise never brick boot, and a store
+/// read failure yields no routes.
 async fn persisted_routes(store: &Store) -> Vec<Route> {
     let records = match store.list_routes().await {
         Ok(records) => records,
@@ -695,16 +718,22 @@ async fn persisted_routes(store: &Store) -> Vec<Route> {
     };
     let mut routes = Vec::new();
     for record in records {
-        let parsed = serde_json::from_str::<Vec<String>>(&record.recipe_ids_json)
-            .map_err(|error| error.to_string())
-            .and_then(|recipe_ids| {
+        let parsed = match &record.assignment_name {
+            Some(assignment_name) => {
                 let route = Route {
                     alias: record.alias.clone(),
-                    recipe_ids,
+                    assignment_name: assignment_name.clone(),
+                    legacy_recipe_ids_json: record.legacy_recipe_ids_json.clone(),
                 };
-                route.validate().map_err(|error| error.to_string())?;
-                Ok(route)
-            });
+                match route.validate() {
+                    Ok(()) => Ok(route),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            None => {
+                Err("legacy route row was not backfilled (assignment_name is NULL)".to_string())
+            }
+        };
         match parsed {
             Ok(route) => routes.push(route),
             Err(error) => {
@@ -864,6 +893,14 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     })?;
     reconcile_stale_slots_at_boot(&store).await;
     prune_audit_at_boot(&store).await;
+    // S-25 boot backfill: legacy route rows become Assignments
+    // before routes load. A failure refuses to serve (anyhow) —
+    // a half-migrated route set must not serve silently.
+    strixd_gateway::backfill_assignments(&store)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("assignment backfill failed (refusing to serve): {error}")
+        })?;
     // A configured catalog path must load: silently serving an
     // empty catalog would hide an operator misconfiguration.
     let catalog = match &file_config.catalog_path {
@@ -880,11 +917,13 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         },
     );
     let routes = persisted_routes(&store).await;
+    let assignments = persisted_assignments(&store).await;
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
         recipes,
         model_paths,
+        assignments,
         Some(store.clone()),
     ));
     // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
@@ -1675,7 +1714,14 @@ mod tests {
             tier_store,
             ..StrixdConfig::default()
         };
-        let backend = build_scheduler_backend(&config, Vec::new(), recipes, model_paths, None);
+        let backend = build_scheduler_backend(
+            &config,
+            Vec::new(),
+            recipes,
+            model_paths,
+            HashMap::new(),
+            None,
+        );
         assert_eq!(
             backend.execution_mode(),
             strixd_core::ExecutionMode::Container
@@ -1742,6 +1788,8 @@ mod tests {
                 .insert_route(&RouteRecord {
                     alias: "persisted-model".to_string(),
                     recipe_ids_json: r#"["recipes/test"]"#.to_string(),
+                    assignment_name: Some("persisted-model".to_string()),
+                    legacy_recipe_ids_json: None,
                     created_at: 1_700_000_000_000,
                     updated_at: 1_700_000_000_000,
                 })
@@ -1772,7 +1820,8 @@ mod tests {
             routes,
             vec![Route {
                 alias: "persisted-model".to_string(),
-                recipe_ids: vec!["recipes/test".to_string()],
+                assignment_name: "persisted-model".to_string(),
+                legacy_recipe_ids_json: None,
             }]
         );
         reconcile_stale_slots_at_boot(&store).await;

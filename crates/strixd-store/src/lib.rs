@@ -31,7 +31,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    3
+    4
 }
 
 /// `failure_reason` stamped on persisted `Slot` rows that boot
@@ -64,12 +64,40 @@ pub struct SlotRecord {
     pub failure_reason: Option<String>,
 }
 
-/// One persisted `Route`: a stable `/v1/*` alias and the JSON array
-/// of `Recipe` ids it maps to (`recipe_ids_json`).
+/// One persisted `Route`: a stable `/v1/*` alias naming one
+/// persistent `Assignment` (`assignment_name`, S-25/ADR-0005 Q3).
+/// `recipe_ids_json` is the legacy JSON array of `Recipe` ids: kept
+/// for pre-backfill rows (NULL `assignment_name`) and written
+/// alongside new rows for one release, then dropped.
+/// `legacy_recipe_ids_json` preserves the deprecated
+/// `recipe_ids[1..]` tail one release (ignored by resolution).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct RouteRecord {
     pub alias: String,
     pub recipe_ids_json: String,
+    pub assignment_name: Option<String>,
+    pub legacy_recipe_ids_json: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One persisted `Assignment` (S-25, ADR-0005 Q3): the durable
+/// binding of a stable operator-chosen `name` (PK) to the `Recipe`
+/// file it runs. `execution_mode` is the raw column text
+/// (`native`/`container`, `None` = backend default); `priority`
+/// is reserved for S-31 tiers (no semantics yet);
+/// `overrides_json` is reserved and unused by S-25. Kept free of
+/// the core types (this crate has no core dependency); callers
+/// convert at their layer.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct AssignmentRecord {
+    pub name: String,
+    pub recipe_id: String,
+    pub tune_ref: Option<String>,
+    pub execution_mode: Option<String>,
+    pub pinned: bool,
+    pub priority: Option<i64>,
+    pub overrides_json: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -454,11 +482,14 @@ impl Store {
     /// alias already exists (use [`Self::upsert_route`] to replace).
     pub async fn insert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
         sqlx::query(
-            "INSERT INTO routes (alias, recipe_ids_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO routes (alias, recipe_ids_json, assignment_name, \
+             legacy_recipe_ids_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.alias)
         .bind(&record.recipe_ids_json)
+        .bind(&record.assignment_name)
+        .bind(&record.legacy_recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
         .execute(&self.pool)
@@ -469,7 +500,8 @@ impl Store {
     /// Fetches one `Route` by alias, if present.
     pub async fn get_route(&self, alias: &str) -> Result<Option<RouteRecord>, StoreError> {
         let record = sqlx::query_as::<_, RouteRecord>(
-            "SELECT alias, recipe_ids_json, created_at, updated_at \
+            "SELECT alias, recipe_ids_json, assignment_name, \
+             legacy_recipe_ids_json, created_at, updated_at \
              FROM routes WHERE alias = ?",
         )
         .bind(alias)
@@ -481,7 +513,8 @@ impl Store {
     /// Lists all `Route` records oldest-first.
     pub async fn list_routes(&self) -> Result<Vec<RouteRecord>, StoreError> {
         let records = sqlx::query_as::<_, RouteRecord>(
-            "SELECT alias, recipe_ids_json, created_at, updated_at FROM routes \
+            "SELECT alias, recipe_ids_json, assignment_name, \
+             legacy_recipe_ids_json, created_at, updated_at FROM routes \
              ORDER BY created_at ASC, alias ASC",
         )
         .fetch_all(&self.pool)
@@ -492,10 +525,13 @@ impl Store {
     /// Updates one `Route` record; returns `true` if a row matched.
     pub async fn update_route(&self, record: &RouteRecord) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "UPDATE routes SET recipe_ids_json = ?, created_at = ?, \
+            "UPDATE routes SET recipe_ids_json = ?, assignment_name = ?, \
+             legacy_recipe_ids_json = ?, created_at = ?, \
              updated_at = ? WHERE alias = ?",
         )
         .bind(&record.recipe_ids_json)
+        .bind(&record.assignment_name)
+        .bind(&record.legacy_recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
         .bind(&record.alias)
@@ -504,22 +540,29 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Inserts a `Route` record, or updates `recipe_ids_json` and
+    /// Inserts a `Route` record, or updates `recipe_ids_json`,
+    /// `assignment_name`/`legacy_recipe_ids_json` (S-25), and
     /// `updated_at` of the existing row with the same alias
     /// (preserving its original `created_at`).
     pub async fn upsert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
         // RETURNING yields the persisted row (stored `created_at`
         // survives a conflict update).
         sqlx::query_as::<_, RouteRecord>(
-            "INSERT INTO routes (alias, recipe_ids_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?) \
+            "INSERT INTO routes (alias, recipe_ids_json, assignment_name, \
+             legacy_recipe_ids_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(alias) DO UPDATE SET \
              recipe_ids_json = excluded.recipe_ids_json, \
+             assignment_name = excluded.assignment_name, \
+             legacy_recipe_ids_json = excluded.legacy_recipe_ids_json, \
              updated_at = excluded.updated_at \
-             RETURNING alias, recipe_ids_json, created_at, updated_at",
+             RETURNING alias, recipe_ids_json, assignment_name, \
+             legacy_recipe_ids_json, created_at, updated_at",
         )
         .bind(&record.alias)
         .bind(&record.recipe_ids_json)
+        .bind(&record.assignment_name)
+        .bind(&record.legacy_recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
         .fetch_one(&self.pool)
@@ -531,6 +574,104 @@ impl Store {
     pub async fn delete_route(&self, alias: &str) -> Result<bool, StoreError> {
         let result = sqlx::query("DELETE FROM routes WHERE alias = ?")
             .bind(alias)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts an `Assignment` record and returns it. Fails when
+    /// the name already exists (use [`Self::upsert_assignment`]).
+    pub async fn insert_assignment(
+        &self,
+        record: &AssignmentRecord,
+    ) -> Result<AssignmentRecord, StoreError> {
+        sqlx::query_as::<_, AssignmentRecord>(
+            "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
+             pinned, priority, overrides_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             RETURNING name, recipe_id, tune_ref, execution_mode, pinned, \
+             priority, overrides_json, created_at, updated_at",
+        )
+        .bind(&record.name)
+        .bind(&record.recipe_id)
+        .bind(&record.tune_ref)
+        .bind(&record.execution_mode)
+        .bind(record.pinned)
+        .bind(record.priority)
+        .bind(&record.overrides_json)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Fetches one `Assignment` by name, if present.
+    pub async fn get_assignment(&self, name: &str) -> Result<Option<AssignmentRecord>, StoreError> {
+        let record = sqlx::query_as::<_, AssignmentRecord>(
+            "SELECT name, recipe_id, tune_ref, execution_mode, pinned, \
+             priority, overrides_json, created_at, updated_at \
+             FROM assignments WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all `Assignment` records oldest-first.
+    pub async fn list_assignments(&self) -> Result<Vec<AssignmentRecord>, StoreError> {
+        let records = sqlx::query_as::<_, AssignmentRecord>(
+            "SELECT name, recipe_id, tune_ref, execution_mode, pinned, \
+             priority, overrides_json, created_at, updated_at FROM assignments \
+             ORDER BY created_at ASC, name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Inserts an `Assignment` record, or updates its binding
+    /// columns and `updated_at` (preserving the original
+    /// `created_at`, the S-01 upsert precedent).
+    pub async fn upsert_assignment(
+        &self,
+        record: &AssignmentRecord,
+    ) -> Result<AssignmentRecord, StoreError> {
+        sqlx::query_as::<_, AssignmentRecord>(
+            "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
+             pinned, priority, overrides_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(name) DO UPDATE SET \
+             recipe_id = excluded.recipe_id, \
+             tune_ref = excluded.tune_ref, \
+             execution_mode = excluded.execution_mode, \
+             pinned = excluded.pinned, \
+             priority = excluded.priority, \
+             overrides_json = excluded.overrides_json, \
+             updated_at = excluded.updated_at \
+             RETURNING name, recipe_id, tune_ref, execution_mode, pinned, \
+             priority, overrides_json, created_at, updated_at",
+        )
+        .bind(&record.name)
+        .bind(&record.recipe_id)
+        .bind(&record.tune_ref)
+        .bind(&record.execution_mode)
+        .bind(record.pinned)
+        .bind(record.priority)
+        .bind(&record.overrides_json)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Deletes one `Assignment` by name; returns `true` if a row
+    /// was removed. (Rename = delete+create, ADR-0005 Q3.)
+    pub async fn delete_assignment(&self, name: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM assignments WHERE name = ?")
+            .bind(name)
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
@@ -1221,6 +1362,22 @@ mod tests {
         RouteRecord {
             alias: "strixd/muse-glimmer".to_string(),
             recipe_ids_json: r#"["libosmos/muse-glimmer-1.5"]"#.to_string(),
+            assignment_name: Some("strixd/muse-glimmer".to_string()),
+            legacy_recipe_ids_json: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        }
+    }
+
+    fn sample_assignment() -> AssignmentRecord {
+        AssignmentRecord {
+            name: "fast-chat".to_string(),
+            recipe_id: "libosmos/muse-glimmer-1.5".to_string(),
+            tune_ref: Some("tune.default-1".to_string()),
+            execution_mode: Some("container".to_string()),
+            pinned: true,
+            priority: Some(-3),
+            overrides_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
         }
@@ -1302,9 +1459,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0003 (audit table, S-12) is the latest
+        // Migration 0004 (assignments, S-25) is the latest
         // embedded migration.
-        assert_eq!(schema_version(), 3);
+        assert_eq!(schema_version(), 4);
     }
 
     #[test]
@@ -1333,6 +1490,7 @@ mod tests {
             "prompts",
             "benchmarks",
             "audit",
+            "assignments",
         ] {
             assert!(names.iter().any(|name| name == table), "missing {table}");
         }
@@ -1864,6 +2022,95 @@ mod tests {
                 .delete_route("strixd/muse-glimmer")
                 .await
                 .expect("delete missing route")
+        );
+    }
+
+    #[tokio::test]
+    async fn assignment_crud_round_trip_upsert_preserves_created_at_and_route_columns() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let assignment = sample_assignment();
+        assert_eq!(
+            store
+                .insert_assignment(&assignment)
+                .await
+                .expect("insert assignment"),
+            assignment
+        );
+        assert_eq!(
+            store
+                .get_assignment("fast-chat")
+                .await
+                .expect("get assignment"),
+            Some(assignment.clone())
+        );
+        assert_eq!(
+            store.list_assignments().await.expect("list assignments"),
+            vec![assignment.clone()]
+        );
+        assert!(
+            store.insert_assignment(&assignment).await.is_err(),
+            "duplicate name insert must fail"
+        );
+        // Invalid execution_mode text violates the CHECK constraint.
+        let mut bad = assignment.clone();
+        bad.name = "bad-mode".to_string();
+        bad.execution_mode = Some("sideways".to_string());
+        assert!(store.insert_assignment(&bad).await.is_err());
+
+        let mut swapped = assignment.clone();
+        swapped.recipe_id = "gufo/default-chat".to_string();
+        swapped.tune_ref = None;
+        swapped.execution_mode = None;
+        swapped.pinned = false;
+        swapped.priority = None;
+        swapped.created_at = 1_700_000_999_000;
+        swapped.updated_at = 1_700_000_050_000;
+        let returned = store
+            .upsert_assignment(&swapped)
+            .await
+            .expect("upsert assignment");
+        assert_eq!(returned.created_at, assignment.created_at);
+        assert_eq!(returned.recipe_id, "gufo/default-chat");
+        assert_eq!(returned.updated_at, 1_700_000_050_000);
+        assert_eq!(
+            store
+                .get_assignment("fast-chat")
+                .await
+                .expect("get swapped")
+                .expect("present")
+                .created_at,
+            assignment.created_at
+        );
+
+        // Route rows carry assignment_name + legacy tail (S-25),
+        // and many routes may name one assignment.
+        let mut route = sample_route();
+        route.assignment_name = Some("fast-chat".to_string());
+        route.legacy_recipe_ids_json = Some(r#"["tail/recipe"]"#.to_string());
+        store.insert_route(&route).await.expect("insert route");
+        let stored_route = store
+            .get_route("strixd/muse-glimmer")
+            .await
+            .expect("get route")
+            .expect("present");
+        assert_eq!(stored_route.assignment_name.as_deref(), Some("fast-chat"));
+        assert_eq!(
+            stored_route.legacy_recipe_ids_json.as_deref(),
+            Some(r#"["tail/recipe"]"#)
+        );
+
+        assert!(
+            store
+                .delete_assignment("fast-chat")
+                .await
+                .expect("delete assignment")
+        );
+        assert_eq!(store.get_assignment("fast-chat").await.expect("gone"), None);
+        assert!(
+            !store
+                .delete_assignment("fast-chat")
+                .await
+                .expect("delete missing assignment")
         );
     }
 

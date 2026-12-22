@@ -20,7 +20,8 @@ use tokio::net::TcpListener;
 fn test_route(alias: &str) -> Route {
     Route {
         alias: alias.to_string(),
-        recipe_ids: vec!["recipes/test".to_string()],
+        assignment_name: alias.to_string(),
+        legacy_recipe_ids_json: None,
     }
 }
 
@@ -151,7 +152,8 @@ async fn auth_status_matrix() {
     let state = loopback_state(
         vec![Route {
             alias: "test-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "test-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         Arc::new(UnavailableBackend),
         Vec::new(),

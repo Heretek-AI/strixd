@@ -506,7 +506,8 @@ impl SlotBackend for MockBackend {
 pub fn test_route(alias: &str) -> Route {
     Route {
         alias: alias.to_string(),
-        recipe_ids: vec!["recipes/test".to_string()],
+        assignment_name: alias.to_string(),
+        legacy_recipe_ids_json: None,
     }
 }
 

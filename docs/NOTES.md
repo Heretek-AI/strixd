@@ -4467,3 +4467,32 @@ and the drift pin in `scripts/check-drift.py` updated in
 lockstep (`ce55f6f1…c04e`); sibling repos receive identical
 text via their leads (Depth-0 relay; not edited here). S-25,
 S-26, and S-27 are unblocked.
+
+## S-25 (#50) — persistent Assignment object (ADR-0005 Q3)
+
+`Assignment{name, recipe_id, tune_ref?, execution_mode?, pinned,
+priority?}` is now the durable binding (migration
+`0004_assignments.sql`, `assignments` table); `Route` is
+`{alias, assignment_name, legacy_recipe_ids_json?}`. Slot identity
+derives from the Assignment name (`slot_id_for_assignment`, same
+encoding as the old alias derivation), so two aliases naming one
+Assignment share one Slot. `/v1/models` lists distinct Assignment
+names of loaded Routes; the chat `model` param resolves assignment
+name first, then alias (one-release compat shim). Unknown
+assignment behind a route is a typed backend (503) error.
+
+DEPRECATION (one release): legacy `{alias, recipe_ids}` payloads
+still deserialize (assignment := alias, `[1..]` preserved in
+`legacy_recipe_ids_json`, `[0]` not stored on Route) and
+`POST /api/v1/routes` still accepts `recipe_ids` (implicit
+Assignment created). The `routes.recipe_ids_json` column stays
+until the backfill + one release have passed, then both the
+column and the legacy payload are dropped. Boot backfill
+(`backfill_assignments`, refusal on store failure) rewires
+NULL-`assignment_name` rows; empty legacy lists stay skipped and
+unresolvable. `tune_ref` is shape-validated only (S-26 resolves);
+`priority` has no semantics yet (S-31); `overrides_json` is
+reserved/unused. No assignments CRUD API in S-25 (store layer
+only; rename = delete+create). Assignment `execution_mode`
+overrides the backend default per load; `pinned` mirrors onto
+the live Slot at load finish via `pin_for_state_restore`.

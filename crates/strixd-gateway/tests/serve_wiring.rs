@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, FootprintSource, MemoryBudget, Recipe, RecipeArtifact, RecipeCatalog,
-    RecipeLaunch, RecipeMemory, Route, TierStore,
+    ArtifactTier, Assignment, Engine, FootprintSource, MemoryBudget, Recipe, RecipeArtifact,
+    RecipeCatalog, RecipeLaunch, RecipeMemory, Route, TierStore,
 };
 use strixd_gateway::{
     FIRST_SLOT_PORT, GatewayState, SchedulerBackend, SlotBackend, UnavailableBackend,
@@ -112,7 +112,11 @@ async fn route_created_via_api_survives_restart() {
         .iter()
         .map(|record| Route {
             alias: record.alias.clone(),
-            recipe_ids: serde_json::from_str(&record.recipe_ids_json).expect("recipe ids json"),
+            assignment_name: record
+                .assignment_name
+                .clone()
+                .unwrap_or_else(|| record.alias.clone()),
+            legacy_recipe_ids_json: record.legacy_recipe_ids_json.clone(),
         })
         .collect();
     let state = GatewayState::with_store(
@@ -366,11 +370,40 @@ async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Bare persistent `Assignment` for `SchedulerBackend` tests
+/// (S-25): most fixtures bind one assignment per route to the
+/// fixture recipe.
+fn test_assignment(name: &str, recipe_id: &str) -> Assignment {
+    Assignment {
+        name: name.to_string(),
+        recipe_id: recipe_id.to_string(),
+        tune_ref: None,
+        execution_mode: None,
+        pinned: false,
+        priority: None,
+    }
+}
+
+/// Assignments map binding every route's `assignment_name` to
+/// `recipe_id` (the helpers' single fixture recipe).
+fn assignments_for_routes(routes: &[Route], recipe_id: &str) -> HashMap<String, Assignment> {
+    routes
+        .iter()
+        .map(|route| {
+            (
+                route.assignment_name.clone(),
+                test_assignment(&route.assignment_name, recipe_id),
+            )
+        })
+        .collect()
+}
+
 fn fake_backend(store: Option<Store>) -> SchedulerBackend {
     fake_backend_with(
         vec![Route {
             alias: "fake-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "fake-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
         store,
@@ -383,7 +416,8 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
     recipes.insert(recipe.id.clone(), recipe);
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
-    SchedulerBackend::with_mode_and_store(
+    let assignments = assignments_for_routes(&routes, "recipes/test");
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
         MemoryBudget {
             max_bytes,
             reserve_bytes: 0,
@@ -396,6 +430,8 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
         None,
         strixd_core::Channel::Nightly,
         store,
+        None,
+        assignments,
     )
 }
 
@@ -413,7 +449,8 @@ fn fake_backend_with_watchdog_interval(
     recipes.insert(recipe.id.clone(), recipe);
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval(
+    let assignments = assignments_for_routes(&routes, "recipes/test");
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
         MemoryBudget {
             max_bytes,
             reserve_bytes: 0,
@@ -428,6 +465,9 @@ fn fake_backend_with_watchdog_interval(
         store,
         None,
         watchdog_interval,
+        strixd_core::budget::HEALTH_TIMEOUT,
+        strixd_core::budget::HEALTH_INTERVAL,
+        assignments,
     )
 }
 
@@ -645,22 +685,32 @@ fn fixture_catalog_backend(
     model_paths.insert(recipe.id.clone(), model_path);
     let route = Route {
         alias: "fixture-model".to_string(),
-        recipe_ids: vec![recipe.id.clone()],
+        assignment_name: "fixture-model".to_string(),
+        legacy_recipe_ids_json: None,
     };
-    let backend = Arc::new(SchedulerBackend::with_mode_and_store(
-        MemoryBudget {
-            max_bytes: 4 * 1024 * 1024 * 1024,
-            reserve_bytes: 0,
-        },
-        fake_factory(),
-        vec![route.clone()],
-        recipes,
-        model_paths,
-        strixd_core::ExecutionMode::Native,
-        None,
-        strixd_core::Channel::Nightly,
-        Some(store),
-    ));
+    let mut assignments = HashMap::new();
+    assignments.insert(
+        route.assignment_name.clone(),
+        test_assignment(&route.assignment_name, &recipe.id),
+    );
+    let backend = Arc::new(
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+            MemoryBudget {
+                max_bytes: 4 * 1024 * 1024 * 1024,
+                reserve_bytes: 0,
+            },
+            fake_factory(),
+            vec![route.clone()],
+            recipes,
+            model_paths,
+            strixd_core::ExecutionMode::Native,
+            None,
+            strixd_core::Channel::Nightly,
+            Some(store),
+            None,
+            assignments,
+        ),
+    );
     (backend, recipe, route)
 }
 
@@ -736,11 +786,13 @@ async fn evicted_slot_row_is_deleted_after_next_load() {
         vec![
             Route {
                 alias: "model-a".to_string(),
-                recipe_ids: vec!["recipes/test".to_string()],
+                assignment_name: "model-a".to_string(),
+                legacy_recipe_ids_json: None,
             },
             Route {
                 alias: "model-b".to_string(),
-                recipe_ids: vec!["recipes/test".to_string()],
+                assignment_name: "model-b".to_string(),
+                legacy_recipe_ids_json: None,
             },
         ],
         3 * 1024 * 1024 * 1024 / 2,
@@ -868,7 +920,12 @@ async fn container_mode_launch_carries_configured_image() {
     recipes.insert(recipe.id.clone(), recipe);
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
-    let backend = SchedulerBackend::with_mode_and_store(
+    let mut assignments = HashMap::new();
+    assignments.insert(
+        "container-model".to_string(),
+        test_assignment("container-model", "recipes/test"),
+    );
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
         MemoryBudget {
             max_bytes: 4 * 1024 * 1024 * 1024,
             reserve_bytes: 0,
@@ -876,7 +933,8 @@ async fn container_mode_launch_carries_configured_image() {
         recording_factory(Arc::clone(&recorded)),
         vec![Route {
             alias: "container-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "container-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         recipes,
         model_paths,
@@ -884,6 +942,8 @@ async fn container_mode_launch_carries_configured_image() {
         Some("example.test/runner:1".to_string()),
         strixd_core::Channel::Nightly,
         None,
+        None,
+        assignments,
     );
     assert_eq!(
         backend.container_image(),
@@ -932,7 +992,8 @@ async fn watchdog_tick_tombstones_killed_child_without_api_call() {
     let backend = fake_backend_with_watchdog_interval(
         vec![Route {
             alias: "fake-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "fake-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
         None,
@@ -1074,7 +1135,8 @@ async fn tick_sweeps_row_for_entry_prune_discovered_death() {
     let backend = fake_backend_with_watchdog_interval(
         vec![Route {
             alias: "fake-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "fake-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
         Some(store.clone()),
@@ -1162,7 +1224,8 @@ async fn stored_pin_restore_on_reload_preserves_flap_count() {
     let backend = fake_backend_with_watchdog_interval(
         vec![Route {
             alias: "fake-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "fake-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
         Some(store.clone()),
@@ -1269,7 +1332,12 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     let gib = 1024 * 1024 * 1024_u64;
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory(
+    let mut assignments = HashMap::new();
+    assignments.insert(
+        "big-model".to_string(),
+        test_assignment("big-model", "recipes/test"),
+    );
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
         MemoryBudget {
             max_bytes: 100 * gib,
             reserve_bytes: 0,
@@ -1277,7 +1345,8 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
         recording_factory(Arc::clone(&recorded)),
         vec![Route {
             alias: "big-model".to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: "big-model".to_string(),
+            legacy_recipe_ids_json: None,
         }],
         recipes,
         model_paths,
@@ -1291,6 +1360,7 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
             gtt_total_bytes: Some(32 * gib),
             vram_total_bytes: Some(64 * gib),
         }),
+        assignments,
     );
     let error = backend
         .ensure_loaded("big-model")
@@ -1443,7 +1513,16 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     model_paths.insert("recipes/broken".to_string(), PathBuf::from("broken.gguf"));
-    let backend = SchedulerBackend::with_mode_and_store(
+    let mut assignments = HashMap::new();
+    assignments.insert(
+        "model-a".to_string(),
+        test_assignment("model-a", "recipes/test"),
+    );
+    assignments.insert(
+        "model-b".to_string(),
+        test_assignment("model-b", "recipes/broken"),
+    );
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
         MemoryBudget {
             // Fits one 1.0 GiB recipe, never two: B evicts A.
             max_bytes: 3 * 1024 * 1024 * 1024 / 2,
@@ -1453,11 +1532,13 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
         vec![
             Route {
                 alias: "model-a".to_string(),
-                recipe_ids: vec!["recipes/test".to_string()],
+                assignment_name: "model-a".to_string(),
+                legacy_recipe_ids_json: None,
             },
             Route {
                 alias: "model-b".to_string(),
-                recipe_ids: vec!["recipes/broken".to_string()],
+                assignment_name: "model-b".to_string(),
+                legacy_recipe_ids_json: None,
             },
         ],
         recipes,
@@ -1466,6 +1547,8 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
         None,
         strixd_core::Channel::Nightly,
         Some(store.clone()),
+        None,
+        assignments,
     );
 
     backend.ensure_loaded("model-a").await.expect("load a");
@@ -1849,7 +1932,7 @@ async fn cancelled_create_with_delayed_registration_then_successor_wins() {
         if registered.len() == 1
             && registered
                 .get("race-model")
-                .is_some_and(|route| route.recipe_ids == ["recipes/second"])
+                .is_some_and(|route| route.assignment_name == "race-model")
         {
             settled = true;
             break;
@@ -1878,7 +1961,8 @@ async fn cancelled_create_with_delayed_registration_then_successor_wins() {
         .collect();
     assert_eq!(aliases, vec!["race-model"]);
     let (_, one) = get_json(&client, &format!("{base}/api/v1/routes/race-model")).await;
-    assert_eq!(one["recipe_ids"], json!(["recipes/second"]));
+    assert_eq!(one["assignment_name"], json!("race-model"));
+    assert_eq!(one["recipe_id"], json!("recipes/second"));
 
     handle.abort();
 }
@@ -2011,6 +2095,7 @@ fn gated_backend(
     recipes.insert(recipe.id.clone(), recipe);
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    let assignments = assignments_for_routes(&routes, "recipes/test");
     Arc::new(
         SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
             MemoryBudget {
@@ -2029,6 +2114,7 @@ fn gated_backend(
             std::time::Duration::from_millis(50),
             health_timeout,
             health_interval,
+            assignments,
         ),
     )
 }
@@ -2038,7 +2124,8 @@ fn lane_routes(aliases: &[&str]) -> Vec<Route> {
         .iter()
         .map(|alias| Route {
             alias: (*alias).to_string(),
-            recipe_ids: vec!["recipes/test".to_string()],
+            assignment_name: (*alias).to_string(),
+            legacy_recipe_ids_json: None,
         })
         .collect()
 }
@@ -2562,4 +2649,400 @@ async fn lane_completion_persists_row_and_ensure_is_idempotent() {
     drop(backend);
     store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S-25 Assignment object tests: boot backfill, recipe swap behind
+// a stable alias/assignment name, two-aliases-one-Assignment slot
+// sharing, assignment pin mirroring, and `/v1/models` identity.
+
+/// Backend over the two fixture recipes (`recipes/test`,
+/// `recipes/other`) for swap tests: assignments come from the
+/// caller's map (the boot-loaded snapshot shape).
+fn two_recipe_backend(
+    routes: Vec<Route>,
+    assignments: HashMap<String, Assignment>,
+    factory: strixd_runtime::AdapterFactory,
+) -> SchedulerBackend {
+    let mut recipes = HashMap::new();
+    recipes.insert("recipes/test".to_string(), fake_recipe());
+    let mut other = fake_recipe();
+    other.id = "recipes/other".to_string();
+    recipes.insert(other.id.clone(), other);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    model_paths.insert("recipes/other".to_string(), PathBuf::from("other.gguf"));
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        factory,
+        routes,
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        assignments,
+    )
+}
+
+fn assignment_route(alias: &str, assignment_name: &str) -> Route {
+    Route {
+        alias: alias.to_string(),
+        assignment_name: assignment_name.to_string(),
+        legacy_recipe_ids_json: None,
+    }
+}
+
+async fn post_chat_status(client: &reqwest::Client, base: &str, model: &str) -> u16 {
+    client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .send()
+        .await
+        .expect("chat completion request")
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn backfill_rewires_legacy_rows_and_is_idempotent() {
+    let store = Store::connect_memory().await.expect("memory store");
+    // Persisted pin under the assignment-derived slot id seeds
+    // the backfilled Assignment's pinned intent.
+    store
+        .insert_slot(&strixd_store::SlotRecord {
+            id: "legacy-model".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            engine: "llama-cpp".to_string(),
+            state: "running".to_string(),
+            pinned: true,
+            estimated_ram_bytes: 1024,
+            pid: None,
+            last_used_at_unix_ms: 1_700_000_000_000,
+            created_at: 1_700_000_000_000,
+            failure_reason: None,
+        })
+        .await
+        .expect("seed slot row");
+    store
+        .insert_route(&strixd_store::RouteRecord {
+            alias: "legacy-model".to_string(),
+            recipe_ids_json: r#"["recipes/test","recipes/tail"]"#.to_string(),
+            assignment_name: None,
+            legacy_recipe_ids_json: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        })
+        .await
+        .expect("seed legacy route");
+    store
+        .insert_route(&strixd_store::RouteRecord {
+            alias: "broken-model".to_string(),
+            recipe_ids_json: "[]".to_string(),
+            assignment_name: None,
+            legacy_recipe_ids_json: None,
+            created_at: 1_700_000_000_001,
+            updated_at: 1_700_000_000_001,
+        })
+        .await
+        .expect("seed broken route");
+
+    let outcome = strixd_gateway::backfill_assignments(&store)
+        .await
+        .expect("backfill");
+    assert_eq!(outcome.assignments_upserted, 1);
+    assert_eq!(outcome.routes_updated, 1);
+    assert_eq!(outcome.skipped, 1, "empty-list row skipped and counted");
+
+    let assignment = store
+        .get_assignment("legacy-model")
+        .await
+        .expect("get assignment")
+        .expect("backfilled assignment");
+    assert_eq!(assignment.recipe_id, "recipes/test");
+    assert!(assignment.pinned, "pin seeded from persisted slot row");
+
+    let route = store
+        .get_route("legacy-model")
+        .await
+        .expect("get route")
+        .expect("route row");
+    assert_eq!(route.assignment_name.as_deref(), Some("legacy-model"));
+    assert_eq!(
+        route.legacy_recipe_ids_json.as_deref(),
+        Some(r#"["recipes/tail"]"#)
+    );
+    let broken = store
+        .get_route("broken-model")
+        .await
+        .expect("get broken route")
+        .expect("broken row kept");
+    assert_eq!(
+        broken.assignment_name, None,
+        "broken row stays unresolvable"
+    );
+
+    // Idempotent: a second pass rewires nothing (the broken row
+    // is still skipped and counted).
+    let second = strixd_gateway::backfill_assignments(&store)
+        .await
+        .expect("second backfill");
+    assert_eq!(second.assignments_upserted, 0);
+    assert_eq!(second.routes_updated, 0);
+    assert_eq!(second.skipped, 1);
+}
+
+#[tokio::test]
+async fn assignment_recipe_swap_leaves_alias_and_model_untouched() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let store = Store::connect_memory().await.expect("memory store");
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(
+            &test_assignment("shared", "recipes/test"),
+            1_700_000_000_000,
+        ))
+        .await
+        .expect("seed assignment");
+    let routes = vec![assignment_route("stable-alias", "shared")];
+    let assignments_from_store = |records: Vec<strixd_store::AssignmentRecord>| {
+        records
+            .iter()
+            .map(|record| {
+                let assignment = strixd_gateway::assignment_from_record(record);
+                (assignment.name.clone(), assignment)
+            })
+            .collect::<HashMap<_, _>>()
+    };
+
+    // Before swap: alias resolves to recipes/test (simulated boot
+    // snapshot from the store).
+    let backend = Arc::new(two_recipe_backend(
+        routes.clone(),
+        assignments_from_store(store.list_assignments().await.expect("list assignments")),
+        fake_factory(),
+    ));
+    let state = GatewayState::with_store(
+        routes.clone(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    assert_eq!(post_chat_status(&client, &base, "stable-alias").await, 200);
+    let slots = backend.list_slots().await;
+    assert_eq!(slots.len(), 1);
+    assert_eq!(
+        slots[0].id, "shared",
+        "slot id derives from assignment name"
+    );
+    assert_eq!(slots[0].recipe_id, "recipes/test");
+    handle.abort();
+    drop(client);
+    drop(backend);
+
+    // Swap the recipe behind the same Assignment name in the
+    // store; a fresh backend (simulated restart) sees only the
+    // new binding — alias and clients are untouched.
+    let mut swapped = test_assignment("shared", "recipes/other");
+    swapped.name = "shared".to_string();
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(
+            &swapped,
+            1_700_000_100_000,
+        ))
+        .await
+        .expect("swap assignment recipe");
+    let backend = Arc::new(two_recipe_backend(
+        routes.clone(),
+        assignments_from_store(store.list_assignments().await.expect("list assignments")),
+        fake_factory(),
+    ));
+    let state = GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("valid state after swap");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    assert_eq!(post_chat_status(&client, &base, "stable-alias").await, 200);
+    assert_eq!(
+        post_chat_status(&client, &base, "shared").await,
+        200,
+        "assignment name itself is a callable model"
+    );
+    let slots = backend.list_slots().await;
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].recipe_id, "recipes/other", "swapped recipe serves");
+    assert_eq!(slots[0].id, "shared");
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+#[tokio::test]
+async fn two_aliases_one_assignment_share_one_slot() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let builds_in_factory = Arc::clone(&builds);
+    let factory: strixd_runtime::AdapterFactory = Arc::new(move |engine| {
+        builds_in_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>
+    });
+    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        factory,
+        vec![
+            assignment_route("alias-one", "shared"),
+            assignment_route("alias-two", "shared"),
+        ],
+        {
+            let mut recipes = HashMap::new();
+            recipes.insert("recipes/test".to_string(), fake_recipe());
+            recipes
+        },
+        {
+            let mut model_paths = HashMap::new();
+            model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+            model_paths
+        },
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        {
+            let mut assignments = HashMap::new();
+            assignments.insert(
+                "shared".to_string(),
+                test_assignment("shared", "recipes/test"),
+            );
+            assignments
+        },
+    );
+    backend
+        .ensure_loaded("alias-one")
+        .await
+        .expect("load via alias-one");
+    let builds_after_first = builds.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(builds_after_first > 0, "first load must spawn");
+    backend
+        .ensure_loaded("alias-two")
+        .await
+        .expect("load via alias-two");
+    backend
+        .ensure_loaded("shared")
+        .await
+        .expect("load via assignment name");
+    let slots = backend.list_slots().await;
+    assert_eq!(slots.len(), 1, "one Assignment = one Slot: {slots:?}");
+    assert_eq!(slots[0].id, "shared");
+    assert_eq!(
+        builds.load(std::sync::atomic::Ordering::SeqCst),
+        builds_after_first,
+        "no respawn for the second alias or the assignment name"
+    );
+    drop(backend);
+}
+
+#[tokio::test]
+async fn assignment_pin_mirrors_onto_loaded_slot() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let store = Store::connect_memory().await.expect("memory store");
+    let backend = fake_backend_with(
+        vec![assignment_route("pinned-model", "pinned-model")],
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+    );
+    let mut pinned = test_assignment("pinned-model", "recipes/test");
+    pinned.pinned = true;
+    backend
+        .add_assignment(pinned)
+        .await
+        .expect("register pinned assignment");
+    backend
+        .ensure_loaded("pinned-model")
+        .await
+        .expect("load pinned assignment");
+    let slots = backend.list_slots().await;
+    assert_eq!(slots.len(), 1);
+    assert!(slots[0].pinned, "assignment pin mirrored onto live slot");
+    let stored = store
+        .get_slot("pinned-model")
+        .await
+        .expect("get slot row")
+        .expect("slot persisted");
+    assert!(stored.pinned, "mirrored pin persisted with the slot row");
+    drop(backend);
+}
+
+#[tokio::test]
+async fn models_list_assignment_names_and_both_names_callable() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let backend = fake_backend_with(
+        vec![
+            assignment_route("alias-one", "shared"),
+            assignment_route("alias-two", "shared"),
+            assignment_route("alias-three", "solo"),
+        ],
+        4 * 1024 * 1024 * 1024,
+        None,
+    );
+    let state = GatewayState::with_store(
+        vec![
+            assignment_route("alias-one", "shared"),
+            assignment_route("alias-two", "shared"),
+            assignment_route("alias-three", "solo"),
+        ],
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(backend),
+        None,
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (_, models) = get_json(&client, &format!("{base}/v1/models")).await;
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("model id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["shared", "solo"],
+        "distinct assignment names, first-seen order"
+    );
+    assert_eq!(
+        post_chat_status(&client, &base, "shared").await,
+        200,
+        "assignment name callable"
+    );
+    assert_eq!(
+        post_chat_status(&client, &base, "alias-one").await,
+        200,
+        "alias compat shim callable"
+    );
+    handle.abort();
+    drop(client);
 }
