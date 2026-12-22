@@ -12,6 +12,10 @@ pub const RUNNERS_SCHEMA: &str = "strixd.runners.v1";
 /// Schema identifier stamped on every `Recipe` (`TOML`) file.
 pub const RECIPE_SCHEMA: &str = "strixd.recipe.v1";
 
+/// Schema identifier stamped on a compiled recipe catalog
+/// (`dist/catalog.json` in the sibling `strixd-recipes` repo).
+pub const CATALOG_SCHEMA: &str = "strixd.catalog.v1";
+
 /// Canonical upstream inference runtime supervised by `strixd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -123,6 +127,21 @@ pub struct StrixdConfig {
     pub default_channel: Channel,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
+    /// Path to a compiled recipe catalog (`strixd.catalog.v1` JSON
+    /// file, or a directory containing `catalog.json`). `None`
+    /// keeps the historical empty-catalog boot. A configured path
+    /// that is missing or invalid is a boot error, never a silent
+    /// fallback to an empty catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_path: Option<PathBuf>,
+    /// `OCI` image for `ExecutionMode::Container` `Slot` launches.
+    /// Required when `execution_mode = "container"`: `serve`
+    /// refuses to boot without it (fail-loud) instead of failing
+    /// every load per-Route. The `runners.json` manifest carries
+    /// no image field (`RunnerRelease` is version/url/sha256), so
+    /// the operator names the image here. Ignored in native mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_image: Option<String>,
     #[serde(default = "default_memory_budget")]
     pub memory_budget: MemoryBudget,
     #[serde(default = "default_tier_store")]
@@ -135,6 +154,8 @@ impl Default for StrixdConfig {
             bind_addr: default_bind_addr(),
             default_channel: Channel::Nightly,
             execution_mode: ExecutionMode::Native,
+            catalog_path: None,
+            container_image: None,
             memory_budget: default_memory_budget(),
             tier_store: default_tier_store(),
         }
@@ -155,6 +176,14 @@ pub enum CoreError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to read recipe catalog at {path}: {source}")]
+    CatalogIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse recipe catalog: {0}")]
+    CatalogParse(String),
     #[error("invalid config path: {0}")]
     InvalidPath(PathBuf),
     #[error("validation failed: {0}")]
@@ -326,6 +355,24 @@ impl StrixdConfig {
             return Err(validation(
                 "memory_budget.reserve_bytes must be less than max_bytes".to_string(),
             ));
+        }
+        if let Some(catalog_path) = &self.catalog_path {
+            validate_tier_dir(catalog_path, "catalog_path")?;
+        }
+        // Container mode without an image can only fail later,
+        // per-Route, with an adapter error — refuse the config at
+        // validation so boot fails loud (finding: CodeRabbit #93).
+        if self.execution_mode == ExecutionMode::Container {
+            let image_ok = self.container_image.as_deref().is_some_and(|image| {
+                !image.trim().is_empty() && !image.chars().any(char::is_whitespace)
+            });
+            if !image_ok {
+                return Err(validation(
+                    "execution_mode = \"container\" requires a non-empty container_image \
+                     (runners.json carries no image field; name the OCI image in config)"
+                        .to_string(),
+                ));
+            }
         }
         validate_tier_dir(&self.tier_store.model_dir, "tier_store.model_dir")?;
         if let Some(nvme_tier_dir) = &self.tier_store.nvme_tier_dir {
@@ -706,6 +753,86 @@ impl Recipe {
     }
 }
 
+/// Compiled recipe catalog (`strixd.catalog.v1`): the `JSON`
+/// document the sibling `strixd-recipes` repo builds from its
+/// `TOML` recipes (`scripts/build-catalog.py`). It carries
+/// `Recipe`s only — no `Route`s and no model paths; `Route`s are
+/// persisted in the `SQLite` store (migration `0002`) and model
+/// paths are derived from each `Recipe`'s primary artifact inside
+/// the configured `Tier Store` at boot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeCatalog {
+    pub schema: String,
+    #[serde(default)]
+    pub recipes: Vec<Recipe>,
+}
+
+impl RecipeCatalog {
+    /// Parses `strixd.catalog.v1` `JSON` text and validates every
+    /// entry (schema, duplicate ids, per-`Recipe` invariants).
+    pub fn from_json(raw: &str) -> Result<Self, CoreError> {
+        let catalog: Self = serde_json::from_str(raw)
+            .map_err(|error| CoreError::CatalogParse(error.to_string()))?;
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Loads a catalog from `path`: a `catalog.json` file, or a
+    /// directory containing `catalog.json` (the sibling recipes
+    /// repo `dist/` layout). A missing or unreadable path is an
+    /// error — a configured catalog must never degrade silently
+    /// to an empty one.
+    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
+        if path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidPath(path.to_path_buf()));
+        }
+        let metadata = fs::metadata(path).map_err(|source| CoreError::CatalogIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file = if metadata.is_dir() {
+            path.join("catalog.json")
+        } else if metadata.is_file() {
+            path.to_path_buf()
+        } else {
+            return Err(validation(format!(
+                "catalog path is neither a file nor a directory: {}",
+                path.display()
+            )));
+        };
+        let raw = fs::read_to_string(&file).map_err(|source| CoreError::CatalogIo {
+            path: file.clone(),
+            source,
+        })?;
+        Self::from_json(&raw)
+    }
+
+    /// Checks the invariants a recipe catalog must satisfy.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.schema != CATALOG_SCHEMA {
+            return Err(validation(format!(
+                "catalog schema must be `{CATALOG_SCHEMA}`: {}",
+                self.schema
+            )));
+        }
+        if self.recipes.is_empty() {
+            return Err(validation("catalog recipes must not be empty".to_string()));
+        }
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        for recipe in &self.recipes {
+            recipe.validate()?;
+            if !seen_ids.insert(recipe.id.as_str()) {
+                return Err(validation(format!(
+                    "duplicate recipe id in catalog: {}",
+                    recipe.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Lifecycle state of a supervised `Slot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -717,6 +844,21 @@ pub enum SlotState {
     Stopping,
     Stopped,
     Failed,
+}
+
+impl SlotState {
+    /// `snake_case` name used in persisted `Slot` rows.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// A live, supervised `Engine` process or container serving a loaded
@@ -859,6 +1001,8 @@ mod tests {
 bind_addr = "127.0.0.1:9090"
 default_channel = "verified"
 execution_mode = "container"
+catalog_path = "/opt/strixd/catalog.json"
+container_image = "ghcr.io/example/strixd-runner:test"
 
 [memory_budget]
 max_bytes = 137438953472
@@ -1014,6 +1158,7 @@ revision = "art/1.0"
         assert_eq!(cfg.bind_addr, "127.0.0.1:8080");
         assert_eq!(cfg.default_channel, Channel::Nightly);
         assert_eq!(cfg.execution_mode, ExecutionMode::Native);
+        assert_eq!(cfg.catalog_path, None);
     }
 
     #[test]
@@ -1022,10 +1167,47 @@ revision = "art/1.0"
         assert_eq!(cfg.bind_addr, "127.0.0.1:9090");
         assert_eq!(cfg.default_channel, Channel::Verified);
         assert_eq!(cfg.execution_mode, ExecutionMode::Container);
+        assert_eq!(
+            cfg.container_image.as_deref(),
+            Some("ghcr.io/example/strixd-runner:test")
+        );
+        assert_eq!(
+            cfg.catalog_path,
+            Some(PathBuf::from("/opt/strixd/catalog.json"))
+        );
         assert_eq!(cfg.memory_budget.allocatable_bytes(), 128_849_018_880);
         assert_eq!(
             cfg.tier_store.nvme_tier_dir,
             Some(PathBuf::from("/opt/strixd/nvme-tier"))
+        );
+    }
+
+    #[test]
+    fn config_rejects_container_mode_without_image() {
+        // Regression (CodeRabbit #93 finding 1): container mode
+        // with no image source must fail validation (boot-loud),
+        // never degrade to per-Route 503s. Native stays lenient.
+        let missing = VALID_CONFIG_TOML.replace(
+            "container_image = \"ghcr.io/example/strixd-runner:test\"\n",
+            "",
+        );
+        let err =
+            StrixdConfig::from_toml(&missing).expect_err("container mode without image must fail");
+        assert!(
+            err.to_string().contains("container_image"),
+            "error must name the missing key: {err}"
+        );
+
+        let blank = VALID_CONFIG_TOML.replace("ghcr.io/example/strixd-runner:test", "  ");
+        assert!(StrixdConfig::from_toml(&blank).is_err());
+
+        let native_ok = missing.replace(
+            "execution_mode = \"container\"",
+            "execution_mode = \"native\"",
+        );
+        assert!(
+            StrixdConfig::from_toml(&native_ok).is_ok(),
+            "native mode needs no image"
         );
     }
 
@@ -1408,5 +1590,112 @@ sha256 = "{sha}"
         assert!(api_key.validate().is_ok());
         api_key.key_hash = "plaintext-secret".to_string();
         assert!(api_key.validate().is_err());
+    }
+
+    /// Fixture modeled byte-shape on the sibling recipes repo
+    /// `dist/catalog.json` (`strixd.catalog.v1`): sorted keys,
+    /// `Recipe` fields only, optional `revision`/`sha256`.
+    const CATALOG_JSON: &str = r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "revision": "4.05bpw_h6_ng6", "source": "hf://turboderp/Qwen3.8-Flash-Next-exl3", "tier": "model_dir"}
+      ],
+      "context_length": 524288,
+      "engine": "crucible-strix-halo",
+      "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
+      "launch": {"extra_args": ["--speculative"]},
+      "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "revision": "4.05bpw_h6_ng6",
+      "schema": "strixd.recipe.v1"
+    }
+  ],
+  "schema": "strixd.catalog.v1"
+}"#;
+
+    #[test]
+    fn catalog_parses_fixture_and_loads_from_file_and_dir() {
+        let catalog = RecipeCatalog::from_json(CATALOG_JSON).expect("valid catalog");
+        assert_eq!(catalog.schema, CATALOG_SCHEMA);
+        assert_eq!(catalog.recipes.len(), 1);
+        let recipe = &catalog.recipes[0];
+        assert_eq!(recipe.id, "crucible-strix-halo/flash-next-exl3-4.05bpw");
+        assert_eq!(recipe.engine, Engine::CrucibleStrixHalo);
+        assert_eq!(recipe.revision.as_deref(), Some("4.05bpw_h6_ng6"));
+        assert_eq!(recipe.memory.min_host_ram_gib, 128);
+
+        let dir = unique_temp_dir("catalog");
+        let file = dir.join("catalog.json");
+        fs::write(&file, CATALOG_JSON).expect("write catalog");
+        // Both the file path and its containing directory load.
+        assert_eq!(
+            RecipeCatalog::load_from_path(&file).expect("load by file"),
+            catalog
+        );
+        assert_eq!(
+            RecipeCatalog::load_from_path(&dir).expect("load by dir"),
+            catalog
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_rejects_wrong_schema_duplicates_and_bad_recipe() {
+        let wrong = CATALOG_JSON.replace("strixd.catalog.v1", "strixd.catalog.v2");
+        assert!(RecipeCatalog::from_json(&wrong).is_err());
+
+        let one = RecipeCatalog::from_json(CATALOG_JSON).expect("valid catalog");
+        let duplicated = RecipeCatalog {
+            schema: CATALOG_SCHEMA.to_string(),
+            recipes: vec![one.recipes[0].clone(), one.recipes[0].clone()],
+        };
+        assert!(duplicated.validate().is_err(), "duplicate ids must fail");
+
+        let bad_recipe = CATALOG_JSON.replace("524288", "0");
+        assert!(RecipeCatalog::from_json(&bad_recipe).is_err());
+        let empty = r#"{"recipes": [], "schema": "strixd.catalog.v1"}"#;
+        assert!(RecipeCatalog::from_json(empty).is_err());
+    }
+
+    #[test]
+    fn catalog_load_missing_path_and_config_catalog_validation() {
+        let dir = unique_temp_dir("catalog-missing");
+        let missing = dir.join("no-such-catalog.json");
+        let err = RecipeCatalog::load_from_path(&missing).expect_err("missing catalog");
+        assert!(
+            matches!(err, CoreError::CatalogIo { .. }),
+            "missing catalog must be an IO error, got: {err}"
+        );
+        assert!(matches!(
+            RecipeCatalog::load_from_path(Path::new("")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Config-level: empty or `..` catalog paths never validate.
+        for bad in ["", "../catalog.json", "a/../../catalog.json"] {
+            let raw = format!("catalog_path = \"{bad}\"\n");
+            assert!(
+                StrixdConfig::from_toml(&raw).is_err(),
+                "catalog_path {bad:?} must be rejected"
+            );
+        }
+        let ok = StrixdConfig::from_toml("catalog_path = \"catalogs/dist/catalog.json\"\n")
+            .expect("relative catalog path");
+        assert_eq!(
+            ok.catalog_path,
+            Some(PathBuf::from("catalogs/dist/catalog.json"))
+        );
+    }
+
+    #[test]
+    fn slot_state_as_str_matches_persisted_names() {
+        assert_eq!(SlotState::Pending.as_str(), "pending");
+        assert_eq!(SlotState::Starting.as_str(), "starting");
+        assert_eq!(SlotState::Running.as_str(), "running");
+        assert_eq!(SlotState::Stopping.as_str(), "stopping");
+        assert_eq!(SlotState::Stopped.as_str(), "stopped");
+        assert_eq!(SlotState::Failed.as_str(), "failed");
     }
 }

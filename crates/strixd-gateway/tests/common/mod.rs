@@ -37,11 +37,13 @@ pub struct MockUpstream {
 /// Chooses the `(status, content_type, body)` an upstream request
 /// receives. Implementations inspect the captured request (path and
 /// decoded JSON body) — the shared server never decides responses.
+#[allow(dead_code)]
 pub trait MockResponder: Send + Sync + 'static {
     fn respond(&self, request: &Captured) -> (u16, &'static str, Vec<u8>);
 }
 
 /// A responder closure, for suites whose policy is a simple match.
+#[allow(dead_code)]
 pub struct FnResponder<F>
 where
     F: Fn(&Captured, &Value) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
@@ -53,6 +55,7 @@ impl<F> FnResponder<F>
 where
     F: Fn(&Captured, &Value) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
 {
+    #[allow(dead_code)]
     pub fn new(inner: F) -> Self {
         Self { inner }
     }
@@ -68,6 +71,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -107,6 +111,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
     Some(Captured { method, path, body })
 }
 
+#[allow(dead_code)]
 pub async fn spawn_mock<R>(responder: R) -> MockUpstream
 where
     R: MockResponder,
@@ -201,6 +206,13 @@ pub struct MockBackend {
     slots: Arc<Mutex<Vec<Slot>>>,
     logs: Vec<String>,
     recipes: Vec<Recipe>,
+    /// Registered routes (`add_route`/`remove_route` seam,
+    /// finding 20 regression): alias -> route, insertion order
+    /// irrelevant (assertions read by alias).
+    routes: Arc<Mutex<std::collections::HashMap<String, Route>>>,
+    /// When set, `add_route` waits on this gate before
+    /// registering (deterministic delayed-registration tests).
+    add_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
 }
 
 #[allow(dead_code)]
@@ -215,6 +227,8 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            add_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -225,6 +239,8 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            add_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -235,6 +251,8 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            add_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -245,6 +263,8 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            add_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -260,6 +280,20 @@ impl MockBackend {
     pub fn with_logs(mut self, logs: Vec<String>) -> Self {
         self.logs = logs;
         self
+    }
+
+    /// Gates the NEXT `add_route` call: it awaits `rx` before
+    /// registering (finding 20 delayed-registration test). The
+    /// gate is consumed by that one call.
+    #[must_use]
+    pub fn with_add_gate(mut self, rx: tokio::sync::oneshot::Receiver<()>) -> Self {
+        self.add_gate = Arc::new(Mutex::new(Some(rx)));
+        self
+    }
+
+    /// Snapshot of registered routes by alias (assertions).
+    pub fn registered_routes(&self) -> std::collections::HashMap<String, Route> {
+        self.routes.lock().expect("routes lock").clone()
     }
 
     /// Sets the `Recipe`s returned by `recipes`.
@@ -353,8 +387,43 @@ impl SlotBackend for MockBackend {
         let recipes = self.recipes.clone();
         Box::pin(async move { recipes })
     }
+
+    fn add_route(&self, route: Route) -> BackendFuture<Result<(), strixd_gateway::GatewayError>> {
+        let routes = Arc::clone(&self.routes);
+        let gate_slot = Arc::clone(&self.add_gate);
+        Box::pin(async move {
+            let gate = gate_slot.lock().expect("gate lock").take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            routes
+                .lock()
+                .expect("routes lock")
+                .insert(route.alias.clone(), route);
+            Ok(())
+        })
+    }
+
+    fn remove_route(
+        &self,
+        expected: Route,
+    ) -> BackendFuture<Result<bool, strixd_gateway::GatewayError>> {
+        let routes = Arc::clone(&self.routes);
+        Box::pin(async move {
+            let mut routes = routes.lock().expect("routes lock");
+            let removed = match routes.get(&expected.alias) {
+                Some(stored) if *stored == expected => {
+                    routes.remove(&expected.alias);
+                    true
+                }
+                _ => false,
+            };
+            Ok(removed)
+        })
+    }
 }
 
+#[allow(dead_code)]
 pub fn test_route(alias: &str) -> Route {
     Route {
         alias: alias.to_string(),
@@ -367,6 +436,7 @@ pub fn backend_for(mock: &MockUpstream, engine: Engine) -> Arc<dyn SlotBackend> 
     Arc::new(MockBackend::new(mock, engine))
 }
 
+#[allow(dead_code)]
 pub async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -379,6 +449,7 @@ pub async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::JoinHan
     (format!("http://{addr}"), handle)
 }
 
+#[allow(dead_code)]
 pub fn loopback_state(
     routes: Vec<Route>,
     backend: Arc<dyn SlotBackend>,

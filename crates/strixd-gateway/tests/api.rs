@@ -452,11 +452,23 @@ async fn runners_unconfigured_503_and_engine_channel_filters() {
             .map(|entry| entry["id"].as_str().expect("runner id").to_string())
             .collect()
     };
+    // No ?channel: the configured default_channel applies
+    // (loopback_state carries the default nightly config), so
+    // only the nightly-populated Runner is returned.
     let (status, body) = get_json(&client, &format!("{base}/api/v1/runners")).await;
     assert_eq!(status, 200, "body: {body}");
-    assert_eq!(runner_ids(&body).len(), 2);
+    assert_eq!(runner_ids(&body), vec!["libosmos-rocm-gfx1151".to_string()]);
+    // Engine filter composes with the default channel: llama-cpp
+    // has no nightly release, so the default filters it out.
     let (status, body) =
         get_json(&client, &format!("{base}/api/v1/runners?engine=llama-cpp")).await;
+    assert_eq!(status, 200);
+    assert_eq!(runner_ids(&body), Vec::<String>::new());
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/runners?engine=llama-cpp&channel=verified"),
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(
         runner_ids(&body),
@@ -473,6 +485,58 @@ async fn runners_unconfigured_503_and_engine_channel_filters() {
     assert_eq!(status, 400);
     let (status, _) = get_json(&client, &format!("{base}/api/v1/runners?engine=bogus")).await;
     assert_eq!(status, 400);
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn runners_default_channel_verified_from_config() {
+    // Regression (S-01 fix round): a config default_channel of
+    // verified must filter a param-less GET to verified-only
+    // Runners; an explicit ?channel still overrides it.
+    let manifest_body = RUNNERS_MANIFEST.as_bytes().to_vec();
+    let mock = spawn_mock(FnResponder::new(
+        move |_request: &Captured, _parsed: &Value| {
+            (200_u16, "application/json", manifest_body.clone())
+        },
+    ))
+    .await;
+    let url = format!("http://127.0.0.1:{}/runners.json", mock.addr.port());
+    let config = StrixdConfig {
+        default_channel: strixd_core::Channel::Verified,
+        ..StrixdConfig::default()
+    };
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    )
+    .with_config(config)
+    .with_runners_url(Some(url));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let runner_ids = |body: &Value| -> Vec<String> {
+        body["runners"]
+            .as_array()
+            .expect("runners array")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("runner id").to_string())
+            .collect()
+    };
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/runners")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(
+        runner_ids(&body),
+        vec!["llama-cpp-rocm-gfx1151".to_string()],
+        "param-less GET must default to the configured verified Channel"
+    );
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/runners?channel=nightly")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        runner_ids(&body),
+        vec!["libosmos-rocm-gfx1151".to_string()],
+        "explicit ?channel must override the configured default"
+    );
     handle.abort();
     mock.stop();
 }

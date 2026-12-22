@@ -1806,3 +1806,247 @@ no `web/dist` output is tracked, `.gitkeep` restored. No commit
 was made for M12 — changes are left in the working tree for
 review.)
 
+## S-01 (issue #27) — `serve` catalog wiring, config honoring, Route/Slot persistence, boot reconcile
+
+**Catalog source decision.** New `catalog_path` config key
+(`Option<PathBuf>`, default `None`). When set, `run_serve` loads
+`RecipeCatalog::load_from_path` (`strixd.catalog.v1` in
+`strixd-core`): the path may be the sibling recipes repo
+`dist/catalog.json` file **or** a directory containing
+`catalog.json` (`dist/`). A configured-but-missing/invalid
+catalog is a boot error (refuse to serve) — silently serving an
+empty catalog would hide operator misconfiguration; `None` keeps
+the historical empty-catalog boot. Catalog schema carries
+**Recipe**s only (verified read-only against sibling
+`strixd-recipes/dist/catalog.json` + `scripts/build-catalog.py`:
+`{schema, recipes[]}`, no routes/model-paths), so model paths
+are derived at boot: primary artifact (`kind == "weights"`, else
+first) resolved through `TierStoreManager` inside the configured
+**Tier Store**; an unresolvable artifact (e.g. unconfigured
+`nvme_tier_dir` primary) warns and leaves that **Recipe** without
+a model path instead of aborting boot for all recipes.
+**Route**s are *not* catalog data: they come from the persisted
+store (below), so no **Route** is auto-created from the catalog.
+
+**Config honoring.** `SchedulerBackend::with_mode_and_store`
+replaces the hardcoded `ExecutionMode::Native` in
+`SchedulerBackend::new` (kept delegating with `Native`/`Nightly`
+for existing callers); `run_serve` passes
+`file_config.execution_mode` and `file_config.default_channel`
+via `build_scheduler_backend`. The backend stores both (worker
+launches use the mode; the **Channel** is carried for
+**Runner** selection — `RunnerRegistryClient::select_release`
+consumes a `Channel`; the `/api/v1/runners` endpoint stays
+query-param driven, unchanged).
+
+**Persistence (migration `0002_routes_and_slot_failure.sql`).**
+New `routes` table (`alias` PK, `recipe_ids_json`, timestamps)
+with `RouteRecord` CRUD + `upsert_route` in `strixd-store`
+(mirroring the `SlotRecord` shape; `schema_version()` is now 2).
+`POST /api/v1/routes` claims the alias in memory (409 guard),
+persists via `upsert_route` before registering with the
+scheduler backend, and rolls the claim back + answers 500 on
+store failure — persist-before-broadcast (Hal0 evidence). Without
+a store, routes stay memory-only (existing test/dev states).
+Boot loads persisted routes into both `GatewayState` and
+`SchedulerBackend`; unreadable/invalid rows warn + skip.
+`Slot` lifecycle mirrors best-effort into `slots` rows from the
+scheduler worker (load upsert, pin update, unload delete): a
+store-write failure only `warn!`s — the load that triggered it
+already succeeded and is never failed by the sink.
+
+**Boot reconcile.** `Store::reconcile_stale_slots` moves
+persisted `pending`/`starting`/`running` rows to
+`state='failed'` with `failure_reason='daemon_restart'` (new
+`slots.failure_reason` column) and `pid` cleared, **pin
+preserved** (and every other field), returning the reconciled
+rows; `run_serve` calls it at boot and warns with ids/count.
+Nothing is respawned or adopted: adoption would first need a
+port/pid/cmdline probe proving the recorded process is the same
+**Engine** — deferred as a future slice; v1's minimum (landed
+here) is reconcile-to-`Failed`, pin preserved, no phantom port
+conflict (the port allocator starts fresh each boot and the
+cleared pid claims no live process).
+
+**Migration numbering note.** `0002` is taken by S-01; later
+store migrations (S-12 audit, S-37 metrics, …) must sequence
+after it (`0003_…` onward, in stacked-PR order).
+
+**Regression tests (new; all reference APIs absent on
+`origin/main` — `catalog_path`/`RouteRecord` grep counts are 0
+there).** Core: catalog fixture parse + file/dir load, schema/
+duplicate/bad-recipe rejection, missing-path `CatalogIo`,
+`catalog_path` config validation, `SlotState::as_str`.
+Store: `routes` CRUD + upsert-preserves-`created_at`, slot
+upsert, reconcile (running→`failed{daemon_restart}`, pin kept,
+pid cleared, terminal rows untouched, idempotent), file-backed
+restart survival. Gateway unit: slot-record conversion +
+closed-pool sink swallows failure. Gateway integration
+(`tests/serve_wiring.rs`): route created via API survives a
+file-store restart (routes + `/v1/models` + duplicate 409);
+slot load through `SchedulerBackend` with a **closed-pool**
+store still succeeds, and with a healthy store persists
+running/pin/unload (fake `sleep` adapter + health server on
+port 19000, the runtime scheduler-test pattern). CLI unit:
+catalog→maps derivation, backend honors
+`execution_mode=container`/`default_channel=verified`, boot
+helpers (persisted routes + reconcile) survive a file restart.
+
+**Live verification (read-only sibling catalog).** Built
+`strixd`, booted `serve` with temp config/data dirs and
+`catalog_path` pointing at the sibling `dist/catalog.json`:
+`loaded recipe catalog count=19`; `GET /api/v1/recipes` → 19;
+`POST /api/v1/routes {alias: probe-model}` → 201 and visible in
+`/v1/models`; after kill + restart the route still served; a
+hand-inserted `running`+pinned slot row reconciled at boot
+(log: `reconciled stale slots … count=1`) to
+`('failed', pinned=1, pid=NULL, failure_reason='daemon_restart')`.
+A real-**Engine** `/v1/chat/completions` load needs engine
+binaries/weights not present on this host; the load path is
+exercised end-to-end by the fake-adapter integration test above
+plus the existing scheduler/supervisor suites.
+
+**S-01 fix round (reviewer REQUESTED CHANGES).** (1) New E2E
+integration test (`tests/serve_wiring.rs`): fixture catalog on
+disk → real `SchedulerBackend` (fake adapter + loopback engine
+answering `/health` and `/v1/chat/completions` on port 19000) →
+`GatewayState` → `POST /v1/chat/completions` asserts 200 body
+and a persisted `running` Slot row. Tests binding the fixed
+scheduler ports serialize on a `LazyLock<tokio::Mutex<()>>`.
+(2) `default_channel` is now consumed: `GET /api/v1/runners`
+defaults to `state.config.default_channel` when `?channel` is
+absent (explicit `?channel` still overrides); existing runners
+test updated to the new semantics (param-less = nightly-only on
+the default config), plus a verified-config regression test.
+(3) Slot sink completeness: after each successful load the
+worker sweeps persisted `running` rows for Slots no longer
+live (LRU-evicted/pruned) and deletes them best-effort
+(historical `failed` rows are kept); `shutdown_all` deletes
+rows for unloaded/pruned Slots (`Ok`) but keeps rows on
+`Err` (retained child → boot reconcile). Tests cover eviction
+(budget fits one Slot) and shutdown deletion. **Discovery:**
+with the 1-connection in-memory pool, a delete issued from the
+scheduler worker during `SchedulerBackend::drop` starves
+(`PoolTimedOut` after 30s, `num_idle=0` before drop) because
+pool release bookkeeping is bound to the runtime thread that
+created the pool, which `drop()` blocks on `recv_timeout`;
+file-backed pools (production shape, 5 connections) open a
+fresh connection and are unaffected — drop-path tests therefore
+use file stores. `strixd-core/Cargo.toml` also gained
+`publish = false` (matching the other internal crates).
+
+**CodeRabbit fix round 1 (PR #93, 9 findings, all verified valid).**
+(0) Directory artifacts: `TierStoreManager::resolve_launch_path`
+(allows an existing directory destination; `resolve` stays
+file-only for downloads — shared `resolve_inner(…, file_only)`,
+identical containment/symlink checks). Catalog model-path
+derivation uses the launch resolver, so `libosmos` pack dirs map
+to a launch path. Tests at both layers. (1) Container image:
+sibling `runners.json` `RunnerRelease` is version/url/sha256 —
+no image field exists to select (verified read-only), so the
+honest seam is config: new `container_image` key, validated
+required (non-blank, no whitespace) iff
+`execution_mode = "container"` — boot fails loud instead of
+per-Route 503; `build_scheduler_backend` passes it through;
+backend exposes `container_image()`. Test drives a container-mode
+load through a recording adapter asserting the launch carries the
+image (real podman argv wrapping stays covered in runtime tests).
+(2) Port probe: allocator try-binds `127.0.0.1:<candidate>` and
+skips occupied ports (e.g. a surviving `Engine` on 19000 after
+daemon exit); never adopts. Consequential test change: fake
+children now bind their allocated port themselves (python HTTP
+server) instead of pre-bound health servers, which the probe
+would now correctly skip; occupied-port regression test added.
+(3) `RouteClaimGuard` (drop-armed rollback in `create_route`)
+makes the claim cancellation-safe; unit test covers drop/disarm.
+(4) Pin persistence builds the record from the live scheduler
+snapshot when the stored row is missing. (5) Stale `running`
+rows are swept in `shutdown_all` (post-prune), and explicit
+unload deletes the row on `Ok(false)` too; `failed` history kept.
+(6) Eviction sweep runs on both load outcomes before the
+original error propagates (deterministic post-eviction spawn
+failure via a `/bin/false` child for one recipe). (7) Stored pin
+merged on reload (record + `scheduler.pin`), so reconciled pins
+survive. (8) `upsert_slot`/`upsert_route` use `RETURNING` and
+return the persisted row. Test-harness notes: drop-path tests use
+file-backed stores (1-connection memory pool stalls `drop()` 30s);
+the closed-pool injection test kills its child then `mem::forget`s
+the backend; all slot-binding tests serialize on `SLOT_PORT_LOCK`.
+
+**CodeRabbit fix round 2 (PR #93, 4 findings, all verified valid).**
+(9) Route registration can no longer be stranded by handler
+cancellation: `create_route` spawns the bounded-channel
+`add_route` send as a detached task and disarms the
+`RouteClaimGuard` only after spawning it; the guard (now also
+carrying the store) additionally deletes the persisted row on
+cancel-rollback via a detached delete, so neither the claim nor
+a DB row leaks. Unit test: armed-guard drop with a landed row
+deletes claim + row. (10) Explicit unload on `Ok(false)` (Slot
+absent from the scheduler — including the API-404 case for
+boot-reconciled `failed` rows) deletes the stored row only when
+its state is `running`; `failed` history (saved pin) survives.
+`Ok(true)` deletion unchanged. Test covers both rows. (11) The
+eviction sweep runs a second time after the success-path
+persist, catching children that exit during the persist awaits.
+(12) Stored-pin restore on load is gated on the Slot being NEW
+(pre-load `list_slots()` membership); already-live Slots keep
+their live pin, so an acknowledged unpin whose store write
+failed is never reversed by reuse. Test: unpin against a closed
+pool, then reuse — still unpinned.
+
+**CodeRabbit fix round 3 (PR #93, 6 findings, all verified valid).**
+(13) Store-failure warning asserted: a recording `tracing` layer
+(global default — scoped dispatch does not cross to the worker
+thread) captures the sink's `warn!`; the failed-store load test
+asserts a `WARN` naming slot `fake-model` ("failed to persist
+slot record") alongside load success. Injection is now a
+recoverable trigger (`RAISE(ABORT)` on `slots` INSERT), so
+teardown is clean; `sqlx` + `tracing-subscriber` added as
+gateway dev-dependencies (both already in the lockfile/workspace;
+`cargo deny` green). (14) `RouteClaimGuard` holds the alias claim
+until its detached cleanup finishes (retry 409s meanwhile) and
+scopes the delete to its OWN row (`created_at` from the
+upsert `RETURNING`), so a successor's row can never be deleted
+by alias; successor-survival regression test added. (15+16)
+`add_route` now returns `Result` (enqueue confirmation = send
+completion; closed worker = `Err`): `create_route` spawns the
+send detached and awaits ONLY its oneshot confirmation before
+201; on failure the still-armed guard rolls back claim + own
+row and the handler answers `503` via `backend_error`. (17)
+Pin restore derives new-vs-reused from the load itself by PID
+identity against the pre-load snapshot — NOT `last_used`, which
+the scheduler stamps on reuse (verified empirically: composite
+identity never matched) — so a prune+respawn Slot (new pid)
+inherits the stored pin while a reused Slot (same pid) keeps
+its live pin. (18) Unpin test reworked: trigger-based
+recoverable failure, readable stored row asserted still-pinned
++ live unpinned BEFORE reuse; removing the identity guard
+re-pins on reuse and fails the test.
+
+**CodeRabbit fix round 4 (PR #93, 2 findings; extra-contractual —
+contract max is 3 rounds, lead-flagged).** (19) `create_route`
+records the INTENDED `created_at` on the guard BEFORE the
+upsert await, so a cancel mid-write still scoped-deletes a
+landed row; an older conflicting row (upsert preserves its
+earlier `created_at`) is correctly left alone. (20) ONE
+cancellation-safe owner for registration settlement: a detached
+lifecycle task (`run_route_lifecycle`) owns enqueue + confirm +
+rollback. The handler awaits only the oneshot confirmation
+(201 on confirmed enqueue; 503 on failure — findings 15/16
+preserved). If the handler cancels (receiver dropped) or the
+enqueue fails, the task settles in order, exactly once:
+conditional backend removal via new `RemoveRoute{expected}`
+(the worker removes only on exact `Route` equality — a
+successor's different `recipe_ids` never match), own-row delete
+(scoped by intended `created_at`), then alias-claim release.
+The `RouteClaimGuard` is disarmed the moment the lifecycle task
+spawns, so guard-Drop cleanup (pre-registration only) and
+lifecycle settlement can never double-clean. `SlotBackend::
+remove_route` defaults to no-op `Ok(false)` for mocks;
+`SchedulerBackend` implements it over the worker channel.
+Regression: gated delayed `add_route` + aborted handler +
+successor create — backend, DB, and memory hold the successor
+only (bounded polls, no sleep-as-sync). Test-harness note:
+`serve_wiring` now includes shared `tests/common` (dead mock
+helpers carry `#[allow(dead_code)]`, matching existing items).
+

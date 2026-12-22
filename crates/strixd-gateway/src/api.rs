@@ -8,9 +8,12 @@
 //!
 //! Store-backed endpoints answer `503` when no [`Store`] is
 //! configured on the state. Runtime `Route`s created via
-//! `POST /api/v1/routes` are in-memory only (the M2 schema has no
-//! routes table) and reset on restart; the `Slot` pin/unload
-//! endpoints act on the live scheduler directly.
+//! `POST /api/v1/routes` are persisted to the `routes` table
+//! (migration `0002`) when a store is configured — persist
+//! before registering in memory — and loaded back at boot, so
+//! they survive a restart; without a store they are memory-only.
+//! The `Slot` pin/unload endpoints act on the live scheduler
+//! directly (and mirror into `slots` rows best-effort).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,14 +29,14 @@ use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
-use strixd_core::{ArtifactTier, Engine, RecipeArtifact, Route};
+use strixd_core::{ArtifactTier, Channel, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
-    BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord, Store,
-    StoreError, new_record_id,
+    BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord, RouteRecord,
+    Store, StoreError, new_record_id,
 };
 
-use super::{GatewayError, GatewayState, WebAssets};
+use super::{GatewayError, GatewayState, SlotBackend, WebAssets};
 
 /// Default `SSE` telemetry tick interval (tests override to `50ms`).
 pub const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -451,12 +454,21 @@ async fn list_runners(
             .runners
             .retain(|entry| entry.engine.as_str() == engine);
     }
-    if let Some(channel) = &query.channel {
-        manifest.runners.retain(|entry| match channel.as_str() {
-            "verified" => entry.channels.verified.is_some(),
-            _ => entry.channels.nightly.is_some(),
-        });
-    }
+    // Channel filter: explicit `?channel` wins; absent it, the
+    // configured default_channel applies (S-01 fix round: the
+    // config value was previously stored but never consumed).
+    let effective_channel =
+        query
+            .channel
+            .as_deref()
+            .unwrap_or(match state.config.default_channel {
+                Channel::Nightly => "nightly",
+                Channel::Verified => "verified",
+            });
+    manifest.runners.retain(|entry| match effective_channel {
+        "verified" => entry.channels.verified.is_some(),
+        _ => entry.channels.nightly.is_some(),
+    });
     let value = serde_json::to_value(&manifest).unwrap_or(Value::Null);
     Json(value).into_response()
 }
@@ -481,6 +493,76 @@ struct RouteRequest {
     recipe_ids: Vec<String>,
 }
 
+/// Cancellation-safe rollback for the PRE-REGISTRATION phase of
+/// `create_route` (claim + persistence, findings 3/9/14/19): if
+/// the handler future is cancelled (client disconnect) while
+/// that phase is in flight, this guard's `Drop` spawns the
+/// detached cleanup that deletes any row this operation may
+/// have landed (scoped by the INTENDED `created_at`, recorded
+/// before the write so a cancel mid-write still deletes it;
+/// a conflicting older row preserved by upsert keeps its
+/// earlier `created_at` and is left alone) and only THEN
+/// releases the alias claim — a retry therefore 409s until
+/// cleanup finishes and can never lose its row to a stale
+/// alias-only delete. Once registration starts, the lifecycle
+/// task ([`settle_route_registration`]) owns settlement and
+/// this guard is disarmed, so cleanup can never run twice.
+struct RouteClaimGuard {
+    state: GatewayState,
+    alias: String,
+    store: Option<Store>,
+    /// INTENDED `created_at` of this operation's row (set BEFORE
+    /// the upsert await, finding 19; `None` until then /
+    /// store-less states).
+    own_created_at: Option<i64>,
+    armed: bool,
+}
+
+impl RouteClaimGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RouteClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // NOTE: intentionally NOT removing the in-memory claim
+        // here. The detached cleanup below owns claim release
+        // AFTER its delete settles (finding 14: hold the claim
+        // until cleanup finishes so no retry can slip in and be
+        // deleted by alias).
+        let state = self.state.clone();
+        let alias = self.alias.clone();
+        let own_created_at = self.own_created_at;
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            if let Some(store) = store {
+                let delete_result = match own_created_at {
+                    Some(created_at) => match store.get_route(&alias).await {
+                        Ok(Some(stored)) if stored.created_at == created_at => {
+                            store.delete_route(&alias).await
+                        }
+                        Ok(_) => Ok(false),
+                        Err(error) => Err(error),
+                    },
+                    None => Ok(true),
+                };
+                if let Err(error) = delete_result {
+                    tracing::warn!(
+                        alias = %alias,
+                        error = %error,
+                        "failed to roll back persisted route after cancelled create"
+                    );
+                }
+            }
+            state.remove_route(&alias);
+        });
+    }
+}
+
 async fn create_route(
     State(state): State<GatewayState>,
     Json(request): Json<RouteRequest>,
@@ -492,6 +574,11 @@ async fn create_route(
     if let Err(error) = route.validate() {
         return bad_request(&error.to_string());
     }
+    // Claim the alias in memory first (409 guard), then persist
+    // before broadcasting to the backend: with a store configured,
+    // a failed write rolls the in-memory claim back, answers 500,
+    // and the route never reaches the scheduler backend. Without
+    // a store the route stays memory-only (tests/dev states).
     if !state.insert_route(route.clone()) {
         return api_error(
             StatusCode::CONFLICT,
@@ -500,11 +587,209 @@ async fn create_route(
             "route_exists",
         );
     }
-    // Keep the scheduler backend's registry in sync so the new
-    // runtime route can actually proxy; state stays in-memory only.
-    state.backend.add_route(route.clone()).await;
+    // The guard owns rollback from here on: explicit error paths
+    // below still return immediately, and a cancelled future
+    // drops the guard mid-await with the same effect.
+    let mut guard = RouteClaimGuard {
+        state: state.clone(),
+        alias: route.alias.clone(),
+        store: state.store.clone(),
+        own_created_at: None,
+        armed: true,
+    };
+    if let Some(store) = &state.store {
+        let recipe_ids_json = match serde_json::to_string(&route.recipe_ids) {
+            Ok(json) => json,
+            Err(error) => {
+                return bad_request(&format!("invalid recipe_ids: {error}"));
+            }
+        };
+        let now = now_ms();
+        // Finding 19: record the INTENDED created_at BEFORE the
+        // write, so a cancel during the upsert await still
+        // scoped-deletes a row that landed. (If upsert preserved
+        // an older row's created_at, the mismatch correctly
+        // leaves that older row alone.)
+        guard.own_created_at = Some(now);
+        let record = RouteRecord {
+            alias: route.alias.clone(),
+            recipe_ids_json,
+            created_at: now,
+            updated_at: now,
+        };
+        match store.upsert_route(&record).await {
+            Ok(_persisted) => {}
+            Err(error) => {
+                tracing::warn!(
+                    alias = %route.alias,
+                    error = %error,
+                    "failed to persist route (rolling back registration)"
+                );
+                return store_failure(&error);
+            }
+        }
+    }
+    // REGISTRATION phase (findings 9+15+16+20): from here the
+    // lifecycle task owns settlement. Spawn it detached, then
+    // DISARM the guard (no double cleanup: the guard owns only
+    // the pre-registration phase above). The task:
+    // - enqueues via `add_route` on the bounded channel
+    //   (suspends harmlessly when full — independent of this
+    //   handler's cancellation),
+    // - confirms enqueue to the handler via oneshot (the handler
+    //   answers 201 only then, finding 15; a failed enqueue
+    //   confirms `Err` and the handler answers 503, finding 16),
+    // - and, when settlement is rollback, first settles the
+    //   pending registration, then removes the backend entry
+    //   CONDITIONALLY (only if it still equals this operation's
+    //   route), deletes this operation's own row, and only then
+    //   releases the alias claim.
+    // Whoever loses the race (handler cancel vs task settle) is
+    // coordinated by `settled` (+ the oneshot): the handler
+    // cancels by dropping its receiver; the task then rolls back
+    // instead of confirming. If the handler already received
+    // `Ok` (201 path), settlement owns nothing further.
+    let expected = route.clone();
+    let (confirm_tx, confirm_rx) = tokio::sync::oneshot::channel::<Result<(), GatewayError>>();
+    let lifecycle = RouteLifecycle {
+        state: state.clone(),
+        backend: std::sync::Arc::clone(&state.backend),
+        expected,
+        own_created_at: guard.own_created_at,
+        store: state.store.clone(),
+    };
+    tokio::spawn(run_route_lifecycle(lifecycle, confirm_tx));
+    // Registration phase started: the lifecycle task owns any
+    // rollback from here; the guard must not also clean up.
+    guard.disarm();
+    match confirm_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            // Lifecycle task rolls back claim + row; we only
+            // answer. (Awaiting its completion here would delay
+            // the 503 behind a full channel — the rollback is
+            // already owned and detached.)
+            return backend_error(&error);
+        }
+        Err(_) => {
+            // Lifecycle task died without confirming.
+            return backend_error(&GatewayError::Backend(
+                "route registration task terminated without confirmation".to_string(),
+            ));
+        }
+    }
     let value = serde_json::to_value(&route).unwrap_or(Value::Null);
     created_json(value)
+}
+
+/// Settlement context for one `create_route` registration
+/// (finding 20): everything the lifecycle task needs to roll
+/// back exactly this operation, exactly once.
+struct RouteLifecycle {
+    state: GatewayState,
+    backend: std::sync::Arc<dyn SlotBackend>,
+    /// The route THIS operation registered (conditional-removal
+    /// expected value).
+    expected: Route,
+    /// Intended `created_at` of this operation's row.
+    own_created_at: Option<i64>,
+    store: Option<Store>,
+}
+
+/// Lifecycle task (finding 20): the SINGLE cancellation-safe
+/// owner of registration settlement. It enqueues the route,
+/// confirms to the handler, and — if the handler went away
+/// (receiver dropped = cancelled) or the enqueue failed —
+/// settles the pending registration before rolling back:
+/// conditional backend removal (only when the stored entry
+/// still equals `expected`), own-row delete, and finally alias
+/// claim release. A successor can therefore never be
+/// overwritten by a stale delayed registration, and a cancelled
+/// create leaves no backend entry, no DB row (of its own), and
+/// no claim.
+async fn run_route_lifecycle(
+    lifecycle: RouteLifecycle,
+    confirm: tokio::sync::oneshot::Sender<Result<(), GatewayError>>,
+) {
+    let RouteLifecycle {
+        state,
+        backend,
+        expected,
+        own_created_at,
+        store,
+    } = lifecycle;
+    let enqueue = backend.add_route(expected.clone()).await;
+    // Handler still waiting? `send` failing means the handler
+    // dropped its receiver (cancelled mid-confirm). Confirm the
+    // enqueue result either way; settlement below decides.
+    // (`GatewayError` is not `Clone`: map to a bool verdict for
+    // the match and confirm via a reconstructed error string.)
+    let enqueue_ok = enqueue.is_ok();
+    let confirm_payload = match &enqueue {
+        Ok(()) => Ok(()),
+        Err(error) => Err(GatewayError::Backend(error.to_string())),
+    };
+    let handler_waiting = confirm.send(confirm_payload).is_ok();
+    match (handler_waiting, enqueue_ok) {
+        // Confirmed success to a waiting handler: registration
+        // stands (handler answers 201); nothing to roll back.
+        (true, true) => {}
+        // Rollback owned here in both remaining cases: failed
+        // enqueue (closed worker — nothing landed; handler
+        // answers 503, finding 16) and handler-cancelled after a
+        // successful enqueue (settle pending registration
+        // conditionally, then own row + claim, finding 20).
+        _ => {
+            settle_route_rollback(state, backend, expected, own_created_at, store).await;
+        }
+    }
+}
+
+/// Rollback settlement for a route registration that did NOT
+/// confirm to a waiting handler (finding 20): settle any
+/// enqueued entry conditionally, delete this operation's own
+/// row, then release the alias claim — in that order, once.
+async fn settle_route_rollback(
+    state: GatewayState,
+    backend: std::sync::Arc<dyn SlotBackend>,
+    expected: Route,
+    own_created_at: Option<i64>,
+    store: Option<Store>,
+) {
+    // 1. Settle the pending registration: remove the backend
+    //    entry ONLY if it still equals this operation's route.
+    //    A successor's entry (different recipe_ids) never
+    //    matches and survives.
+    if let Err(error) = backend.remove_route(expected.clone()).await {
+        tracing::warn!(
+            alias = %expected.alias,
+            error = %error,
+            "conditional backend route removal failed during rollback"
+        );
+    }
+    // 2. Delete this operation's own persisted row (scoped by
+    //    intended created_at; a successor's row is untouched).
+    if let Some(store) = store {
+        let delete_result = match own_created_at {
+            Some(created_at) => match store.get_route(&expected.alias).await {
+                Ok(Some(stored)) if stored.created_at == created_at => {
+                    store.delete_route(&expected.alias).await
+                }
+                Ok(_) => Ok(false),
+                Err(error) => Err(error),
+            },
+            None => Ok(true),
+        };
+        if let Err(error) = delete_result {
+            tracing::warn!(
+                alias = %expected.alias,
+                error = %error,
+                "failed to roll back persisted route after cancelled create"
+            );
+        }
+    }
+    // 3. Release the alias claim LAST.
+    state.remove_route(&expected.alias);
 }
 
 fn download_json(record: &DownloadRecord) -> Value {
@@ -1420,7 +1705,207 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_rfc3339_utc, is_valid_https_url};
+    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url};
+    use crate::{GatewayState, UnavailableBackend};
+    use std::sync::Arc;
+    use strixd_core::Route;
+    use strixd_store::RouteRecord;
+
+    fn guard_state() -> GatewayState {
+        GatewayState::new(
+            Vec::new(),
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+        )
+        .expect("valid state")
+    }
+
+    /// Regression (`CodeRabbit` #93 finding 3+14): dropping an
+    /// armed guard (future cancelled mid-persistence) removes the
+    /// claim via the detached cleanup; a disarmed guard (success
+    /// path) keeps it. The claim is held until cleanup settles,
+    /// so the release is observed asynchronously after drop.
+    #[tokio::test]
+    async fn route_claim_guard_rolls_back_on_drop_unless_disarmed() {
+        let state = guard_state();
+        let route = Route {
+            alias: "guard-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        };
+        assert!(state.insert_route(route.clone()));
+        {
+            // Cancellation mid-await drops the armed guard here.
+            let _guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                store: None,
+                own_created_at: None,
+                armed: true,
+            };
+        }
+        // Detached cleanup releases the claim shortly after drop.
+        for _ in 0..50 {
+            if state.find_route(&route.alias).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            state.find_route(&route.alias).is_none(),
+            "cancelled create must not leak the alias claim"
+        );
+
+        assert!(state.insert_route(route.clone()));
+        {
+            let mut guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                store: None,
+                own_created_at: None,
+                armed: true,
+            };
+            guard.disarm();
+        }
+        assert!(
+            state.find_route(&route.alias).is_some(),
+            "successful create must keep the alias claim"
+        );
+    }
+
+    /// Regression (finding 9): dropping an armed guard whose
+    /// persistence write LANDED deletes the persisted row too
+    /// (detached cleanup task), so a cancelled create leaves
+    /// neither the alias claim nor a DB row behind.
+    #[tokio::test]
+    async fn route_claim_guard_deletes_persisted_row_on_cancel() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let state = GatewayState::with_store(
+            Vec::new(),
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+            Some(store.clone()),
+        )
+        .expect("valid state");
+        let route = Route {
+            alias: "cancelled-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        };
+        assert!(state.insert_route(route.clone()));
+        let persisted = store
+            .upsert_route(&RouteRecord {
+                alias: route.alias.clone(),
+                recipe_ids_json: r#"["recipes/test"]"#.to_string(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .await
+            .expect("persisted row landed before cancel");
+        {
+            let _guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                store: Some(store.clone()),
+                own_created_at: Some(persisted.created_at),
+                armed: true,
+            };
+        }
+        // Claim held until detached cleanup settles (finding 14).
+        for _ in 0..50 {
+            if state.find_route(&route.alias).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(state.find_route(&route.alias).is_none());
+        // The delete runs detached: poll briefly for it to land.
+        for _ in 0..50 {
+            if store
+                .get_route(&route.alias)
+                .await
+                .expect("get route")
+                .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "cancelled create must delete its persisted row, alias {} still stored",
+            route.alias
+        );
+    }
+
+    /// Regression (finding 14): a cancelled create's detached
+    /// cleanup must never delete a SUCCESSOR route's row. The
+    /// successor carries a different `created_at`; the cleanup
+    /// (scoped to its own operation's row) leaves it intact, and
+    /// the alias claim is held until cleanup finishes so a retry
+    /// 409s rather than racing the delete.
+    #[tokio::test]
+    async fn route_claim_cleanup_never_deletes_successor_row() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let state = GatewayState::with_store(
+            Vec::new(),
+            Vec::new(),
+            None,
+            "127.0.0.1:8080".parse().expect("bind"),
+            Arc::new(UnavailableBackend),
+            Some(store.clone()),
+        )
+        .expect("valid state");
+        let route = Route {
+            alias: "raced-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        };
+        assert!(state.insert_route(route.clone()));
+        // Own (cancelled) create wrote created_at=1000...
+        store
+            .upsert_route(&RouteRecord {
+                alias: route.alias.clone(),
+                recipe_ids_json: r#"["recipes/test"]"#.to_string(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .await
+            .expect("own row");
+        // ...then a successor REPLACED the row (different
+        // created_at) before cleanup ran.
+        store
+            .delete_route(&route.alias)
+            .await
+            .expect("delete own row");
+        store
+            .upsert_route(&RouteRecord {
+                alias: route.alias.clone(),
+                recipe_ids_json: r#"["recipes/other"]"#.to_string(),
+                created_at: 1_700_000_500_000,
+                updated_at: 1_700_000_500_000,
+            })
+            .await
+            .expect("successor row");
+        {
+            let _guard = RouteClaimGuard {
+                state: state.clone(),
+                alias: route.alias.clone(),
+                store: Some(store.clone()),
+                own_created_at: Some(1_700_000_000_000),
+                armed: true,
+            };
+        }
+        // Let the detached cleanup settle.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let survivor = store
+            .get_route(&route.alias)
+            .await
+            .expect("get successor")
+            .expect("successor row must survive cancelled cleanup");
+        assert_eq!(survivor.created_at, 1_700_000_500_000);
+        assert_eq!(survivor.recipe_ids_json, r#"["recipes/other"]"#);
+    }
 
     #[test]
     fn rfc3339_utc_formats_known_epochs() {

@@ -24,3 +24,7 @@ strixd-sysfs = { path = "../strixd-sysfs" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }

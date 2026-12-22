@@ -43,9 +43,11 @@ use rust_embed::Embed;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use strixd_core::{ApiKeyConfig, Engine, ExecutionMode, Recipe, Route, Slot, StrixdConfig};
+use strixd_core::{
+    ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, StrixdConfig,
+};
 use strixd_runtime::{RuntimeError, SlotScheduler};
-use strixd_store::Store;
+use strixd_store::{SlotRecord, Store};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::warn;
@@ -165,10 +167,25 @@ pub trait SlotBackend: Send + Sync {
     }
 
     /// Registers a runtime-created `Route` so later proxy requests
-    /// can resolve it. Default: no-op (mock backends resolve any
+    /// can resolve it. Resolves once the route is ENQUEUED to the
+    /// backend worker (finding 15: callers confirming before
+    /// answering success); `Err` when the worker is gone
+    /// (finding 16: never report success for an unregistered
+    /// route). Default: no-op `Ok` (mock backends resolve any
     /// alias; the gateway state list is the registry there).
-    fn add_route(&self, _route: Route) -> BackendFuture<()> {
-        Box::pin(async {})
+    fn add_route(&self, _route: Route) -> BackendFuture<Result<(), GatewayError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    /// Removes a backend-registered `Route` ONLY when the stored
+    /// entry still equals `expected` exactly (alias + recipe
+    /// ids) — the conditional-removal seam for cancelled-create
+    /// rollback (finding 20): a successor's entry never matches
+    /// the cancelled operation's expected route. Returns whether
+    /// an entry was removed. Default: no-op `Ok(false)` (mock
+    /// backends keep no registry; gateway state is authoritative).
+    fn remove_route(&self, _expected: Route) -> BackendFuture<Result<bool, GatewayError>> {
+        Box::pin(async move { Ok(false) })
     }
 }
 
@@ -212,6 +229,16 @@ pub struct SchedulerBackend {
     /// Recipe snapshot (id-sorted) for the management API; the
     /// worker owns the lookup map used for loading.
     recipes_snapshot: Vec<Recipe>,
+    /// Configured execution mode every worker launch uses.
+    mode: ExecutionMode,
+    /// Configured default `Channel` for `Runner` selection,
+    /// carried alongside the mode (the gateway's
+    /// `GET /api/v1/runners` consumes the same configured default
+    /// from `GatewayState` config when `?channel` is absent).
+    default_channel: Channel,
+    /// Configured `OCI` image for container-mode launches
+    /// (`config.container_image`; boot-loud when missing).
+    container_image: Option<String>,
 }
 
 enum BackendCommand {
@@ -251,6 +278,13 @@ enum BackendCommand {
     AddRoute {
         route: Route,
     },
+    /// Conditional removal (finding 20): remove the entry for
+    /// `expected.alias` only when it still equals `expected`
+    /// exactly; reply with whether anything was removed.
+    RemoveRoute {
+        expected: Route,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
 }
 
 impl SchedulerBackend {
@@ -270,13 +304,15 @@ impl SchedulerBackend {
         recipes: HashMap<String, Recipe>,
         model_paths: HashMap<String, PathBuf>,
     ) -> Self {
-        Self::with_mode(
+        Self::with_mode_and_store(
             budget,
             factory,
             routes,
             recipes,
             model_paths,
             ExecutionMode::Native,
+            None,
+            Channel::Nightly,
             None,
         )
     }
@@ -296,9 +332,47 @@ impl SchedulerBackend {
         mode: ExecutionMode,
         image: Option<String>,
     ) -> Self {
+        Self::with_mode_and_store(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            Channel::Nightly,
+            None,
+        )
+    }
+
+    /// Builds a scheduler backend with an explicit execution mode,
+    /// default `Channel`, and an optional `Store`.
+    ///
+    /// The store is the best-effort persistence sink for `Slot`
+    /// lifecycle: successful loads, pins, and unloads are mirrored
+    /// into `slots` rows, but a store-write failure only logs a
+    /// warning — it never fails the load that triggered it (S-01).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_mode_and_store(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+    ) -> Self {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
         let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
         recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
+        let container_image = image.clone();
         let handle = std::thread::Builder::new()
             .name("strixd-scheduler".to_string())
             .spawn(move || {
@@ -319,6 +393,7 @@ impl SchedulerBackend {
                         next_port: FIRST_SLOT_PORT,
                         mode,
                         image,
+                        store,
                     };
                     let mut ack = None;
                     while let Some(command) = receiver.recv().await {
@@ -341,7 +416,29 @@ impl SchedulerBackend {
             sender: Some(sender),
             handle: Some(handle),
             recipes_snapshot,
+            mode,
+            default_channel,
+            container_image,
         }
+    }
+
+    /// Execution mode every `Slot` launch through this backend uses.
+    #[must_use]
+    pub const fn execution_mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    /// Default `Channel` configured for this backend (`Runner`
+    /// selection tier).
+    #[must_use]
+    pub const fn default_channel(&self) -> Channel {
+        self.default_channel
+    }
+
+    /// Configured container image for container-mode launches.
+    #[must_use]
+    pub fn container_image(&self) -> Option<&str> {
+        self.container_image.as_deref()
     }
 }
 
@@ -412,13 +509,73 @@ struct SchedulerWorker {
     next_port: u16,
     mode: ExecutionMode,
     image: Option<String>,
+    /// Best-effort `Slot` persistence sink (`None` = memory only).
+    store: Option<Store>,
+}
+
+/// Converts a live `Slot` into its persisted shape. `created_at`
+/// and `last_used_at` share the supplied `now_ms`; upserts preserve
+/// the stored row's original `created_at`.
+fn slot_record(slot: &Slot, now_ms: i64) -> SlotRecord {
+    SlotRecord {
+        id: slot.id.clone(),
+        recipe_id: slot.recipe_id.clone(),
+        engine: slot.engine.as_str().to_string(),
+        state: slot.state.as_str().to_string(),
+        pinned: slot.pinned,
+        estimated_ram_bytes: i64::try_from(slot.estimated_ram_bytes).unwrap_or(i64::MAX),
+        pid: slot.pid,
+        last_used_at_unix_ms: slot.last_used_at_unix_ms,
+        created_at: now_ms,
+        failure_reason: None,
+    }
+}
+
+/// Mirrors one `Slot` lifecycle event into the store, best-effort:
+/// a store-write failure logs a warning and is otherwise ignored,
+/// so persistence can never fail the load/pin/unload that
+/// triggered it (S-01 acceptance). Infallible by construction.
+async fn persist_slot_best_effort(store: Option<&Store>, record: &SlotRecord) {
+    let Some(store) = store else {
+        return;
+    };
+    if let Err(error) = store.upsert_slot(record).await {
+        warn!(
+            slot_id = %record.id,
+            recipe_id = %record.recipe_id,
+            error = %error,
+            "failed to persist slot record (continuing without persistence)"
+        );
+    }
+}
+
+/// Deletes one persisted `Slot` row, best-effort (warn on failure).
+async fn delete_slot_best_effort(store: Option<&Store>, slot_id: &str) {
+    let Some(store) = store else {
+        return;
+    };
+    if let Err(error) = store.delete_slot(slot_id).await {
+        warn!(
+            slot_id,
+            error = %error,
+            "failed to delete persisted slot record (continuing)"
+        );
+    }
 }
 
 impl SchedulerWorker {
     /// Allocates a free port for `alias`, scanning sequentially
     /// from the cursor and SKIPPING ports already assigned to other
-    /// aliases. Returns `None` on exhaustion (never wraps onto a
-    /// live engine's port).
+    /// aliases or currently occupied on the host. Returns `None`
+    /// on exhaustion (never wraps onto a live engine's port).
+    ///
+    /// Occupancy is probed at allocation time (`CodeRabbit` #93
+    /// finding 2): after a daemon exit, a surviving `Engine`
+    /// listener can still hold 19000; a fresh worker must not
+    /// reuse it — the new spawn would fail to bind, or health
+    /// polls would hit the stale engine. The probe is a
+    /// try-bind that is immediately released; the port is only
+    /// morally reserved afterwards (a narrow race remains).
     fn port_for(&mut self, alias: &str) -> Option<u16> {
         if let Some(port) = self.ports.get(alias) {
             return Some(*port);
@@ -426,17 +583,69 @@ impl SchedulerWorker {
         let span = LAST_SLOT_PORT - FIRST_SLOT_PORT + 1;
         for offset in 0..span {
             let candidate = FIRST_SLOT_PORT + ((self.next_port - FIRST_SLOT_PORT + offset) % span);
-            if !self.ports.values().any(|assigned| *assigned == candidate) {
-                self.ports.insert(alias.to_string(), candidate);
-                self.next_port = if candidate >= LAST_SLOT_PORT {
-                    FIRST_SLOT_PORT
-                } else {
-                    candidate + 1
-                };
-                return Some(candidate);
+            if self.ports.values().any(|assigned| *assigned == candidate) {
+                continue;
             }
+            if !slot_port_available(candidate) {
+                warn!(
+                    port = candidate,
+                    "slot port occupied on host; skipping in allocator"
+                );
+                continue;
+            }
+            self.ports.insert(alias.to_string(), candidate);
+            self.next_port = if candidate >= LAST_SLOT_PORT {
+                FIRST_SLOT_PORT
+            } else {
+                candidate + 1
+            };
+            return Some(candidate);
         }
         None
+    }
+
+    /// Mirrors a pin change into the persisted `Slot` row,
+    /// best-effort (warn on failure, never fail the pin). When the
+    /// row is missing (the load-time write failed), the record is
+    /// built from the live scheduler snapshot instead of being
+    /// skipped (`CodeRabbit` #93 finding 4).
+    async fn persist_pin_best_effort(&mut self, slot_id: &str, pinned: bool) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let existing = match store.get_slot(slot_id).await {
+            Ok(row) => row,
+            Err(error) => {
+                warn!(
+                    slot_id,
+                    error = %error,
+                    "failed to load persisted slot for pin update (continuing)"
+                );
+                None
+            }
+        };
+        let mut record;
+        if let Some(stored) = existing {
+            record = stored;
+        } else {
+            let Some(live) = self
+                .scheduler
+                .list_slots()
+                .into_iter()
+                .find(|slot| slot.id == slot_id)
+            else {
+                return;
+            };
+            record = slot_record(&live, now_unix_ms());
+        }
+        record.pinned = pinned;
+        if let Err(error) = store.upsert_slot(&record).await {
+            warn!(
+                slot_id,
+                error = %error,
+                "failed to persist slot pin (continuing without persistence)"
+            );
+        }
     }
 
     async fn shutdown_all(&mut self) {
@@ -446,8 +655,51 @@ impl SchedulerWorker {
             .iter()
             .map(|slot| slot.id.clone())
             .collect();
-        for id in ids {
-            let _ = self.scheduler.unload(&id).await;
+        for id in &ids {
+            // Delete the persisted row best-effort once the Slot
+            // is gone (unloaded, or already pruned as dead). A
+            // retained child (unconfirmed termination, `Err`)
+            // keeps its `running` row for boot reconciliation.
+            if matches!(self.scheduler.unload(id).await, Ok(true | false)) {
+                delete_slot_best_effort(self.store.as_ref(), id).await;
+            }
+        }
+        // `list_slots()` above prunes dead Slots before we see
+        // them, so their rows never enter `ids` (finding 5):
+        // sweep any remaining `running` rows the scheduler does
+        // not hold. Historical `failed` rows are kept.
+        self.delete_evicted_slot_rows().await;
+    }
+
+    /// Deletes persisted `running` rows for `Slot`s no longer live
+    /// in the scheduler (evicted by the load that just succeeded,
+    /// or pruned as dead), best-effort. Restricted to `running`
+    /// rows: historical `failed` rows (e.g. boot-reconciled) are
+    /// records, not live-state claims, and are kept.
+    async fn delete_evicted_slot_rows(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let live_ids: Vec<String> = self
+            .scheduler
+            .list_slots()
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect();
+        let rows = match store.list_slots().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "failed to list persisted slots for eviction sweep (continuing)"
+                );
+                return;
+            }
+        };
+        for row in rows {
+            if row.state == "running" && !live_ids.contains(&row.id) {
+                delete_slot_best_effort(Some(store), &row.id).await;
+            }
         }
     }
 
@@ -482,6 +734,9 @@ impl SchedulerWorker {
                     Err(RuntimeError::SlotNotFound { .. }) => Ok(false),
                     Err(error) => Err(GatewayError::Backend(error.to_string())),
                 };
+                if result.as_ref().is_ok_and(|found| *found) {
+                    self.persist_pin_best_effort(&slot_id, pinned).await;
+                }
                 let _ = reply.send(result);
             }
             BackendCommand::UnloadSlot { slot_id, reply } => {
@@ -490,6 +745,33 @@ impl SchedulerWorker {
                     .unload(&slot_id)
                     .await
                     .map_err(|error| GatewayError::Backend(error.to_string()));
+                // Delete the row when the live Slot was removed
+                // (`Ok(true)`, unchanged). For `Ok(false)` (the
+                // scheduler holds no such Slot — already pruned,
+                // or a boot-reconciled historical `failed` row the
+                // API just 404'd), delete ONLY when the stored row
+                // still claims `running` (finding 10): a `failed`
+                // row is history carrying the operator's saved
+                // pin, and an unload attempt must not erase it.
+                // `Err` (retained child) keeps the row either way.
+                match &result {
+                    Ok(true) => {
+                        delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                    }
+                    Ok(false) => {
+                        let stored_state = match self.store.as_ref() {
+                            Some(store) => match store.get_slot(&slot_id).await {
+                                Ok(Some(stored)) => Some(stored.state),
+                                Ok(None) | Err(_) => None,
+                            },
+                            None => None,
+                        };
+                        if stored_state.as_deref() == Some("running") {
+                            delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                        }
+                    }
+                    Err(_) => {}
+                }
                 let _ = reply.send(result);
             }
             BackendCommand::SlotLogs { slot_id, reply } => {
@@ -505,6 +787,20 @@ impl SchedulerWorker {
             }
             BackendCommand::AddRoute { route } => {
                 self.routes.insert(route.alias.clone(), route);
+            }
+            BackendCommand::RemoveRoute { expected, reply } => {
+                // Conditional on exact equality (finding 20): a
+                // successor's entry (different recipe_ids) never
+                // matches the cancelled operation's expected
+                // route and is left untouched.
+                let removed = match self.routes.get(&expected.alias) {
+                    Some(stored) if *stored == expected => {
+                        self.routes.remove(&expected.alias);
+                        true
+                    }
+                    _ => false,
+                };
+                let _ = reply.send(removed);
             }
         }
     }
@@ -529,7 +825,27 @@ impl SchedulerWorker {
             GatewayError::Backend("slot port range exhausted (19000-19999)".to_string())
         })?;
         let slot_id = slot_id_for_alias(alias);
-        let slot = self
+        let now_ms = now_unix_ms();
+        // Pre-load snapshot identity for the returned Slot
+        // (finding 12+17): `ensure_loaded` returns an existing
+        // live Slot unchanged EXCEPT `last_used_at_unix_ms`
+        // (stamped with the caller's `now_ms`), so PID is the
+        // stable identity: equality with this snapshot proves
+        // reuse. A membership-only check (`pre_existing`) goes
+        // stale when the Engine exits between the snapshot prune
+        // and the load's own prune — the load then spawns a NEW
+        // Slot (new pid) that must still inherit the stored pin,
+        // while a truly reused Slot keeps its live pin
+        // (acknowledged unpin wins).
+        let snapshot_pid: Option<Option<u32>> = self
+            .scheduler
+            .list_slots()
+            .iter()
+            .find(|slot| slot.id == slot_id)
+            .map(|slot| slot.pid);
+        // Clone the owned Slot out of the scheduler result before
+        // the sweep: the scheduler borrow must end first.
+        let load = match self
             .scheduler
             .ensure_loaded(
                 &slot_id,
@@ -539,11 +855,57 @@ impl SchedulerWorker {
                 port,
                 self.mode,
                 self.image.clone(),
-                now_unix_ms(),
+                now_ms,
                 Duration::from_secs(300),
                 Duration::from_secs(1),
             )
-            .await?;
+            .await
+        {
+            Ok(slot) => Ok(slot.clone()),
+            Err(error) => Err(error),
+        };
+        // The scheduler evicts LRU Slots BEFORE spawning, so a
+        // failed replacement load still evicted others (finding
+        // 6): sweep evicted `running` rows on BOTH outcomes,
+        // then propagate the original error unchanged.
+        self.delete_evicted_slot_rows().await;
+        let slot = load?;
+        // Best-effort persistence sink: the load has already
+        // succeeded, so a store-write failure only warns (S-01).
+        // Preserve a stored pin (finding 7) ONLY for a newly
+        // loaded Slot (finding 12): a fresh Slot starts unpinned,
+        // so a pin reconciled/kept in the row across restarts
+        // survives the reload. An already-live Slot keeps its
+        // live pin — restoring the stored value there would
+        // silently reverse an acknowledged unpin whose store
+        // write failed.
+        let mut record = slot_record(&slot, now_ms);
+        // NEW-vs-REUSED from the load itself (finding 17): the
+        // returned Slot is the snapshot Slot only when its pid
+        // matches exactly (the scheduler stamps `now_ms` into
+        // `last_used` on reuse, so that field cannot identify).
+        // `Some(None) == Some(None)` (both pids unknown) also
+        // counts as reuse — the pre-load slot was live either
+        // way. A reused Slot keeps its live pin; a genuinely new
+        // Slot (no snapshot, or a different pid after
+        // prune+respawn) inherits the stored pin.
+        let reused = snapshot_pid.is_some_and(|pid| pid == slot.pid);
+        if !reused
+            && let Some(store) = self.store.as_ref()
+            && let Ok(Some(stored)) = store.get_slot(&slot_id).await
+            && stored.pinned
+            && !record.pinned
+        {
+            record.pinned = true;
+            let _ = self.scheduler.pin(&slot_id, true);
+        }
+        persist_slot_best_effort(self.store.as_ref(), &record).await;
+        // Sweep AGAIN (finding 11): the child may have exited
+        // during the persist awaits above, leaving a `running`
+        // row for a now-dead Slot until some later call. This
+        // also catches a just-loaded Slot that died instantly —
+        // its row was just upserted above and is swept here.
+        self.delete_evicted_slot_rows().await;
         Ok(UpstreamTarget {
             base_url: format!("http://127.0.0.1:{port}"),
             engine: slot.engine,
@@ -555,6 +917,14 @@ impl SchedulerWorker {
 pub const FIRST_SLOT_PORT: u16 = 19_000;
 /// Last port in the sequential `Slot` allocator range.
 pub const LAST_SLOT_PORT: u16 = 19_999;
+
+/// Whether `127.0.0.1:port` can currently be bound (allocator
+/// occupancy probe, finding 2). Any bind error (address in use,
+/// permission, transient) counts as unavailable — skipping a
+/// possibly-free port is safer than handing out an occupied one.
+fn slot_port_available(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
 
 /// Injective alias-to-slot-id mapping: port-safe characters pass
 /// through; everything else is percent-escaped (`%XX` uppercase hex)
@@ -729,12 +1099,40 @@ impl SlotBackend for SchedulerBackend {
         Box::pin(async move { recipes })
     }
 
-    fn add_route(&self, route: Route) -> BackendFuture<()> {
+    fn add_route(&self, route: Route) -> BackendFuture<Result<(), GatewayError>> {
         let sender = self.sender.clone();
         Box::pin(async move {
-            if let Some(sender) = sender {
-                let _ = sender.send(BackendCommand::AddRoute { route }).await;
-            }
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            // Enqueue confirmation is the send itself completing
+            // (the bounded channel accepted the command). A
+            // closed worker channel is an error, never silent 201.
+            sender
+                .send(BackendCommand::AddRoute { route })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))
+        })
+    }
+
+    fn remove_route(&self, expected: Route) -> BackendFuture<Result<bool, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::RemoveRoute { expected, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
         })
     }
 }
@@ -882,9 +1280,11 @@ pub fn parse_env_api_keys(value: Option<&str>) -> Vec<String> {
 /// `routes` is shared interior state (`Arc<Mutex<Vec<Route>>>`):
 /// axum clones `GatewayState` per request, so a plain `Vec` would
 /// snapshot at router build and `POST /api/v1/routes` mutations
-/// would be invisible to later requests. Runtime routes are
-/// in-memory only (the M2 schema has no routes table); they reset
-/// on restart. See `docs/NOTES.md` (M9).
+/// would be invisible to later requests. When the state carries
+/// a `Store`, routes created via the API are persisted to the
+/// `routes` table (migration `0002`) before registration and
+/// loaded back at boot, so they survive a restart; without a
+/// store they stay memory-only (tests/dev). See `docs/NOTES.md`.
 pub struct GatewayState {
     routes: Arc<std::sync::Mutex<Vec<Route>>>,
     api_keys: Vec<ApiKeyConfig>,
@@ -1071,6 +1471,15 @@ impl GatewayState {
 
     fn routes_snapshot(&self) -> Vec<Route> {
         lock_routes(&self.routes).clone()
+    }
+
+    /// Removes a runtime `Route` by alias (rollback helper for
+    /// create-then-persist; returns whether one was present).
+    fn remove_route(&self, alias: &str) -> bool {
+        let mut routes = lock_routes(&self.routes);
+        let before = routes.len();
+        routes.retain(|existing| existing.alias != alias);
+        routes.len() != before
     }
 
     /// Inserts a runtime `Route`; returns `false` when the alias
@@ -1721,6 +2130,54 @@ mod tests {
         let state = GatewayState::default_local();
         assert_eq!(state.routes_snapshot().len(), 0);
         assert!(is_loopback_bind(&state.bind));
+    }
+
+    fn sample_live_slot() -> Slot {
+        Slot {
+            id: "fake-model".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            engine: Engine::LlamaCpp,
+            state: strixd_core::SlotState::Running,
+            pinned: false,
+            estimated_ram_bytes: 1024,
+            pid: Some(4242),
+            last_used_at_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn slot_record_uses_persisted_state_names() {
+        let record = slot_record(&sample_live_slot(), 1_700_000_100_000);
+        assert_eq!(record.id, "fake-model");
+        assert_eq!(record.engine, "llama-cpp");
+        assert_eq!(record.state, "running");
+        assert_eq!(record.pid, Some(4242));
+        assert_eq!(record.created_at, 1_700_000_100_000);
+        assert_eq!(record.failure_reason, None);
+    }
+
+    #[tokio::test]
+    async fn persist_slot_best_effort_swallows_store_write_failure() {
+        // Failure injection: a closed pool makes every write fail.
+        // The sink is infallible by construction, so a load that
+        // already succeeded cannot be failed by persistence.
+        let store = Store::connect_memory().await.expect("memory store");
+        store.pool().close().await;
+        let record = slot_record(&sample_live_slot(), 1_700_000_100_000);
+        persist_slot_best_effort(Some(&store), &record).await;
+        // And with no store configured it is a no-op.
+        persist_slot_best_effort(None, &record).await;
+    }
+
+    #[tokio::test]
+    async fn persist_slot_best_effort_writes_row_when_store_healthy() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let record = slot_record(&sample_live_slot(), 1_700_000_100_000);
+        persist_slot_best_effort(Some(&store), &record).await;
+        assert_eq!(
+            store.get_slot("fake-model").await.expect("get slot"),
+            Some(record)
+        );
     }
 
     #[test]
