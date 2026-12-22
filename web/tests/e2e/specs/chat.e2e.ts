@@ -3,7 +3,8 @@ import { expect, test } from "../fixtures/test";
 
 test("chat happy path: user bubble and streamed Route reply render", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("button", { name: "Chat", exact: true }).filter({ visible: true }).click();
+  // S-22: the Chat nav entry is a hash link (role=link).
+  await page.getByRole("link", { name: "Chat", exact: true }).filter({ visible: true }).click();
   await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
 
   // The canned chat auto-selects; its (empty) history must load

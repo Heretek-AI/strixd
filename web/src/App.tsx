@@ -1,63 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import { type DoctorReport, doctorSeverity, getDoctor, type PromptRecord } from "./api";
+import { type ComponentType, useEffect } from "react";
+import { type DoctorReport, doctorSeverity, getDoctor } from "./api";
+import { AREAS, NavList } from "./app/areas";
+import { useRoute } from "./app/route";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
-import {
-  BenchmarksView,
-  ChatView,
-  DashboardView,
-  LogsView,
-  ModelsView,
-  PromptsView,
-  RoutesView,
-  RunnersView,
-} from "./views";
+import { ChatView } from "./views";
 
-type ViewName =
-  | "dashboard"
-  | "models"
-  | "runners"
-  | "routes"
-  | "logs"
-  | "chat"
-  | "prompts"
-  | "benchmarks";
-
-const NAV_ITEMS: { name: ViewName; label: string }[] = [
-  { name: "dashboard", label: "Dashboard" },
-  { name: "models", label: "Models & Recipes" },
-  { name: "runners", label: "Runners" },
-  { name: "routes", label: "Routes & API" },
-  { name: "logs", label: "Logs" },
-  { name: "chat", label: "Chat" },
-  { name: "prompts", label: "Prompts" },
-  { name: "benchmarks", label: "Benchmarks" },
-];
-
-function NavButton({
-  label,
-  active,
-  onSelect,
-}: {
-  label: string;
-  active: boolean;
-  onSelect: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-current={active ? "page" : undefined}
-      onClick={onSelect}
-      className={
-        active
-          ? "rounded-md bg-zinc-100 px-3 py-2 text-left text-sm font-medium text-zinc-900"
-          : "rounded-md px-3 py-2 text-left text-sm text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100"
-      }
-    >
-      {label}
-    </button>
-  );
-}
+// S-22 (issue #47): the shell is hash-routed. `useRoute` owns the
+// current view/id/params; both navs render from the AREAS registry
+// (app/areas.tsx) via one NavList generator. No view state or
+// lifted prompt handoff remains here.
 
 function statusDotClass(report: DoctorReport | undefined, isError: boolean): string {
   if (isError) {
@@ -77,9 +29,22 @@ function statusDotClass(report: DoctorReport | undefined, isError: boolean): str
 }
 
 export function App() {
-  const [view, setView] = useState<ViewName>("dashboard");
-  const [pendingPrompt, setPendingPrompt] = useState<PromptRecord | null>(null);
+  const [route, navigate] = useRoute();
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
+
+  // Unknown view / extra segments parse to a dashboard fallback:
+  // clean the URL to #/dashboard with replaceState so no junk
+  // history entry is left behind. An absent hash is not a fallback.
+  useEffect(() => {
+    if (route.fallback === true) {
+      navigate({ view: "dashboard" }, { replace: true });
+    }
+  }, [route, navigate]);
+
+  const activeArea = AREAS.find((area) => area.name === route.view);
+  // ChatView is special-cased below with its route props; every
+  // other registry View takes no props.
+  const ActiveView = activeArea?.View as unknown as ComponentType | undefined;
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -87,16 +52,7 @@ export function App() {
         <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-zinc-800 p-4 md:flex">
           <p className="text-lg font-semibold tracking-tight">strixd</p>
           <p className="mt-1 text-xs text-zinc-500">Strix Halo control plane</p>
-          <nav aria-label="Primary" className="mt-6 flex flex-col gap-1">
-            {NAV_ITEMS.map((item) => (
-              <NavButton
-                key={item.name}
-                label={item.label}
-                active={view === item.name}
-                onSelect={() => setView(item.name)}
-              />
-            ))}
-          </nav>
+          <NavList label="Primary" currentView={route.view} className="mt-6 flex flex-col gap-1" />
         </aside>
 
         <div className="min-w-0 flex-1">
@@ -114,40 +70,31 @@ export function App() {
                 <span>{doctorQuery.isPending ? "Checking gateway…" : "Gateway"}</span>
               </p>
             </div>
-            <nav aria-label="Primary" className="mt-3 flex gap-1 overflow-x-auto md:hidden">
-              {NAV_ITEMS.map((item) => (
-                <NavButton
-                  key={item.name}
-                  label={item.label}
-                  active={view === item.name}
-                  onSelect={() => setView(item.name)}
-                />
-              ))}
-            </nav>
+            <NavList
+              label="Primary mobile"
+              currentView={route.view}
+              className="mt-3 flex gap-1 overflow-x-auto md:hidden"
+            />
           </header>
 
           <main className="mx-auto max-w-6xl p-4 md:p-8">
-            <ErrorBoundary key={view} resetKey={view}>
-              {view === "dashboard" ? <DashboardView /> : null}
-              {view === "models" ? <ModelsView /> : null}
-              {view === "runners" ? <RunnersView /> : null}
-              {view === "routes" ? <RoutesView /> : null}
-              {view === "logs" ? <LogsView /> : null}
-              {view === "chat" ? (
+            {/* key=view (not view/id): ChatView replaces the route
+                with #/chat/<id> mid-send when a chat is created, and
+                an id-keyed boundary would remount it and lose the
+                in-flight send. resetKey carries view+id so a caught
+                error still resets when the id changes. */}
+            <ErrorBoundary key={route.view} resetKey={`${route.view}/${route.id ?? ""}`}>
+              {route.view === "chat" ? (
                 <ChatView
-                  pendingPrompt={pendingPrompt}
-                  onConsumePendingPrompt={() => setPendingPrompt(null)}
+                  promptId={route.params.prompt}
+                  routeChatId={route.id}
+                  onConsumePrompt={(chatId) =>
+                    navigate({ view: "chat", id: chatId }, { replace: true })
+                  }
                 />
+              ) : ActiveView !== undefined ? (
+                <ActiveView />
               ) : null}
-              {view === "prompts" ? (
-                <PromptsView
-                  onUseInChat={(prompt) => {
-                    setPendingPrompt(prompt);
-                    setView("chat");
-                  }}
-                />
-              ) : null}
-              {view === "benchmarks" ? <BenchmarksView /> : null}
             </ErrorBoundary>
           </main>
         </div>

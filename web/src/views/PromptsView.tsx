@@ -1,18 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
-import {
-  createPrompt,
-  deletePrompt,
-  getPrompt,
-  listPrompts,
-  type PromptRecord,
-  updatePrompt,
-} from "../api";
+import { createPrompt, deletePrompt, getPrompt, listPrompts, updatePrompt } from "../api";
+import { promptHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
 import { previewText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
-export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecord) => void }) {
+/// S-22 (issue #47): "Use in Chat" is a plain hash link built by
+/// links.promptHref (`#/chat?prompt=<id>`) — no lifted-state
+/// callback; ChatView fetches the entry by id from the route param.
+export function PromptsView() {
   const queryClient = useQueryClient();
   const promptsQuery = useQuery({ queryKey: ["prompts"], queryFn: listPrompts });
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -121,13 +118,12 @@ export function PromptsView({ onUseInChat }: { onUseInChat: (prompt: PromptRecor
               </p>
             ) : null}
             <div className="mt-3 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => onUseInChat(prompt)}
+              <a
+                href={promptHref(prompt.id)}
                 className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
               >
                 Use in Chat
-              </button>
+              </a>
               <button
                 type="button"
                 disabled={savingPrompt}

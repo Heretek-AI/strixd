@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, type RefObject, useEffect, useRef, useState } from "react";
 import {
   buildSystemMessage,
   type ChatMessageRecord,
@@ -9,11 +9,11 @@ import {
   exportChatJson,
   exportChatMarkdown,
   getChat,
+  getPrompt,
   getRoutes,
   listChats,
   listMessages,
   listPrompts,
-  type PromptRecord,
   postMessage,
   streamChatCompletion,
   updateChat,
@@ -277,12 +277,96 @@ function pickFirstRouteAlias(routes: Array<{ alias: string }>): string {
   return routes[0]?.alias ?? "";
 }
 
+/// S-22 deep-link: `#/chat/<id>` selects that chat once the list
+/// has loaded (once per id value; an unknown id leaves the
+/// first-chat fallback selection untouched). Other views parse
+/// the id segment but ignore it.
+function useRouteChatSelection(input: {
+  routeChatId?: string;
+  chats: ChatRecord[];
+  chatsLoaded: boolean;
+  appliedRef: RefObject<string | null>;
+  onSelect: (chatId: string) => void;
+}): void {
+  const { routeChatId, chats, chatsLoaded, appliedRef, onSelect } = input;
+  useEffect(() => {
+    if (
+      routeChatId === undefined ||
+      routeChatId.length === 0 ||
+      appliedRef.current === routeChatId ||
+      !chatsLoaded
+    ) {
+      return;
+    }
+    appliedRef.current = routeChatId;
+    if (chats.some((chat) => chat.id === routeChatId)) {
+      onSelect(routeChatId);
+    }
+  }, [routeChatId, chats, chatsLoaded, appliedRef, onSelect]);
+}
+
+/// S-22 handoff: fetch the `?prompt=` Prompt Library entry by id
+/// and apply it as the selected prompt exactly once per param
+/// value. The param stays in the URL (refresh pre-send re-applies;
+/// back to the same URL re-applies the same id harmlessly) and is
+/// consumed only when a new chat is created — see onConsumePrompt
+/// call sites. A failed fetch surfaces inline and is marked
+/// applied so it cannot loop.
+function usePromptParamApply(input: {
+  promptParamId?: string;
+  appliedRef: RefObject<string | null>;
+  onApply: (promptId: string) => void;
+  onError: (message: string) => void;
+}): void {
+  const { promptParamId, appliedRef, onApply, onError } = input;
+  const promptParamQuery = useQuery({
+    queryKey: ["prompt", promptParamId ?? ""],
+    queryFn: () => getPrompt(promptParamId ?? ""),
+    enabled:
+      promptParamId !== undefined &&
+      promptParamId.length > 0 &&
+      appliedRef.current !== promptParamId,
+  });
+  useEffect(() => {
+    if (promptParamQuery.data !== undefined && appliedRef.current !== promptParamQuery.data.id) {
+      appliedRef.current = promptParamQuery.data.id;
+      onApply(promptParamQuery.data.id);
+    } else if (
+      promptParamQuery.isError &&
+      promptParamId !== undefined &&
+      promptParamId.length > 0 &&
+      appliedRef.current !== promptParamId
+    ) {
+      appliedRef.current = promptParamId;
+      onError(errorMessage(promptParamQuery.error));
+    }
+  }, [
+    promptParamQuery.data,
+    promptParamQuery.error,
+    promptParamQuery.isError,
+    promptParamId,
+    appliedRef,
+    onApply,
+    onError,
+  ]);
+}
+
+/// S-22 route props (issue #47): the Prompts -> Chat handoff rides
+/// in the URL, not lifted state. `promptId` is the `?prompt=` param
+/// value (Prompt Library entry id); `routeChatId` is the
+/// `#/chat/<id>` segment. `onConsumePrompt(chatId)` is called when
+/// a NEW chat is created (first send or New chat): App replaces the
+/// route with `#/chat/<chatId>`, stripping `?prompt=` and deep-
+/// linking the created chat. The param is deliberately NOT stripped
+/// on apply, so a refresh before sending re-applies the prompt.
 export function ChatView({
-  pendingPrompt,
-  onConsumePendingPrompt,
+  promptId: promptParamId,
+  routeChatId,
+  onConsumePrompt,
 }: {
-  pendingPrompt: PromptRecord | null;
-  onConsumePendingPrompt: () => void;
+  promptId?: string;
+  routeChatId?: string;
+  onConsumePrompt: (chatId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const chatsQuery = useQuery({ queryKey: ["chats"], queryFn: listChats });
@@ -299,6 +383,7 @@ export function ChatView({
   const abortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const appliedPromptRef = useRef<string | null>(null);
+  const appliedRouteChatRef = useRef<string | null>(null);
   // Navigating away mid-generation aborts the stream so no further
   // saves/setState land on this unmounted view.
   useEffect(() => {
@@ -327,6 +412,14 @@ export function ChatView({
     }
   }, [selectedChatId, firstChatId]);
 
+  useRouteChatSelection({
+    routeChatId,
+    chats,
+    chatsLoaded: chatsQuery.data !== undefined,
+    appliedRef: appliedRouteChatRef,
+    onSelect: setSelectedChatId,
+  });
+
   useEffect(() => {
     if (routeAlias.length === 0 && firstRouteAlias.length > 0) {
       setRouteAlias(firstRouteAlias);
@@ -354,13 +447,12 @@ export function ChatView({
     }
   }
 
-  useEffect(() => {
-    if (pendingPrompt !== null && appliedPromptRef.current !== pendingPrompt.id) {
-      appliedPromptRef.current = pendingPrompt.id;
-      setPromptId(pendingPrompt.id);
-      onConsumePendingPrompt();
-    }
-  }, [pendingPrompt, onConsumePendingPrompt]);
+  usePromptParamApply({
+    promptParamId,
+    appliedRef: appliedPromptRef,
+    onApply: setPromptId,
+    onError: setChatError,
+  });
 
   const currentChat: ChatRecord | null =
     chatDetailQuery.data ?? chats.find((chat) => chat.id === selectedChatId) ?? null;
@@ -390,6 +482,9 @@ export function ChatView({
         ...(routeAlias.length > 0 ? { route_alias: routeAlias } : {}),
       });
       setSelectedChatId(created.id);
+      // S-22: deep-link the new chat (`#/chat/<id>`, replace), which
+      // also strips any `?prompt=` handoff param now consumed.
+      onConsumePrompt(created.id);
       await queryClient.invalidateQueries({ queryKey: ["chats"] });
     } catch (error) {
       setChatError(errorMessage(error));
@@ -446,6 +541,12 @@ export function ChatView({
           // still the selected one (no stale switch mid-send).
           if (generationRef.current === generation) {
             setSelectedChatId(chatId);
+            // S-22: the chat now exists server-side, so consume the
+            // `?prompt=` handoff by replacing the route with
+            // `#/chat/<chatId>` (no extra history entry; refresh
+            // lands on this chat). App's boundary key is the view
+            // only, so this mid-send replace does not remount us.
+            onConsumePrompt(chatId);
           }
         },
         onDelta: (delta) => {
