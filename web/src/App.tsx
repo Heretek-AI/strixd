@@ -290,7 +290,7 @@ function Dashboard() {
     refetchInterval: 5000,
   });
   const telemetry = useTelemetry();
-  const slots = slotsQuery.data ?? [];
+  const slots = slotsQuery.data?.slots ?? [];
 
   return (
     <section aria-label="Dashboard">

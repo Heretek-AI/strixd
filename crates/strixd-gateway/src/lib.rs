@@ -44,7 +44,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strixd_core::{
-    ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, StrixdConfig,
+    ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone, StrixdConfig,
 };
 use strixd_runtime::{RuntimeError, SlotScheduler};
 use strixd_store::{SlotRecord, Store};
@@ -180,6 +180,13 @@ pub trait SlotBackend: Send + Sync {
         Box::pin(async move { Vec::new() })
     }
 
+    /// Retained dead-`Slot` records (S-05 tombstones, oldest
+    /// first). Default: empty (mock/unavailable backends retain
+    /// no death history).
+    fn tombstones(&self) -> BackendFuture<Vec<SlotTombstone>> {
+        Box::pin(async move { Vec::new() })
+    }
+
     /// Marks `slot_id` pinned or unpinned. Returns `Ok(false)`
     /// when no live `Slot` has that id. Default: `Ok(false)`.
     fn pin_slot(&self, _slot_id: &str, _pinned: bool) -> BackendFuture<Result<bool, GatewayError>> {
@@ -262,7 +269,11 @@ impl SlotBackend for UnavailableBackend {
 /// axum worker tasks. The backend therefore owns the scheduler on
 /// a dedicated thread with its own current-thread runtime and
 /// processes load/touch commands over a channel; gateway handler
-/// futures only send commands and await replies.
+/// futures only send commands and await replies. The same worker
+/// runtime drives the S-05 watchdog tick (`select!` against the
+/// command channel, default 3s): a long load handled inline can
+/// delay ticks between commands — accepted until the S-29 command
+/// lanes land (see `docs/NOTES.md`, S-05).
 pub struct SchedulerBackend {
     sender: Option<tokio::sync::mpsc::Sender<BackendCommand>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -301,6 +312,9 @@ enum BackendCommand {
     },
     ListSlots {
         reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
+    },
+    Tombstones {
+        reply: tokio::sync::oneshot::Sender<Vec<SlotTombstone>>,
     },
     PinSlot {
         slot_id: String,
@@ -457,6 +471,52 @@ impl SchedulerBackend {
         store: Option<Store>,
         host_memory: Option<strixd_sysfs::HostMemory>,
     ) -> Self {
+        Self::with_mode_and_store_and_host_memory_and_watchdog_interval(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            default_channel,
+            store,
+            host_memory,
+            DEFAULT_WATCHDOG_INTERVAL,
+        )
+    }
+
+    /// Builds a scheduler backend like
+    /// [`SchedulerBackend::with_mode_and_store_and_host_memory`],
+    /// additionally configuring the S-05 watchdog tick interval
+    /// (production default [`DEFAULT_WATCHDOG_INTERVAL`]; tests
+    /// pass short intervals to drive the worker loop). A zero
+    /// interval is sanitized to the default — a zero-period tick
+    /// would spin the worker.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_mode_and_store_and_host_memory_and_watchdog_interval(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+        host_memory: Option<strixd_sysfs::HostMemory>,
+        watchdog_interval: Duration,
+    ) -> Self {
+        let watchdog_interval = if watchdog_interval.is_zero() {
+            DEFAULT_WATCHDOG_INTERVAL
+        } else {
+            watchdog_interval
+        };
         let (live_pool_bytes, host_ram_gib) = match &host_memory {
             Some(host) => (host.live_pool_bytes(), host.host_ram_gib()),
             None => (None, None),
@@ -492,13 +552,33 @@ impl SchedulerBackend {
                         image,
                         store,
                     };
+                    // S-05 watchdog tick: `select!` between
+                    // commands and the interval, so deaths are
+                    // discovered in the background (no API call
+                    // needed). Documented acceptance (S-29 lanes
+                    // later): a long load handled inline below
+                    // keeps the worker busy awaiting `Ensure`, so
+                    // ticks fire between commands and may be
+                    // delayed by a load — they are not starved
+                    // into never firing (missed ticks skip, never
+                    // burst).
+                    let mut tick = tokio::time::interval(watchdog_interval);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut ack = None;
-                    while let Some(command) = receiver.recv().await {
-                        if let BackendCommand::Shutdown { ack: reply } = command {
-                            ack = Some(reply);
-                            break;
+                    loop {
+                        tokio::select! {
+                            command = receiver.recv() => {
+                                let Some(command) = command else { break };
+                                if let BackendCommand::Shutdown { ack: reply } = command {
+                                    ack = Some(reply);
+                                    break;
+                                }
+                                worker.handle(command).await;
+                            }
+                            _ = tick.tick() => {
+                                worker.watchdog_tick().await;
+                            }
                         }
-                        worker.handle(command).await;
                     }
                     // Graceful drain: stop every loaded Slot so no
                     // Engine child outlives the backend.
@@ -800,6 +880,25 @@ impl SchedulerWorker {
         }
     }
 
+    /// One S-05 watchdog tick on the worker runtime: scheduler
+    /// reconcile/prune/probe, then the best-effort sweep of
+    /// persisted `running` rows whenever tombstones are unacked
+    /// (review M-3: deaths discovered by ANY entry-point prune
+    /// since the last ack — not just deaths this tick recorded —
+    /// leave unacked count > 0, so the first tick after any
+    /// discovery sweeps; the sweep itself also runs after loads
+    /// and at shutdown, unchanged. Tombstones themselves stay
+    /// in-memory only, the S-01 persistence seam noted in
+    /// `docs/NOTES.md` S-05.)
+    async fn watchdog_tick(&mut self) {
+        let _ = self.scheduler.watchdog_tick(now_unix_ms()).await;
+        let unacked = self.scheduler.unacked_tombstone_count();
+        if unacked > 0 {
+            self.delete_evicted_slot_rows().await;
+            self.scheduler.ack_tombstones(unacked);
+        }
+    }
+
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::MarkInUse { slot_id, reply } => {
@@ -820,6 +919,9 @@ impl SchedulerWorker {
             }
             BackendCommand::ListSlots { reply } => {
                 let _ = reply.send(self.scheduler.list_slots());
+            }
+            BackendCommand::Tombstones { reply } => {
+                let _ = reply.send(self.scheduler.tombstones());
             }
             BackendCommand::PinSlot {
                 slot_id,
@@ -1018,7 +1120,10 @@ impl SchedulerWorker {
             && !record.pinned
         {
             record.pinned = true;
-            let _ = self.scheduler.pin(&slot_id, true);
+            // State restoration, NOT an operator pin (review
+            // M-2): restoring the stored pin must not reset the
+            // S-05 flap count — only an operator `pin` does.
+            let _ = self.scheduler.pin_for_state_restore(&slot_id, true);
         }
         persist_slot_best_effort(self.store.as_ref(), &record).await;
         // Sweep AGAIN (finding 11): the child may have exited
@@ -1033,6 +1138,12 @@ impl SchedulerWorker {
         })
     }
 }
+
+/// Default S-05 watchdog tick interval on the scheduler worker:
+/// 3s (spec range 2–5s) — deaths surface within a few seconds
+/// without polling `Engine` health endpoints more often than the
+/// probes' own cost warrants.
+pub const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(3);
 
 /// First port handed out to a scheduler-backed `Slot`.
 pub const FIRST_SLOT_PORT: u16 = 19_000;
@@ -1142,6 +1253,24 @@ impl SlotBackend for SchedulerBackend {
             let (reply, response) = tokio::sync::oneshot::channel();
             if sender
                 .send(BackendCommand::ListSlots { reply })
+                .await
+                .is_err()
+            {
+                return Vec::new();
+            }
+            response.await.unwrap_or_default()
+        })
+    }
+
+    fn tombstones(&self) -> BackendFuture<Vec<SlotTombstone>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Vec::new();
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender
+                .send(BackendCommand::Tombstones { reply })
                 .await
                 .is_err()
             {
@@ -2301,6 +2430,7 @@ mod tests {
             estimated_ram_bytes: 1024,
             pid: Some(4242),
             last_used_at_unix_ms: 1_700_000_000_000,
+            stalled: false,
         }
     }
 

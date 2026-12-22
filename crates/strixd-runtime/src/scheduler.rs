@@ -47,13 +47,29 @@
 //! intent. State is in-memory only (v1; never persisted — a restart
 //! starts with a clear breaker). See `docs/NOTES.md` (S-03) for the
 //! chosen constants and rationale.
+//!
+//! Watchdog + tombstones (S-05): [`SlotScheduler::watchdog_tick`] is
+//! the background tick the gateway worker drives periodically: it
+//! reconciles pending starts, prunes `Slots` whose child died
+//! (recording a [`SlotTombstone`] and a `warn!` lifecycle event with
+//! the per-id flap count — every death logs), and re-probes the
+//! health URL of each live `Running` `Slot`, flagging `stalled`
+//! after consecutive probe failures without killing anything.
+//! Tombstones are a bounded in-memory ring (see
+//! [`SlotScheduler::tombstones`]); a successful (re)load removes the
+//! id's tombstone (live wins). Only deaths of a `Slot` that WAS live
+//! are tombstoned — load failures never inserted a live `Slot` and
+//! stay breaker-only business, and deliberate stops (explicit
+//! `unload`, LRU eviction, shutdown) are operator/capacity actions,
+//! not deaths. See `docs/NOTES.md` (S-05).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use strixd_core::{Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotState};
+use strixd_core::{Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotState, SlotTombstone};
+use tracing::{info, warn};
 
 use crate::adapters::{EngineAdapter, LaunchRequest};
 use crate::error::RuntimeError;
@@ -89,6 +105,17 @@ const CRASH_LOOP_PARK_AFTER: u32 = 5;
 /// before re-asking (and being refused again, or succeeding once an
 /// operator reset the breaker).
 const CRASH_LOOP_PARKED_RETRY_AFTER_SECS: u64 = 300;
+/// Maximum retained [`SlotTombstone`] records (S-05): a bounded
+/// FIFO ring — the 65th death evicts the oldest tombstone.
+pub const SLOT_TOMBSTONE_RING_CAPACITY: usize = 64;
+/// Consecutive failed watchdog health probes after which a live
+/// `Running` `Slot` is flagged `stalled` (S-05). The `Slot` is
+/// reported only — never killed, never dispatch-gated on this flag.
+const STALL_PROBE_FAILURE_THRESHOLD: u32 = 3;
+/// Per-probe bound for watchdog health re-probes (S-05): short
+/// enough that a hung-but-accepting `Engine` cannot wedge the tick
+/// (probes run sequentially over the few live `Slot`s).
+const WATCHDOG_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-`Slot` crash-loop breaker state (S-03), keyed by slot id
 /// outside the live-`Slot` map: a failed confirmed-cleanup load
@@ -141,18 +168,55 @@ struct ManagedSlot {
     /// (S-04): drained in `reconcile_pending` so `Starting`/
     /// `Warming` are observable while startup is still pending.
     state_rx: Option<std::sync::mpsc::Receiver<Slot>>,
+    /// Health URL captured at registration (S-05): the watchdog
+    /// re-probes it for live `Running` `Slot`s. `None` only for
+    /// records that never went through registration (none today).
+    health_url: Option<String>,
+    /// Consecutive failed watchdog probes (S-05); at/above
+    /// [`STALL_PROBE_FAILURE_THRESHOLD`] the `Slot` reports
+    /// `stalled`. Reset by any successful probe.
+    probe_failures: u32,
 }
 
 /// Commands understood by a starter-owned Slot thread.
 enum SlotControl {
     /// Stop the child (SIGTERM->SIGKILL confirmed); ack when done.
     Stop { ack: std::sync::mpsc::Sender<bool> },
-    /// Poll liveness via the owned supervisor; ack with result.
-    Poll { ack: std::sync::mpsc::Sender<bool> },
+    /// Poll liveness via the owned supervisor; ack with result
+    /// (S-05: exit info rides along for the tombstone).
+    Poll {
+        ack: std::sync::mpsc::Sender<SlotPoll>,
+    },
     /// Snapshot the supervisor log ring; ack with the lines.
     Logs {
         ack: std::sync::mpsc::Sender<Vec<String>>,
     },
+}
+
+/// Liveness poll result from a `Slot`'s owning supervisor (S-05).
+#[derive(Debug, Clone)]
+struct SlotPoll {
+    running: bool,
+    exit_code: Option<i32>,
+    exit_signal: Option<i32>,
+    exit_status: Option<String>,
+    /// The starter thread/control channel is gone, so the child
+    /// exit is unconfirmed (never silently treated as clean).
+    starter_gone: bool,
+}
+
+impl SlotPoll {
+    /// Fail-safe poll (timeout/unavailable owner): assume running
+    /// so a maybe-live `Slot` is never pruned on a guess.
+    fn assume_running() -> Self {
+        Self {
+            running: true,
+            exit_code: None,
+            exit_signal: None,
+            exit_status: None,
+            starter_gone: false,
+        }
+    }
 }
 
 /// Outcome handed back by a detached starter thread. The
@@ -187,6 +251,26 @@ pub struct SlotScheduler {
     /// (the gateway derives it injectively from the route alias),
     /// so retries for one alias share one counter.
     crash_loops: HashMap<String, CrashLoopState>,
+    /// Bounded tombstone ring (S-05), oldest first, in-memory only
+    /// (v1 persistence seam: a restart starts with an empty ring).
+    tombstones: VecDeque<SlotTombstone>,
+    /// Consecutive recorded deaths per slot id (S-05 flap count):
+    /// incremented per tombstoned death, reset only by operator
+    /// `pin` (on success) / `unload` (a successful reload removes
+    /// the tombstone record itself, not this count; the gateway's
+    /// state-restoration pin does not reset it either).
+    flap_counts: HashMap<String, u32>,
+    /// Tombstones recorded since the consumer last acked a sweep
+    /// (S-05 review M-3): incremented on EVERY recorded death,
+    /// whichever path discovered it (tick or any entry-point
+    /// prune), so the gateway worker can sweep persisted rows on
+    /// its next tick for deaths discovered off-tick too.
+    tombstones_unacked: u64,
+    /// Watchdog health-probe client (S-05), bounded per request
+    /// like the supervisor's health client.
+    health_client: reqwest::Client,
+    /// Watchdog probe timeout (S-05); sanitized nonzero.
+    probe_timeout: Duration,
 }
 
 impl SlotScheduler {
@@ -232,6 +316,15 @@ impl SlotScheduler {
             live_pool_bytes: live_pool_bytes.filter(|value| *value > 0),
             host_ram_gib: host_ram_gib.filter(|value| *value > 0),
             crash_loops: HashMap::new(),
+            tombstones: VecDeque::new(),
+            flap_counts: HashMap::new(),
+            tombstones_unacked: 0,
+            health_client: reqwest::Client::builder()
+                .timeout(WATCHDOG_PROBE_TIMEOUT)
+                .connect_timeout(WATCHDOG_PROBE_TIMEOUT)
+                .build()
+                .expect("watchdog health client build (bounded timeouts are required)"),
+            probe_timeout: WATCHDOG_PROBE_TIMEOUT,
         }
     }
 
@@ -534,6 +627,7 @@ impl SlotScheduler {
             estimated_ram_bytes: need,
             pid: None,
             last_used_at_unix_ms: now_ms,
+            stalled: false,
         };
         provisional.validate().map_err(|error| {
             RuntimeError::InvalidLaunch(format!("invalid slot {slot_id}: {error}"))
@@ -557,6 +651,9 @@ impl SlotScheduler {
             // the `?` propagates with the victim (and its memory
             // reservation) still tracked here for retry via unload().
             self.stop_managed(index).await?;
+            // Capacity eviction is a deliberate stop, not a death
+            // (S-05): no tombstone. (A victim discovered dead by
+            // the entry-point prune is tombstoned there instead.)
             self.slots.remove(index);
         }
         Ok(())
@@ -578,6 +675,9 @@ impl SlotScheduler {
         engine: Engine,
     ) -> usize {
         let fallback = provisional.clone();
+        // Retained for watchdog re-probes (S-05) after the launch
+        // consumes its copy below.
+        let probe_health_url = health_url.clone();
         let (state_tx, state_rx) = std::sync::mpsc::channel::<Slot>();
         let launch = SlotLaunch::new(provisional, command, health_url)
             .with_health(health_timeout, health_interval)
@@ -608,6 +708,8 @@ impl SlotScheduler {
             started_at_ms: fallback.last_used_at_unix_ms,
             started_instant: Instant::now(),
             state_rx: Some(state_rx),
+            health_url: Some(probe_health_url),
+            probe_failures: 0,
         });
         // Detached starter owns the real supervisor on a dedicated
         // current-thread runtime thread (the supervisor is `!Send`:
@@ -738,6 +840,9 @@ impl SlotScheduler {
                 // Success clears the breaker (S-03).
                 self.crash_loops.remove(&outcome.slot.id);
                 let mut slot = outcome.slot;
+                // Live wins (S-05): a successful (re)load removes
+                // any tombstone for this id (flap count persists).
+                self.clear_tombstone_for(&slot.id);
                 slot.state = SlotState::Running;
                 slot.pinned = false;
                 slot.last_used_at_unix_ms = now_ms;
@@ -784,28 +889,70 @@ impl SlotScheduler {
     /// the cause, so the next load runs unthrottled. A parked or
     /// backing-off id has no live `Slot`, so a pin that clears a
     /// breaker record succeeds (`Ok`) even with no live `Slot`.
+    /// Pinning likewise resets the S-05 flap count for the id —
+    /// but ONLY on success (live `Slot`, or a breaker record this
+    /// call cleared): a `SlotNotFound` pin changes nothing,
+    /// flap count included (the tombstone record itself is
+    /// history and is kept either way).
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::SlotNotFound`] when no live `Slot`
     /// has that id and no breaker record exists for it.
     pub fn pin(&mut self, slot_id: &str, pinned: bool) -> Result<(), RuntimeError> {
+        self.pin_inner(slot_id, pinned, true)
+    }
+
+    /// State-restoration pin (S-05 review M-2): the gateway calls
+    /// this when a freshly (re)loaded `Slot` inherits a pin stored
+    /// before a restart/death. Restoration is NOT operator intent,
+    /// so — unlike [`Self::pin`] — it does NOT reset the flap
+    /// count: a slot that died (flap 1), reloads with its stored
+    /// pin restored, and dies again must read flap 2. The breaker
+    /// reset is kept (it is already cleared by the successful load
+    /// that precedes restoration, so it is a no-op in practice).
+    ///
+    /// # Errors
+    ///
+    /// Same `SlotNotFound` contract as [`Self::pin`].
+    pub fn pin_for_state_restore(
+        &mut self,
+        slot_id: &str,
+        pinned: bool,
+    ) -> Result<(), RuntimeError> {
+        self.pin_inner(slot_id, pinned, false)
+    }
+
+    /// Shared pin implementation: `operator_reset` gates the flap
+    /// reset (see `pin` vs `pin_for_state_restore`); the flap is
+    /// removed only on a success path, never on `SlotNotFound`.
+    fn pin_inner(
+        &mut self,
+        slot_id: &str,
+        pinned: bool,
+        operator_reset: bool,
+    ) -> Result<(), RuntimeError> {
         self.prune_dead();
-        let reset = self.crash_loops.remove(slot_id).is_some();
+        let reset_breaker = self.crash_loops.remove(slot_id).is_some();
         let Some(managed) = self
             .slots
             .iter_mut()
             .find(|managed| managed.slot.id == slot_id)
         else {
-            return if reset {
-                Ok(())
-            } else {
-                Err(RuntimeError::SlotNotFound {
-                    slot_id: slot_id.to_string(),
-                })
-            };
+            if reset_breaker {
+                if operator_reset {
+                    self.flap_counts.remove(slot_id);
+                }
+                return Ok(());
+            }
+            return Err(RuntimeError::SlotNotFound {
+                slot_id: slot_id.to_string(),
+            });
         };
         managed.slot.pinned = pinned;
+        if operator_reset {
+            self.flap_counts.remove(slot_id);
+        }
         Ok(())
     }
 
@@ -871,13 +1018,16 @@ impl SlotScheduler {
         }
     }
 
-    /// Whether the slot at `index` is running, via its owner.
-    fn managed_is_running(&mut self, index: usize) -> bool {
+    /// Liveness poll for the slot at `index`, via its owner (S-05:
+    /// carries exit info for the tombstone). Pending starts count
+    /// as live (the starter owns them; their outcomes are load
+    /// results, not deaths).
+    fn managed_poll(&mut self, index: usize) -> SlotPoll {
         if self.slots[index].pending {
-            return true; // starting counts as live for pruning
+            return SlotPoll::assume_running();
         }
         if let Some(control) = &self.slots[index].control {
-            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<bool>();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<SlotPoll>();
             if control.send(SlotControl::Poll { ack: ack_tx }).is_ok() {
                 // Poll is synchronous-ish on the starter thread; a
                 // short bounded wait avoids stalling prune in sync
@@ -885,13 +1035,40 @@ impl SlotScheduler {
                 // never prune a maybe-live slot).
                 return ack_rx
                     .recv_timeout(std::time::Duration::from_millis(200))
-                    .unwrap_or(true);
+                    .unwrap_or_else(|_| SlotPoll::assume_running());
             }
-            return false; // channel closed: starter gone => dead
+            // Channel closed: starter gone => dead, exit unconfirmed.
+            return SlotPoll {
+                running: false,
+                exit_code: None,
+                exit_signal: None,
+                exit_status: None,
+                starter_gone: true,
+            };
         }
         match &mut self.slots[index].supervisor {
-            Some(supervisor) => supervisor.is_running(),
-            None => false,
+            Some(supervisor) => {
+                let running = supervisor.is_running();
+                let (exit_code, exit_signal, exit_status) = supervisor
+                    .last_exit_info()
+                    .map_or((None, None, None), |(code, signal, status)| {
+                        (code, signal, Some(status))
+                    });
+                SlotPoll {
+                    running,
+                    exit_code,
+                    exit_signal,
+                    exit_status,
+                    starter_gone: false,
+                }
+            }
+            None => SlotPoll {
+                running: false,
+                exit_code: None,
+                exit_signal: None,
+                exit_status: None,
+                starter_gone: true,
+            },
         }
     }
 
@@ -946,6 +1123,22 @@ impl SlotScheduler {
             .map_or(0, |managed| managed.users)
     }
 
+    /// Stops and removes `slot_id` if loaded.
+    ///
+    /// Returns `Ok(true)` when this call removed a live `Slot` or
+    /// cleared operator-resettable state for the id (crash-loop
+    /// breaker record, and/or S-05 tombstone record — an unload of
+    /// a tombstone-only id is the operator explicitly clearing the
+    /// dead-`Slot` record, so it removes the tombstone and resets
+    /// the flap count, symmetric with the breaker reset); `Ok(false)`
+    /// only for a truly unknown id. The entry-point prune above may
+    /// first tombstone a `Slot` that died on its own; the
+    /// tombstone-only branch then clears that just-recorded record
+    /// as part of this same operator action.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the supervisor stop error (record retained).
     pub async fn unload(&mut self, slot_id: &str) -> Result<bool, RuntimeError> {
         self.prune_dead();
         let Some(index) = self
@@ -953,17 +1146,31 @@ impl SlotScheduler {
             .iter()
             .position(|managed| managed.slot.id == slot_id)
         else {
-            // No live `Slot`: an unload that clears a breaker
-            // record (S-03 operator reset for a backing-off/parked
-            // id, which has no live `Slot`) reports `Ok(true)`;
-            // a truly unknown id stays `Ok(false)`.
-            return Ok(self.crash_loops.remove(slot_id).is_some());
+            // No live `Slot`: clearing a breaker record (S-03) or
+            // a tombstone record (S-05 operator cleanup, M-1) is
+            // an operator reset — flap included — and reports
+            // `Ok(true)`; a truly unknown id stays `Ok(false)`.
+            let reset_breaker = self.crash_loops.remove(slot_id).is_some();
+            let cleared_tombstone = self.remove_tombstones_for(slot_id);
+            let cleared = reset_breaker || cleared_tombstone;
+            if cleared {
+                self.flap_counts.remove(slot_id);
+            }
+            return Ok(cleared);
         };
         self.stop_managed(index).await?;
         self.slots.remove(index);
         // Confirmed stop: clear the breaker (S-03). A failed stop
         // propagates above and keeps both record and breaker.
+        // Explicit unload of a live `Slot` is an operator action,
+        // NOT a death (S-05): no tombstone is recorded here. (Had
+        // the child died on its own before this call, the
+        // entry-point prune above would have tombstoned and
+        // removed it, taking the tombstone-only branch instead —
+        // reaching here means the child was alive at prune time
+        // and this stop is the deliberate cause of exit.)
         self.crash_loops.remove(slot_id);
+        self.flap_counts.remove(slot_id);
         Ok(true)
     }
 
@@ -994,7 +1201,13 @@ impl SlotScheduler {
         let mut slots: Vec<Slot> = self
             .slots
             .iter()
-            .map(|managed| managed.slot.clone())
+            .map(|managed| {
+                let mut slot = managed.slot.clone();
+                // `stalled` is the scheduler's probe-derived view
+                // (S-05), never whatever a stale snapshot carried.
+                slot.stalled = managed.probe_failures >= STALL_PROBE_FAILURE_THRESHOLD;
+                slot
+            })
             .collect();
         slots.sort_by(|left, right| {
             left.last_used_at_unix_ms
@@ -1011,7 +1224,7 @@ impl SlotScheduler {
     /// starter thread owns the supervisor for the Slot's whole
     /// life) are queried over the `SlotControl::Logs` channel and
     /// the reply is awaited with a bounded `recv_timeout` — the
-    /// same blocking-receive shape `managed_is_running` uses for
+    /// same blocking-receive shape `managed_poll` uses for
     /// `Poll`, confined to the scheduler worker thread. Still-
     /// starting Slots have no serving control loop yet and yield
     /// an empty list. Returns `None` when no Slot has that id.
@@ -1105,6 +1318,8 @@ impl SlotScheduler {
                     // detached start whose caller was cancelled.
                     self.crash_loops.remove(&outcome.slot.id);
                     let mut slot = outcome.slot;
+                    // Live wins (S-05): see `await_pending_outcome`.
+                    self.clear_tombstone_for(&slot.id);
                     if slot.state != SlotState::Running {
                         slot.state = SlotState::Running;
                     }
@@ -1137,20 +1352,276 @@ impl SlotScheduler {
     /// Removes `Slots` whose child exited while `Running` or
     /// `Starting`. Polled supervisors reap exited children through
     /// `try_wait`, so a pruned crash leaves no zombie behind.
+    /// Every pruned death records a [`SlotTombstone`] (S-05) —
+    /// see [`Self::prune_dead_at`].
     pub fn prune_dead(&mut self) {
+        let _ = self.prune_dead_at(now_unix_ms());
+    }
+
+    /// `prune_dead` stamped with `now_ms`, returning the tombstones
+    /// recorded by THIS prune (S-05). This is the single
+    /// death-discovery site for live `Slot`s: entry-point prunes
+    /// (every public method) and the watchdog tick all funnel here,
+    /// and the record is removed from the live map in the same
+    /// pass, so a death is tombstoned exactly once (a defensive
+    /// slot-id+pid dedupe in `record_tombstone` covers any future
+    /// re-presentation). Pending starts are never tombstoned here:
+    /// `managed_poll` reports them live, and their failures are load
+    /// failures (breaker business, `reconcile_pending`), including
+    /// a `Warming` child that dies mid-readiness — the supervisor
+    /// converts that to a readiness load failure. Retained
+    /// `Failed` reservations likewise stay untombstoned.
+    fn prune_dead_at(&mut self, now_ms: i64) -> Vec<SlotTombstone> {
         self.reconcile_pending();
+        let mut recorded = Vec::new();
         let mut index = self.slots.len();
         while index > 0 {
             index -= 1;
-            let dead = !self.managed_is_running(index)
-                && matches!(
-                    self.slots[index].slot.state,
-                    SlotState::Running | SlotState::Starting | SlotState::Warming
-                );
-            if dead {
-                self.slots.remove(index);
+            if !matches!(
+                self.slots[index].slot.state,
+                SlotState::Running | SlotState::Starting | SlotState::Warming
+            ) {
+                continue;
+            }
+            let poll = self.managed_poll(index);
+            if poll.running {
+                continue;
+            }
+            let pruned_slot = self.slots[index].slot.clone();
+            if let Some(tombstone) = self.record_tombstone(
+                &pruned_slot.id,
+                Some(pruned_slot.recipe_id.clone()),
+                pruned_slot.pid,
+                pruned_slot.state,
+                &poll,
+                now_ms,
+            ) {
+                recorded.push(tombstone);
+            }
+            self.slots.remove(index);
+        }
+        recorded
+    }
+
+    /// Records one death in the tombstone ring (S-05): increments
+    /// the per-id flap count, logs a `warn!` lifecycle event
+    /// (every death logs — never silent suppression), and evicts
+    /// FIFO beyond [`SLOT_TOMBSTONE_RING_CAPACITY`]. Returns
+    /// `None` when the same slot-id+pid death is already recorded
+    /// (dedupe: counted and logged once per actual death).
+    fn record_tombstone(
+        &mut self,
+        slot_id: &str,
+        recipe_id: Option<String>,
+        pid: Option<u32>,
+        state_at_death: SlotState,
+        poll: &SlotPoll,
+        now_ms: i64,
+    ) -> Option<SlotTombstone> {
+        if pid.is_some()
+            && self
+                .tombstones
+                .iter()
+                .any(|existing| existing.slot_id == slot_id && existing.pid == pid)
+        {
+            return None;
+        }
+        let flap_count = {
+            let count = self.flap_counts.entry(slot_id.to_string()).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        let last_error = if poll.starter_gone {
+            "slot starter thread gone; child exit unconfirmed".to_string()
+        } else if let Some(status) = &poll.exit_status {
+            format!("child exited: {status}")
+        } else {
+            format!("child exited while {state_at_death:?}")
+        };
+        warn!(
+            slot_id,
+            recipe_id = recipe_id.as_deref().unwrap_or(""),
+            pid = ?pid,
+            state_at_death = ?state_at_death,
+            exit_code = ?poll.exit_code,
+            exit_signal = ?poll.exit_signal,
+            exit_status = poll.exit_status.as_deref().unwrap_or(""),
+            flap_count,
+            last_error = %last_error,
+            "slot died and was pruned; tombstone recorded"
+        );
+        let tombstone = SlotTombstone {
+            slot_id: slot_id.to_string(),
+            recipe_id,
+            pid,
+            last_error,
+            died_at_ms: now_ms,
+            exit_code: poll.exit_code,
+            exit_signal: poll.exit_signal,
+            exit_status: poll.exit_status.clone(),
+            flap_count,
+        };
+        self.tombstones.push_back(tombstone.clone());
+        while self.tombstones.len() > SLOT_TOMBSTONE_RING_CAPACITY {
+            self.tombstones.pop_front();
+        }
+        // M-3: counted here so EVERY discovery path (entry-point
+        // prunes included) is visible to the next tick's sweep.
+        self.tombstones_unacked = self.tombstones_unacked.saturating_add(1);
+        Some(tombstone)
+    }
+
+    /// Removes tombstones for `slot_id` (S-05): a successful
+    /// (re)load means live wins over the death record. The flap
+    /// count is NOT reset here (see `flap_counts`).
+    fn clear_tombstone_for(&mut self, slot_id: &str) {
+        if self.remove_tombstones_for(slot_id) {
+            info!(slot_id, "slot reloaded; tombstone cleared (live wins)");
+        }
+    }
+
+    /// Drops every tombstone for `slot_id`; returns whether any
+    /// existed (S-05 review M-1: the operator-cleanup half of
+    /// `unload` on a tombstone-only id).
+    fn remove_tombstones_for(&mut self, slot_id: &str) -> bool {
+        let before = self.tombstones.len();
+        self.tombstones.retain(|t| t.slot_id != slot_id);
+        self.tombstones.len() != before
+    }
+
+    /// Retained tombstones, oldest first (S-05). Dead `Slot`s are
+    /// pruned first (wall-clock stamped, like every entry point),
+    /// so a death discovered by this call is included. In-memory
+    /// only (v1): the ring does not survive a restart.
+    #[must_use]
+    pub fn tombstones(&mut self) -> Vec<SlotTombstone> {
+        self.prune_dead();
+        self.tombstones.iter().cloned().collect()
+    }
+
+    /// Tombstones recorded since the sweep consumer last acked
+    /// (S-05 review M-3): > 0 means deaths were discovered (by the
+    /// tick OR any entry-point prune) whose persisted-row sweep
+    /// has not run yet. The gateway worker checks this on every
+    /// tick, sweeps when nonzero, then acks the count it saw.
+    #[must_use]
+    pub const fn unacked_tombstone_count(&self) -> u64 {
+        self.tombstones_unacked
+    }
+
+    /// Acks `count` swept tombstones (saturating): callers pass the
+    /// [`Self::unacked_tombstone_count`] they observed before
+    /// sweeping, so deaths recorded during the sweep (possible
+    /// for non-serialized callers) stay unacked for the next tick.
+    pub fn ack_tombstones(&mut self, count: u64) {
+        self.tombstones_unacked = self.tombstones_unacked.saturating_sub(count);
+    }
+
+    /// Overrides the watchdog probe timeout (S-05; tests use short
+    /// values against hanging fakes). Zero is ignored (the default
+    /// stands) — a zero timeout would flag every `Slot` stalled.
+    pub fn set_watchdog_probe_timeout(&mut self, timeout: Duration) {
+        if !timeout.is_zero() {
+            self.probe_timeout = timeout;
+        }
+    }
+
+    /// One watchdog tick (S-05): reconcile + prune (recording
+    /// tombstones via `prune_dead_at(now_ms)`), then re-probe the
+    /// health URL of every live `Running`, non-pending, idle
+    /// `Slot` (sequentially; the live set is a handful of `Slot`s).
+    ///
+    /// Probe scope, deliberately narrow (Hal0 watchdog pattern):
+    /// pending/`Starting`/`Warming` `Slot`s are judged on child
+    /// liveness only (the prune above), never probed — a `Warming`
+    /// `Slot` is legitimately not answering yet; `Slot`s serving
+    /// in-flight requests (`users > 0`) are skipped because a long
+    /// run holds health down by itself. A failed probe increments
+    /// the streak; at [`STALL_PROBE_FAILURE_THRESHOLD`] consecutive
+    /// failures the `Slot` reports `stalled` (warn-logged once on
+    /// entry, info-logged on recovery) — it is NOT killed and NOT
+    /// dispatch-gated on this flag. A child that dies during its
+    /// probe is pruned on the next tick.
+    ///
+    /// Returns the tombstones recorded by this tick. (The gateway
+    /// worker's persisted-row sweep keys off
+    /// [`Self::unacked_tombstone_count`] instead, so deaths
+    /// discovered by entry-point prunes between ticks are swept
+    /// by the next tick too — review M-3.)
+    ///
+    /// Worst-case duration (sequential by design — the live `Slot`
+    /// set is a handful; parallelizing probes is deliberately not
+    /// done): prune polls are bounded at 200ms per `Slot` only
+    /// when a starter thread wedges without acking (normal polls
+    /// reply promptly), and probes cost at most `probe_timeout`
+    /// (2s default) per Running-idle `Slot`. So a worst-wedged
+    /// tick approaches `N_slots × 200ms + N_running_idle × 2s`;
+    /// a healthy tick is milliseconds plus fast local probes.
+    pub async fn watchdog_tick(&mut self, now_ms: i64) -> Vec<SlotTombstone> {
+        let recorded = self.prune_dead_at(now_ms);
+        // Probe candidates by index: no `Slot` is added/removed
+        // during probes (only this `&mut` scheduler mutates the
+        // vec), so indices stay valid across the awaits.
+        let candidates: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, managed)| {
+                !managed.pending
+                    && managed.slot.state == SlotState::Running
+                    && managed.users == 0
+                    && managed.health_url.is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in candidates {
+            let (slot_id, url) = match &self.slots[index].health_url {
+                Some(url) => (self.slots[index].slot.id.clone(), url.clone()),
+                None => continue,
+            };
+            if self.probe_health_ok(&url).await {
+                let managed = &mut self.slots[index];
+                if managed.slot.stalled {
+                    info!(
+                        slot_id = %slot_id,
+                        "slot health probe recovered; stalled flag cleared"
+                    );
+                }
+                managed.probe_failures = 0;
+                managed.slot.stalled = false;
+            } else {
+                let managed = &mut self.slots[index];
+                managed.probe_failures = managed.probe_failures.saturating_add(1);
+                let newly_stalled = managed.probe_failures >= STALL_PROBE_FAILURE_THRESHOLD
+                    && !managed.slot.stalled;
+                managed.slot.stalled = managed.probe_failures >= STALL_PROBE_FAILURE_THRESHOLD;
+                if newly_stalled {
+                    warn!(
+                        slot_id = %slot_id,
+                        consecutive_failures = managed.probe_failures,
+                        health_url = %url,
+                        "slot health probe failing repeatedly; flagged stalled (not killed)"
+                    );
+                }
             }
         }
+        recorded
+    }
+
+    /// One bounded health probe: success status within the probe
+    /// timeout counts healthy; transport error, timeout (hung
+    /// peer), and non-success status all count as failures.
+    async fn probe_health_ok(&self, url: &str) -> bool {
+        let poll = async {
+            self.health_client
+                .get(url)
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+        };
+        tokio::time::timeout(self.probe_timeout, poll)
+            .await
+            .unwrap_or(false)
     }
 
     fn used_bytes_unpruned(&self) -> u64 {
@@ -1183,6 +1654,17 @@ impl SlotScheduler {
             })
             .map(|(index, _)| index)
     }
+}
+
+/// Wall-clock Unix epoch milliseconds for entry-point prune
+/// stamps (S-05 tombstones discovered outside `watchdog_tick`'s
+/// caller-supplied clock). Saturating like the other stamps.
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// Whole seconds until retry for a backoff with `remaining_ms`
@@ -1289,7 +1771,19 @@ async fn serve_slot_controls(
                 }
             }
             SlotControl::Poll { ack } => {
-                let _ = ack.send(supervisor.is_running());
+                let running = supervisor.is_running();
+                let (exit_code, exit_signal, exit_status) = supervisor
+                    .last_exit_info()
+                    .map_or((None, None, None), |(code, signal, status)| {
+                        (code, signal, Some(status))
+                    });
+                let _ = ack.send(SlotPoll {
+                    running,
+                    exit_code,
+                    exit_signal,
+                    exit_status,
+                    starter_gone: false,
+                });
             }
             SlotControl::Logs { ack } => {
                 let _ = ack.send(supervisor.log_lines());
@@ -1716,6 +2210,7 @@ mod tests {
                 estimated_ram_bytes: 1,
                 pid: None,
                 last_used_at_unix_ms: 0,
+                stalled: false,
             };
             assert!(
                 !SlotScheduler::is_ready_for_dispatch(&slot),
@@ -1733,9 +2228,16 @@ mod tests {
                 estimated_ram_bytes: 1,
                 pid: None,
                 last_used_at_unix_ms: 0,
+                stalled: false,
             }
         };
         assert!(SlotScheduler::is_ready_for_dispatch(&running));
+        // S-05 decision: `stalled` is reported only — it never
+        // gates dispatch on its own (the predicate stays the
+        // single state-only definition).
+        let mut stalled_running = running;
+        stalled_running.stalled = true;
+        assert!(SlotScheduler::is_ready_for_dispatch(&stalled_running));
     }
 
     #[tokio::test]
@@ -1771,6 +2273,11 @@ mod tests {
         assert!(
             scheduler.list_slots().is_empty(),
             "readiness failure must leave no live (Running) slot"
+        );
+        assert!(
+            scheduler.tombstones().is_empty(),
+            "S-05: load failures never inserted a live Slot -> no tombstone \
+             (the breaker above already reports them)"
         );
         let builds_after_failure = builds.load(Ordering::SeqCst);
         let retry = load_result(
@@ -2536,6 +3043,598 @@ mod tests {
         load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
         assert_eq!(scheduler.list_slots().len(), 1);
 
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    /// Controllable health server modes for watchdog probe tests
+    /// (S-05): the fake `Engine` child stays the `sleep` argv; only
+    /// the health endpoint's behavior flips.
+    const HEALTH_OK: u8 = 0;
+    const HEALTH_FAIL: u8 = 1;
+    const HEALTH_HANG: u8 = 2;
+
+    async fn spawn_controllable_health_server(
+        mode: Arc<std::sync::atomic::AtomicU8>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind controllable health");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode);
+                tokio::spawn(async move {
+                    let request = read_fake_request(&mut socket).await;
+                    match mode.load(Ordering::SeqCst) {
+                        HEALTH_FAIL => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                                )
+                                .await;
+                        }
+                        HEALTH_HANG => {
+                            // Accept-and-stall: hold the socket
+                            // well past any probe timeout.
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        _ => {
+                            let _ = socket.write_all(&fake_response(request.as_bytes())).await;
+                        }
+                    }
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    async fn sigkill_pid(pid: u32) {
+        let status = tokio::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .await
+            .expect("kill child");
+        assert!(status.success());
+    }
+
+    /// Drives `watchdog_tick` until it records a tombstone
+    /// (bounded), returning that tick's records.
+    async fn tick_until_tombstone(
+        scheduler: &mut SlotScheduler,
+        now_ms: i64,
+    ) -> Vec<SlotTombstone> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let recorded = scheduler.watchdog_tick(now_ms).await;
+            if !recorded.is_empty() {
+                return recorded;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watchdog tick never tombstoned the killed child"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn watchdog_tick_tombstones_killed_child_once_and_reload_clears() {
+        // S-05 acceptance: kill fake child (SIGKILL via pid) ->
+        // tick tombstones it exactly once; reload clears the
+        // tombstone (live wins); a repeat death increments the
+        // flap count.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let slot = load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = slot.pid.expect("pid");
+        sigkill_pid(pid).await;
+
+        let recorded = tick_until_tombstone(&mut scheduler, 5000).await;
+        assert_eq!(recorded.len(), 1, "exactly one tombstone: {recorded:?}");
+        let tombstone = &recorded[0];
+        assert_eq!(tombstone.slot_id, "a");
+        assert_eq!(tombstone.recipe_id.as_deref(), Some("test/a"));
+        assert_eq!(tombstone.pid, Some(pid));
+        assert_eq!(tombstone.died_at_ms, 5000);
+        assert_eq!(tombstone.flap_count, 1);
+        assert_eq!(
+            tombstone.exit_signal,
+            Some(9),
+            "SIGKILL exit signal captured: {tombstone:?}"
+        );
+        assert!(
+            tombstone.last_error.contains("exited"),
+            "last_error: {}",
+            tombstone.last_error
+        );
+        assert_eq!(scheduler.list_slots().len(), 0, "dead slot pruned");
+        // Re-querying / re-ticking must not duplicate the death.
+        assert_eq!(
+            scheduler.watchdog_tick(6000).await.len(),
+            0,
+            "second tick must record no duplicate"
+        );
+        let retained = scheduler.tombstones();
+        assert_eq!(retained.len(), 1, "no duplicate tombstone: {retained:?}");
+        assert_eq!(retained[0].flap_count, 1);
+
+        // Reload clears the tombstone; flap count persists, so the
+        // next death of the same id increments it.
+        load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
+        assert!(
+            scheduler.tombstones().is_empty(),
+            "successful reload must clear the tombstone"
+        );
+        let pid2 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid2).await;
+        let recorded2 = tick_until_tombstone(&mut scheduler, 7000).await;
+        assert_eq!(recorded2.len(), 1);
+        assert_eq!(recorded2[0].flap_count, 2, "repeat death increments flap");
+        assert_eq!(recorded2[0].pid, Some(pid2));
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_unload_of_live_slot_records_no_tombstone() {
+        // S-05: explicit unload is an operator action, not a death.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        assert!(scheduler.unload("a").await.expect("unload a"));
+        assert!(
+            scheduler.watchdog_tick(5000).await.is_empty(),
+            "tick after unload must record nothing"
+        );
+        assert!(
+            scheduler.tombstones().is_empty(),
+            "explicit unload must not tombstone"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pin_error_preserves_flap_unload_tombstone_only_clears_it() {
+        // Review M-1: a `SlotNotFound` pin resets NOTHING (flap
+        // included); an unload of a tombstone-only id is operator
+        // cleanup — it clears the tombstone, resets flap, and
+        // reports `Ok(true)` (symmetric with the breaker reset).
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("pid");
+        sigkill_pid(pid).await;
+        let recorded = tick_until_tombstone(&mut scheduler, 5000).await;
+        assert_eq!(recorded[0].flap_count, 1);
+
+        // Tombstone-only id: no live slot, no breaker -> pin errors…
+        let error = scheduler.pin("a", true).expect_err("pin tombstone-only id");
+        assert!(
+            matches!(&error, RuntimeError::SlotNotFound { slot_id } if slot_id == "a"),
+            "got {error:?}"
+        );
+        // …and the failed pin must NOT have reset the flap count:
+        // reload + die again reads flap 2, not 1.
+        load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
+        let pid2 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid2).await;
+        let recorded2 = tick_until_tombstone(&mut scheduler, 6000).await;
+        assert_eq!(recorded2[0].flap_count, 2, "failed pin must not reset flap");
+
+        // Unload of the tombstone-only id: clears record + flap.
+        assert!(
+            scheduler.unload("a").await.expect("unload tombstone-only"),
+            "clearing a tombstone is an operator reset -> Ok(true)"
+        );
+        assert!(
+            scheduler.tombstones().is_empty(),
+            "tombstone-only unload clears the tombstone"
+        );
+        load_ok(&mut scheduler, "a", 10.0, 3000, port).await;
+        let pid3 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid3).await;
+        let recorded3 = tick_until_tombstone(&mut scheduler, 7000).await;
+        assert_eq!(recorded3[0].flap_count, 1, "unload must have reset flap");
+        // Truly unknown id still reports false.
+        assert!(
+            !scheduler
+                .unload("never-existed")
+                .await
+                .expect("unload unknown"),
+            "unknown id stays Ok(false)"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn state_restore_pin_preserves_flap_count() {
+        // Review M-2 (scheduler side): `pin_for_state_restore`
+        // (gateway stored-pin restoration) must NOT reset flap —
+        // die (1), reload + restore pin, die again reads flap 2.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("pid");
+        sigkill_pid(pid).await;
+        assert_eq!(
+            tick_until_tombstone(&mut scheduler, 5000).await[0].flap_count,
+            1
+        );
+
+        load_ok(&mut scheduler, "a", 10.0, 2000, port).await;
+        scheduler
+            .pin_for_state_restore("a", true)
+            .expect("restore pin on live slot");
+        assert!(
+            scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "a" && slot.pinned),
+            "restore must apply the pin"
+        );
+        let pid2 = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("reloaded pid");
+        sigkill_pid(pid2).await;
+        let recorded = tick_until_tombstone(&mut scheduler, 6000).await;
+        assert_eq!(recorded[0].flap_count, 2, "restore pin must not reset flap");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn entry_prune_death_counts_as_unacked_tombstone() {
+        // Review M-3 (scheduler side): a death discovered by an
+        // ENTRY-POINT prune (here `list_slots`, no tick) still
+        // increments the unacked count, survives a tick that
+        // records nothing new, and acks saturating.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        assert_eq!(scheduler.unacked_tombstone_count(), 0);
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .and_then(|slot| slot.pid)
+            .expect("pid");
+        sigkill_pid(pid).await;
+        // Entry prune discovers the death (bounded poll like the
+        // other prune tests — no watchdog_tick call).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !scheduler.list_slots().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "entry prune never fired"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(scheduler.tombstones().len(), 1);
+        assert_eq!(
+            scheduler.unacked_tombstone_count(),
+            1,
+            "entry-prune discovery must count as unacked for the next tick sweep"
+        );
+        // A tick that records nothing new must not clear it (the
+        // gateway sweeps + acks based on this count).
+        assert_eq!(scheduler.watchdog_tick(6000).await.len(), 0);
+        assert_eq!(scheduler.unacked_tombstone_count(), 1);
+        scheduler.ack_tombstones(1);
+        assert_eq!(scheduler.unacked_tombstone_count(), 0);
+        scheduler.ack_tombstones(99);
+        assert_eq!(scheduler.unacked_tombstone_count(), 0, "ack saturates");
+        server.abort();
+    }
+
+    /// Adapter whose child reaches `Running` under the external
+    /// health server, then exits with code 3 on its own (review
+    /// pin TEST: exit-code capture, complementing the SIGKILL
+    /// signal capture).
+    struct ExitThreeAdapter {
+        engine: Engine,
+    }
+
+    impl EngineAdapter for ExitThreeAdapter {
+        fn engine(&self) -> Engine {
+            self.engine
+        }
+
+        fn binary_name(&self) -> &'static str {
+            "python3"
+        }
+
+        fn health_url(&self, host: &str, port: u16) -> String {
+            format!("http://{host}:{port}/health")
+        }
+
+        fn readiness_probe_kind(&self) -> crate::ReadinessProbeKind {
+            crate::ReadinessProbeKind::ModelsNonEmpty
+        }
+
+        fn build_command(&self, req: &LaunchRequest) -> Result<crate::LaunchCommand, RuntimeError> {
+            Ok(crate::LaunchCommand {
+                program: "python3".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "import sys, time; time.sleep(1); sys.exit(3)".to_string(),
+                ],
+                env: Vec::new(),
+                mode: req.mode,
+                container_image: req.container_image.clone(),
+                container_name: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn self_exit_code_3_tombstone_carries_exit_code() {
+        let (port, server) = spawn_health_server().await;
+        let factory: AdapterFactory =
+            Arc::new(|engine| Box::new(ExitThreeAdapter { engine }) as Box<dyn EngineAdapter>);
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), factory);
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        // Child exits(3) ~1s after spawn; tick (bounded) tombstones.
+        let recorded = tick_until_tombstone(&mut scheduler, 5000).await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].exit_code,
+            Some(3),
+            "exit code captured: {:?}",
+            recorded[0]
+        );
+        assert_eq!(recorded[0].exit_signal, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tombstone_ring_bounded_64_fifo_and_dedupes() {
+        // S-05 unit acceptance: ring capacity 64 with FIFO
+        // eviction; same slot-id+pid re-presentation dedupes.
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let dead_poll = SlotPoll {
+            running: false,
+            exit_code: Some(1),
+            exit_signal: None,
+            exit_status: Some("exit status: 1".to_string()),
+            starter_gone: false,
+        };
+        for index in 0..70_u32 {
+            let recorded = scheduler.record_tombstone(
+                &format!("slot-{index}"),
+                Some("test/x".to_string()),
+                Some(1000 + index),
+                SlotState::Running,
+                &dead_poll,
+                1000,
+            );
+            assert!(recorded.is_some(), "death {index} recorded");
+        }
+        let ring = scheduler.tombstones();
+        assert_eq!(ring.len(), SLOT_TOMBSTONE_RING_CAPACITY);
+        assert_eq!(ring[0].slot_id, "slot-6", "oldest six evicted FIFO");
+        assert_eq!(ring[63].slot_id, "slot-69");
+        // Dedupe: same slot-id+pid again counts/logs nothing new.
+        let duplicate = scheduler.record_tombstone(
+            "slot-69",
+            Some("test/x".to_string()),
+            Some(1069),
+            SlotState::Running,
+            &dead_poll,
+            2000,
+        );
+        assert!(duplicate.is_none(), "same death must dedupe");
+        let ring = scheduler.tombstones();
+        assert_eq!(ring.len(), SLOT_TOMBSTONE_RING_CAPACITY);
+        assert_eq!(ring[63].flap_count, 1, "dedupe must not bump flap");
+    }
+
+    #[tokio::test]
+    async fn hung_slot_flagged_stalled_not_killed_and_recovers() {
+        // S-05 acceptance: health starts failing, then hanging,
+        // after `Running` -> `stalled` flagged, child NOT killed
+        // (pid alive), slot still listed; recovery clears.
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(HEALTH_OK));
+        let (port, server) = spawn_controllable_health_server(Arc::clone(&mode)).await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        scheduler.set_watchdog_probe_timeout(Duration::from_millis(200));
+        let slot = load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        let pid = slot.pid.expect("pid");
+
+        mode.store(HEALTH_FAIL, Ordering::SeqCst);
+        // In-use guard (review pin TEST): while a request is in
+        // flight the tick must skip probing entirely — a long run
+        // holds health down by itself — so no streak accrues.
+        assert!(scheduler.mark_in_use("a"));
+        for _ in 0..3 {
+            scheduler.watchdog_tick(2500).await;
+        }
+        assert!(scheduler.unmark_in_use("a"));
+        let listed = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .expect("in-use slot still listed");
+        assert!(
+            !listed.stalled,
+            "in-use ticks must not accrue probe failures"
+        );
+        for tick_no in 1..=3 {
+            scheduler.watchdog_tick(3000).await;
+            let listed = scheduler
+                .list_slots()
+                .into_iter()
+                .find(|slot| slot.id == "a")
+                .expect("hung slot still listed");
+            assert_eq!(listed.state, SlotState::Running);
+            assert_eq!(
+                listed.stalled,
+                tick_no >= 3,
+                "stalled only at the failure threshold (tick {tick_no})"
+            );
+        }
+        assert!(
+            std::fs::metadata(format!("/proc/{pid}")).is_ok(),
+            "stalled child must NOT be killed"
+        );
+
+        mode.store(HEALTH_OK, Ordering::SeqCst);
+        scheduler.watchdog_tick(4000).await;
+        let listed = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .expect("recovered slot still listed");
+        assert!(!listed.stalled, "successful probe clears stalled");
+
+        // Hanging endpoint: each probe bounded by the 200ms
+        // timeout, streak still flags, child still alive.
+        mode.store(HEALTH_HANG, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        for _ in 0..3 {
+            scheduler.watchdog_tick(5000).await;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung probes must be timeout-bounded: {:?}",
+            started.elapsed()
+        );
+        let listed = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .expect("hanging slot still listed");
+        assert!(listed.stalled, "hanging health must flag stalled");
+        assert!(
+            std::fs::metadata(format!("/proc/{pid}")).is_ok(),
+            "hanging child must NOT be killed"
+        );
+        mode.store(HEALTH_OK, Ordering::SeqCst);
+        scheduler.watchdog_tick(6000).await;
+        let listed = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "a")
+            .expect("slot still listed");
+        assert!(!listed.stalled, "recovery after hang clears stalled");
+
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn warming_slot_never_tombstoned_while_child_alive() {
+        // S-05 + S-04: a `Warming` slot whose child is alive is
+        // never tombstoned (and never probed) by the tick.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (port, server) = spawn_fake_upstream(
+            MODELS_OK_BODY.to_string(),
+            MODELS_OK_BODY.to_string(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let recipe = recipe("slow", 10.0);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200),
+            scheduler.ensure_loaded(
+                "slow",
+                &recipe,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                2000,
+                Duration::from_secs(10),
+                Duration::from_millis(25),
+            ),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "caller must time out during gated models"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "slow" && slot.state == SlotState::Warming)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Warming never observed"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let recorded = scheduler.watchdog_tick(9000).await;
+        assert!(recorded.is_empty(), "Warming tick records no tombstone");
+        assert!(
+            scheduler.tombstones().is_empty(),
+            "Warming slot with live child must not be tombstoned"
+        );
+        let slow = scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == "slow")
+            .expect("Warming slot still listed after tick");
+        assert_eq!(slow.state, SlotState::Warming);
+        assert!(!slow.stalled, "Warming slots are never probe-flagged");
+
+        gate.notify_waiters();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "slow" && slot.state == SlotState::Running)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "released readiness must finalize to Running"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         unload_all(&mut scheduler).await;
         server.abort();
     }

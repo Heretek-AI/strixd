@@ -694,7 +694,7 @@ export function LogsView() {
   const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLPreElement>(null);
 
-  const slots = slotsQuery.data ?? [];
+  const slots = slotsQuery.data?.slots ?? [];
   const firstSlotId = slots.length > 0 ? slots[0].id : "";
 
   // Reconcile selection against the live Slot list: keep the

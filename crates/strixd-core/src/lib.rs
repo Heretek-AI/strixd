@@ -1019,6 +1019,63 @@ pub struct Slot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub last_used_at_unix_ms: i64,
+    /// Hung-but-accepting report (S-05): the child is alive and the
+    /// `Slot` is still `Running`, but repeated watchdog health
+    /// probes failed. Serde-additive: absent/`false` on the wire for
+    /// healthy `Slot`s (skipped when `false`), defaults `false` when
+    /// absent. This is an observability flag only — the `Slot` is
+    /// never killed and remains dispatchable on it alone (see
+    /// `docs/NOTES.md`, S-05).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stalled: bool,
+}
+
+/// `false` predicate for `skip_serializing_if` on additive bool
+/// fields (keeps healthy `Slot` JSON byte-identical to pre-S-05).
+/// The `&bool` signature is serde's required shape, hence the
+/// targeted clippy allow (pass-by-value cannot be used here).
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Dead-`Slot` record retained by the watchdog (S-05): NOT a
+/// [`Slot`] — a `Slot` is a live supervised process, this is the
+/// bounded history of one that was live (`Running`/`Warming`/
+/// `Starting`) and then died and was pruned. Timestamps are Unix
+/// epoch milliseconds. In-memory only in v1 (see `docs/NOTES.md`,
+/// S-05); load failures that never produced a live `Slot` are NOT
+/// tombstoned (the crash-loop breaker already reports them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotTombstone {
+    /// Stable id of the dead `Slot`.
+    pub slot_id: String,
+    /// `Recipe` the dead `Slot` was serving, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    /// Child pid of the dead `Slot`, when recorded (also the
+    /// dedupe identity together with `slot_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Why the death was recorded (exit status or unconfirmed).
+    pub last_error: String,
+    /// When the death was discovered/pruned (Unix epoch ms).
+    pub died_at_ms: i64,
+    /// Exit code when the child exited normally, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Terminating signal when the child was signalled, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<i32>,
+    /// Display form of the captured exit status, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<String>,
+    /// Consecutive deaths recorded for this `slot_id` since the
+    /// last operator reset (`pin`/`unload`): 1 for the first death,
+    /// incrementing on each repeat death of the same id. A
+    /// successful reload clears the tombstone record itself (live
+    /// wins) but not this count.
+    pub flap_count: u32,
 }
 
 impl Slot {
@@ -1974,6 +2031,25 @@ sha256 = "{sha}"
     }
 
     #[test]
+    fn slot_tombstone_roundtrips() {
+        // S-05: dead-Slot record (not a `Slot`) serde shape.
+        let tombstone = SlotTombstone {
+            slot_id: "a".to_string(),
+            recipe_id: Some("test/a".to_string()),
+            pid: Some(4242),
+            last_error: "child exited: signal: 9 (SIGKILL)".to_string(),
+            died_at_ms: 5000,
+            exit_code: None,
+            exit_signal: Some(9),
+            exit_status: Some("signal: 9 (SIGKILL)".to_string()),
+            flap_count: 2,
+        };
+        let json = serde_json::to_string(&tombstone).expect("tombstone json");
+        let parsed: SlotTombstone = serde_json::from_str(&json).expect("tombstone parses");
+        assert_eq!(parsed, tombstone);
+    }
+
+    #[test]
     fn slot_route_and_api_key_validate() {
         let mut slot = Slot {
             id: "slot-1".to_string(),
@@ -1984,8 +2060,22 @@ sha256 = "{sha}"
             estimated_ram_bytes: 24 * 1024 * 1024 * 1024,
             pid: Some(4242),
             last_used_at_unix_ms: 1_700_000_000_000,
+            stalled: false,
         };
         assert!(slot.validate().is_ok());
+        // S-05 additive serde: absent `stalled` defaults false and
+        // healthy slots serialize byte-identically (key skipped).
+        let healthy = serde_json::to_string(&slot).expect("slot json");
+        assert!(!healthy.contains("stalled"), "healthy json: {healthy}");
+        let mut stalled_slot = slot.clone();
+        stalled_slot.stalled = true;
+        let stalled_json = serde_json::to_string(&stalled_slot).expect("stalled json");
+        assert!(stalled_json.contains("\"stalled\":true"), "{stalled_json}");
+        let absent: Slot = serde_json::from_str(
+            r#"{"id":"s","recipe_id":"r","engine":"llama-cpp","estimated_ram_bytes":1,"last_used_at_unix_ms":0}"#,
+        )
+        .expect("slot without stalled parses");
+        assert!(!absent.stalled);
         slot.estimated_ram_bytes = 0;
         assert!(slot.validate().is_err());
 

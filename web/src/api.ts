@@ -48,6 +48,29 @@ export interface Slot {
   estimated_ram_bytes: number;
   pid?: number;
   last_used_at_unix_ms: number;
+  // S-05 additive: hung-but-accepting report; omitted (false)
+  // for healthy Slots.
+  stalled?: boolean;
+}
+
+// S-05: dead-Slot record retained by the watchdog (NOT a Slot).
+// Unexported like `SlotLogs` above (no external consumer today).
+interface SlotTombstone {
+  slot_id: string;
+  recipe_id?: string;
+  pid?: number;
+  last_error: string;
+  died_at_ms: number;
+  exit_code?: number;
+  exit_signal?: number;
+  exit_status?: string;
+  flap_count: number;
+}
+
+// S-05: `GET /api/v1/slots` envelope.
+interface SlotsListResponse {
+  slots: Slot[];
+  tombstones: SlotTombstone[];
 }
 
 interface SlotLogs {
@@ -501,8 +524,8 @@ export function getDoctor(): Promise<DoctorReport> {
   return request<DoctorReport>("doctor", []);
 }
 
-export function getSlots(): Promise<Slot[]> {
-  return request<Slot[]>("slots", []);
+export function getSlots(): Promise<SlotsListResponse> {
+  return request<SlotsListResponse>("slots", []);
 }
 
 export function pinSlot(id: string, pinned: boolean): Promise<{ id: string; pinned: boolean }> {

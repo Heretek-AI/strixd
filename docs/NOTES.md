@@ -2522,3 +2522,177 @@ Gateway: `MockBackend::not_ready` drives `503` +
 Anthropic `503` envelope on `/v1/messages`.
 Core: `launch.sentinel` absent=`None`/omitted, present parses;
 `SlotState::Warming.as_str() == "warming"`.
+
+## S-05 (issue #31) — watchdog tick, slot tombstones, lifecycle events, `stalled`
+
+Adapted from Hal0's push fail-watcher (`slots/watchdog.py`
+`SlotWatchdog._fail_watch_loop`): a background loop judges live
+`Slot`s on (a) child liveness and (b) repeated health-probe
+failures, with `Warming` judged on liveness only. Strixd's shape
+differs in ownership: one scheduler worker thread already owns
+every `Slot`, so a single periodic tick replaces Hal0's per-slot
+tasks (and its self-cancellation/lock dance is unnecessary —
+`&mut self` serializes everything).
+
+### Tick threading
+
+`SlotScheduler::watchdog_tick(now_ms)` (runtime) runs prune, then
+probes. The gateway worker loop `select!`s the command channel
+against `tokio::time::interval` (default **3s**, spec range 2–5s;
+`SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval`
+configures it, zero sanitizes to the default; missed ticks `Skip`,
+never burst). **Accepted delay (S-29):** a long `Ensure` load is
+handled inline on the same worker, so ticks fire between commands
+and can be delayed by a load. No lane restructuring here — that is
+S-29's scope; the tick is delayed, never starved out permanently.
+Worst-case tick duration is sequential by design: prune polls
+cost ≤200ms per `Slot` only when a starter thread wedges without
+acking, probes ≤ probe_timeout (2s) per Running-idle `Slot` —
+≈ `N_slots × 200ms + N_running_idle × 2s` wedged, milliseconds
+plus fast local probes healthy. Probes are not parallelized
+(the live set is a handful of `Slot`s).
+
+### Tombstones: classification (what records, what does not)
+
+`SlotTombstone` (core; a dead-`Slot` record, never a `Slot`):
+`{slot_id, recipe_id?, pid?, last_error, died_at_ms, exit_code?,
+exit_signal?, exit_status?, flap_count}` in a scheduler-side ring
+bounded at **64** FIFO entries (`SLOT_TOMBSTONE_RING_CAPACITY`).
+Exit info is captured by the supervisor's poll (`last_exit_info`:
+code/signal/display string) and rides the starter-thread `Poll`
+ack (`SlotPoll`).
+
+Recorded **exactly once per death**, only at the central
+death-discovery site `prune_dead_at` (every entry point and the
+tick funnel here; the record leaves the live map in the same pass,
+plus a slot-id+pid dedupe guard). Tombstoned: a `Slot` that was
+live (`Running`/`Starting`/`Warming` state on a non-pending
+record) whose child is found dead. NOT tombstoned:
+
+- **Load failures** (spawn/health/readiness/sentinel/start-thread
+  death): no live `Slot` was ever inserted (confirmed-cleanup) or
+  the reservation is retained-`Failed`; the S-03 breaker already
+  reports them. This includes a `Warming` child that dies
+  mid-readiness (the supervisor converts that to a readiness load
+  failure) — pending records are starter-owned and judged by
+  their outcome, never by the tick. A `Warming` `Slot` with a
+  live child is therefore never tombstoned.
+- **Deliberate stops**: explicit `unload` of a live `Slot`, LRU
+  eviction, gateway shutdown drain. (An `unload` whose
+  entry-point prune finds the child *already* dead records the
+  death in that prune, then the same call's tombstone-only
+  branch clears the just-recorded tombstone as operator cleanup
+  — see the flap paragraph below.)
+
+Every recorded death emits a `warn!` lifecycle event carrying
+`slot_id`, `recipe_id`, `pid`, state at death, exit info, and
+`flap_count` — no silent suppression at any count. `flap_count`
+counts consecutive recorded deaths per slot id; a successful
+reload removes the tombstone record (live wins, `info!` event)
+but **not** the count (a reload-then-die sequence is the only way
+a second death can occur, and it must read 2, 3, …).
+
+Flap resets are operator-only and success-only (review M-1/M-2,
+symmetric):
+
+- Operator `pin` resets flap **only when the pin succeeds** (live
+  `Slot`, or a breaker record it cleared — the two `Ok` paths); a
+  `SlotNotFound` pin changes nothing, flap included (pinned by
+  test: tombstone-only id, failed pin, reload+die still reads 2).
+- `unload` resets flap whenever it clears state: live-`Slot`
+  removal, breaker-record clear, **or tombstone-only clear** —
+  unloading a dead id is the operator explicitly clearing its
+  tombstone record, so the tombstone is removed too and the call
+  reports `Ok(true)` (truly unknown ids stay `Ok(false)`).
+- The gateway's stored-pin **state restoration** on reload uses
+  `pin_for_state_restore`, NOT operator `pin`: restoration is not
+  operator intent, so flap survives it (die → reload-with-stored-pin
+  → die reads 2; pinned by scheduler + gateway tests). Breaker
+  reset semantics are unchanged (already cleared by the
+  successful load restoration follows).
+
+**Persistence seam (deliberate):** tombstones are in-memory only
+(v1, like the breaker) — no store table this issue; a restart
+starts with an empty ring. The S-01 store rows for pruned `Slot`s
+keep their existing lifecycle with one exact guarantee (review
+M-3): the scheduler counts tombstones recorded since the last
+sweep ack (`unacked_tombstone_count`, incremented by
+`record_tombstone` on **every** discovery path — tick or any
+entry-point prune), and the gateway tick sweeps evicted
+`running` rows iff that count is > 0 at tick time, then acks the
+count it observed. So a tombstoned `Slot`'s persisted `running`
+row is swept best-effort (warn-only on store failure, acked
+after the attempt) by the first tick after its death was
+discovered by any path — or by the pre-existing load/shutdown
+sweeps, whichever comes first. It is NOT swept by the discovering
+entry-point call itself (non-tick commands never sweep).
+
+### `stalled`: real probe, report-only
+
+Decision: **real health re-probe** (not the `last_used` fallback,
+which false-positives on idle-but-healthy `Slot`s). The scheduler
+retains each `Slot`'s health URL at registration and owns a
+bounded `reqwest` client; each tick probes every live,
+non-pending, `Running`, **idle** (`users == 0` — a long in-flight
+run holds health down by itself, Hal0's serving guard) `Slot`
+sequentially with a **2s** timeout (`set_watchdog_probe_timeout`
+for tests). Failure = transport error, timeout (hung peer), or
+non-success status. **3** consecutive failures
+(`STALL_PROBE_FAILURE_THRESHOLD`) set `stalled: true`
+(serde-additive on core `Slot`, omitted when `false`; scheduler
+stamps it from the streak on every `list_slots` clone); one
+success clears it. Transitions log (`warn!` on entry with the
+streak, `info!` on recovery).
+
+Scope limits, explicit: `stalled` is **report-only** — the child
+is never killed on it and `is_ready_for_dispatch` is unchanged
+(`Running` only; a stalled `Slot` stays dispatchable, pinned by
+the predicate test). Killing/gating a hung `Slot` is an operator
+action (`unload`) this issue, matching S-05's "report, do not
+kill". `Warming`/`Starting`/pending and in-use `Slot`s are never
+probbed. A child dying mid-probe is pruned next tick.
+
+### API + web shape
+
+`GET /api/v1/slots` changed from a bare array to the envelope
+`{"slots": [...], "tombstones": [...]}` (the additive-field
+choice for S-05; consumers: web `getSlots()` now returns
+`SlotsListResponse` and reads `.slots`, CLI `slots list` passes
+raw JSON through unchanged). `SlotBackend::tombstones()` defaults
+empty for mock/unavailable backends; `SchedulerBackend` serves
+the ring via a worker command. Live `Slot` JSON gains `stalled`
+only when true. Web types: `Slot.stalled?`, `SlotTombstone`,
+`SlotsListResponse` (additive).
+
+### Tests (acceptance mapping)
+
+Scheduler: SIGKILL fake child -> `watchdog_tick` tombstones
+exactly once (signal 9, flap 1, no duplicates on re-tick/re-query),
+reload clears, repeat death flap 2; explicit unload of a live
+`Slot` records nothing; ring unit (70 deaths -> 64 retained,
+FIFO head `slot-6`, dedupe by slot-id+pid); controllable health
+server failing then hanging (200ms probe timeout) -> `stalled`
+at strike 3, pid alive throughout, recovery clears both modes;
+gated-models `Warming` slot ticked while child alive -> no
+tombstone, still `Warming`, not stalled; S-04 readiness-failure
+test gains a no-tombstone assertion; predicate test pins
+stalled-`Running` dispatchable. Supervisor poll captures exit
+code/signal (asserted via the SIGKILL tombstone). Gateway worker
+(50ms tick): kill -> after 750ms of *no backend calls* the first
+`tombstones()` query returns the record stamped >250ms before
+the query (background tick, not query-prune), flap 2 on repeat,
+reload clears, explicit unload records nothing. API:
+envelope + `stalled: true` only on the hung fixture +
+tombstone field round-trip. Core: `stalled` absent-default /
+skipped-when-false / present-when-true; tombstone round-trip.
+Review-fix additions: failed (tombstone-only) `pin` leaves flap
+at 2 after reload+die while tombstone-only `unload` clears
+record+flap (`Ok(true)`, next death reads 1; unknown id stays
+`Ok(false)`); `pin_for_state_restore` preserves flap (scheduler
+unit + gateway stored-pin reload reads flap 2, pin restored);
+entry-prune discovery increments `unacked_tombstone_count`
+(scheduler unit) and a **file-backed store gateway test** proves
+the next tick sweeps that death's `running` row while recording
+nothing new itself; self-`exit(3)` child tombstones with
+`exit_code = Some(3)`; in-use (`mark_in_use`) ticks accrue no
+probe streak.

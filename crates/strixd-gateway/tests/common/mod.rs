@@ -219,6 +219,8 @@ pub struct MockBackend {
     /// When set, `add_route` waits on this gate before
     /// registering (deterministic delayed-registration tests).
     add_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// Tombstone fixtures returned by `tombstones` (S-05).
+    tombstones: Vec<strixd_core::SlotTombstone>,
 }
 
 #[allow(dead_code)]
@@ -237,6 +239,7 @@ impl MockBackend {
             recipes: Vec::new(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
+            tombstones: Vec::new(),
         }
     }
 
@@ -251,6 +254,7 @@ impl MockBackend {
             recipes: Vec::new(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
+            tombstones: Vec::new(),
         }
     }
 
@@ -265,6 +269,7 @@ impl MockBackend {
             recipes: Vec::new(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
+            tombstones: Vec::new(),
         }
     }
 
@@ -282,6 +287,7 @@ impl MockBackend {
             recipes: Vec::new(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
+            tombstones: Vec::new(),
         }
     }
 
@@ -296,6 +302,7 @@ impl MockBackend {
             recipes: Vec::new(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
+            tombstones: Vec::new(),
         }
     }
 
@@ -313,6 +320,7 @@ impl MockBackend {
             recipes: Vec::new(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
+            tombstones: Vec::new(),
         }
     }
 
@@ -320,6 +328,13 @@ impl MockBackend {
     #[must_use]
     pub fn with_slots(mut self, slots: Vec<Slot>) -> Self {
         self.slots = Arc::new(Mutex::new(slots));
+        self
+    }
+
+    /// Sets the tombstone fixtures returned by `tombstones` (S-05).
+    #[must_use]
+    pub fn with_tombstones(mut self, tombstones: Vec<strixd_core::SlotTombstone>) -> Self {
+        self.tombstones = tombstones;
         self
     }
 
@@ -387,6 +402,11 @@ impl SlotBackend for MockBackend {
     fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
         let slots = Arc::clone(&self.slots);
         Box::pin(async move { slots.lock().expect("slots lock").clone() })
+    }
+
+    fn tombstones(&self) -> BackendFuture<Vec<strixd_core::SlotTombstone>> {
+        let tombstones = self.tombstones.clone();
+        Box::pin(async move { tombstones })
     }
 
     fn pin_slot(

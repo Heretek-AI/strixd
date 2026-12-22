@@ -399,6 +399,46 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
     )
 }
 
+/// `fake_backend_with` twin on the watchdog-interval
+/// constructor (S-05): tests drive the worker `select!` tick with
+/// short intervals instead of the 3s production default.
+fn fake_backend_with_watchdog_interval(
+    routes: Vec<Route>,
+    max_bytes: u64,
+    store: Option<Store>,
+    watchdog_interval: std::time::Duration,
+) -> SchedulerBackend {
+    let recipe = fake_recipe();
+    let mut recipes = HashMap::new();
+    recipes.insert(recipe.id.clone(), recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval(
+        MemoryBudget {
+            max_bytes,
+            reserve_bytes: 0,
+        },
+        fake_factory(),
+        routes,
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        store,
+        None,
+        watchdog_interval,
+    )
+}
+
+fn now_ms_for_watchdog_test() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
 /// Field collector for [`RecordingLayer`]: appends
 /// `name=value` pairs to the rendered warning line.
 struct Collector<'a>(&'a mut String);
@@ -877,6 +917,340 @@ async fn container_mode_launch_carries_configured_image() {
     assert_eq!(commands[0].mode, strixd_core::ExecutionMode::Container);
     drop(commands);
     drop(backend);
+}
+
+/// S-05 acceptance through the real worker loop: kill the fake
+/// child -> the background tick (50ms interval) tombstones it
+/// with NO further backend call in between (the tombstone's
+/// `died_at_ms` predates the first post-kill query by a wide
+/// margin — a query-prune stamp would land at query time);
+/// reload clears it; a repeat death increments the flap count;
+/// explicit unload of the live reload records no tombstone.
+#[tokio::test]
+async fn watchdog_tick_tombstones_killed_child_without_api_call() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let backend = fake_backend_with_watchdog_interval(
+        vec![Route {
+            alias: "fake-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        4 * 1024 * 1024 * 1024,
+        None,
+        std::time::Duration::from_millis(50),
+    );
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake slot");
+    let child_pid = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("live slot pid");
+
+    // Kill, then make NO backend call for several ticks.
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status()
+        .await
+        .expect("kill child");
+    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    let query_ms = now_ms_for_watchdog_test();
+    let tombstones = backend.tombstones().await;
+    assert_eq!(tombstones.len(), 1, "tick tombstone: {tombstones:?}");
+    let first = &tombstones[0];
+    assert_eq!(first.slot_id, "fake-model");
+    assert_eq!(first.recipe_id.as_deref(), Some("recipes/test"));
+    assert_eq!(first.pid, Some(child_pid));
+    assert_eq!(first.flap_count, 1);
+    assert_eq!(first.exit_signal, Some(9), "SIGKILL captured: {first:?}");
+    assert!(
+        first.died_at_ms < query_ms - 250,
+        "tombstone must predate the first post-kill query (tick, not \
+         query-prune): died_at={} query_at={query_ms}",
+        first.died_at_ms
+    );
+    assert!(
+        backend.list_slots().await.is_empty(),
+        "dead slot leaves the live list"
+    );
+
+    // Reload clears the tombstone (live wins)...
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("reload after death");
+    assert!(
+        backend.tombstones().await.is_empty(),
+        "reload must clear the tombstone"
+    );
+    let child_pid2 = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("reloaded slot pid");
+
+    // ...and a repeat death increments the flap count, again via
+    // the background tick alone.
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid2.to_string()])
+        .status()
+        .await
+        .expect("kill reloaded child");
+    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    let second_query_ms = now_ms_for_watchdog_test();
+    let tombstones2 = backend.tombstones().await;
+    assert_eq!(
+        tombstones2.len(),
+        1,
+        "second tick tombstone: {tombstones2:?}"
+    );
+    assert_eq!(tombstones2[0].flap_count, 2, "repeat death increments flap");
+    assert_eq!(tombstones2[0].pid, Some(child_pid2));
+    assert!(
+        tombstones2[0].died_at_ms < second_query_ms - 250,
+        "second tombstone must predates its first query: died_at={} query_at={second_query_ms}",
+        tombstones2[0].died_at_ms
+    );
+
+    // Reload once more, then explicit unload of the LIVE slot:
+    // an operator action, never a tombstone.
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("second reload");
+    assert_eq!(backend.tombstones().await.len(), 0, "tombstone cleared");
+    assert!(
+        backend
+            .unload_slot("fake-model")
+            .await
+            .expect("unload live"),
+        "live slot unloads"
+    );
+    assert!(
+        backend.tombstones().await.is_empty(),
+        "explicit unload must not tombstone"
+    );
+    assert_eq!(backend.list_slots().await.len(), 0, "no live slots left");
+    drop(backend);
+}
+
+/// Polls `backend.tombstones()` until non-empty (bounded) and
+/// returns them — the S-05 tick tests' discovery wait.
+async fn poll_tombstones(backend: &SchedulerBackend) -> Vec<strixd_core::SlotTombstone> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let tombstones = backend.tombstones().await;
+        if !tombstones.is_empty() {
+            return tombstones;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick never tombstoned the killed child"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// S-05 review M-3 end-to-end WITH a file-backed store: a death
+/// discovered by an ENTRY-POINT prune (`list_slots` command, not
+/// the tick) still gets its persisted `running` row swept by the
+/// NEXT tick — the tick that sweeps it records no new tombstone
+/// itself, so only the unacked-count signal can trigger the sweep.
+/// The 2s tick interval keeps the post-discovery window
+/// tick-free long enough to assert the row survives discovery,
+/// then disappears with no further backend call.
+#[tokio::test]
+async fn tick_sweeps_row_for_entry_prune_discovered_death() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("sweep-entry-prune");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend_with_watchdog_interval(
+        vec![Route {
+            alias: "fake-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+        std::time::Duration::from_secs(2),
+    );
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake slot");
+    let row = store
+        .get_slot("fake-model")
+        .await
+        .expect("get persisted slot")
+        .expect("load must persist a row");
+    assert_eq!(row.state, "running");
+    let child_pid = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("live slot pid");
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status()
+        .await
+        .expect("kill child");
+
+    // Entry-point discovery: `list_slots` prunes the corpse (the
+    // death is recorded by the ListSlots command, not by a tick).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !backend.list_slots().await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "entry prune never discovered the death"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(backend.tombstones().await.len(), 1);
+    // Not yet swept: the next tick boundary has not fired (2s
+    // interval; we are well inside the first window after load).
+    let row = store
+        .get_slot("fake-model")
+        .await
+        .expect("get persisted slot after entry prune");
+    assert!(
+        row.as_ref().is_some_and(|record| record.state == "running"),
+        "row must survive entry-prune discovery until the next tick: {row:?}"
+    );
+
+    // No further backend calls: the next tick (which records no
+    // new tombstone) sweeps the row via the unacked count.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if store
+            .get_slot("fake-model")
+            .await
+            .expect("poll row")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "next tick never swept the entry-prune-discovered death's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-05 review M-2 end-to-end: a reload that inherits its pin
+/// from the persisted row uses state-restoration pinning (not
+/// operator pinning), so the flap count survives: die (flap 1) ->
+/// reload with stored pin -> die again reads flap 2, never 1.
+#[tokio::test]
+async fn stored_pin_restore_on_reload_preserves_flap_count() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("restore-flap");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let backend = fake_backend_with_watchdog_interval(
+        vec![Route {
+            alias: "fake-model".to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        }],
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+        std::time::Duration::from_millis(50),
+    );
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake slot");
+    assert!(backend.pin_slot("fake-model", true).await.expect("pin"));
+    let child_pid = backend
+        .list_slots()
+        .await
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("live slot pid");
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid.to_string()])
+        .status()
+        .await
+        .expect("kill child");
+    let tombstones = poll_tombstones(&backend).await;
+    assert_eq!(tombstones[0].flap_count, 1);
+
+    // The tick sweep deletes the pinned `running` row with the
+    // death (wait for that sweep to actually land — the tombstone
+    // poll above can return from an entry-prune before the tick
+    // acks/sweeps, and a row inserted now would be swept with it).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while store
+        .get_slot("fake-model")
+        .await
+        .expect("poll row")
+        .is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick sweep never deleted the dead slot's row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // Re-stamp a reconciled-style pinned row (the same shape boot
+    // reconciliation leaves) so the reload's stored-pin restore
+    // path fires.
+    store
+        .upsert_slot(&strixd_store::SlotRecord {
+            id: "fake-model".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            engine: "llama-cpp".to_string(),
+            state: "running".to_string(),
+            pinned: true,
+            estimated_ram_bytes: 1024 * 1024 * 1024,
+            pid: Some(999_999),
+            last_used_at_unix_ms: 1_700_000_100_000,
+            created_at: 1_700_000_000_000,
+            failure_reason: None,
+        })
+        .await
+        .expect("insert reconciled-style pinned row");
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("reload with stored pin");
+    let live = backend.list_slots().await;
+    assert!(
+        live.iter()
+            .any(|slot| slot.id == "fake-model" && slot.pinned),
+        "stored pin must be restored on reload: {live:?}"
+    );
+    let child_pid2 = live
+        .iter()
+        .find(|slot| slot.id == "fake-model")
+        .and_then(|slot| slot.pid)
+        .expect("reloaded pid");
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &child_pid2.to_string()])
+        .status()
+        .await
+        .expect("kill reloaded child");
+    let tombstones2 = poll_tombstones(&backend).await;
+    assert_eq!(
+        tombstones2[0].flap_count, 2,
+        "state-restoration pin must not reset flap (M-2)"
+    );
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// S-02 end-to-end through the gateway worker: a `Recipe` with
