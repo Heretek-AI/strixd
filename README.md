@@ -18,9 +18,11 @@ containers/LXC), the maintainer scripts are guarded no-ops and the
 install still succeeds; start the service by your environment's means.
 
 The service runs as a systemd `DynamicUser` named `strixd` (no static
-account is created; needs systemd ≥ 237) with `SupplementaryGroups=render
-video` for `/dev/kfd` and `/dev/dri` access. Paths under the system
-service:
+account is created; needs systemd ≥ 244 — the release the man page
+annotates for `$STATE_DIRECTORY` / `$CONFIGURATION_DIRECTORY`, which
+the CLI honors ahead of the XDG/HOME paths; the unit also sets those
+variables explicitly) with `SupplementaryGroups=render video` for
+`/dev/kfd` and `/dev/dri` access. Paths under the system service:
 
 | Purpose | Path |
 | --- | --- |
@@ -38,7 +40,8 @@ service:
 > [Service]
 > ExecStart=
 > ExecStart=/usr/bin/strixd serve --bind 0.0.0.0:8080
-> EnvironmentFile=/etc/strixd/strixd.env   # STRIXD_API_KEYS=… (root-only)
+> # STRIXD_API_KEYS=… (root-only)
+> EnvironmentFile=/etc/strixd/strixd.env
 > ```
 
 > **Container mode limitation:** `execution_mode = "container"`
@@ -66,8 +69,24 @@ when systemd sets them.
 Migration note: this system service is the fresh-install path. Data
 from an earlier user-mode run (`~/.config/strixd`, `~/.local/share/strixd`)
 is **not** migrated automatically and keeps working in user mode; copy
-it manually (database to `/var/lib/strixd/`, config to `/etc/strixd/`)
-if you want the service to pick it up.
+it manually if you want the service to pick it up. Do **not** copy the
+database files while either daemon is running: the store uses SQLite
+WAL (`journal_mode=WAL`), so committed records can live only in
+`strixd.db-wal` until a checkpoint/close, and the package auto-starts
+the destination service, whose open database must not be overwritten.
+Safe sequence:
+
+1. Stop the user-mode `strixd serve` process. A clean shutdown closes
+   the database and checkpoints the WAL; alternatively, while it is
+   stopped (or with `sqlite3` available) take a consistent snapshot
+   with a SQLite backup, e.g.
+   `sqlite3 ~/.local/share/strixd/strixd.db ".backup /tmp/strixd.db"`.
+2. Stop the system service if it is installed and running
+   (`sudo systemctl stop strixd`) — the package enables and starts it.
+3. Copy the database to `/var/lib/strixd/strixd.db` and the config to
+   `/etc/strixd/config.toml`.
+4. Start the system service (`sudo systemctl start strixd`) only after
+   the copy is complete.
 
 ## Quick Start (Development)
 

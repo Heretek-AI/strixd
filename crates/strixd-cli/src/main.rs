@@ -233,6 +233,21 @@ fn effective_tier_store(config: &StrixdConfig, state_directory: Option<&OsString
     tier_store
 }
 
+/// Effective `serve` config (S-17): the remapped Tier Store applied
+/// to `config`, then re-validated. The remap can collide the two
+/// tier roots (omitted `model_dir` + `nvme_tier_dir` at
+/// `$STATE_DIRECTORY/models`), which the pre-remap validation in
+/// `load_or_default` cannot see; both tiers would then share one
+/// destination namespace.
+fn effective_serve_config(
+    mut config: StrixdConfig,
+    state_directory: Option<&OsString>,
+) -> Result<StrixdConfig, String> {
+    config.tier_store = effective_tier_store(&config, state_directory);
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
 /// First non-empty comma-separated entry of an env value.
 fn first_env_key(value: Option<&str>) -> Option<String> {
     value.and_then(|raw| {
@@ -786,14 +801,17 @@ async fn run_serve(bind: &str) -> Result<()> {
     // env bootstrap (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN` /
     // `STRIXD_ALLOWED_ORIGINS`), and the runners registry URL
     // from `STRIXD_RUNNERS_URL`.
-    let mut file_config = load_config()
+    let loaded_config = load_config()
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
     // S-17 system service model: an unset Tier Store model_dir
     // resolves under $STATE_DIRECTORY (/var/lib/strixd/models);
-    // explicit config and user-mode runs are unchanged.
+    // explicit config and user-mode runs are unchanged. The
+    // remapped config is re-validated before anything is built
+    // from it: the remap can collide the tier roots (see
+    // `effective_serve_config`).
     let state_directory = std::env::var_os("STATE_DIRECTORY");
-    let tier_store = effective_tier_store(&file_config, state_directory.as_ref());
-    file_config.tier_store = tier_store;
+    let file_config = effective_serve_config(loaded_config, state_directory.as_ref())
+        .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
     let bind_addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid bind address {bind}: {error}"))?;
@@ -1609,6 +1627,37 @@ mod tests {
         assert_eq!(
             effective_tier_store(&default_config, Some(&empty)).model_dir,
             strixd_core::default_model_dir()
+        );
+    }
+
+    #[test]
+    fn effective_serve_config_rejects_remap_colliding_tier_roots() {
+        let state = OsString::from("/var/lib/strixd");
+        // Omitted model_dir (compiled default) + nvme_tier_dir at the
+        // remap target: the loaded config validates (roots differ),
+        // but after the S-17 remap both roots are
+        // /var/lib/strixd/models, violating the distinct-root rule.
+        let mut colliding = StrixdConfig::default();
+        colliding.tier_store.nvme_tier_dir = Some(PathBuf::from("/var/lib/strixd/models"));
+        colliding.validate().expect("pre-remap config validates");
+        let error = effective_serve_config(colliding, Some(&state))
+            .expect_err("remap-colliding config must be rejected");
+        assert!(
+            error.contains("must differ from tier_store.model_dir"),
+            "unexpected error: {error}"
+        );
+        // Distinct effective roots stay valid and still remap.
+        let mut distinct = StrixdConfig::default();
+        distinct.tier_store.nvme_tier_dir = Some(PathBuf::from("/var/lib/strixd/nvme-tiers"));
+        let effective = effective_serve_config(distinct, Some(&state))
+            .expect("distinct effective roots must validate");
+        assert_eq!(
+            effective.tier_store.model_dir,
+            PathBuf::from("/var/lib/strixd/models")
+        );
+        assert_eq!(
+            effective.tier_store.nvme_tier_dir,
+            Some(PathBuf::from("/var/lib/strixd/nvme-tiers"))
         );
     }
 
