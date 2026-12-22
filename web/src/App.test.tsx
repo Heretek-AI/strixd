@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { formatMemoryGiB } from "./App";
 import {
   assertSameOriginPath,
   buildSystemMessage,
@@ -28,6 +27,7 @@ import {
   totalEstimatedBytes,
   validateGateReportPayload,
 } from "./api";
+import { formatMemoryGiB } from "./views/DashboardView";
 
 describe("isValidToken", () => {
   test("accepts printable ASCII tokens, rejects whitespace/control/oversize", () => {
