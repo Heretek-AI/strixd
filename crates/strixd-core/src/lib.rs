@@ -1228,7 +1228,25 @@ impl RecipeCatalog {
             let v2 = path.join("catalog-v2.json");
             match fs::metadata(&v2) {
                 Ok(v2_metadata) if v2_metadata.is_file() => v2,
-                _ => path.join("catalog.json"),
+                // Present-but-not-a-regular-file (broken symlink,
+                // directory, fifo…) must NOT silently fall back
+                // to v1 — that would downgrade the catalog
+                // invisibly. Only genuine absence falls back.
+                Ok(_v2_metadata) => {
+                    return Err(validation(format!(
+                        "catalog-v2.json is present but is not a regular file: {}",
+                        v2.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    path.join("catalog.json")
+                }
+                Err(error) => {
+                    return Err(CoreError::CatalogIo {
+                        path: v2.clone(),
+                        source: error,
+                    });
+                }
             }
         } else if metadata.is_file() {
             path.to_path_buf()
@@ -3505,6 +3523,15 @@ vision = true
         let fallback = RecipeCatalog::load_from_path(&dir).expect("load by dir");
         assert_eq!(fallback.schema, CATALOG_SCHEMA);
         assert_eq!(fallback.tunes.len(), 0);
+        // Present-but-not-a-file v2 (a directory squatting the
+        // name) must error, never silently downgrade to v1.
+        fs::create_dir(&v2_file).expect("mkdir v2 impostor");
+        let err = RecipeCatalog::load_from_path(&dir)
+            .expect_err("non-file catalog-v2.json must not fall back");
+        assert!(
+            err.to_string().contains("catalog-v2.json"),
+            "error names the v2 path: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
