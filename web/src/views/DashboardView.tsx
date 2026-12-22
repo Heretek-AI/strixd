@@ -16,7 +16,11 @@ import {
   totalEstimatedBytes,
   unloadSlot,
 } from "../api";
+import { viewHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
+import { ConfirmButton } from "../ui/ConfirmButton";
+import { EmptyState } from "../ui/EmptyState";
+import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
 import { QueryError } from "./QueryError";
 
 export function formatMemoryGiB(bytes: number): string {
@@ -125,7 +129,42 @@ function TelemetryPanel({ snapshot }: { snapshot: TelemetrySnapshot | null }) {
     <section aria-label="Telemetry" className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
       <h3 className="font-medium">Telemetry</h3>
       {snapshot === null ? (
-        <p className="mt-2 text-sm text-zinc-400">Waiting for telemetry…</p>
+        <SkeletonRegion label="Waiting for telemetry…">
+          <div className="mt-4 grid gap-4" aria-hidden="true">
+            <div>
+              <div className="flex items-baseline justify-between gap-2">
+                <SkeletonBlock className="h-4 w-10" />
+                <SkeletonBlock className="h-4 w-32" />
+              </div>
+              <SkeletonBlock className="mt-2 h-2 rounded-full" />
+            </div>
+            <div>
+              <div className="flex items-baseline justify-between gap-2">
+                <SkeletonBlock className="h-4 w-10" />
+                <SkeletonBlock className="h-4 w-32" />
+              </div>
+              <SkeletonBlock className="mt-2 h-2 rounded-full" />
+            </div>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-4">
+              <div>
+                <SkeletonBlock className="h-4 w-16" />
+                <SkeletonBlock className="mt-1 h-5 w-12" />
+              </div>
+              <div>
+                <SkeletonBlock className="h-4 w-16" />
+                <SkeletonBlock className="mt-1 h-5 w-12" />
+              </div>
+              <div>
+                <SkeletonBlock className="h-4 w-20" />
+                <SkeletonBlock className="mt-1 h-5 w-12" />
+              </div>
+              <div>
+                <SkeletonBlock className="h-4 w-16" />
+                <SkeletonBlock className="mt-1 h-5 w-16" />
+              </div>
+            </dl>
+          </div>
+        </SkeletonRegion>
       ) : (
         <div className="mt-4 grid gap-4">
           <MetricBar
@@ -229,14 +268,46 @@ function SlotCard({ slot }: { slot: Slot }) {
         >
           {slot.pinned ? "Unpin" : "Pin"}
         </button>
-        <button
-          type="button"
+        <ConfirmButton
+          label="Unload"
+          confirmLabel={`Unload Slot ${slot.id}?`}
+          consequence="Stops the Engine process now; the Recipe stays in the catalog and can load again on the next request."
           disabled={unloadMutation.isPending}
-          onClick={() => unloadMutation.mutate()}
+          onConfirm={() => unloadMutation.mutate()}
           className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-        >
-          Unload
-        </button>
+        />
+      </div>
+    </article>
+  );
+}
+function SlotCardSkeleton() {
+  return (
+    <article className="rounded-lg border border-zinc-800 bg-zinc-900 p-4" aria-hidden="true">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SkeletonBlock className="h-6 w-32" />
+        <SkeletonBlock className="h-5 w-16 rounded-full" />
+      </div>
+      <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+        <div>
+          <SkeletonBlock className="h-4 w-12" />
+          <SkeletonBlock className="mt-1 h-5 w-24" />
+        </div>
+        <div>
+          <SkeletonBlock className="h-4 w-12" />
+          <SkeletonBlock className="mt-1 h-5 w-24" />
+        </div>
+        <div>
+          <SkeletonBlock className="h-4 w-28" />
+          <SkeletonBlock className="mt-1 h-5 w-16" />
+        </div>
+        <div>
+          <SkeletonBlock className="h-4 w-12" />
+          <SkeletonBlock className="mt-1 h-5 w-20" />
+        </div>
+      </dl>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <SkeletonBlock className="h-8 w-14 rounded-md" />
+        <SkeletonBlock className="h-8 w-20 rounded-md" />
       </div>
     </article>
   );
@@ -256,7 +327,9 @@ export function DashboardView() {
       <h2 className="text-xl font-semibold">Dashboard</h2>
 
       {doctorQuery.isPending ? (
-        <p className="mt-4 text-sm text-zinc-400">Loading Doctor report…</p>
+        <SkeletonRegion label="Loading Doctor report…" className="mt-4">
+          <SkeletonBlock className="h-14 w-full rounded-lg border border-zinc-800 bg-zinc-800/60" />
+        </SkeletonRegion>
       ) : null}
       {doctorQuery.isError ? (
         <div className="mt-4">
@@ -281,7 +354,13 @@ export function DashboardView() {
         >
           <h3 className="font-medium">Memory Budget</h3>
           {slotsQuery.isPending ? (
-            <p className="mt-2 text-sm text-zinc-400">Loading Slots…</p>
+            <SkeletonRegion label="Loading Slots…" className="mt-2">
+              <div className="grid gap-2" aria-hidden="true">
+                <SkeletonBlock className="h-5 w-56" />
+                <SkeletonBlock className="h-5 w-full" />
+                <SkeletonBlock className="h-5 w-3/4" />
+              </div>
+            </SkeletonRegion>
           ) : null}
           {slotsQuery.isError ? (
             <div className="mt-3">
@@ -307,7 +386,16 @@ export function DashboardView() {
       </div>
 
       <h3 className="mt-8 text-lg font-medium">Slots</h3>
-      {slotsQuery.isPending ? <p className="mt-3 text-sm text-zinc-400">Loading Slots…</p> : null}
+      {slotsQuery.isPending ? (
+        <SkeletonRegion label="Loading Slot list" className="mt-4">
+          {/* One skeleton card: the loaded Slot count is unknown while
+              pending, and a single row matches the first loaded row's
+              height at every viewport (no CLS pending -> loaded). */}
+          <div className="grid gap-4 md:grid-cols-2">
+            <SlotCardSkeleton />
+          </div>
+        </SkeletonRegion>
+      ) : null}
       {slotsQuery.isError ? (
         <div className="mt-3">
           <QueryError
@@ -317,7 +405,19 @@ export function DashboardView() {
         </div>
       ) : null}
       {slotsQuery.data !== undefined && slots.length === 0 ? (
-        <p className="mt-3 text-sm text-zinc-400">No Slots are loaded.</p>
+        <EmptyState
+          title="No Slots are loaded."
+          detail="A Slot loads when a request needs a Recipe's Engine."
+          action={
+            <a
+              href={viewHref("models")}
+              className="inline-block rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
+            >
+              Browse Recipes
+            </a>
+          }
+          className="mt-3"
+        />
       ) : null}
       <div className="mt-4 grid gap-4 md:grid-cols-2">
         {slots.map((slot) => (

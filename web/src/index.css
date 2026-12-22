@@ -1,1 +1,31 @@
 @import "tailwindcss";
+
+/* S-23 (issue #48) web safety/a11y pack. The app is dark-only (no
+   light-theme toggle exists), so `color-scheme: dark` keeps native
+   scrollbars and form controls matched to the zinc-900 surfaces. */
+:root {
+  color-scheme: dark;
+  /* sky-400: the accent already used for links/progress in the UI
+     (Tailwind v4 exposes it as --color-sky-400; hex is the same
+     color as a fallback if the token is absent). */
+  --focus-ring: var(--color-sky-400, #38bdf8);
+}
+
+/* Visible keyboard focus on every interactive element. This only
+   ADDS an outline for :focus-visible; no outline is removed
+   anywhere, so mouse focus styling is unchanged. */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

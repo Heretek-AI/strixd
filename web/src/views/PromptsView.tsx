@@ -3,6 +3,8 @@ import { type FormEvent, useState } from "react";
 import { createPrompt, deletePrompt, getPrompt, listPrompts, updatePrompt } from "../api";
 import { promptHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
+import { ConfirmButton } from "../ui/ConfirmButton";
+import { EmptyState } from "../ui/EmptyState";
 import { previewText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
@@ -17,7 +19,6 @@ export function PromptsView() {
   const [body, setBody] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -33,7 +34,6 @@ export function PromptsView() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deletePrompt(id),
     onSuccess: async () => {
-      setConfirmDeleteId(null);
       await queryClient.invalidateQueries({ queryKey: ["prompts"] });
     },
   });
@@ -102,7 +102,7 @@ export function PromptsView() {
         </div>
       ) : null}
       {promptsQuery.data !== undefined && prompts.length === 0 ? (
-        <p className="mt-6 text-sm text-zinc-400">No prompts yet. Create one below.</p>
+        <EmptyState title="No prompts yet." detail="Create one below." className="mt-6" />
       ) : null}
 
       <div className="mt-6 grid gap-4 md:grid-cols-2">
@@ -132,33 +132,14 @@ export function PromptsView() {
               >
                 Edit
               </button>
-              {confirmDeleteId === prompt.id ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={deleteMutation.isPending}
-                    onClick={() => deleteMutation.mutate(prompt.id)}
-                    className="rounded-md bg-red-900 px-3 py-1.5 text-sm font-medium text-red-100 hover:bg-red-800 disabled:opacity-50"
-                  >
-                    Confirm delete
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteId(null)}
-                    className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
-                  >
-                    Cancel
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteId(prompt.id)}
-                  className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
-                >
-                  Delete
-                </button>
-              )}
+              <ConfirmButton
+                label="Delete"
+                confirmLabel={`Delete prompt ${prompt.title}?`}
+                consequence="Deletes this Prompt Library entry permanently."
+                disabled={deleteMutation.isPending}
+                onConfirm={() => deleteMutation.mutate(prompt.id)}
+                className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+              />
             </div>
           </article>
         ))}

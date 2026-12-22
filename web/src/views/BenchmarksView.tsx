@@ -16,6 +16,7 @@ import {
   validateGateReportPayload,
 } from "../api";
 import { errorMessage } from "../lib/errors";
+import { EmptyState } from "../ui/EmptyState";
 import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
@@ -543,7 +544,11 @@ function PastBenchmarksPanel() {
         </div>
       ) : null}
       {benchmarksQuery.data !== undefined && benchmarks.length === 0 ? (
-        <p className="mt-3 text-sm text-zinc-400">No benchmark runs yet.</p>
+        <EmptyState
+          title="No benchmark runs yet."
+          detail="Run a benchmark above to record TTFT and decode measurements."
+          className="mt-3"
+        />
       ) : null}
       {benchmarks.length > 0 ? (
         <div className="mt-4 overflow-x-auto rounded-lg border border-zinc-800">

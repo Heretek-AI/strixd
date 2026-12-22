@@ -185,12 +185,21 @@ interface MockApiOverrides {
   telemetry?: TelemetrySnapshot;
   completionText?: string;
   slotLogLines?: string[];
+  /// S-23: delay the GET /api/v1/slots response so specs can observe
+  /// the Dashboard slot-list skeleton before data arrives (CLS check).
+  slotsDelayMs?: number;
 }
 
 export interface MockApiHandle {
   /// `METHOD /pathname` for every gateway request with no stub.
   /// The guard fixture asserts this stays empty in every spec.
   readonly unmocked: string[];
+  /// S-23: Slot ids passed to DELETE /api/v1/slots/<id> (Unload).
+  readonly unloadedSlots: string[];
+  /// S-23: aliases passed to POST /api/v1/routes.
+  readonly createdRouteAliases: string[];
+  /// S-23: sources passed to POST /api/v1/downloads.
+  readonly createdDownloadSources: string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -252,7 +261,15 @@ export async function installMockApi(
   page: Page,
   overrides: MockApiOverrides = {},
 ): Promise<MockApiHandle> {
-  const handle: MockApiHandle = { unmocked: [] };
+  const handle: MockApiHandle = {
+    unmocked: [],
+    unloadedSlots: [],
+    createdRouteAliases: [],
+    createdDownloadSources: [],
+  };
+  // Mutable so a DELETE (Unload) removes the Slot from later GETs,
+  // like the real gateway (S-23 confirm-flow specs assert it is gone).
+  const slotsState: Slot[] = [...(overrides.slots ?? defaultSlots)];
   const chats: ChatRecord[] = [...(overrides.chats ?? [defaultChat])];
   const routes: RouteList = [
     ...(overrides.routes ?? [{ alias: SMOKE_ROUTE_ALIAS, recipe_ids: ["recipe-smoke"] }]),
@@ -303,8 +320,11 @@ export async function installMockApi(
 
   const handleSlotsList: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/slots" && ctx.method === "GET") {
+      if (overrides.slotsDelayMs !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, overrides.slotsDelayMs));
+      }
       const envelope: SlotsEnvelope = {
-        slots: overrides.slots ?? defaultSlots,
+        slots: slotsState,
         tombstones: overrides.tombstones ?? [],
       };
       await fulfillJson(ctx.route, envelope);
@@ -331,7 +351,13 @@ export async function installMockApi(
       return true;
     }
     if (segIs(ctx, "slots", 4) && ctx.method === "DELETE") {
-      const unloadAck: UnloadAck = { id: ctx.seg[3] ?? "", unloaded: true };
+      const slotId = ctx.seg[3] ?? "";
+      handle.unloadedSlots.push(slotId);
+      const index = slotsState.findIndex((slot) => slot.id === slotId);
+      if (index >= 0) {
+        slotsState.splice(index, 1);
+      }
+      const unloadAck: UnloadAck = { id: slotId, unloaded: true };
       await fulfillJson(ctx.route, unloadAck);
       return true;
     }
@@ -364,6 +390,7 @@ export async function installMockApi(
         alias: created.alias,
         recipe_ids: created.recipe_ids as string[],
       };
+      handle.createdRouteAliases.push(created.alias);
       routes.push(createdRoute);
       await fulfillJson(ctx.route, createdRoute);
       return true;
@@ -389,6 +416,7 @@ export async function installMockApi(
         created_at: FIXED_TS,
         updated_at: FIXED_TS,
       };
+      handle.createdDownloadSources.push(created.source);
       await fulfillJson(ctx.route, created);
       return true;
     }
@@ -539,6 +567,10 @@ export async function installMockApi(
       return true;
     }
     if (ctx.method === "DELETE") {
+      const index = prompts.findIndex((prompt) => prompt.id === promptId);
+      if (index >= 0) {
+        prompts.splice(index, 1);
+      }
       const promptDeleteAck: DeleteAck = { id: promptId, deleted: true };
       await fulfillJson(ctx.route, promptDeleteAck);
       return true;
