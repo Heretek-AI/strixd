@@ -4322,7 +4322,7 @@ cargo test — see commit report.
 
 SCOPE DECISION: S-28 is conditional on a settings-write
 decision and S-25 (Assignments) is BLOCKED by the ADR-0005 gate
-(Depth-0 decision pending, see S-58 above). This slice builds
+(gate lifted by the 2026-12-22 acceptance recorded below). This slice builds
 only the write SEAM for the existing config surface, designed
 store-agnostic so S-25 can reuse it for assignment files: no
 new settings UI, no Assignment code. The two endpoints below
@@ -4393,3 +4393,18 @@ ignored by load; comment preservation; audit row for PUT
 only. Known semantics: external edits after boot conflict
 until restart (optimistic concurrency against the boot base —
 coherent with the restart-required world).
+
+**Acceptance (2026-12-22, user decision via Depth-0):**
+ADR-0005 flipped Proposed → Accepted with all six open
+questions resolved to the ADR recommendations (sentinel home
+= Tune; `Tune.engine` nullable-any; `extra_args` override =
+replace-whole-vector; `/v1/models` identity = Assignment
+name; `tunes[]` embedded in `catalog.v2`; reserved toggle
+names `vision`/`speculation`/`enable_thinking` adopted now,
+semantics per-Engine in S-26/S-27). The §4 glossary diff is
+applied verbatim to `GLOSSARY.md` (Recipe slimmed; Tune and
+Assignment added; Route → one Assignment; Slot unchanged)
+and the drift pin in `scripts/check-drift.py` updated in
+lockstep (`ce55f6f1…c04e`); sibling repos receive identical
+text via their leads (Depth-0 relay; not edited here). S-25,
+S-26, and S-27 are unblocked.
