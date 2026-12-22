@@ -20,10 +20,15 @@ permissions:
   contents: read
 
 concurrency:
-  # Group by the requested tag so distinct dispatched releases do
-  # not replace each other's pending runs; push and dispatch runs
-  # for the same tag still share one group.
-  group: release-${{ inputs.tag || github.ref_name }}
+  # One shared group for every tag: the policy job snapshots
+  # github_latest BEFORE the build, and publication applies that
+  # snapshot afterwards. Per-tag groups would let an older-line run
+  # (v1.2.9) evaluate policy, then publish --latest=true after a
+  # newer line (v1.3.0) already published, displacing it. Sharing
+  # one group with cancel-in-progress: false serializes policy
+  # evaluation + publication across tags; a same-tag push/dispatch
+  # pair serializes exactly as it did under per-tag groups.
+  group: release-publish
   cancel-in-progress: false
 
 jobs:
@@ -50,9 +55,14 @@ jobs:
       pointer_reason: ${{ steps.policy.outputs.pointer_reason }}
       current_stable: ${{ steps.policy.outputs.current_stable }}
     steps:
+      # Deliberately NO ref override: the policy loader and
+      # scripts/release-policy.py must load from the WORKFLOW
+      # revision, not the requested tag. A dispatch may target a tag
+      # that predates scripts/release-policy.py; checking that tag
+      # out here would delete the loader before it can evaluate it.
+      # Only the build/publish jobs pin their checkout to the tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag }}
           persist-credentials: false
 
       - name: Evaluate release policy on tag
@@ -76,6 +86,7 @@ jobs:
           current_stable="$(RELEASE_TAGS="$stable_tags" python3 - <<'PY'
           import importlib.util
           import os
+          import sys
           from pathlib import Path
 
           spec = importlib.util.spec_from_file_location(
@@ -83,6 +94,11 @@ jobs:
           )
           assert spec is not None and spec.loader is not None
           module = importlib.util.module_from_spec(spec)
+          # Register before exec: release-policy.py uses postponed
+          # annotations + @dataclass, whose field processing looks
+          # up the defining module in sys.modules (AttributeError
+          # on Python 3.11-3.13 without this; see test_release_policy.py).
+          sys.modules[spec.name] = module
           spec.loader.exec_module(module)
 
           best_tag = ""
@@ -451,7 +467,12 @@ jobs:
               errors.append("SHA256SUMS.txt missing from the published asset set")
           else:
               for line in sums_path.read_text(encoding="utf-8").splitlines():
-                  match = re.fullmatch(r"([0-9a-f]{64})[ *](.+)", line)
+                  # sha256sum emits "<digest>  <name>" (text) or
+                  # "<digest> *<name>" (binary): the delimiter is
+                  # TWO characters (space + marker). Consume both,
+                  # or the captured filename gains a leading space
+                  # or '*' and never matches the downloaded set.
+                  match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
                   if match is None:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
@@ -465,10 +486,11 @@ jobs:
               )
 
           for name, path in sorted(downloaded.items()):
-              if name == "SHA256SUMS.txt":
-                  continue
               actual = hashlib.sha256(path.read_bytes()).hexdigest()
-              if name in sums and sums[name] != actual:
+              # SHA256SUMS.txt is excluded only from comparison
+              # against the entries inside itself; EVERY asset,
+              # the checksum file included, must match its API digest.
+              if name != "SHA256SUMS.txt" and name in sums and sums[name] != actual:
                   errors.append(f"{name}: sha256 {actual} != SHA256SUMS.txt {sums[name]}")
               if name in api_digests and api_digests[name] != actual:
                   errors.append(f"{name}: sha256 {actual} != API digest {api_digests[name]}")
