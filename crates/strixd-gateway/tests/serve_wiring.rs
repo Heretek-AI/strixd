@@ -1882,3 +1882,684 @@ async fn cancelled_create_with_delayed_registration_then_successor_wins() {
 
     handle.abort();
 }
+
+// ---------------------------------------------------------------------------
+// S-29 command-lane tests: a gated-health load of A must not block
+// commands for other Slots. The fake engine answers `/health` (and
+// `/v1/models`) only once its per-slot gate file exists; the
+// adapter derives the gate path from the sanitized slot name.
+// ---------------------------------------------------------------------------
+
+/// Child loopback engine gated on a file: `503` until the gate
+/// file (argv[2]) exists, then healthy like `ENGINE_SCRIPT`.
+const GATED_ENGINE_SCRIPT: &str = r#"
+import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+gate = sys.argv[2]
+with open(sys.argv[3], "w") as fh:
+    fh.write(str(os.getpid()))
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if not os.path.exists(gate):
+            body = b"gated"
+            self.send_response(503)
+        elif self.path.startswith("/v1/models"):
+            body = b'{"object":"list","data":[{"id":"fixture-model","object":"model"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+        else:
+            body = b"ok"
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        body = (
+            b'{"id":"chatcmpl-fixture","object":"chat.completion","created":0,'
+            b'"model":"fixture-model","choices":[{"index":0,"message":'
+            b'{"role":"assistant","content":"fixture hello"},'
+            b'"finish_reason":"stop"}],"usage":{"prompt_tokens":1,'
+            b'"completion_tokens":1,"total_tokens":2}}'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+
+/// Adapter whose engine stays unhealthy until `<slot>.gate`
+/// appears in `gate_dir`; factory constructions are counted.
+struct GatedAdapter {
+    engine: Engine,
+    gate_dir: PathBuf,
+}
+
+impl EngineAdapter for GatedAdapter {
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "python3"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        format!("http://{host}:{port}/health")
+    }
+
+    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
+        ReadinessProbeKind::ModelsNonEmpty
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        let gate = self.gate_dir.join(format!("{}.gate", req.slot_name));
+        let pid_file = self.gate_dir.join(format!("{}.pid", req.slot_name));
+        Ok(LaunchCommand {
+            program: "python3".to_string(),
+            args: vec![
+                "-c".to_string(),
+                GATED_ENGINE_SCRIPT.to_string(),
+                req.port.to_string(),
+                gate.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+            env: Vec::new(),
+            mode: req.mode,
+            container_image: req.container_image.clone(),
+            container_name: None,
+        })
+    }
+}
+
+fn gated_factory(
+    gate_dir: PathBuf,
+    builds: Arc<std::sync::atomic::AtomicUsize>,
+) -> strixd_runtime::AdapterFactory {
+    use std::sync::atomic::Ordering;
+    Arc::new(move |engine| {
+        builds.fetch_add(1, Ordering::SeqCst);
+        Box::new(GatedAdapter {
+            engine,
+            gate_dir: gate_dir.clone(),
+        }) as Box<dyn EngineAdapter>
+    })
+}
+
+/// Builds a gated-health backend (S-29 lane tests): short
+/// watchdog tick, caller-chosen health window, huge budget so
+/// every alias gets its own lane without eviction.
+fn gated_backend(
+    routes: Vec<Route>,
+    store: Option<Store>,
+    gate_dir: PathBuf,
+    builds: Arc<std::sync::atomic::AtomicUsize>,
+    health_timeout: std::time::Duration,
+    health_interval: std::time::Duration,
+) -> Arc<SchedulerBackend> {
+    let recipe = fake_recipe();
+    let mut recipes = HashMap::new();
+    recipes.insert(recipe.id.clone(), recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    Arc::new(
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
+            MemoryBudget {
+                max_bytes: 200 * 1024 * 1024 * 1024,
+                reserve_bytes: 0,
+            },
+            gated_factory(gate_dir, builds),
+            routes,
+            recipes,
+            model_paths,
+            strixd_core::ExecutionMode::Native,
+            None,
+            strixd_core::Channel::Nightly,
+            store,
+            None,
+            std::time::Duration::from_millis(50),
+            health_timeout,
+            health_interval,
+        ),
+    )
+}
+
+fn lane_routes(aliases: &[&str]) -> Vec<Route> {
+    aliases
+        .iter()
+        .map(|alias| Route {
+            alias: (*alias).to_string(),
+            recipe_ids: vec!["recipes/test".to_string()],
+        })
+        .collect()
+}
+
+/// Opens one slot's health gate.
+fn release_lane_gate(gate_dir: &std::path::Path, alias: &str) {
+    std::fs::write(gate_dir.join(format!("{alias}.gate")), b"").expect("release lane gate");
+}
+
+/// Polls `list_slots` until `slot_id` appears (pending counts).
+async fn wait_lane_listed(backend: &SchedulerBackend, slot_id: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if backend
+            .list_slots()
+            .await
+            .iter()
+            .any(|slot| slot.id == slot_id)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slot {slot_id} never appeared in list_slots"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Polls the fake engine's pidfile (pending snapshots carry no
+/// pid — supervisor snapshots emit only on transitions) and
+/// returns the child pid.
+async fn wait_lane_child_pid(gate_dir: &std::path::Path, alias: &str) -> u32 {
+    let pid_file = gate_dir.join(format!("{alias}.pid"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+            && pid > 0
+        {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lane child pidfile never appeared for {alias}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Polls until the slot's live pid is observable (pending
+/// snapshot drained) and returns it.
+async fn wait_lane_pid(backend: &SchedulerBackend, slot_id: &str) -> u32 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(pid) = backend
+            .list_slots()
+            .await
+            .iter()
+            .find(|slot| slot.id == slot_id)
+            .and_then(|slot| slot.pid)
+        {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slot {slot_id} pid never became observable"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// S-29 acceptance 1+6: A's gated load in flight — B's
+/// list/pin/touch and the HTTP slots list complete in <1s, the
+/// watchdog tick tombstones a killed B child while A is still
+/// gated, and A finalizes after its gate opens.
+#[tokio::test]
+async fn gated_load_does_not_block_other_slot_commands() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-nonblocking");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a", "lane-b"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(25),
+    );
+
+    // Load B first (its own gate), so B commands have a live slot.
+    let b_backend = Arc::clone(&backend);
+    let b_load = tokio::spawn(async move { b_backend.ensure_loaded("lane-b").await });
+    wait_lane_listed(&backend, "lane-b").await;
+    release_lane_gate(&dir, "lane-b");
+    let b_target = tokio::time::timeout(std::time::Duration::from_secs(10), b_load)
+        .await
+        .expect("B load must not hang")
+        .expect("B load task")
+        .expect("B load must succeed");
+    assert!(b_target.base_url.starts_with("http://127.0.0.1:"));
+
+    // Gateway HTTP surface over the same backend.
+    let backend_clone = Arc::clone(&backend);
+    let dyn_backend: Arc<dyn SlotBackend> = backend_clone;
+    let state = GatewayState::with_store(
+        lane_routes(&["lane-a", "lane-b"]),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        dyn_backend,
+        None,
+    )
+    .expect("valid gateway state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Start A's gated load; wait until its pending reservation is
+    // visible, then prove B + HTTP lanes stay responsive.
+    let a_backend = Arc::clone(&backend);
+    let a_load = tokio::spawn(async move { a_backend.ensure_loaded("lane-a").await });
+    wait_lane_listed(&backend, "lane-a").await;
+
+    let started = tokio::time::Instant::now();
+    let slots = backend.list_slots().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "list_slots blocked behind gated load: {:?}",
+        started.elapsed()
+    );
+    assert!(slots.iter().any(|slot| slot.id == "lane-a"));
+
+    let started = tokio::time::Instant::now();
+    assert!(backend.pin_slot("lane-b", true).await.expect("pin B"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "pin blocked behind gated load: {:?}",
+        started.elapsed()
+    );
+
+    let started = tokio::time::Instant::now();
+    backend.touch("lane-b").await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "touch blocked behind gated load: {:?}",
+        started.elapsed()
+    );
+
+    let started = tokio::time::Instant::now();
+    let (status, _) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(status, 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "HTTP slots blocked behind gated load: {:?}",
+        started.elapsed()
+    );
+
+    // Tick during gated load (improved S-05 behavior): kill B's
+    // child; the 50ms tick tombstones it with no further call
+    // while A is still gated.
+    let b_pid = wait_lane_pid(&backend, "lane-b").await;
+    let _ = tokio::process::Command::new("kill")
+        .args(["-KILL", &b_pid.to_string()])
+        .status()
+        .await
+        .expect("kill B child");
+    let tombstones = poll_tombstones(&backend).await;
+    assert!(
+        tombstones.iter().any(|t| t.slot_id == "lane-b"),
+        "tick must tombstone B during A's gated load: {tombstones:?}"
+    );
+    assert!(
+        !a_load.is_finished(),
+        "A load must still be gated when B tombstones"
+    );
+
+    // Release A: the lane completes normally.
+    release_lane_gate(&dir, "lane-a");
+    let a_target = tokio::time::timeout(std::time::Duration::from_secs(10), a_load)
+        .await
+        .expect("A load must not hang")
+        .expect("A load task")
+        .expect("A load must succeed after gate release");
+    assert_ne!(a_target.base_url, b_target.base_url);
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-29 acceptance 2: cancelling A's caller (abort mid-wait)
+/// leaves B unaffected and A still finalizes to Running once
+/// its gate opens (detached starter survives caller cancel).
+#[tokio::test]
+async fn cancelled_ensure_caller_leaves_other_slots_and_finalizes() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-cancel");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a", "lane-b"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(25),
+    );
+
+    let a_backend = Arc::clone(&backend);
+    let a_load = tokio::spawn(async move { a_backend.ensure_loaded("lane-a").await });
+    wait_lane_listed(&backend, "lane-a").await;
+    a_load.abort();
+    assert!(a_load.await.is_err(), "aborted caller task must cancel");
+
+    // B loads and serves while A remains gated.
+    release_lane_gate(&dir, "lane-b");
+    let started = tokio::time::Instant::now();
+    backend
+        .ensure_loaded("lane-b")
+        .await
+        .expect("B load must succeed while cancelled A starter runs");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "B load slowed by cancelled A starter: {:?}",
+        started.elapsed()
+    );
+
+    // A finalizes detached once released.
+    release_lane_gate(&dir, "lane-a");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let running = backend
+            .list_slots()
+            .await
+            .iter()
+            .any(|slot| slot.id == "lane-a" && slot.state == strixd_core::SlotState::Running);
+        if running {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled A load never finalized to Running"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-29 acceptance 3: 70 concurrent gated Ensures (distinct
+/// aliases) complete deadlock-free after release, with the
+/// worker responsive mid-storm.
+#[tokio::test]
+async fn seventy_concurrent_ensures_complete_without_deadlock() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-storm");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let aliases: Vec<String> = (0..70).map(|index| format!("storm-{index}")).collect();
+    let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    let backend = gated_backend(
+        lane_routes(&alias_refs),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(25),
+    );
+
+    let started = tokio::time::Instant::now();
+    let mut tasks = Vec::new();
+    for alias in &aliases {
+        let task_backend = Arc::clone(&backend);
+        let alias = alias.clone();
+        tasks.push(tokio::spawn(async move {
+            task_backend.ensure_loaded(&alias).await
+        }));
+    }
+
+    // Mid-storm responsiveness: every starter registered (two
+    // factory builds per load), then a list completes in <1s
+    // while all 70 health waits are still gated.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while builds.load(std::sync::atomic::Ordering::SeqCst) < 140 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "storm starters never all registered (builds={})",
+            builds.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let list_started = tokio::time::Instant::now();
+    let slots = backend.list_slots().await;
+    assert!(
+        list_started.elapsed() < std::time::Duration::from_secs(1),
+        "list blocked mid-storm: {:?}",
+        list_started.elapsed()
+    );
+    assert_eq!(slots.len(), 70, "all storm slots must be listed");
+
+    for alias in &aliases {
+        release_lane_gate(&dir, alias);
+    }
+
+    let mut targets = Vec::new();
+    for task in tasks {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("storm ensure hung")
+            .expect("storm task")
+            .expect("storm ensure must succeed after release");
+        targets.push(result.base_url);
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "storm exceeded bounded time: {:?}",
+        started.elapsed()
+    );
+    targets.sort();
+    targets.dedup();
+    assert_eq!(targets.len(), 70, "every storm slot needs a distinct port");
+
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-29 acceptance 4: a health-timeout failure resolves the
+/// SAME error to the original caller and a pending joiner, the
+/// breaker is fed exactly once (factory builds stay at the
+/// single attempt's two, and the next refusal carries the
+/// first-failure base backoff, not the doubled one). Uses the
+/// short injected health window ("fast lane").
+#[tokio::test]
+async fn pending_failure_resolves_original_and_joiner_once() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-joiner-fail");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_millis(600),
+        std::time::Duration::from_millis(25),
+    );
+
+    let a_backend = Arc::clone(&backend);
+    let original = tokio::spawn(async move { a_backend.ensure_loaded("lane-a").await });
+    // Wait for the single attempt's two builds (begin + starter).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while builds.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "starter never built its adapter"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Joiner attaches to the same pending completion.
+    let j_backend = Arc::clone(&backend);
+    let joiner = tokio::spawn(async move { j_backend.ensure_loaded("lane-a").await });
+
+    let original_result = tokio::time::timeout(std::time::Duration::from_secs(10), original)
+        .await
+        .expect("original ensure hung")
+        .expect("original task");
+    let joiner_result = tokio::time::timeout(std::time::Duration::from_secs(10), joiner)
+        .await
+        .expect("joiner ensure hung")
+        .expect("joiner task");
+
+    let original_error = original_result.expect_err("gated health must time out");
+    let joiner_error = joiner_result.expect_err("joiner must get the same failure");
+    assert!(
+        original_error.to_string().contains("timed out"),
+        "original must carry the starter health-timeout error: {original_error}"
+    );
+    assert_eq!(
+        joiner_error.to_string(),
+        original_error.to_string(),
+        "joiner must resolve the identical error"
+    );
+    assert_eq!(
+        builds.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "joiner must not build/spawn a second attempt"
+    );
+
+    // Breaker fed once: the immediate retry is refused with the
+    // first-failure backoff (~30s), not the doubled ~60s.
+    let retry_error = backend
+        .ensure_loaded("lane-a")
+        .await
+        .expect_err("breaker must refuse the immediate retry");
+    match retry_error {
+        strixd_gateway::GatewayError::CrashLooping {
+            retry_after_secs, ..
+        } => {
+            assert!(
+                (20..=35).contains(&retry_after_secs),
+                "breaker must be fed once (base backoff), got retry_after={retry_after_secs}"
+            );
+        }
+        other => panic!("retry must be a crash-loop refusal, got {other:?}"),
+    }
+    assert_eq!(
+        builds.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "breaker refusal must build nothing"
+    );
+    assert_eq!(backend.list_slots().await.len(), 0);
+
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-29 acceptance 5: shutdown with an in-flight gated load —
+/// the caller is cancelled, then backend drop drains within
+/// budget (short health window settles the starter), acks, and
+/// leaves no orphan child pid alive.
+#[tokio::test]
+async fn shutdown_with_inflight_gated_load_leaves_no_orphan() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-shutdown");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(25),
+    );
+
+    let a_backend = Arc::clone(&backend);
+    let load = tokio::spawn(async move { a_backend.ensure_loaded("lane-a").await });
+    let pid = wait_lane_child_pid(&dir, "lane-a").await;
+
+    // Cancel the caller so its Arc clone cannot hold the backend
+    // (and thus the Drop shutdown) hostage; the starter settles
+    // detached on its short health window during the drain.
+    load.abort();
+    assert!(load.await.is_err(), "aborted caller task must cancel");
+
+    let started = tokio::time::Instant::now();
+    drop(backend);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "shutdown drain exceeded its test budget: {:?}",
+        started.elapsed()
+    );
+
+    // No orphan: the gated child pid must be gone (kill -0 fails).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .await
+            .expect("kill -0 probe");
+        if !status.success() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "orphan child pid {pid} still alive after shutdown"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S-29 acceptance 6 (sink + idempotence): the S-01 persisted
+/// row lands when the lane completes, and a second Ensure for
+/// the now-Running alias returns the same target without a
+/// second spawn.
+#[tokio::test]
+async fn lane_completion_persists_row_and_ensure_is_idempotent() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-persist");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a"]),
+        Some(store.clone()),
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(25),
+    );
+
+    let a_backend = Arc::clone(&backend);
+    let load = tokio::spawn(async move { a_backend.ensure_loaded("lane-a").await });
+    wait_lane_listed(&backend, "lane-a").await;
+    release_lane_gate(&dir, "lane-a");
+    let target = tokio::time::timeout(std::time::Duration::from_secs(10), load)
+        .await
+        .expect("lane load hung")
+        .expect("lane load task")
+        .expect("lane load must succeed");
+
+    let record = store
+        .get_slot("lane-a")
+        .await
+        .expect("get persisted slot")
+        .expect("lane completion must persist a row");
+    assert_eq!(record.state, "running");
+
+    let again = backend
+        .ensure_loaded("lane-a")
+        .await
+        .expect("idempotent re-ensure");
+    assert_eq!(
+        again, target,
+        "re-ensure of a Running slot returns same target"
+    );
+
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

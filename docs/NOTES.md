@@ -4393,3 +4393,63 @@ ignored by load; comment preservation; audit row for PUT
 only. Known semantics: external edits after boot conflict
 until restart (optimistic concurrency against the boot base —
 coherent with the restart-required world).
+
+## S-29 (#53) — per-slot command lanes (worker head-of-line killed)
+
+Before: the gateway `SchedulerWorker` awaited
+`SlotScheduler::ensure_loaded` inline, so one slot's spawn/health
+wait (up to the 300s health budget) queued every other slot's
+List/Pin/Touch/Unload/logs behind the 64-deep mpsc, and the S-05
+tick only fired between commands. The scheduler already ran the
+long part detached (starter thread owning the supervisor, outcome
+parked in the pending record) — S-29 is the worker-loop split,
+not new starter machinery.
+
+Scheduler (`strixd-runtime`): `ensure_loaded` is now
+`begin_load` + completion await, with identical direct-caller
+semantics (new spawns via `await_pending_outcome`, joiners via
+`await_existing_pending`, including the S-03 defect-3 verdicts).
+`begin_load` runs the whole synchronous portion — validation,
+entry prune, existing-slot handling, budget gate, crash-loop
+gate, launch build/validation, LRU eviction stops, pending
+registration + starter spawn — and returns `Ready`/`Pending`/
+`JoinPending` without awaiting health. One shared
+`apply_start_outcome` applicator backs the awaited, reconciled,
+and new `poll_pending_outcome` paths (poll preserves the
+starter's own error: HealthTimeout etc., not a synthesized
+joiner verdict; breaker feeding stays exactly-once because only
+the applicator records). Detached starters best-effort
+`try_send` on a registered completion wake after parking their
+outcome. `slot_snapshot`/`load_pending`/`crash_loop_refusal`
+are the non-mutating waiter-fallback reads.
+
+Gateway worker: `Ensure` now parks its oneshot in a waiter map
+keyed by slot id and returns to the loop; a second Ensure for
+the same alias JOINS the registered completion (same starter,
+same result, zero extra builds — breaker fed once), while a
+waiter-less pending leftover keeps the S-04 prompt
+`SlotNotReady` dispatch refusal. Resolution runs on starter
+wake, at every command entry, and at the head of the watchdog
+tick (ticks now fire during loads — tombstones/persistence
+sweeps no longer wait out a load). Caller cancellation drops
+only its oneshot receiver; the starter finalizes detached
+(S-03 semantics unchanged). `!Send` confinement is untouched:
+the scheduler stays on the worker thread, starters keep their
+own threads/runtimes, outcomes cross only as `Send` snapshots.
+Shutdown drains pending starters against the derived
+one-unload lifecycle budget (`lifecycle_timeout_s(0,1)`), then
+`shutdown_all` skips still-pending slots (abandoned starters
+keep their children — the existing Drop-timeout detach
+semantics); beyond-deadline waiters get a shutting-down error.
+A health-window constructor variant (zero = production
+defaults) lets tests drive failure/shutdown paths on a fast
+lane. Acceptance (gated-health fake engine, per-slot gate
+files): B list/pin/touch + HTTP slots <1s during A's gated
+load and B tombstones via tick mid-load; cancelled A caller →
+B unaffected, A finalizes Running; 70 concurrent Ensures
+complete deadlock-free with mid-storm list <1s; failure fan-out
+to original+joiner with builds==2 and a single base backoff;
+short-window shutdown drains with no orphan pid; S-01 row
+persists on lane completion and re-Ensure is idempotent. The
+bounded mpsc(64) stays — Touch-storm admission is S-30's
+gateway-side scope.
