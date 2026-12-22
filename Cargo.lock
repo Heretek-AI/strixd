@@ -1926,6 +1926,7 @@ dependencies = [
  "clap",
  "futures-util",
  "reqwest",
+ "serde",
  "serde_json",
  "strixd-core",
  "strixd-gateway",

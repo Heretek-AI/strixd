@@ -300,11 +300,28 @@ jobs:
       #   * any differing digest, missing/extra asset, missing remote
       #     digest, or non-404 API failure -> FAIL before upload.
       # Assets are never overwritten in place.
+      # S-16 tolerance: the sign-channel job APPENDS this release's
+      # signed channel pair (<channel>.json + .bundle) to an
+      # already-published release after this job runs, so a
+      # re-dispatch of an already-signed release legitimately sees
+      # that pair as remote-only extras. ONLY the pair for THIS
+      # release's policy CHANNEL is tolerated (preview -> nightly,
+      # stable -> stable) — by channel, not by pointer eligibility:
+      # an older-line tag signed while it was current still carries
+      # its historical stable pair after a newer line takes the
+      # pointer, and redispatch must reuse-and-reauthenticate it
+      # (verify-published owns that check), never reject it here.
+      # The other channel's pair still fails here. Toleration is
+      # not generation: sign-channel creates no pair and moves no
+      # pointer for older-line releases.
       - name: Collision preflight (immutable publication)
         id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
+          POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
+          POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
         run: |
           set -euo pipefail
           files=()
@@ -354,13 +371,45 @@ jobs:
                   continue
               name, digest = line.split("\t", 1)
               local[name] = digest
-          if set(remote) != set(local):
+          # Tolerated signed pair for THIS release's policy CHANNEL
+          # (S-16 fix round 2): preview -> nightly pair; stable ->
+          # stable pair regardless of pointer_reason. An older-line
+          # redispatch reuses the historical pair signed while the
+          # tag was current; tolerating it here only lets publish
+          # skip the upload — verify-published must still
+          # authenticate it (cosign + digest cross-checks) before
+          # the run can pass, and sign-channel generates no new
+          # pair / moves no pointer for older-line. A partial pair
+          # (exactly one of manifest/bundle remote-only) fails here.
+          if os.environ.get("POLICY_CHANNEL") == "preview":
+              expected_pair = {"nightly.json", "nightly.json.bundle"}
+          elif os.environ.get("POLICY_CHANNEL") == "stable":
+              expected_pair = {"stable.json", "stable.json.bundle"}
+          else:
+              expected_pair = set()
+          only_remote = set(remote) - set(local)
+          only_local = set(local) - set(remote)
+          if only_remote & expected_pair and only_remote & expected_pair != expected_pair:
               print(
-                  f"ERROR: asset set differs (only-remote={sorted(set(remote) - set(local))}, "
-                  f"only-local={sorted(set(local) - set(remote))}); refusing to upload",
+                  f"ERROR: partial signed channel pair in remote-only extras: "
+                  f"{sorted(only_remote & expected_pair)} (expected the full pair "
+                  f"{sorted(expected_pair)} or none); refusing to upload",
                   file=sys.stderr,
               )
               sys.exit(1)
+          if only_local or not only_remote <= expected_pair:
+              print(
+                  f"ERROR: asset set differs (only-remote={sorted(only_remote)}, "
+                  f"only-local={sorted(only_local)}, "
+                  f"tolerated channel pair={sorted(expected_pair)}); refusing to upload",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if only_remote:
+              print(
+                  f"Note: tolerating signed channel asset(s) appended after publish: "
+                  f"{sorted(only_remote)}"
+              )
           differing = sorted(name for name in local if local[name] != remote[name])
           if differing:
               print(f"ERROR: digest mismatch for existing asset(s): {differing}; refusing to overwrite", file=sys.stderr)
@@ -406,16 +455,371 @@ jobs:
         run: |
           echo "::notice::Release ${RELEASE_TAG} unchanged: identical assets already published; nothing uploaded."
 
+  # S-16 sign-channel: builds the Channel manifest for this release
+  # (stable.json / nightly.json per scripts/release-manifest.py),
+  # signs it keyless with cosign sign-blob --bundle (bundle only,
+  # Rekor entry included), self-verifies under the pinned
+  # production identity, appends manifest+bundle to the EXISTING
+  # release (immutable: never overwritten -- an already-present
+  # pair must verify and match byte-for-byte or this job fails),
+  # and commits the pair to packaging/channel/ on main, mirroring
+  # strixd-runners (runners.json + bundle committed beside the
+  # catalog; docs/SIGNING.md there, S-43).
+  #
+  # Ref/subject mechanics (forced by the confirmed identity):
+  # cosign keyless identity is the GitHub OIDC claim
+  # repo:<repo>:.github/workflows/release.yml@<ref>, and the pinned
+  # identity requires @refs/heads/main. A tag-push run has
+  # ref=refs/tags/<tag>, so signing inside it would mint bundles
+  # the pinned verifier rejects -- therefore this job runs ONLY on
+  # workflow_dispatch dispatched from main (with the release tag as
+  # the dispatch input), where the subject is exactly the pinned
+  # identity. The strixd-runners workflows run on main themselves
+  # (schedule/dispatch), so they sign in-line; for strixd the
+  # dispatch-from-main run is the signing run. Its publish job is
+  # the S-15 idempotent path when the tag push already published
+  # (identical assets) or the create path when dispatched first.
+  # On tag-push runs this job is skipped and verify-published
+  # verifies digests only, noting the pending signature step.
+  sign-channel:
+    name: Sign channel manifest
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run }}
+    needs: [policy, build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      eligible: ${{ steps.decide.outputs.eligible }}
+      channel_file: ${{ steps.decide.outputs.channel_file }}
+    steps:
+      # Signing tooling (scripts/release-manifest.py, schema) comes
+      # from main -- the dispatch ref -- never from the tag: the
+      # identity is bound to this workflow on refs/heads/main, and
+      # the artifact bytes/digests below come from the published
+      # release by tag, not from a local build.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide channel-manifest eligibility (S-15 policy)
+        id: decide
+        env:
+          POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
+          POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
+          POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
+        run: |
+          set -euo pipefail
+          channel_file="$(python3 - <<'PY'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location(
+              "release_manifest", Path("scripts/release-manifest.py")
+          )
+          assert spec is not None and spec.loader is not None
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = module
+          spec.loader.exec_module(module)
+          policy = {
+              "channel": os.environ["POLICY_CHANNEL"],
+              "pointer": os.environ["POLICY_POINTER"] or None,
+              "pointer_reason": os.environ["POLICY_POINTER_REASON"],
+          }
+          print(module.channel_file_for_policy(policy) or "")
+          PY
+          )"
+          if [ -n "$channel_file" ]; then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+            echo "channel_file=$channel_file" >> "$GITHUB_OUTPUT"
+            echo "Channel manifest eligible: $channel_file"
+          else
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "channel_file=" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release moves no channel pointer (older-line backport); no NEW signed channel manifest is generated for it and no channel pointer moves. A pair signed while this tag was current, if already on the release, is reused only after authentication in verify-published."
+          fi
+
+      - name: Download published release assets by tag
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sign_dir="$RUNNER_TEMP/sign-assets"
+          mkdir -p "$sign_dir"
+          gh release download -R "$GITHUB_REPOSITORY" "$RELEASE_TAG" --dir "$sign_dir"
+          ls -lh "$sign_dir"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > "$RUNNER_TEMP/sign-release.json"
+
+      # Authenticate the inputs before generating or signing
+      # anything: recompute the .deb/.rpm digests from the
+      # downloaded bytes and require equality with BOTH
+      # SHA256SUMS.txt and the release API digests. Also derives
+      # upgrade_from (previous tag in this channel) and published_at
+      # (from the release API, so re-runs regenerate byte-identical
+      # manifests) for the generator step.
+      - name: Authenticate published assets and derive manifest inputs
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.policy.outputs.version }}
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAGS_STABLE="$(gh release list --exclude-pre-releases --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')"
+          RELEASE_TAGS_ALL="$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')"
+          export RELEASE_TAGS_STABLE RELEASE_TAGS_ALL
+          python3 - <<'PY'
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location(
+              "release_manifest", Path("scripts/release-manifest.py")
+          )
+          assert spec is not None and spec.loader is not None
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = module
+          spec.loader.exec_module(module)
+
+          sign_dir = Path(os.environ["RUNNER_TEMP"]) / "sign-assets"
+          release = json.loads(
+              (Path(os.environ["RUNNER_TEMP"]) / "sign-release.json").read_text(encoding="utf-8")
+          )
+          version = os.environ["RELEASE_VERSION"]
+          deb_name, rpm_name = module.asset_filenames(version)
+          errors = []
+          sums = {}
+          sums_path = sign_dir / "SHA256SUMS.txt"
+          if not sums_path.is_file():
+              errors.append("SHA256SUMS.txt missing from the published asset set")
+          else:
+              for line in sums_path.read_text(encoding="utf-8").splitlines():
+                  # sha256sum emits "<digest>  <name>" (text) or
+                  # "<digest> *<name>" (binary): consume BOTH
+                  # delimiter chars (space + marker), or the
+                  # captured filename gains a leading space/'*'.
+                  match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+                  if match is None:
+                      errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
+                      continue
+                  sums[match.group(2)] = match.group(1)
+          api_digests = {}
+          for asset in release.get("assets", []):
+              name = asset.get("name")
+              digest = asset.get("digest")
+              if isinstance(name, str) and isinstance(digest, str) and digest.startswith("sha256:"):
+                  api_digests[name] = digest.removeprefix("sha256:")
+              else:
+                  errors.append(f"API asset without a sha256 digest: {asset!r}")
+          for name in (deb_name, rpm_name):
+              path = sign_dir / name
+              if not path.is_file():
+                  errors.append(f"published asset missing: {name}")
+                  continue
+              actual = hashlib.sha256(path.read_bytes()).hexdigest()
+              # Fail closed on a MISSING entry too, not only a
+              # mismatching one: signing must never proceed on
+              # assets whose digests were not checked against both
+              # SHA256SUMS.txt and the release API.
+              if name not in sums:
+                  errors.append(f"{name}: no SHA256SUMS.txt entry; refusing to sign unchecked assets")
+              elif sums[name] != actual:
+                  errors.append(f"{name}: sha256 {actual} != SHA256SUMS.txt {sums[name]}")
+              if name not in api_digests:
+                  errors.append(f"{name}: no release API digest; refusing to sign unchecked assets")
+              elif api_digests[name] != actual:
+                  errors.append(f"{name}: sha256 {actual} != API digest {api_digests[name]}")
+          if errors:
+              for error in errors:
+                  print(f"ERROR: {error}", file=sys.stderr)
+              sys.exit(1)
+
+          tag = os.environ["RELEASE_TAG"]
+          if os.environ["CHANNEL_FILE"] == "stable.json":
+              upgrade_from = module.previous_stable_tag(
+                  tag, os.environ.get("RELEASE_TAGS_STABLE", "").split()
+              )
+          else:
+              upgrade_from = module.previous_preview_tag(
+                  tag, os.environ.get("RELEASE_TAGS_ALL", "").split()
+              )
+          published_at = release.get("published_at")
+          if not isinstance(published_at, str) or not published_at:
+              print("ERROR: release API object has no published_at", file=sys.stderr)
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"upgrade_from={upgrade_from or ''}\n")
+              out.write(f"published_at={published_at}\n")
+          print(f"Authenticated published assets for {tag}; upgrade_from={upgrade_from or 'null'}")
+          PY
+
+      - name: Generate channel manifest
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          CURRENT_STABLE: ${{ needs.policy.outputs.current_stable }}
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+          UPGRADE_FROM: ${{ steps.inputs.outputs.upgrade_from }}
+          PUBLISHED_AT: ${{ steps.inputs.outputs.published_at }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$RELEASE_TAG" --asset-dir "$RUNNER_TEMP/sign-assets" --published-at "$PUBLISHED_AT" --out "$RUNNER_TEMP/sign-assets/$CHANNEL_FILE")
+          if [ -n "$UPGRADE_FROM" ]; then
+            args+=(--upgrade-from "$UPGRADE_FROM")
+          fi
+          if [ -n "$CURRENT_STABLE" ]; then
+            args+=(--current-stable "$CURRENT_STABLE")
+          fi
+          python3 scripts/release-manifest.py "${args[@]}"
+          cat "$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
+
+      # cosign 3.1.7 from sigstore/cosign releases; SHA-256 verified
+      # against the official cosign_checksums.txt (recomputed from
+      # the release artifacts 2026-12-21; same pin as
+      # strixd-runners nightly-build.yml / promote-verified.yml).
+      - name: Install cosign 3.1.7 (SHA-256 verified)
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          COSIGN_VERSION: "3.1.7"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="cosign-linux-amd64"
+              sum="51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
+              ;;
+            aarch64 | arm64)
+              asset="cosign-linux-arm64"
+              sum="c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 180 \
+            -o "$tmp/cosign" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 "$tmp/cosign" /usr/local/bin/cosign
+          cosign version >/dev/null && echo "cosign ${COSIGN_VERSION} installed"
+
+      # Keyless via the runner's ambient GitHub OIDC token
+      # (id-token: write permission above; no key material, no
+      # COSIGN_EXPERIMENTAL flag in cosign 3.x). Bundle only: no
+      # legacy .sig/.crt is produced. Self-verify immediately with
+      # the pinned production identity before anything is uploaded.
+      - name: Sign channel manifest (keyless, bundle only) and self-verify
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
+          cosign sign-blob --bundle "$manifest.bundle" --yes "$manifest" >/dev/null
+          cosign verify-blob --bundle "$manifest.bundle" \
+            --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$manifest"
+          echo "signed and self-verified: $CHANNEL_FILE (+ bundle)"
+
+      # Append-only immutable upload: assets are never overwritten. An
+      # already-present pair must authenticate under the pinned
+      # identity and match the regenerated manifest byte-for-byte
+      # (the bundle itself is kept as-is: each signing mints a new
+      # ephemeral certificate/Rekor entry, so bundle bytes differ
+      # per signing by design; the manifest bytes are the identity).
+      - name: Upload manifest and bundle to the release (immutable)
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
+          names="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.assets[].name')"
+          has_manifest="$(printf '%s\n' "$names" | grep -Fxc "$CHANNEL_FILE" || true)"
+          has_bundle="$(printf '%s\n' "$names" | grep -Fxc "$CHANNEL_FILE.bundle" || true)"
+          if [ "$has_manifest" = "0" ] && [ "$has_bundle" = "0" ]; then
+            gh release upload -R "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$manifest" "$manifest.bundle"
+            echo "uploaded $CHANNEL_FILE and $CHANNEL_FILE.bundle to $RELEASE_TAG"
+          elif [ "$has_manifest" = "1" ] && [ "$has_bundle" = "1" ]; then
+            existing_dir="$RUNNER_TEMP/existing-channel"
+            mkdir -p "$existing_dir"
+            gh release download -R "$GITHUB_REPOSITORY" "$RELEASE_TAG" \
+              --pattern "$CHANNEL_FILE" --pattern "$CHANNEL_FILE.bundle" \
+              --dir "$existing_dir"
+            cosign verify-blob --bundle "$existing_dir/$CHANNEL_FILE.bundle" \
+              --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$existing_dir/$CHANNEL_FILE"
+            if ! cmp -s "$manifest" "$existing_dir/$CHANNEL_FILE"; then
+              echo "::error::Signed channel manifest for ${RELEASE_TAG} already exists but differs from the regenerated manifest; refusing to overwrite an immutable release asset. Investigate before re-signing."
+              exit 1
+            fi
+            echo "::notice::${CHANNEL_FILE} already signed on ${RELEASE_TAG} and byte-identical; keeping the existing published pair (immutable)."
+            cp "$existing_dir/$CHANNEL_FILE.bundle" "$manifest.bundle"
+          else
+            echo "::error::Partial signed channel pair for ${RELEASE_TAG} (manifest count=${has_manifest}, bundle count=${has_bundle}); refusing to guess."
+            exit 1
+          fi
+
+      # Committed beside the catalogs, mirroring strixd-runners
+      # (runners.json + runners.json.bundle bot-committed to main).
+      # GITHUB_TOKEN pushes do not retrigger workflows, and the
+      # message carries [skip ci] belt-and-braces. A non-fast-
+      # forward push (concurrent channel dispatch) fails loudly;
+      # re-running the dispatch re-attempts the commit.
+      - name: Commit signed channel manifest to packaging/channel/
+        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
+          mkdir -p packaging/channel
+          install -m 0644 "$manifest" "packaging/channel/$CHANNEL_FILE"
+          install -m 0644 "$manifest.bundle" "packaging/channel/$CHANNEL_FILE.bundle"
+          if [ -z "$(git status --porcelain -- "packaging/channel/$CHANNEL_FILE" "packaging/channel/$CHANNEL_FILE.bundle")" ]; then
+            echo "::notice::packaging/channel/$CHANNEL_FILE and bundle unchanged on main; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "packaging/channel/$CHANNEL_FILE" "packaging/channel/$CHANNEL_FILE.bundle"
+          git commit --signoff -m "chore(release): sign ${CHANNEL_FILE} channel manifest for ${RELEASE_TAG} [skip ci]"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+
   # S-15 read-only post-publish verification: re-downloads the exact
   # release assets BY TAG and recomputes every digest. Holds only
   # contents: read -- it cannot mutate the release it verifies.
-  # TODO(S-16): when signed bundles land, re-verify each signature
-  # and the signer identity in this same read-only job. Intentionally
-  # a comment only for now -- no placeholder step until S-16 exists.
+  # S-16: when the release carries a signed channel manifest (the
+  # main-branch dispatch run, after sign-channel), this job also
+  # authenticates it with cosign under the pinned production
+  # identity BEFORE parsing it, then cross-checks the parsed
+  # fields against the tag and the downloaded asset bytes. On a
+  # tag-push run no manifest exists yet (signing pending dispatch)
+  # and the digest verification alone runs.
   verify-published:
     name: Verify published release
-    if: ${{ github.event_name == 'push' || !inputs.dry_run }}
-    needs: [policy, publish]
+    if: ${{ !cancelled() && (github.event_name == 'push' || !inputs.dry_run) && needs.publish.result == 'success' && (needs.sign-channel.result == 'success' || needs.sign-channel.result == 'skipped') }}
+    needs: [policy, publish, sign-channel]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -436,6 +840,9 @@ jobs:
       - name: Recompute digests and compare (SHA256SUMS + API digests)
         env:
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
+          POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
+          POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -485,7 +892,26 @@ jobs:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
                   sums[match.group(2)] = match.group(1)
-          expected_sums = set(downloaded) - {"SHA256SUMS.txt"}
+          # S-16: THIS release's signed channel pair is appended
+          # after publish and is not listed in SHA256SUMS.txt
+          # (which covers the build assets only); its API digests
+          # are still checked in the loop below, and the pair is
+          # authenticated by the cosign step that follows. The pair
+          # is selected by policy CHANNEL (preview -> nightly,
+          # stable -> stable, including an older-line tag whose
+          # historical pair was signed while it was current): that
+          # exclusion is not trust — a present pair must still
+          # authenticate and cross-check in the next step, and a
+          # partial pair fails there. Only this channel's pair is
+          # excluded: the OTHER channel's pair stays in
+          # expected_sums and fails the set equality below.
+          if os.environ.get("POLICY_CHANNEL") == "preview":
+              expected_pair = {"nightly.json", "nightly.json.bundle"}
+          elif os.environ.get("POLICY_CHANNEL") == "stable":
+              expected_pair = {"stable.json", "stable.json.bundle"}
+          else:
+              expected_pair = set()
+          expected_sums = set(downloaded) - {"SHA256SUMS.txt"} - expected_pair
           if set(sums) != expected_sums:
               errors.append(
                   f"SHA256SUMS.txt/downloaded set mismatch: "
@@ -509,4 +935,200 @@ jobs:
                   print(f"ERROR: {error}", file=sys.stderr)
               sys.exit(1)
           print(f"Verified {len(downloaded)} published asset(s) for {tag}: recomputed sha256 matches SHA256SUMS.txt and API digests.")
+          PY
+
+      # cosign 3.1.7 from sigstore/cosign releases; SHA-256 verified
+      # against the official cosign_checksums.txt (recomputed from
+      # the release artifacts 2026-12-21; same pin as the
+      # sign-channel job and strixd-runners).
+      - name: Install cosign 3.1.7 (SHA-256 verified)
+        env:
+          COSIGN_VERSION: "3.1.7"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="cosign-linux-amd64"
+              sum="51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
+              ;;
+            aarch64 | arm64)
+              asset="cosign-linux-arm64"
+              sum="c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 180 \
+            -o "$tmp/cosign" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 "$tmp/cosign" /usr/local/bin/cosign
+          cosign version >/dev/null && echo "cosign ${COSIGN_VERSION} installed"
+
+      # S-16 post-publish re-verification (read-only): authenticate
+      # the channel manifest with cosign under the pinned
+      # production identity BEFORE parsing a single field, then
+      # cross-check the parsed manifest against this tag/policy
+      # and the exact asset bytes downloaded above. Wrong identity
+      # or any tamper fails this job non-zero. When no manifest is
+      # present (tag-push run; signing pending the main-branch
+      # dispatch), this step is a loud notice and the digest
+      # verification above is the gate.
+      - name: Authenticate channel manifest before parsing, then cross-check fields
+        env:
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
+          POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
+          POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          verify_dir = Path(os.environ["RUNNER_TEMP"]) / "verify-published"
+          tag = os.environ["RELEASE_TAG"]
+
+          # Expected pair for THIS release, selected by policy
+          # CHANNEL (S-16 fix round 2): preview -> nightly pair;
+          # stable -> stable pair. Pointer eligibility decides only
+          # whether sign-channel may CREATE a new pair (older-line:
+          # never — no new pair, no channel-pointer move); it does
+          # not decide whether an already-present pair is allowed.
+          # An older-line release carrying the pair signed while it
+          # was current reuses that historical pair here, but only
+          # after full cosign authentication + field/digest
+          # cross-checks below pass; with no pair present it is a
+          # normal unsigned backport and this step is a notice.
+          expected_file = None
+          if os.environ.get("POLICY_CHANNEL") == "preview":
+              expected_file = "nightly.json"
+          elif os.environ.get("POLICY_CHANNEL") == "stable":
+              expected_file = "stable.json"
+          creation_eligible = (
+              expected_file is not None
+              and os.environ.get("POLICY_POINTER_REASON") != "older-line"
+          )
+          expected_pair = (
+              {expected_file, expected_file + ".bundle"} if expected_file else set()
+          )
+          all_channel_assets = {
+              "stable.json",
+              "nightly.json",
+              "stable.json.bundle",
+              "nightly.json.bundle",
+          }
+          downloaded_names = {p.name for p in verify_dir.iterdir() if p.is_file()}
+          unexpected = sorted(downloaded_names & (all_channel_assets - expected_pair))
+          if unexpected:
+              print(
+                  f"ERROR: unexpected channel asset(s) {unexpected} for {tag} "
+                  f"(expected pair: {sorted(expected_pair)}); refusing",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if expected_file is None:
+              print(
+                  "::notice::Release moves no channel pointer; no signed channel manifest "
+                  "expected. Digest verification above stands."
+              )
+              sys.exit(0)
+          has_manifest = (verify_dir / expected_file).is_file()
+          has_bundle = (verify_dir / (expected_file + ".bundle")).is_file()
+          if not has_manifest and not has_bundle:
+              if creation_eligible:
+                  print(
+                      "::notice::No signed channel manifest on this release (signing runs in the "
+                      "main-branch dispatch sign-channel job); digest verification above stands."
+                  )
+              else:
+                  print(
+                      "::notice::Older-line release carries no signed channel manifest "
+                      "(no new pair is generated and no channel pointer moves); "
+                      "digest verification above stands."
+                  )
+              sys.exit(0)
+          if has_manifest != has_bundle:
+              print(
+                  f"ERROR: partial signed channel pair for {tag} "
+                  f"({expected_file} present={has_manifest}, bundle present={has_bundle}); refusing to parse",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          channel_file = expected_file
+          manifest_path = verify_dir / channel_file
+          bundle_path = verify_dir / (channel_file + ".bundle")
+
+          identity = "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
+          result = subprocess.run(
+              [
+                  "cosign",
+                  "verify-blob",
+                  "--bundle",
+                  str(bundle_path),
+                  "--certificate-identity",
+                  identity,
+                  "--certificate-oidc-issuer",
+                  "https://token.actions.githubusercontent.com",
+                  str(manifest_path),
+              ],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if result.returncode != 0:
+              print("ERROR: channel manifest authentication failed (cosign verify-blob):", file=sys.stderr)
+              print(result.stderr, file=sys.stderr)
+              sys.exit(1)
+          print(f"Authenticated {channel_file} under pinned identity {identity}")
+
+          # Authenticated: only now may the manifest be parsed.
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          errors = []
+          if manifest.get("schema_version") != 1:
+              errors.append(f"schema_version {manifest.get('schema_version')!r} != 1")
+          if manifest.get("version") != tag:
+              errors.append(f"version {manifest.get('version')!r} != release tag {tag!r}")
+          expected_channel = "stable" if channel_file == "stable.json" else "nightly"
+          if manifest.get("channel") != expected_channel:
+              errors.append(f"channel {manifest.get('channel')!r} != {expected_channel!r}")
+          if manifest.get("signer_identity") != identity:
+              errors.append(f"signer_identity {manifest.get('signer_identity')!r} != pinned identity")
+          if manifest.get("signer_issuer") != "https://token.actions.githubusercontent.com":
+              errors.append(f"signer_issuer {manifest.get('signer_issuer')!r} != GitHub Actions issuer")
+          bare = tag[1:] if tag.startswith("v") else tag
+          deb_name = f"strixd_{bare}_amd64.deb"
+          rpm_name = f"strixd_{bare}-1.x86_64.rpm"
+          base = "https://github.com/Heretek-AI/strixd/releases/download"
+          expected_urls = {
+              "url_deb": f"{base}/{tag}/{deb_name}",
+              "url_rpm": f"{base}/{tag}/{rpm_name}",
+          }
+          for field, expected_url in expected_urls.items():
+              if manifest.get(field) != expected_url:
+                  errors.append(f"{field} {manifest.get(field)!r} != {expected_url!r}")
+          for field, asset_name in (("sha256_deb", deb_name), ("sha256_rpm", rpm_name)):
+              asset_path = verify_dir / asset_name
+              if not asset_path.is_file():
+                  errors.append(f"downloaded asset missing: {asset_name}")
+                  continue
+              actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+              if manifest.get(field) != actual:
+                  errors.append(f"{field} {manifest.get(field)!r} != recomputed {actual} for {asset_name}")
+          floor = manifest.get("min_schema_version")
+          if not isinstance(floor, int) or isinstance(floor, bool) or floor < 1:
+              errors.append(f"min_schema_version {floor!r} is not a positive integer")
+          if errors:
+              for error in errors:
+                  print(f"ERROR: {error}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified signed channel manifest {channel_file} for {tag}: authenticated before parsing; fields cross-check against tag, policy, and downloaded asset digests.")
           PY

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Heretek-AI/strixd/blob/main/packaging/release-manifest.schema.json",
+  "title": "strixd signed channel manifest (S-16)",
+  "description": "Per-release channel pointer manifest (stable.json / nightly.json), signed with cosign keyless sign-blob --bundle (bundles only). Verifiers MUST authenticate the manifest bytes against its .bundle BEFORE parsing; this schema describes the parsed fields only. sha256 is split into sha256_deb/sha256_rpm because the two artifacts have different bytes/digests; there is deliberately no single sha256 field.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "version",
+    "channel",
+    "url_deb",
+    "url_rpm",
+    "sha256_deb",
+    "sha256_rpm",
+    "signer_identity",
+    "signer_issuer",
+    "min_schema_version",
+    "upgrade_from",
+    "published_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Version of this manifest format itself (not the Tier Store schema; see min_schema_version).",
+      "const": 1
+    },
+    "version": {
+      "description": "Release tag, e.g. v1.2.3 (stable) or v1.3.0-rc.1 (preview/nightly channel).",
+      "type": "string",
+      "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\\.(0|[1-9][0-9]*))?$"
+    },
+    "channel": {
+      "description": "Channel file this manifest is for: stable (stable.json) or nightly (nightly.json, the preview pointer).",
+      "type": "string",
+      "enum": ["stable", "nightly"]
+    },
+    "url_deb": {
+      "description": "HTTPS download URL of the .deb release asset for version.",
+      "type": "string",
+      "pattern": "^https://github\\.com/Heretek-AI/strixd/releases/download/v[^/]+/strixd_[^/]+_amd64\\.deb$"
+    },
+    "url_rpm": {
+      "description": "HTTPS download URL of the .rpm release asset for version.",
+      "type": "string",
+      "pattern": "^https://github\\.com/Heretek-AI/strixd/releases/download/v[^/]+/strixd_[^/]+-1\\.x86_64\\.rpm$"
+    },
+    "sha256_deb": {
+      "description": "Lowercase SHA-256 hex digest of the .deb asset bytes.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "sha256_rpm": {
+      "description": "Lowercase SHA-256 hex digest of the .rpm asset bytes.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "signer_identity": {
+      "description": "Pinned cosign keyless certificate identity (single program identity, S-16).",
+      "const": "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
+    },
+    "signer_issuer": {
+      "description": "Pinned OIDC issuer for the keyless certificate.",
+      "const": "https://token.actions.githubusercontent.com"
+    },
+    "min_schema_version": {
+      "description": "Minimum Tier Store schema_version() a host must run to install this release (SCHEMA_FLOOR at release time).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "upgrade_from": {
+      "description": "Previous release tag in this channel, created immediately before this release (creation-order boundary fixed at this tag's creation, so redispatches regenerate byte-identical manifests), or null when there is none.",
+      "type": ["string", "null"],
+      "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\\.(0|[1-9][0-9]*))?$"
+    },
+    "published_at": {
+      "description": "GitHub release published_at timestamp (RFC 3339), copied from the release API so regenerated manifests are byte-stable across idempotent re-runs.",
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

@@ -58,6 +58,22 @@ def _extract_verify_block(workflow_text: str) -> str:
     return textwrap.dedent("\n".join(lines)) + "\n"
 
 
+def _extract_inline_python_after(workflow_text: str, marker: str) -> str:
+    """Return the first ``<<'PY'`` heredoc after *marker*, dedented."""
+    start = workflow_text.index(marker)
+    heredoc = workflow_text.index("<<'PY'\n", start) + len("<<'PY'\n")
+    lines: list[str] = []
+    for line in workflow_text[heredoc:].splitlines():
+        if line.strip() == "PY":
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines)) + "\n"
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _run_verify_block(
     block_code: str,
     *,
@@ -172,19 +188,25 @@ class VerifyStepTests(unittest.TestCase):
         # Regression (S-15 review): sha256sum writes two delimiter
         # characters (space + text/binary marker). A single-char
         # class leaves a leading space/'*' in the captured filename.
+        # Regression (S-16 review): EVERY SHA256SUMS parser in the
+        # workflow must consume both characters (the sign-channel
+        # parser captured ' strixd'); sha256sum never emits a lone
+        # single-space delimiter, so both forms are two characters.
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        found = re.search(r're\.fullmatch\(r"([^"]+)"', workflow)
-        self.assertIsNotNone(found, "verify step regex not found")
-        pattern = found.group(1)
-        compiled = re.compile(pattern)
+        patterns = re.findall(r're\.fullmatch\(r"([^"]+)"', workflow)
+        self.assertGreaterEqual(
+            len(patterns), 2, "expected sign + verify SHA256SUMS parsers"
+        )
         digest = "a" * 64
-        for line, filename in (
-            (f"{digest}  strixd", "strixd"),  # text mode: two spaces
-            (f"{digest} *strixd", "strixd"),  # binary mode: space + '*'
-        ):
-            parsed = compiled.fullmatch(line)
-            self.assertIsNotNone(parsed, line)
-            self.assertEqual(parsed.group(2), filename, line)
+        for pattern in patterns:
+            compiled = re.compile(pattern)
+            for line, filename in (
+                (f"{digest}  strixd", "strixd"),  # text mode: two spaces
+                (f"{digest} *strixd", "strixd"),  # binary mode: space + '*'
+            ):
+                parsed = compiled.fullmatch(line)
+                self.assertIsNotNone(parsed, f"{pattern}: {line}")
+                self.assertEqual(parsed.group(2), filename, f"{pattern}: {line}")
 
     def test_verify_block_accepts_correct_publication(self):
         block = _extract_verify_block(WORKFLOW.read_text(encoding="utf-8"))
@@ -220,6 +242,253 @@ class VerifyStepTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("strixd", result.stderr)
+
+
+class HistoricalPairTests(unittest.TestCase):
+    """Round-2 regression: a release signed while it was the current
+    stable line keeps its signed stable pair after a newer line
+    takes the pointer. Redispatching it reads ``older-line`` policy,
+    which must tolerate-and-authenticate that historical pair —
+    never generate a new one or move the channel pointer
+    (``channel_file_for_policy`` stays ``None`` for older-line; see
+    test_release_manifest.ChannelFileTests)."""
+
+    TAG = "v1.3.0"
+    DEB_NAME = "strixd_1.3.0_amd64.deb"
+    RPM_NAME = "strixd_1.3.0-1.x86_64.rpm"
+    IDENTITY = (
+        "https://github.com/Heretek-AI/strixd/.github/workflows/"
+        "release.yml@refs/heads/main"
+    )
+
+    def _manifest_bytes(self, *, sha256_deb=None, version=None):
+        manifest = {
+            "schema_version": 1,
+            "version": version or self.TAG,
+            "channel": "stable",
+            "url_deb": (
+                "https://github.com/Heretek-AI/strixd/releases/download/"
+                f"{self.TAG}/{self.DEB_NAME}"
+            ),
+            "url_rpm": (
+                "https://github.com/Heretek-AI/strixd/releases/download/"
+                f"{self.TAG}/{self.RPM_NAME}"
+            ),
+            "sha256_deb": sha256_deb or _sha256(b"deb-bytes"),
+            "sha256_rpm": _sha256(b"rpm-bytes"),
+            "signer_identity": self.IDENTITY,
+            "signer_issuer": "https://token.actions.githubusercontent.com",
+            "min_schema_version": 3,
+            "upgrade_from": "v1.2.2",
+            "published_at": "2026-12-21T12:00:00Z",
+        }
+        return json.dumps(manifest).encode()
+
+    def _fixture_dir(self, tmp_path: Path, channel_assets: dict) -> None:
+        verify_dir = tmp_path / "verify-published"
+        verify_dir.mkdir(parents=True, exist_ok=True)
+        files = {
+            "strixd": b"binary-bytes",
+            self.DEB_NAME: b"deb-bytes",
+            self.RPM_NAME: b"rpm-bytes",
+        }
+        files.update(channel_assets)
+        sums = "".join(
+            f"{_sha256(files[name])}  {name}\n"
+            for name in ("strixd", self.DEB_NAME, self.RPM_NAME)
+        )
+        files["SHA256SUMS.txt"] = sums.encode()
+        for name, data in files.items():
+            (verify_dir / name).write_bytes(data)
+        release = {
+            "assets": [
+                {"name": name, "digest": "sha256:" + _sha256(data)}
+                for name, data in files.items()
+            ]
+        }
+        (tmp_path / "verify-release.json").write_text(json.dumps(release))
+
+    def _run_block(self, tmp_path: Path, code: str, env_overrides: dict):
+        script = tmp_path / "block_under_test.py"
+        script.write_text(code)
+        env = dict(
+            os.environ,
+            RUNNER_TEMP=str(tmp_path),
+            RELEASE_TAG=self.TAG,
+            POLICY_CHANNEL="stable",
+            POLICY_POINTER="",
+            POLICY_POINTER_REASON="older-line",
+        )
+        env.update(env_overrides)
+        return subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+
+    def _cosign_env(self, tmp_path: Path, exit_code: int) -> dict:
+        shim_dir = tmp_path / "bin"
+        shim_dir.mkdir(exist_ok=True)
+        shim = shim_dir / "cosign"
+        shim.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+        shim.chmod(0o755)
+        return {"PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"}
+
+    def _blocks(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        return (
+            _extract_verify_block(workflow),
+            _extract_inline_python_after(
+                workflow,
+                "- name: Authenticate channel manifest before parsing",
+            ),
+            _extract_inline_python_after(workflow, "- name: Collision preflight"),
+        )
+
+    def _historical_pair(self, **manifest_kwargs):
+        return {
+            "stable.json": self._manifest_bytes(**manifest_kwargs),
+            "stable.json.bundle": b"{}",
+        }
+
+    def test_preflight_accepts_historical_pair_on_older_line(self):
+        _, _, preflight = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            local = {
+                "strixd": b"binary-bytes",
+                self.DEB_NAME: b"deb-bytes",
+                self.RPM_NAME: b"rpm-bytes",
+                "SHA256SUMS.txt": b"sums",
+            }
+            (tmp_path / "local.tsv").write_text(
+                "".join(f"{name}\t{_sha256(data)}\n" for name, data in local.items())
+            )
+            assets = [
+                {"name": name, "digest": "sha256:" + _sha256(data)}
+                for name, data in local.items()
+            ]
+            assets += [
+                {"name": "stable.json", "digest": "sha256:" + "a" * 64},
+                {"name": "stable.json.bundle", "digest": "sha256:" + "b" * 64},
+            ]
+            (tmp_path / "existing.json").write_text(json.dumps({"assets": assets}))
+            result = self._run_block(
+                tmp_path,
+                preflight,
+                {
+                    "LOCAL_DIGESTS": str(tmp_path / "local.tsv"),
+                    "EXISTING_RELEASE": str(tmp_path / "existing.json"),
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_preflight_rejects_wrong_channel_pair_on_older_line(self):
+        _, _, preflight = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            local = {"strixd_1.3.0_amd64.deb": b"deb-bytes"}
+            (tmp_path / "local.tsv").write_text(
+                f"{self.DEB_NAME}\t{_sha256(b'deb-bytes')}\n"
+            )
+            assets = [
+                {"name": self.DEB_NAME, "digest": "sha256:" + _sha256(b"deb-bytes")},
+                {"name": "nightly.json", "digest": "sha256:" + "a" * 64},
+                {"name": "nightly.json.bundle", "digest": "sha256:" + "b" * 64},
+            ]
+            (tmp_path / "existing.json").write_text(json.dumps({"assets": assets}))
+            result = self._run_block(
+                tmp_path,
+                preflight,
+                {
+                    "LOCAL_DIGESTS": str(tmp_path / "local.tsv"),
+                    "EXISTING_RELEASE": str(tmp_path / "existing.json"),
+                },
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("nightly.json", result.stderr)
+
+    def test_verify_blocks_accept_authenticated_historical_pair(self):
+        checksum, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(tmp_path, self._historical_pair())
+            env = self._cosign_env(tmp_path, 0)
+            sums_result = self._run_block(tmp_path, checksum, env)
+            self.assertEqual(sums_result.returncode, 0, sums_result.stderr)
+            auth_result = self._run_block(tmp_path, auth, env)
+            self.assertEqual(auth_result.returncode, 0, auth_result.stderr)
+            self.assertIn("Verified signed channel manifest", auth_result.stdout)
+
+    def test_verify_auth_rejects_historical_pair_when_cosign_fails(self):
+        _, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(tmp_path, self._historical_pair())
+            result = self._run_block(tmp_path, auth, self._cosign_env(tmp_path, 1))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("authentication failed", result.stderr)
+
+    def test_verify_auth_rejects_partial_historical_pair(self):
+        _, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(tmp_path, {"stable.json": self._manifest_bytes()})
+            result = self._run_block(tmp_path, auth, self._cosign_env(tmp_path, 0))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("partial", result.stderr)
+
+    def test_verify_auth_rejects_historical_pair_digest_mismatch(self):
+        _, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(
+                tmp_path,
+                self._historical_pair(sha256_deb="0" * 64),
+            )
+            result = self._run_block(tmp_path, auth, self._cosign_env(tmp_path, 0))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("sha256_deb", result.stderr)
+
+    def test_verify_blocks_accept_older_line_without_any_pair(self):
+        checksum, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(tmp_path, {})
+            env = self._cosign_env(tmp_path, 0)
+            self.assertEqual(self._run_block(tmp_path, checksum, env).returncode, 0)
+            auth_result = self._run_block(tmp_path, auth, env)
+            self.assertEqual(auth_result.returncode, 0, auth_result.stderr)
+            self.assertIn("no signed channel manifest", auth_result.stdout)
+
+    def test_verify_blocks_reject_wrong_channel_pair_on_older_line(self):
+        checksum, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(
+                tmp_path,
+                {"nightly.json": b"{}", "nightly.json.bundle": b"{}"},
+            )
+            env = self._cosign_env(tmp_path, 0)
+            self.assertEqual(self._run_block(tmp_path, checksum, env).returncode, 1)
+            auth_result = self._run_block(tmp_path, auth, env)
+            self.assertEqual(auth_result.returncode, 1)
+            self.assertIn("unexpected channel asset", auth_result.stderr)
+
+    def test_current_stable_pair_still_accepted(self):
+        checksum, auth, _ = self._blocks()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self._fixture_dir(tmp_path, self._historical_pair())
+            env = {
+                **self._cosign_env(tmp_path, 0),
+                "POLICY_POINTER": "stable",
+                "POLICY_POINTER_REASON": "stable-newer-than-current",
+            }
+            self.assertEqual(self._run_block(tmp_path, checksum, env).returncode, 0)
+            self.assertEqual(self._run_block(tmp_path, auth, env).returncode, 0)
 
 
 if __name__ == "__main__":
