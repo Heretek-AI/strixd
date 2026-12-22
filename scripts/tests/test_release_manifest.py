@@ -106,15 +106,40 @@ class ChannelFileTests(unittest.TestCase):
 
 
 class PreviousTagTests(unittest.TestCase):
-    def test_previous_stable_is_highest_older(self):
-        tags = ["v1.2.2", "v1.3.0", "v1.2.10", "v2.0.0-rc.1", "junk"]
+    # Predecessor selection is creation-order based: the lists are
+    # `gh release list` output (newest-created first) and the
+    # predecessor is the first eligible tag created BEFORE the
+    # target. The boundary is fixed at the target's creation, so a
+    # backport published afterwards cannot change the predecessor
+    # of an already-signed release on redispatch (S-16 review).
+
+    def test_previous_stable_skips_backport_created_after_target(self):
+        # v1.2.3 (backport) was created after v1.3.0; version-order
+        # selection would now pick it and break redispatch identity.
+        tags = ["v1.2.3", "v1.3.0", "v1.2.2"]
+        self.assertEqual(release_manifest.previous_stable_tag("v1.3.0", tags), "v1.2.2")
+
+    def test_previous_stable_skips_previews_and_junk_after_boundary(self):
+        tags = ["v1.3.0", "v2.0.0-rc.1", "junk", "v1.2.10", "v1.2.2"]
         self.assertEqual(
             release_manifest.previous_stable_tag("v1.3.0", tags), "v1.2.10"
         )
 
-    def test_previous_stable_none_when_first(self):
-        self.assertIsNone(
-            release_manifest.previous_stable_tag("v0.1.0", ["v0.1.0", "v0.2.0"])
+    def test_previous_stable_none_when_no_older_created(self):
+        self.assertIsNone(release_manifest.previous_stable_tag("v0.1.0", ["v0.1.0"]))
+
+    def test_previous_stable_none_when_target_absent(self):
+        # Without the target in the list the creation boundary
+        # cannot be established; fail closed to None.
+        self.assertIsNone(release_manifest.previous_stable_tag("v1.3.0", ["v1.2.2"]))
+
+    def test_previous_preview_skips_newer_created_after_target(self):
+        # Regression (S-16 review): rc.2 was created after rc.1, so
+        # it must not be rc.1's predecessor.
+        tags = ["v1.4.0-rc.2", "v1.4.0-rc.1", "v1.4.0-alpha.3"]
+        self.assertEqual(
+            release_manifest.previous_preview_tag("v1.4.0-rc.1", tags),
+            "v1.4.0-alpha.3",
         )
 
     def test_previous_preview_uses_creation_order(self):
@@ -125,6 +150,11 @@ class PreviousTagTests(unittest.TestCase):
         )
         self.assertIsNone(
             release_manifest.previous_preview_tag("v1.4.0-rc.1", ["v1.4.0-rc.1"])
+        )
+
+    def test_previous_preview_none_when_target_absent(self):
+        self.assertIsNone(
+            release_manifest.previous_preview_tag("v1.4.0-rc.1", ["v1.4.0-rc.2"])
         )
 
 
@@ -153,7 +183,7 @@ class BuildManifestTests(unittest.TestCase):
         self.assertEqual(manifest["signer_identity"], release_manifest.SIGNER_IDENTITY)
         self.assertEqual(
             manifest["signer_identity"],
-            "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main",
+            "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main",
         )
         self.assertEqual(
             manifest["signer_issuer"],
@@ -328,7 +358,7 @@ class SchemaFileTests(unittest.TestCase):
         props = schema["properties"]
         self.assertEqual(
             props["signer_identity"]["const"],
-            "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main",
+            "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main",
         )
         self.assertEqual(
             props["signer_issuer"]["const"],

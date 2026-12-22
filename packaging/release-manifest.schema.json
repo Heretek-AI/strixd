@@ -56,7 +56,7 @@
     },
     "signer_identity": {
       "description": "Pinned cosign keyless certificate identity (single program identity, S-16).",
-      "const": "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
+      "const": "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
     },
     "signer_issuer": {
       "description": "Pinned OIDC issuer for the keyless certificate.",
@@ -68,7 +68,7 @@
       "minimum": 1
     },
     "upgrade_from": {
-      "description": "Previous release tag in this channel (stable: highest older stable; nightly: newest-created older preview), or null when there is none.",
+      "description": "Previous release tag in this channel, created immediately before this release (creation-order boundary fixed at this tag's creation, so redispatches regenerate byte-identical manifests), or null when there is none.",
       "type": ["string", "null"],
       "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\\.(0|[1-9][0-9]*))?$"
     },

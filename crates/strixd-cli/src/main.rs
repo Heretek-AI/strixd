@@ -864,9 +864,11 @@ async fn run_serve(bind: &str) -> Result<()> {
 /// (S-16, issue #41): the single program identity, confirmed
 /// 2026-12-21. Bundles only (`sign-blob --bundle`); no legacy
 /// `.sig`/`.crt`. The same constants are pinned in
-/// `scripts/release-manifest.py` and `release.yml`.
+/// `scripts/release-manifest.py` and `release.yml`. This is the
+/// Fulcio certificate URI SAN (cosign `--certificate-identity`
+/// matches the SAN), not the OIDC `repo:...` subject claim.
 pub(crate) const CHANNEL_SIGNER_IDENTITY: &str =
-    "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main";
+    "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main";
 
 /// Pinned OIDC issuer for the keyless certificates above.
 pub(crate) const CHANNEL_SIGNER_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -1062,13 +1064,88 @@ fn validate_channel_manifest(
     Ok(())
 }
 
+/// RAII cleanup for the private snapshot directory below: removed
+/// on every exit path (success, bail, and panic unwind alike).
+struct SnapshotDir {
+    path: PathBuf,
+}
+
+impl Drop for SnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Writes *bytes* to a fresh private snapshot file (dir `0700`,
+/// file `0600` on Unix) in the system temp dir and returns its
+/// cleanup guard plus path. Cosign authenticates this snapshot;
+/// the caller parses the identical in-memory *bytes* only after
+/// verification succeeds, so a replacement of the original
+/// manifest between verify and parse (TOCTOU) — or a non-UTF8
+/// original filename — cannot change what gets authenticated
+/// versus what gets parsed.
+fn write_manifest_snapshot(bytes: &[u8]) -> std::io::Result<(SnapshotDir, PathBuf)> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-channel-verify-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+        let guard = SnapshotDir { path: dir };
+        let snapshot_path = guard.path.join("manifest.json");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&snapshot_path)?;
+            file.write_all(bytes)
+        })();
+        return match write_result {
+            Ok(()) => Ok((guard, snapshot_path)),
+            Err(error) => Err(error),
+        };
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique snapshot directory",
+    ))
+}
+
 /// Authenticates then validates a channel manifest (S-16).
 ///
 /// Authenticate-before-parse (Hal0 `updater.py` discipline): the
-/// manifest bytes are handed to `cosign verify-blob` with the
-/// pinned identity/issuer and are only read and parsed after that
-/// succeeds. cosign is invoked by explicit argv (no shell); a
-/// missing binary is a clean error naming the install hint.
+/// manifest bytes are read ONCE, written to a private snapshot
+/// file, and that snapshot is handed to `cosign verify-blob` with
+/// the pinned identity/issuer; the identical in-memory bytes are
+/// parsed only after verification succeeds. The original path is
+/// never re-read after cosign runs, so a swap of the manifest (or
+/// a lossy filename conversion) between verify and parse cannot
+/// smuggle unauthenticated bytes into the returned summary.
+/// Paths are passed to cosign as `Path`/`OsStr` arguments, never
+/// through `to_string_lossy()`. cosign is invoked by explicit
+/// argv (no shell); a missing binary is a clean error naming the
+/// install hint. The snapshot is removed on success and failure.
 fn run_verify_channel(
     manifest_path: &Path,
     bundle_path: &Path,
@@ -1085,26 +1162,57 @@ fn run_verify_channel(
             bundle_path.display()
         );
     }
-    let output = std::process::Command::new(cosign_bin)
-        .args([
-            "verify-blob",
-            "--bundle",
-            &bundle_path.to_string_lossy(),
-            "--certificate-identity",
-            identity,
-            "--certificate-oidc-issuer",
-            issuer,
-            &manifest_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
+    // Read the manifest bytes ONCE, before authentication, and
+    // snapshot them privately. Reading is not parsing: nothing is
+    // interpreted until cosign succeeds on these exact bytes. The
+    // snapshot guard removes the snapshot on every exit path.
+    let raw_bytes = std::fs::read(manifest_path).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot read channel manifest {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    let (_snapshot_guard, snapshot_path) =
+        write_manifest_snapshot(&raw_bytes).map_err(|error| {
             anyhow::anyhow!(
-                "cosign not found or not executable: {cosign_bin} ({error}); \
-                 install cosign 3.x (see packaging/release-manifest.schema.json / \
-                 .github/workflows/release.yml pinned install) or pass --cosign-bin"
+                "cannot create private verification snapshot for channel manifest {}: {error}",
+                manifest_path.display()
             )
         })?;
+    let output = (|| {
+        // ETXTBSY (26) is transient: the kernel refuses exec of a
+        // file still being written/published (observed as a CI
+        // flake exec'ing the just-written test shim). Retry briefly
+        // only for that errno; every other error is final.
+        for attempt in 0..20 {
+            match std::process::Command::new(cosign_bin)
+                .arg("verify-blob")
+                .arg("--bundle")
+                .arg(bundle_path)
+                .arg("--certificate-identity")
+                .arg(identity)
+                .arg("--certificate-oidc-issuer")
+                .arg(issuer)
+                .arg(snapshot_path.as_path())
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(output) => return Ok(output),
+                Err(error) if error.raw_os_error() == Some(26) && attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("retry loop always returns")
+    })()
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "cosign not found or not executable: {cosign_bin} ({error}); \
+                 install cosign 3.x (see packaging/release-manifest.schema.json / \
+                 .github/workflows/release.yml pinned install) or pass --cosign-bin"
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
@@ -1121,14 +1229,11 @@ fn run_verify_channel(
             output.status
         );
     }
-    // Authenticated: only now may the manifest be read and parsed.
-    let raw = std::fs::read_to_string(manifest_path).map_err(|error| {
-        anyhow::anyhow!(
-            "cannot read channel manifest {}: {error}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: ChannelManifest = serde_json::from_str(&raw).map_err(|error| {
+    // Authenticated: only now may the snapshot bytes be parsed.
+    // These are the exact bytes cosign verified (the original
+    // manifest path is never re-read, so a swap between verify
+    // and parse cannot affect the returned summary).
+    let manifest: ChannelManifest = serde_json::from_slice(&raw_bytes).map_err(|error| {
         anyhow::anyhow!(
             "channel manifest is not valid JSON for the S-16 schema (after authentication): {error}"
         )
@@ -1755,6 +1860,45 @@ mod tests {
         (shim_path, args_path)
     }
 
+    /// Shim that mimics real cosign reading its blob argument:
+    /// records raw argv bytes, copies the LAST argument's file
+    /// bytes (the manifest blob cosign authenticates) to a capture
+    /// file, optionally overwrites the original manifest with the
+    /// tamper file's bytes (TOCTOU simulation), then exits.
+    #[cfg(unix)]
+    fn write_cosign_capture_shim(
+        dir: &Path,
+        exit_code: i32,
+        tamper: Option<(&Path, &Path)>,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        let args_path = dir.join("cosign-args.bin");
+        let captured_path = dir.join("cosign-captured.bin");
+        let shim_path = dir.join("cosign-capture-shim");
+        let mut script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nfor a in \"$@\"; do last=\"$a\"; done\ncat \"$last\" > '{}'\n",
+            args_path.display(),
+            captured_path.display()
+        );
+        if let Some((evil_path, manifest_path)) = tamper {
+            let _ = writeln!(
+                script,
+                "cp '{}' '{}'",
+                evil_path.display(),
+                manifest_path.display()
+            );
+        }
+        let _ = writeln!(script, "exit {exit_code}");
+        std::fs::write(&shim_path, script).expect("write cosign capture shim");
+        let mut perms = std::fs::metadata(&shim_path)
+            .expect("shim metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim_path, perms).expect("chmod cosign capture shim");
+        (shim_path, args_path, captured_path)
+    }
+
     #[test]
     fn verify_channel_expected_urls_and_tag_shape() {
         let (deb, rpm) = expected_asset_urls("v1.4.0-rc.1");
@@ -1780,7 +1924,7 @@ mod tests {
         );
         assert_eq!(
             CHANNEL_SIGNER_IDENTITY,
-            "repo:Heretek-AI/strixd:.github/workflows/release.yml@refs/heads/main"
+            "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
         );
         assert_eq!(
             CHANNEL_SIGNER_ISSUER,
@@ -1811,8 +1955,8 @@ mod tests {
         let argv = std::fs::read_to_string(&args_path).expect("read shim argv");
         let lines: Vec<&str> = argv.lines().collect();
         assert_eq!(
-            lines,
-            vec![
+            lines[..7],
+            [
                 "verify-blob",
                 "--bundle",
                 bundle.to_string_lossy().as_ref(),
@@ -1820,8 +1964,15 @@ mod tests {
                 CHANNEL_SIGNER_IDENTITY,
                 "--certificate-oidc-issuer",
                 CHANNEL_SIGNER_ISSUER,
-                manifest.to_string_lossy().as_ref(),
             ]
+        );
+        // The blob argument is the private snapshot, not the
+        // original path, and it is cleaned up after verification.
+        assert_ne!(lines[7], manifest.to_string_lossy().as_ref());
+        assert!(
+            !Path::new(lines[7]).exists(),
+            "snapshot must be cleaned up: {}",
+            lines[7]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1973,6 +2124,152 @@ mod tests {
             .replace("\"version\": \"v1.2.3\"", "\"version\": \"garbage\"");
         let error = verify(&garbage).expect_err("unparseable version must fail");
         assert!(error.to_string().contains("version"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_non_utf8_paths_authenticate_original_bytes() {
+        // Regression (S-16 review round 2): to_string_lossy() maps a
+        // 0xFF filename byte to U+FFFD, so cosign could authenticate
+        // a DIFFERENT (decoy, validly signed) file while the later
+        // read opened the original. The bytes cosign actually reads
+        // (captured by the shim) must be the original file's bytes,
+        // and the bundle path argv must carry the raw 0xFF byte.
+        use std::os::unix::ffi::OsStringExt;
+        let dir = unique_temp_dir("verify-nonutf8");
+        let original = valid_manifest_json(strixd_store::schema_version());
+        let decoy = original
+            .replace(&"a".repeat(64), &"c".repeat(64))
+            .replace(&"b".repeat(64), &"d".repeat(64));
+        let manifest = dir.join(OsString::from_vec(b"stable-\xff.json".to_vec()));
+        let decoy_manifest = dir.join(OsString::from_vec(
+            "stable-\u{fffd}.json".as_bytes().to_vec(),
+        ));
+        let bundle = dir.join(OsString::from_vec(b"bundle-\xff.bundle".to_vec()));
+        std::fs::write(&manifest, &original).expect("write manifest");
+        std::fs::write(&decoy_manifest, &decoy).expect("write decoy manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, args_path, captured_path) = write_cosign_capture_shim(&dir, 0, None);
+        let summary = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect("non-UTF8 paths must verify against the original bytes");
+        assert_eq!(summary["sha256_deb"], json!("a".repeat(64)));
+        let captured = std::fs::read(&captured_path).expect("read captured blob");
+        assert_eq!(
+            captured,
+            original.as_bytes(),
+            "cosign must authenticate the original manifest bytes, not the U+FFFD decoy"
+        );
+        let argv = std::fs::read(&args_path).expect("read shim argv bytes");
+        assert!(
+            argv.windows(b"bundle-\xff.bundle".len())
+                .any(|w| w == b"bundle-\xff.bundle"),
+            "bundle argv must carry raw 0xFF path bytes, got {argv:?}"
+        );
+        assert!(
+            !argv
+                .windows(b"bundle-\xef\xbf\xbd.bundle".len())
+                .any(|w| w == b"bundle-\xef\xbf\xbd.bundle"),
+            "bundle argv must not be lossy-converted to U+FFFD, got {argv:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_parses_snapshot_not_tampered_original() {
+        // Regression (S-16 review round 2, TOCTOU): the manifest is
+        // replaced AFTER cosign reads it but BEFORE it would be
+        // re-read for parsing. The returned digests must come from
+        // the snapshot bytes cosign authenticated, and the snapshot
+        // must be cleaned up afterwards.
+        let dir = unique_temp_dir("verify-toctou");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        let evil = dir.join("evil.json");
+        let original = valid_manifest_json(strixd_store::schema_version());
+        let evil_json = original
+            .replace(&"a".repeat(64), &"c".repeat(64))
+            .replace(&"b".repeat(64), &"d".repeat(64));
+        std::fs::write(&manifest, &original).expect("write manifest");
+        std::fs::write(&evil, &evil_json).expect("write evil manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, args_path, captured_path) =
+            write_cosign_capture_shim(&dir, 0, Some((&evil, &manifest)));
+        let summary = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect("snapshot bytes authenticate and parse");
+        assert_eq!(
+            summary["sha256_deb"],
+            json!("a".repeat(64)),
+            "digests must come from authenticated snapshot bytes, not the tampered file"
+        );
+        assert_eq!(summary["sha256_rpm"], json!("b".repeat(64)));
+        let captured = std::fs::read(&captured_path).expect("read captured blob");
+        assert_eq!(captured, original.as_bytes());
+        // The tamper really happened (otherwise the test is vacuous):
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("read tampered manifest"),
+            evil_json
+        );
+        let argv = std::fs::read_to_string(&args_path).expect("read shim argv");
+        let snapshot_path = argv.lines().last().expect("manifest argv present");
+        assert!(
+            !Path::new(snapshot_path).exists(),
+            "snapshot file must be cleaned up: {snapshot_path}"
+        );
+        if let Some(parent) = Path::new(snapshot_path).parent() {
+            assert!(
+                !parent.exists(),
+                "snapshot directory must be cleaned up: {}",
+                parent.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_channel_snapshot_cleaned_up_on_cosign_failure() {
+        let dir = unique_temp_dir("verify-snapshot-fail-cleanup");
+        let manifest = dir.join("stable.json");
+        let bundle = dir.join("stable.json.bundle");
+        std::fs::write(
+            &manifest,
+            valid_manifest_json(strixd_store::schema_version()),
+        )
+        .expect("write manifest");
+        std::fs::write(&bundle, "{}").expect("write bundle");
+        let (shim, args_path, _) = write_cosign_capture_shim(&dir, 3, None);
+        let error = run_verify_channel(
+            &manifest,
+            &bundle,
+            CHANNEL_SIGNER_IDENTITY,
+            CHANNEL_SIGNER_ISSUER,
+            &shim.to_string_lossy(),
+        )
+        .expect_err("failing cosign must fail verification");
+        assert!(
+            error.to_string().contains("authentication failed"),
+            "{error}"
+        );
+        let argv = std::fs::read_to_string(&args_path).expect("read shim argv");
+        let snapshot_path = argv.lines().last().expect("manifest argv present");
+        assert!(
+            !Path::new(snapshot_path).exists(),
+            "snapshot file must be cleaned up on failure too: {snapshot_path}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

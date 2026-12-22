@@ -174,6 +174,10 @@ spec = importlib.util.spec_from_file_location(
 )
 assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)
+# Register before exec: @dataclass field processing in
+# release-policy.py looks up the defining module via sys.modules
+# (AttributeError on Python 3.11-3.13 without this).
+sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 floor = module.SCHEMA_FLOOR
 
