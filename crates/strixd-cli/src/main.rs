@@ -219,7 +219,9 @@ fn load_config() -> Result<StrixdConfig, String> {
 /// compiled relative default from `strixd-core` — resolves to
 /// `$STATE_DIRECTORY/models` instead of the cwd-relative default,
 /// which is meaningless for a `DynamicUser=` service. An
-/// explicitly configured `model_dir` always wins, as does the
+/// explicitly configured `model_dir` always wins (writing the
+/// compiled default verbatim counts as unset, since remapping
+/// is equality against `default_model_dir()`), as does the
 /// default when no state directory is present (user mode).
 fn effective_tier_store(config: &StrixdConfig, state_directory: Option<&OsString>) -> TierStore {
     let mut tier_store = config.tier_store.clone();

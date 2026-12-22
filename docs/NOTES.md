@@ -3869,3 +3869,15 @@ Regression coverage: CLI shim tests (floor-0, nightly-on-stable,
 stable-on-rc, garbage version, coherent pairs pass) and mirrored
 Python unittests; workflow embedded-Python scenario simulations
 (stub cosign) for the pair logic. Full gates re-run green.
+
+(S-17 correction to the S-15 entry above: the shipped unit is
+now `/usr/lib/systemd/system/strixd.service` and
+`release-check.sh` asserts that path with the user-unit path
+forbidden; the "today's paths" wording quoted there is the
+pre-S-17 state. Also recorded in review: container mode under
+the DynamicUser system service is unsupported (no
+subuid/subgid, no runtime dir, NoNewPrivileges blocks
+newuidmap) — documented in README + unit comments; explicit
+Tier Store dirs must live under $STATE_DIRECTORY or
+ReadWritePaths; writing the compiled model_dir default
+verbatim counts as unset for the system-mode remap.)

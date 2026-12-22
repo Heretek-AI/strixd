@@ -39,8 +39,19 @@ SupplementaryGroups=render video
 # is read-only except the state directory, /home is unreachable
 # (the default Tier Store model_dir resolves under
 # $STATE_DIRECTORY/models in system mode; an explicit model_dir
-# must likewise live outside /home), and sockets are limited to
-# AF_UNIX/IP plus the loopback/LAN TCP the gateway binds.
+# (or nvme_tier_dir outside /var/lib/strixd) must likewise live
+# under $STATE_DIRECTORY or be allow-listed via ReadWritePaths=,
+# or Tier Store writes fail read-only), and sockets are limited
+# to AF_UNIX/IP plus the loopback/LAN TCP the gateway binds.
+#
+# LIMITATION: container execution mode (execution_mode="container",
+# rootless podman by default) is NOT supported under this
+# DynamicUser system service — the dynamic user has no
+# subuid/subgid ranges, no logind runtime dir/HOME, and
+# NoNewPrivileges blocks setuid newuidmap/newgidmap, so container
+# Slot loads fail at runtime even though the service is active.
+# Use native mode under the system service, or run user-mode
+# (`strixd serve` directly) for container launches.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

@@ -26,7 +26,7 @@ service:
 | --- | --- |
 | Config | `/etc/strixd/config.toml` (created by you; missing file = built-in defaults) |
 | Database | `/var/lib/strixd/strixd.db` |
-| Tier Store `model_dir` (when unset in config) | `/var/lib/strixd/models` |
+| Tier Store `model_dir` (when unset in config; writing the compiled default `.local/share/strixd/models` verbatim counts as unset) | `/var/lib/strixd/models` |
 
 > **Loopback by default:** the service binds `127.0.0.1:8080` only.
 > Exposing the gateway on the LAN requires an explicit bind override
@@ -40,6 +40,21 @@ service:
 > ExecStart=/usr/bin/strixd serve --bind 0.0.0.0:8080
 > EnvironmentFile=/etc/strixd/strixd.env   # STRIXD_API_KEYS=… (root-only)
 > ```
+
+> **Container mode limitation:** `execution_mode = "container"`
+> (rootless podman by default) is **not supported** under this
+> `DynamicUser` system service — the dynamic user has no
+> subuid/subgid ranges, no logind runtime dir or writable HOME,
+> and `NoNewPrivileges` blocks setuid `newuidmap`/`newgidmap`,
+> so container Slot loads fail at runtime while the service
+> itself stays active. Use native mode under the system service,
+> or run user-mode (below) for container launches.
+
+Explicit Tier Store paths (`model_dir`, `nvme_tier_dir`) must
+live under `/var/lib/strixd` (the unit's writable state
+directory) or be allow-listed via a `ReadWritePaths=` drop-in;
+`ProtectSystem=strict` otherwise makes them read-only at
+runtime.
 
 Development/user-mode runs are unchanged: invoking `strixd serve`
 directly still uses `~/.config/strixd/config.toml` and
