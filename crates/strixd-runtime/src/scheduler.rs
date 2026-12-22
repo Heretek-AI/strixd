@@ -4127,6 +4127,24 @@ mod tests {
         // health-checked against the stale server and could
         // reach Running instead of timing out.)
         server.abort();
+        // abort() only schedules cancellation: the listener stays
+        // bound until the task is polled again, which under load
+        // can lose the race above. Wait until connects are
+        // refused so the closed port is a fact, not a hope.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "health server port {port} still accepting after abort"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let t1 = t0 + 40_000;
         let error = load_result(&mut scheduler, "a", 10.0, t1, 1, Duration::from_millis(200))
