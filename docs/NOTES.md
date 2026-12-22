@@ -4283,3 +4283,13 @@ appended orphan ADR citation ⇒ FAIL naming the file
 same script+pins to strixd-runners/strixd-recipes CI, pointer
 `docs/adr/README.md` files there, and the AGENTS.md drift
 rule in all three repos.
+
+## S-58 (#77) — Assignment+Tune design spike
+
+`docs/adr/0005-assignment-and-tune-ownership.md` (Status:
+Proposed): Q1–Q7 recommendations on Assignment/Tune nouns, field
+boundary, Route single-binding (closes S-34's question), argv
+composition/screening, `strixd.tune.v1` sketch, and phased
+migration, plus a proposed GLOSSARY.md diff kept inside the ADR.
+Decision pending Depth-0/user. Zero code changed;
+`GLOSSARY.md` and the pinned drift hash untouched.

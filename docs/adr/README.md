@@ -16,12 +16,12 @@ anti-pattern this avoids).
 | ADR-0002 | Rust core with embedded TypeScript WebUI and blocking fallow gates | Accepted |
 | ADR-0003 | Shared nightly ROCm package and OCI base layer from TheRock tarballs | Accepted |
 | ADR-0004 | Budgeted multi-slot LRU lifecycle and split NVMe tier store | Accepted |
+| ADR-0005 | Assignment and Tune ownership | Proposed |
 
 Numbering gaps are possible and permanent: ADR numbers are
 **never reused**, and a skipped number stays skipped (add a
 row noting the gap rather than renumbering). Next free
-number: **0005** (reserved for the Assignment+Tune design
-spike, S-58).
+number: **0006**.
 
 ## Rules
 
