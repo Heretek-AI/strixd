@@ -76,14 +76,20 @@ WAL (`journal_mode=WAL`), so committed records can live only in
 the destination service, whose open database must not be overwritten.
 Safe sequence:
 
-1. Stop the user-mode `strixd serve` process. A clean shutdown closes
-   the database and checkpoints the WAL; alternatively, while it is
-   stopped (or with `sqlite3` available) take a consistent snapshot
-   with a SQLite backup, e.g.
+1. Stop the user-mode `strixd serve` process, then take a consistent
+   snapshot with a SQLite backup (it reads through any WAL an abrupt
+   stop left behind), e.g.
    `sqlite3 ~/.local/share/strixd/strixd.db ".backup /tmp/strixd.db"`.
 2. Stop the system service if it is installed and running
    (`sudo systemctl stop strixd`) — the package enables and starts it.
-3. Copy the database to `/var/lib/strixd/strixd.db` and the config to
+   Keep both daemons stopped throughout the replacement.
+3. Clear the old destination database state: stopping does not
+   guarantee `strixd.db-wal` disappears (there is no signal-driven
+   database close/checkpoint), and a stale destination WAL replayed
+   over an imported main file would resurrect old destination rows.
+   Back up `/var/lib/strixd/strixd.db` and its `-wal`/`-shm` sidecars
+   if present, remove all three files together, then install the
+   snapshot as `/var/lib/strixd/strixd.db` and copy the config to
    `/etc/strixd/config.toml`.
 4. Start the system service (`sudo systemctl start strixd`) only after
    the copy is complete.
