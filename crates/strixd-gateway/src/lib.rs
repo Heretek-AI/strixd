@@ -33,6 +33,14 @@
 //! groundwork for the S-40 tiers. Unclassified routes deny by
 //! default as `ManagementWrite`; a CI ratchet in [`authz`] fails
 //! when a registered route has no table row.
+//!
+//! Since S-09 the middleware also runs a pre-auth `Origin`
+//! defence ([`origin`]): for state-changing methods on
+//! non-`Public` classes a present `Origin` must be allowlisted
+//! (`STRIXD_ALLOWED_ORIGINS`) or IP-literal same-host, checked
+//! BEFORE the loopback bypass and the credential check at
+//! every bind posture; rejection is `403` in the surface's own
+//! error envelope and never echoes the raw `Origin` value.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -70,12 +78,16 @@ use tracing::warn;
 pub mod anthropic;
 pub mod api;
 pub mod authz;
+pub mod origin;
 
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
 };
 pub use api::SysfsRoots;
 pub use authz::{PresentedTier, RouteClass, classify_route};
+pub use origin::{
+    ALLOWED_ORIGINS_ENV, OriginPolicy, is_state_changing, origin_allowed, parse_allowed_origins,
+};
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -1423,6 +1435,10 @@ pub struct GatewayConfig {
     pub api_keys: Vec<ApiKeyConfig>,
     /// UI token for management endpoints (enforced from M9).
     pub ui_token: Option<String>,
+    /// `Origin` allowlist for state-changing requests (S-09,
+    /// from `STRIXD_ALLOWED_ORIGINS`); empty admits only
+    /// IP-literal same-host origins (and absent `Origin`).
+    pub allowed_origins: OriginPolicy,
 }
 
 impl Default for GatewayConfig {
@@ -1431,6 +1447,7 @@ impl Default for GatewayConfig {
             bind: "127.0.0.1:8080".parse().expect("valid default bind"),
             api_keys: Vec::new(),
             ui_token: None,
+            allowed_origins: OriginPolicy::default(),
         }
     }
 }
@@ -1594,6 +1611,7 @@ pub struct GatewayState {
     sysfs_roots: SysfsRoots,
     telemetry_interval: Duration,
     runners_url: Option<String>,
+    origin_policy: OriginPolicy,
 }
 
 impl GatewayState {
@@ -1676,6 +1694,7 @@ impl GatewayState {
             sysfs_roots: SysfsRoots::default(),
             telemetry_interval: crate::api::DEFAULT_TELEMETRY_INTERVAL,
             runners_url: None,
+            origin_policy: OriginPolicy::default(),
         })
     }
 
@@ -1717,6 +1736,7 @@ impl GatewayState {
             sysfs_roots: self.sysfs_roots.clone(),
             telemetry_interval: self.telemetry_interval,
             runners_url: self.runners_url.clone(),
+            origin_policy: self.origin_policy.clone(),
         }
     }
 
@@ -1757,6 +1777,16 @@ impl GatewayState {
     #[must_use]
     pub fn with_runners_url(mut self, url: Option<String>) -> Self {
         self.runners_url = url.filter(|url| !url.trim().is_empty());
+        self
+    }
+
+    /// Sets the `Origin` allowlist for state-changing
+    /// requests (S-09; from `STRIXD_ALLOWED_ORIGINS` at boot
+    /// via [`parse_allowed_origins`]). Builder for tests and
+    /// the CLI `serve` arm.
+    #[must_use]
+    pub fn with_origin_policy(mut self, policy: OriginPolicy) -> Self {
+        self.origin_policy = policy;
         self
     }
 
@@ -2241,6 +2271,40 @@ pub(crate) fn bearer_token(value: &str) -> Option<&str> {
     parts.next().map(str::trim)
 }
 
+/// `403` body text for `Origin` rejections (S-09): names the
+/// policy, never echoes the untrusted `Origin` value.
+const ORIGIN_FORBIDDEN_MESSAGE: &str = "request Origin is not allowed";
+
+/// `403` for a cross-origin state-changing request, in the
+/// error envelope of the surface being hit (S-09):
+/// `/v1/messages` → `Anthropic` `api_error` shape; `/api/v1/*`
+/// → management `{error:{message,type,code}}` shape;
+/// everything else (`/v1/*`) → `OpenAI` shape. All carry code
+/// identity `origin_forbidden` where the envelope has a code.
+fn origin_forbidden(path: &str) -> Response {
+    if path == "/v1/messages" {
+        return anthropic::anthropic_error(
+            StatusCode::FORBIDDEN,
+            "api_error",
+            ORIGIN_FORBIDDEN_MESSAGE,
+        );
+    }
+    if path == "/api/v1" || path.starts_with("/api/v1/") {
+        return api::api_error(
+            StatusCode::FORBIDDEN,
+            ORIGIN_FORBIDDEN_MESSAGE,
+            "forbidden_error",
+            "origin_forbidden",
+        );
+    }
+    openai_error(
+        StatusCode::FORBIDDEN,
+        ORIGIN_FORBIDDEN_MESSAGE,
+        "invalid_request_error",
+        "origin_forbidden",
+    )
+}
+
 async fn require_auth(
     State(state): State<GatewayState>,
     request: Request<Body>,
@@ -2254,6 +2318,31 @@ async fn require_auth(
     // Management/ManagementWrite split is classification-only
     // groundwork for S-40 (see `authz`).
     let class = classify_route(request.method(), request.uri().path());
+    // S-09: pre-auth Origin defence, BEFORE the loopback
+    // bypass and the credential check (see `origin` module
+    // docs for the ordering, method-scope and rebinding
+    // decisions). Only non-Public classes are checked; the
+    // helper itself exempts non-state-changing methods and
+    // absent Origin headers.
+    if class.requires_credential()
+        && !state.origin_policy.allows_with_host_fallback(
+            request.method(),
+            request.headers(),
+            request
+                .uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str),
+        )
+    {
+        let path = request.uri().path().to_string();
+        warn!(
+            origin = %origin::origin_header_for_log(request.headers()),
+            path = %path,
+            method = %request.method(),
+            "rejected cross-origin state-changing request"
+        );
+        return origin_forbidden(&path);
+    }
     if !class.requires_credential() {
         return next.run(request).await;
     }
@@ -2351,18 +2440,28 @@ pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
 /// `STRIXD_API_KEYS` (comma-separated plaintext, hashed at load)
 /// and `STRIXD_UI_TOKEN` seed the in-memory key set. Store-backed
 /// keys are consulted additionally when the state carries a
-/// `Store` (see `store_key_valid`).
-#[must_use]
-pub fn env_gateway_config(bind: SocketAddr) -> GatewayConfig {
+/// `Store` (see `store_key_valid`). `STRIXD_ALLOWED_ORIGINS`
+/// (comma-separated `scheme://host[:port]` entries, S-09) seeds
+/// the `Origin` allowlist.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::InvalidConfig`] when
+/// `STRIXD_ALLOWED_ORIGINS` holds an invalid entry (fail-loud
+/// at boot — see [`parse_allowed_origins`]).
+pub fn env_gateway_config(bind: SocketAddr) -> Result<GatewayConfig, GatewayError> {
     let keys = parse_env_api_keys(std::env::var("STRIXD_API_KEYS").ok().as_deref());
     let ui_token = std::env::var("STRIXD_UI_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty());
-    GatewayConfig {
+    let allowed_origins =
+        parse_allowed_origins(std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref())?;
+    Ok(GatewayConfig {
         bind,
         api_keys: api_keys_from_plaintext(&keys),
         ui_token,
-    }
+        allowed_origins,
+    })
 }
 
 /// Builds a stateful loopback `GatewayState` from environment keys.
@@ -2371,16 +2470,19 @@ pub fn env_gateway_config(bind: SocketAddr) -> GatewayConfig {
 ///
 /// Bubbles up [`GatewayError::AuthNotConfigured`] (e.g. a keyless
 /// non-loopback bind from `STRIXD_API_KEYS`/`STRIXD_UI_TOKEN` being
-/// unset) instead of panicking, so the CLI can report it cleanly.
+/// unset) or [`GatewayError::InvalidConfig`] (an invalid
+/// `STRIXD_ALLOWED_ORIGINS` entry) instead of panicking, so the
+/// CLI can report it cleanly.
 pub fn env_state(bind: SocketAddr) -> Result<GatewayState, GatewayError> {
-    let config = env_gateway_config(bind);
-    GatewayState::new(
+    let config = env_gateway_config(bind)?;
+    Ok(GatewayState::new(
         Vec::new(),
         config.api_keys.clone(),
         config.ui_token.clone(),
         bind,
         Arc::new(UnavailableBackend),
-    )
+    )?
+    .with_origin_policy(config.allowed_origins))
 }
 
 #[cfg(test)]

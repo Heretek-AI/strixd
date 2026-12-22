@@ -3000,3 +3000,66 @@ duplicate `(method, pattern)` detection. Dev proof: a
 throwaway `GET /api/v1/throwaway-unclassified` registration
 failed the ratchet (`unclassified route registered: GET
 /api/v1/throwaway-unclassified`), then was reverted.
+
+## S-09 (issue #35) — pre-auth `Origin` check for state-changing requests
+
+Adapted from Hal0's pre-auth `Origin` defence
+(`api/auth.py:786-856,1347-1381` at the pinned Hal0 commit
+`21401b7`), implemented in the new
+`strixd-gateway/src/origin.rs` and consulted by `require_auth`
+in `lib.rs`; the S-08 `classify_route` table is reused as-is
+(no second path table, table order untouched).
+
+Decisions:
+
+- **Ordering: Origin first.** Classification → Origin check
+  (non-`Public` classes only) → loopback bypass → bearer
+  credential, at every bind posture. A cross-origin probe
+  gets `403`, never `401`, so it learns nothing about
+  credential validity; the loopback bypass does not exempt
+  the check (a page on another origin driving the loopback
+  daemon through a victim browser is the rebinding/`CSRF`
+  vector this targets).
+- **Methods:** only `POST`/`PUT`/`PATCH`/`DELETE` are
+  checked. `GET`/`HEAD` are exempt reads; `OPTIONS` is
+  exempt (preflight is not state-changing; no `CORS` layer
+  exists, and `OPTIONS` on a protected path still needs a
+  credential on LAN under the auth layer, then `405`).
+- **Absent `Origin`** (curl/scripts) is unaffected on every
+  bind. A present `Origin` must be allowlisted or
+  IP-literal same-host (`Origin` authority == `Host`
+  authority, case-insensitive, default-port normalized:
+  `http`⇔80, `https`⇔443, missing `Host` port takes the
+  `Origin` scheme default).
+- **Rebinding exclusion (Hal0 `auth.py:807-811`):** the
+  same-host shortcut applies only to IP-literal hosts. A
+  DNS-name `Host` never takes it — under rebinding the
+  attacker controls DNS, so a matching DNS `Origin`/`Host`
+  pair proves nothing. DNS-name origins (incl. `localhost`
+  dev origins and the `WebUI` under a hostname) must be
+  allowlisted explicitly.
+- **Env:** `STRIXD_ALLOWED_ORIGINS` — comma-separated
+  `scheme://host[:port]` entries, parsed at boot
+  (`env_gateway_config`, now fallible;
+  `GatewayState::with_origin_policy`). **Fail-loud:** an
+  invalid entry is a boot error (`InvalidConfig` naming the
+  entry), never a silent skip — a skipped typo would be a
+  silent hole. Empty entries (trailing commas) are skipped,
+  matching `parse_env_api_keys`.
+- **Fail-closed parsing:** malformed `Origin` (unparseable,
+  multiple headers, non-UTF8, `null`, userinfo, path beyond
+  `/`, query/fragment, bad port) ⇒ `403`, no panic. The
+  `403` body names the policy without echoing the raw
+  `Origin` value (`origin_forbidden` code); the server log
+  gets a truncated, control-stripped rendering.
+- **Envelopes per surface:** `/v1/*` → OpenAI shape
+  (`code: "origin_forbidden"`); `/v1/messages` → Anthropic
+  `api_error` shape (no code field, as in that envelope);
+  `/api/v1/*` → management shape (`code:
+  "origin_forbidden"`).
+- **Future WS (S-41):** `origin_allowed(method, origin, host,
+  allowlist)` is the method-aware wrapper;
+  `OriginPolicy::origin_permitted(origin, host)` is the
+  method-agnostic core a `WS` upgrade handler (a `GET`
+  handshake, exempt above) must call directly. Unit tests
+  cover the WS-shaped handshake against the core.

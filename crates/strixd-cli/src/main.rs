@@ -618,8 +618,9 @@ async fn run_serve(bind: &str) -> Result<()> {
     // persisted Slots, catalog recipes + derived model paths,
     // persisted Routes, and a scheduler-backed gateway honoring
     // the configured execution mode. Auth still comes from the
-    // env bootstrap (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN`), and
-    // the runners registry URL from `STRIXD_RUNNERS_URL`.
+    // env bootstrap (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN` /
+    // `STRIXD_ALLOWED_ORIGINS`), and the runners registry URL
+    // from `STRIXD_RUNNERS_URL`.
     let file_config = load_config()
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
     let bind_addr: std::net::SocketAddr = bind
@@ -660,7 +661,11 @@ async fn run_serve(bind: &str) -> Result<()> {
         model_paths,
         Some(store.clone()),
     ));
-    let env_config = strixd_gateway::env_gateway_config(bind_addr);
+    // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
+    // (S-09): a skipped typo would silently punch a hole in
+    // the Origin defence.
+    let env_config = strixd_gateway::env_gateway_config(bind_addr)
+        .map_err(|error| anyhow::anyhow!("gateway config: {error}"))?;
     let runners_url = std::env::var("STRIXD_RUNNERS_URL")
         .ok()
         .filter(|url| !url.trim().is_empty());
@@ -674,7 +679,8 @@ async fn run_serve(bind: &str) -> Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("gateway config: {error}"))?
     .with_config(file_config)
-    .with_runners_url(runners_url);
+    .with_runners_url(runners_url)
+    .with_origin_policy(env_config.allowed_origins);
     info!(bind = %bind_addr, store = %db_path.display(), "starting strixd gateway");
     strixd_gateway::serve(state).await?;
     Ok(())
