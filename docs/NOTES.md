@@ -3869,3 +3869,14 @@ Regression coverage: CLI shim tests (floor-0, nightly-on-stable,
 stable-on-rc, garbage version, coherent pairs pass) and mirrored
 Python unittests; workflow embedded-Python scenario simulations
 (stub cosign) for the pair logic. Full gates re-run green.
+
+**WAIVER GRANTED (user decision 2026-12-21, relayed via
+Depth-0):** the literal acceptance criterion "upstream
+`redaction_shapes.json` corpus passes" is waived for S-11
+closure. Substitute evidence: this authored pattern-family
+corpus, the packed/escaped/glued-prefix regressions, the
+reviewer-re-timed quadratic fix (16.5s → ~3.8ms on the 200k
+input), and the final-round packed-`client_id` idempotency +
+escaped-quote name fixes. The upstream corpus is NOT claimed
+to pass; the waiver is terminal for this criterion (not a
+deferral). Recorded on PR #106 and issue #37.
