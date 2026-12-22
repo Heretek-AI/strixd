@@ -4923,6 +4923,28 @@ mod tests {
         // health-checked against the stale server and could
         // reach Running instead of timing out.)
         server.abort();
+        // Synchronize on the corpse being pruned before the
+        // post-kill load: `kill` signals the child but the
+        // zombie is only reaped when the scheduler next polls
+        // it, and under parallel load the post-kill ensure
+        // could otherwise reattach to the not-yet-pruned
+        // Running record instead of spawning fresh. Bounded
+        // state poll (house pattern), not a fixed sleep.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "a" && slot.pid == Some(pid))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "killed child must be pruned before the post-kill load"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let t1 = t0 + 40_000;
         let error = load_result(&mut scheduler, "a", 10.0, t1, 1, Duration::from_millis(200))
