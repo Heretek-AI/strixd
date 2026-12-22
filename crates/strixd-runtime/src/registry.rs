@@ -88,6 +88,18 @@ impl RunnerRegistryClient {
     /// and a `null` release on the requested `Channel` is
     /// [`RuntimeError::ChannelUnavailable`].
     ///
+    /// After the single entry and a populated release are picked
+    /// (a `null` release is [`RuntimeError::ChannelUnavailable`]
+    /// and the floor is never evaluated), the S-35
+    /// `supports.min_build` floor applies: refusal is
+    /// [`RuntimeError::RunnerBuildBelowFloor`] only when the
+    /// release `version` carries a llama.cpp-style `b<N>` build
+    /// (sibling `BUILD_RE` rule, see
+    /// `version_build_number`) that parses strictly below the
+    /// floor. A version with no parseable `b<N>` — date, semver,
+    /// or `HEAD`-sha shaped — passes the floor check, mirroring
+    /// the sibling publication gate (`_floor_errors`).
+    ///
     /// # Errors
     ///
     /// Returns the selection errors described above.
@@ -116,12 +128,25 @@ impl RunnerRegistryClient {
                     Channel::Nightly => only.channels.nightly.clone(),
                     Channel::Verified => only.channels.verified.clone(),
                 };
-                release
-                    .ok_or_else(|| RuntimeError::ChannelUnavailable {
+                let release = release.ok_or_else(|| RuntimeError::ChannelUnavailable {
+                    runner_id: only.id.clone(),
+                    channel: channel_name(channel).to_string(),
+                })?;
+                if let Some(floor) = only
+                    .supports
+                    .as_ref()
+                    .and_then(|supports| supports.min_build)
+                    && let Some(VersionBuild::Parsed(actual)) =
+                        release.version.as_deref().map(version_build_number)
+                    && actual < floor
+                {
+                    return Err(RuntimeError::RunnerBuildBelowFloor {
                         runner_id: only.id.clone(),
-                        channel: channel_name(channel).to_string(),
-                    })
-                    .map(|release| ((*only).clone(), release))
+                        required: floor,
+                        actual,
+                    });
+                }
+                Ok(((*only).clone(), release))
             }
             many => Err(RuntimeError::AmbiguousRunner {
                 detail: format!(
@@ -172,10 +197,67 @@ const fn channel_name(channel: Channel) -> &'static str {
     }
 }
 
+/// Outcome of extracting a llama.cpp-style `b<N>` build from a
+/// release `version` (see [`version_build_number`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionBuild {
+    /// No word-boundary `b<N>` pattern is present.
+    NoMatch,
+    /// A `b<N>` pattern matched but its digit run overflows
+    /// `u64` — overflow-as-above-floor (satisfies any floor).
+    Overflow,
+    /// A `b<N>` pattern matched and parsed.
+    Parsed(u64),
+}
+
+/// Extracts the llama.cpp-style `b<N>` build from a release
+/// `version`, mirroring the sibling publication gate's
+/// `BUILD_RE = (?<![A-Za-z0-9])b(\d+)(?![A-Za-z0-9])` bit-compatibly
+/// (regex-free): the leftmost `b` preceded by start-or-non-
+/// alphanumeric and followed by a run of ASCII digits then
+/// end-or-non-alphanumeric. Returns [`VersionBuild::NoMatch`]
+/// when no such build is present (date/semver/`HEAD`-sha
+/// versions — the floor check then passes, exactly as the
+/// sibling `_floor_errors` skips a non-match),
+/// [`VersionBuild::Overflow`] when a matched digit run
+/// overflows `u64` (the match counts as satisfying any
+/// `min_build`, as the sibling's arbitrary-precision `int`
+/// compare would), and [`VersionBuild::Parsed`] for a parsed
+/// build.
+fn version_build_number(version: &str) -> VersionBuild {
+    let bytes = version.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'b' {
+            continue;
+        }
+        if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let digits_start = index + 1;
+        let mut digits_end = digits_start;
+        while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+            digits_end += 1;
+        }
+        if digits_end == digits_start {
+            continue;
+        }
+        if digits_end < bytes.len() && bytes[digits_end].is_ascii_alphanumeric() {
+            continue;
+        }
+        // All bytes in the run are ASCII digits, so slicing is safe.
+        return match version[digits_start..digits_end].parse::<u64>() {
+            Ok(parsed) => VersionBuild::Parsed(parsed),
+            Err(_) => VersionBuild::Overflow,
+        };
+    }
+    VersionBuild::NoMatch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use strixd_core::RunnerSupports;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -301,6 +383,166 @@ mod tests {
         assert!(
             matches!(error, RuntimeError::RunnerNotFound { .. }),
             "got {error:?}"
+        );
+    }
+
+    fn llama_rocm_manifest(
+        supports: Option<RunnerSupports>,
+        nightly: Option<RunnerRelease>,
+    ) -> RunnerManifest {
+        let mut manifest = manifest();
+        let entry = manifest
+            .runners
+            .iter_mut()
+            .find(|entry| entry.id == "llama-cpp-rocm-gfx1151")
+            .expect("llama rocm entry");
+        entry.supports = supports;
+        entry.channels.nightly = nightly;
+        manifest
+    }
+
+    fn release_with_version(version: Option<&str>) -> RunnerRelease {
+        RunnerRelease {
+            version: version.map(ToString::to_string),
+            url: Some("https://example.invalid/llama.deb".to_string()),
+            sha256: Some(SHA_A.to_string()),
+        }
+    }
+
+    fn supports_with_min_build(min_build: Option<u64>) -> RunnerSupports {
+        RunnerSupports {
+            draft_kinds: vec![],
+            min_build,
+        }
+    }
+
+    fn select_llama_rocm(
+        manifest: &RunnerManifest,
+    ) -> Result<(RunnerEntry, RunnerRelease), RuntimeError> {
+        RunnerRegistryClient::select_release(
+            manifest,
+            Engine::LlamaCpp,
+            Some("rocm-gfx1151"),
+            Channel::Nightly,
+        )
+    }
+
+    #[test]
+    fn select_release_refuses_build_below_supports_floor() {
+        // S-35 Depth-0 ruling: matched b999 < min_build 1000 refuses,
+        // naming the entry and both builds.
+        let manifest = llama_rocm_manifest(
+            Some(supports_with_min_build(Some(1000))),
+            Some(release_with_version(Some("b999"))),
+        );
+        let error = select_llama_rocm(&manifest).expect_err("b999 must be refused");
+        assert!(
+            matches!(&error, RuntimeError::RunnerBuildBelowFloor { runner_id, required, actual }
+                if runner_id == "llama-cpp-rocm-gfx1151" && *required == 1000 && *actual == 999),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("llama-cpp-rocm-gfx1151")
+                && message.contains("b999")
+                && message.contains("b1000"),
+            "got {message}"
+        );
+    }
+
+    #[test]
+    fn select_release_allows_builds_at_and_above_supports_floor() {
+        for version in ["b1000", "b1001"] {
+            let manifest = llama_rocm_manifest(
+                Some(supports_with_min_build(Some(1000))),
+                Some(release_with_version(Some(version))),
+            );
+            let (entry, release) =
+                select_llama_rocm(&manifest).unwrap_or_else(|err| panic!("{version}: {err:?}"));
+            assert_eq!(entry.id, "llama-cpp-rocm-gfx1151");
+            assert_eq!(release.version.as_deref(), Some(version));
+        }
+    }
+
+    #[test]
+    fn select_release_floor_passes_without_parseable_build() {
+        // Depth-0 ruling (mirrors the sibling gate `_floor_errors`):
+        // no word-boundary b<N> match — date, semver, missing
+        // version, or alphanumerically-glued `b` — never refuses.
+        for version in [
+            Some("2026.1"),
+            Some("v1.2.3"),
+            Some("xb123"),
+            Some("b123x"),
+            None,
+        ] {
+            let manifest = llama_rocm_manifest(
+                Some(supports_with_min_build(Some(1000))),
+                Some(release_with_version(version)),
+            );
+            let (_, release) = select_llama_rocm(&manifest)
+                .unwrap_or_else(|err| panic!("version {version:?}: {err:?}"));
+            assert_eq!(release.version.as_deref(), version);
+        }
+        // Overflow-as-above-floor: a 30-digit run cannot parse as
+        // u64 and counts as satisfying the floor (sibling int
+        // compare would find it far above).
+        let huge = format!("b{}", "9".repeat(30));
+        let manifest = llama_rocm_manifest(
+            Some(supports_with_min_build(Some(1000))),
+            Some(release_with_version(Some(&huge))),
+        );
+        select_llama_rocm(&manifest).expect("overflowing build number must pass");
+    }
+
+    #[test]
+    fn select_release_without_floor_passes_any_build() {
+        for supports in [None, Some(supports_with_min_build(None))] {
+            let manifest = llama_rocm_manifest(supports, Some(release_with_version(Some("b1"))));
+            select_llama_rocm(&manifest).expect("no floor must pass any build");
+        }
+    }
+
+    #[test]
+    fn select_release_null_channel_never_evaluates_floor() {
+        let manifest = llama_rocm_manifest(Some(supports_with_min_build(Some(1000))), None);
+        let error = select_llama_rocm(&manifest).expect_err("null nightly must fail");
+        assert!(
+            matches!(&error, RuntimeError::ChannelUnavailable { runner_id, channel }
+                if runner_id == "llama-cpp-rocm-gfx1151" && channel == "nightly"),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn version_build_number_matches_sibling_regex_boundaries() {
+        // Sibling BUILD_RE `(?<![A-Za-z0-9])b(\d+)(?![A-Za-z0-9])`, leftmost.
+        for (version, expected) in [
+            ("b42", 42),
+            ("nightly-b42", 42),
+            ("b42-nightly", 42),
+            ("v1.2.3-b7", 7),
+            ("b007", 7),
+            ("b42-b9", 42),
+        ] {
+            assert_eq!(
+                version_build_number(version),
+                VersionBuild::Parsed(expected),
+                "{version:?}"
+            );
+        }
+        for version in ["ab42", "b42x", "xb123", "b123x", "1.2.3", "", "b", "b12b34"] {
+            assert_eq!(
+                version_build_number(version),
+                VersionBuild::NoMatch,
+                "{version:?}"
+            );
+        }
+        let huge = format!("b{}", "9".repeat(30));
+        assert_eq!(
+            version_build_number(&huge),
+            VersionBuild::Overflow,
+            "overflow match"
         );
     }
 

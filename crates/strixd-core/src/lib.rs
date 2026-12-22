@@ -486,6 +486,41 @@ pub struct RocmBase {
     pub channels: RunnerChannels,
 }
 
+/// Optional per-`Runner` capability claims in `runners.json`
+/// (`supports{}`, S-35): the `draft_kinds` the `Runner` build can
+/// serve as a speculative drafter and the minimum acceptable
+/// llama.cpp-style `b<N>` build number. Mirrors the sibling
+/// `strixd-runners` publication-gate shape bit-compatibly (field
+/// order `draft_kinds`, then `min_build`); the gate itself stays
+/// publisher-side CI — core only parses, validates, and (in the
+/// runtime registry) refuses a selected release whose build is
+/// positively known to be below `min_build`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RunnerSupports {
+    #[serde(default)]
+    pub draft_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_build: Option<u64>,
+}
+
+impl RunnerSupports {
+    fn validate(&self, context: &str) -> Result<(), CoreError> {
+        for (index, kind) in self.draft_kinds.iter().enumerate() {
+            if is_blank_or_whitespace(kind) {
+                return Err(validation(format!(
+                    "{context}.supports.draft_kinds[{index}] must be a non-empty string without whitespace"
+                )));
+            }
+        }
+        if self.min_build == Some(0) {
+            return Err(validation(format!(
+                "{context}.supports.min_build must be greater than 0"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// One `Runner` entry in `runners.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerEntry {
@@ -494,6 +529,13 @@ pub struct RunnerEntry {
     pub upstream_repo: String,
     pub configuration: String,
     pub recipe_dir: PathBuf,
+    /// Optional `supports{}` claims (S-35), serialized between
+    /// `recipe_dir` and `channels` to match the sibling
+    /// `runners.json` field order. Absent on the wire ⇒ `None`
+    /// (every entry published before S-35); present-but-empty
+    /// (`{}`) ⇒ `Some(RunnerSupports::default())`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports: Option<RunnerSupports>,
     #[serde(default)]
     pub channels: RunnerChannels,
 }
@@ -569,6 +611,9 @@ impl RunnerManifest {
                 )));
             }
             entry.channels.validate(&context)?;
+            if let Some(supports) = &entry.supports {
+                supports.validate(&context)?;
+            }
         }
         Ok(())
     }
@@ -2359,6 +2404,166 @@ sha256 = "{sha}"
     fn runner_manifest_rejects_wrong_schema() {
         let raw = RUNNERS_JSON.replace("strixd.runners.v1", "strixd.runners.v2");
         assert!(RunnerManifest::from_json(&raw).is_err());
+    }
+
+    fn runners_json_with_first_supports(supports: &str) -> String {
+        RUNNERS_JSON.replace(
+            "\"recipe_dir\": \"runners/libosmos\",",
+            &format!("\"recipe_dir\": \"runners/libosmos\", \"supports\": {supports},"),
+        )
+    }
+
+    #[test]
+    fn runner_supports_absent_on_wire_parses_as_none_and_is_omitted() {
+        // S-35 back-compat: every pre-S-35 manifest (and the sibling
+        // entries without `supports`) parses with `None`, and
+        // serializes byte-identically (no `supports` key emitted).
+        let manifest = RunnerManifest::from_json(RUNNERS_JSON).expect("valid manifest");
+        assert!(
+            manifest
+                .runners
+                .iter()
+                .all(|entry| entry.supports.is_none())
+        );
+        let serialized = serde_json::to_string(&manifest).expect("manifest serializes");
+        assert!(!serialized.contains("supports"), "{serialized}");
+    }
+
+    #[test]
+    fn runner_supports_llama_shape_parses_round_trips_and_omits_null_floor() {
+        // The sibling llama entries' exact shape on the wire.
+        let raw = runners_json_with_first_supports(r#"{"draft_kinds": [], "min_build": null}"#);
+        let manifest = RunnerManifest::from_json(&raw).expect("llama-shaped supports");
+        let supports = manifest.runners[0]
+            .supports
+            .clone()
+            .expect("supports present");
+        assert_eq!(supports.draft_kinds, Vec::<String>::new());
+        assert_eq!(supports.min_build, None);
+        assert!(manifest.runners[1].supports.is_none());
+        let entry_json = serde_json::to_string(&manifest.runners[0]).expect("entry serializes");
+        assert!(
+            entry_json.contains(r#""supports":{"draft_kinds":[]}"#),
+            "min_build None must be skipped, got {entry_json}"
+        );
+        let reparsed = RunnerManifest::from_json(
+            &serde_json::to_string(&manifest).expect("manifest serializes"),
+        )
+        .expect("round-tripped manifest");
+        assert_eq!(reparsed, manifest);
+    }
+
+    #[test]
+    fn runner_supports_empty_object_is_some_default() {
+        let raw = runners_json_with_first_supports("{}");
+        let manifest = RunnerManifest::from_json(&raw).expect("empty supports object");
+        assert_eq!(
+            manifest.runners[0].supports,
+            Some(RunnerSupports::default())
+        );
+        manifest.validate().expect("empty supports validates");
+    }
+
+    #[test]
+    fn runner_supports_with_values_parses_and_round_trips() {
+        let raw = runners_json_with_first_supports(
+            r#"{"draft_kinds": ["dflash", "speculative"], "min_build": 1000}"#,
+        );
+        let manifest = RunnerManifest::from_json(&raw).expect("valued supports");
+        let supports = manifest.runners[0]
+            .supports
+            .as_ref()
+            .expect("supports present");
+        assert_eq!(supports.draft_kinds, ["dflash", "speculative"]);
+        assert_eq!(supports.min_build, Some(1000));
+        let serialized = serde_json::to_string(&manifest).expect("manifest serializes");
+        assert!(serialized.contains(r#""min_build":1000"#), "{serialized}");
+        let reparsed = RunnerManifest::from_json(&serialized).expect("round-tripped manifest");
+        assert_eq!(reparsed, manifest);
+    }
+
+    #[test]
+    fn runner_supports_zero_min_build_rejected_via_validate_and_from_json() {
+        let raw = runners_json_with_first_supports(r#"{"draft_kinds": [], "min_build": 0}"#);
+        let err = RunnerManifest::from_json(&raw).expect_err("zero min_build must fail");
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "zero min_build must be Validation, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("runners[libosmos-rocm-gfx1151].supports.min_build"),
+            "unexpected error: {err}"
+        );
+
+        let mut manifest = RunnerManifest::from_json(&runners_json_with_first_supports(
+            r#"{"draft_kinds": [], "min_build": 5}"#,
+        ))
+        .expect("positive min_build parses");
+        manifest.runners[0].supports = Some(RunnerSupports {
+            draft_kinds: vec![],
+            min_build: Some(0),
+        });
+        let err = manifest
+            .validate()
+            .expect_err("zero min_build must fail validate");
+        assert!(
+            err.to_string().contains(
+                "runners[libosmos-rocm-gfx1151].supports.min_build must be greater than 0"
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn runner_supports_blank_draft_kind_rejected_without_echoing_value() {
+        for blank in ["", " ", "has space", "trail "] {
+            let raw = runners_json_with_first_supports(&format!(
+                r#"{{"draft_kinds": ["{blank}"], "min_build": null}}"#
+            ));
+            let err =
+                RunnerManifest::from_json(&raw).expect_err(&format!("blank {blank:?} must fail"));
+            let message = err.to_string();
+            assert!(
+                message.contains(
+                    "runners[libosmos-rocm-gfx1151].supports.draft_kinds[0] must be a \
+                     non-empty string without whitespace"
+                ),
+                "blank {blank:?} unexpected error: {message}"
+            );
+            if !blank.trim().is_empty() {
+                assert!(
+                    !message.contains(blank),
+                    "offending draft kind must not be echoed: {message}"
+                );
+            }
+        }
+
+        let raw =
+            runners_json_with_first_supports(r#"{"draft_kinds": ["ok", " "], "min_build": null}"#);
+        let err = RunnerManifest::from_json(&raw).expect_err("second blank kind must fail");
+        assert!(
+            err.to_string()
+                .contains("runners[libosmos-rocm-gfx1151].supports.draft_kinds[1]"),
+            "unexpected error: {err}"
+        );
+
+        let mut manifest = RunnerManifest::from_json(&runners_json_with_first_supports(
+            r#"{"draft_kinds": ["ok"], "min_build": null}"#,
+        ))
+        .expect("valid draft kind parses");
+        manifest.runners[0].supports = Some(RunnerSupports {
+            draft_kinds: vec!["a b".to_string()],
+            min_build: None,
+        });
+        let err = manifest
+            .validate()
+            .expect_err("whitespace kind must fail validate");
+        assert!(
+            err.to_string()
+                .contains("runners[libosmos-rocm-gfx1151].supports.draft_kinds[0]"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

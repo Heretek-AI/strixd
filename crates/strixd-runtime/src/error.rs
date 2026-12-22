@@ -51,6 +51,15 @@ pub enum RuntimeError {
         /// Requested `Channel` (`nightly` or `verified`).
         channel: String,
     },
+    #[error("runner {runner_id} build b{actual} is below supports.min_build b{required}")]
+    RunnerBuildBelowFloor {
+        /// Registry `id` of the selected `Runner` entry.
+        runner_id: String,
+        /// `supports.min_build` floor the entry declares.
+        required: u64,
+        /// Parsed `b<N>` build from the selected release `version`.
+        actual: u64,
+    },
     #[error("ambiguous runner selection: {detail}")]
     AmbiguousRunner {
         /// Why the selection is ambiguous.
