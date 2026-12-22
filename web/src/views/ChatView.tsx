@@ -228,6 +228,27 @@ async function performChatSend(params: {
   );
 }
 
+/// Pre-send guards (S-22 handoff included): returns the error
+/// to surface, or `null` when the send may proceed. Extracted
+/// from `onSend` so the handler body stays within the lint
+/// complexity budget.
+function chatSendGuard(input: {
+  historyReady: boolean;
+  promptApplyPending: boolean;
+  routeAlias: string;
+}): string | null {
+  if (!input.historyReady) {
+    return "Chat history is still loading — wait for it to finish before sending.";
+  }
+  if (input.promptApplyPending) {
+    return "Applying the linked Prompt — wait for it to finish before sending.";
+  }
+  if (input.routeAlias.trim().length === 0) {
+    return "Select a Route before sending.";
+  }
+  return null;
+}
+
 function chatSendError(error: unknown, aborted: boolean): string {
   return aborted ? "Generation stopped. The partial reply was not saved." : errorMessage(error);
 }
@@ -307,17 +328,24 @@ function useRouteChatSelection(input: {
 
 /// S-22 handoff: fetch the `?prompt=` Prompt Library entry by id
 /// and apply it as the selected prompt exactly once per param
-/// value. The param stays in the URL (refresh pre-send re-applies;
-/// back to the same URL re-applies the same id harmlessly) and is
-/// consumed only when a new chat is created — see onConsumePrompt
-/// call sites. A failed fetch surfaces inline and is marked
-/// applied so it cannot loop.
+/// value per mount. The param stays in the URL (a refresh
+/// pre-send remounts and re-applies; returning to the same URL
+/// while still mounted does NOT re-apply — the applied ref
+/// guards it, so a manual prompt change is never fought) and
+/// is consumed only when a new chat is created — see
+/// onConsumePrompt call sites. A failed fetch surfaces inline
+/// and is marked applied so it cannot loop.
+///
+/// Returns whether a handoff fetch is currently pending, so the
+/// caller can hold Send until the prompt has been applied (an
+/// instant send inside the fetch window would silently omit
+/// the system prompt from the request).
 function usePromptParamApply(input: {
   promptParamId?: string;
   appliedRef: RefObject<string | null>;
   onApply: (promptId: string) => void;
   onError: (message: string) => void;
-}): void {
+}): boolean {
   const { promptParamId, appliedRef, onApply, onError } = input;
   const promptParamQuery = useQuery({
     queryKey: ["prompt", promptParamId ?? ""],
@@ -327,6 +355,12 @@ function usePromptParamApply(input: {
       promptParamId.length > 0 &&
       appliedRef.current !== promptParamId,
   });
+  const pending =
+    promptParamId !== undefined &&
+    promptParamId.length > 0 &&
+    appliedRef.current !== promptParamId &&
+    promptParamQuery.data === undefined &&
+    !promptParamQuery.isError;
   useEffect(() => {
     if (promptParamQuery.data !== undefined && appliedRef.current !== promptParamQuery.data.id) {
       appliedRef.current = promptParamQuery.data.id;
@@ -349,6 +383,7 @@ function usePromptParamApply(input: {
     onApply,
     onError,
   ]);
+  return pending;
 }
 
 /// S-22 route props (issue #47): the Prompts -> Chat handoff rides
@@ -447,7 +482,7 @@ export function ChatView({
     }
   }
 
-  usePromptParamApply({
+  const promptApplyPending = usePromptParamApply({
     promptParamId,
     appliedRef: appliedPromptRef,
     onApply: setPromptId,
@@ -511,12 +546,9 @@ export function ChatView({
     if (content.length === 0 || sending) {
       return;
     }
-    if (!historyReady) {
-      setChatError("Chat history is still loading — wait for it to finish before sending.");
-      return;
-    }
-    if (routeAlias.trim().length === 0) {
-      setChatError("Select a Route before sending.");
+    const guardError = chatSendGuard({ historyReady, promptApplyPending, routeAlias });
+    if (guardError !== null) {
+      setChatError(guardError);
       return;
     }
     const generation = ++generationRef.current;
@@ -724,7 +756,9 @@ export function ChatView({
             <div className="mt-3 flex gap-2">
               <button
                 type="submit"
-                disabled={sending || draft.trim().length === 0 || !historyReady}
+                disabled={
+                  sending || draft.trim().length === 0 || !historyReady || promptApplyPending
+                }
                 className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
               >
                 {sending ? "Sending…" : "Send"}

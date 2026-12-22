@@ -75,6 +75,11 @@ describe("parseHash", () => {
       params: {},
       fallback: true,
     });
+    expect(parseHash("#/chat/a/b?prompt=p1")).toEqual({
+      view: "dashboard",
+      params: {},
+      fallback: true,
+    });
   });
 });
 
