@@ -137,18 +137,32 @@ Safe sequence:
 
     ```sh
     destbak="$(mktemp -d)"
-    sudo sh -c 'cp -a /var/lib/strixd/strixd.db* "$1/"' _ "$destbak"  # nothing to back up if no db yet
+    sudo sh -c 'for f in /var/lib/strixd/strixd.db*; do [ -e "$f" ] || continue; cp -a "$f" "$1/" || exit 1; done' _ "$destbak" \
+      || { echo "destination backup failed; keeping $destbak, not removing anything" >&2; exit 1; }
     sudo rm -f /var/lib/strixd/strixd.db /var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm
     sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0644 \
-      "$snap" /var/lib/strixd/strixd.db
+      "$snap" /var/lib/strixd/strixd.db \
+      || { echo "install failed; keep $snapdir and do not start the service" >&2; exit 1; }
     cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"
     test -f "$cfg" && sudo install -m 0644 "$cfg" /etc/strixd/config.toml  # optional
     ```
 
-    Remove the snapshot (it holds the full database contents) once
-    installed: `rm -rf "$snapdir"`.
+    The `[ -e "$f" ] || continue` loop handles the fresh-install
+    case (no destination database yet: the unmatched glob must not
+    fail the backup), while `cp ... || exit 1` inside plus the outer
+    `|| exit 1` gate stop the whole sequence on a real backup
+    failure, before `rm` can delete the originals without a rollback
+    copy. Likewise the snapshot `install` is gated: if it fails, the
+    destination database is already removed, so stop — keep
+    `$snapdir` (step 1's `rm -rf` below would destroy the only
+    snapshot) and re-run from step 1; the source at `$src` is
+    untouched.
+
+    Remove the snapshot (it holds the full database contents) only
+    once the install above succeeded: `rm -rf "$snapdir"`.
 4. Start the system service (`sudo systemctl start strixd`) only after
-   the copy is complete.
+   the copy **and** the install succeeded. Never start it after a
+   failed step 3 — it would come up on an empty database.
 
 ## Quick Start (Development)
 
