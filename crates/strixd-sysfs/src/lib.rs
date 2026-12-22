@@ -1091,30 +1091,38 @@ fn check_render_devices(dev_root: &Path) -> DoctorCheck {
     // are no entries at all.
     let mut found: Vec<String> = Vec::new();
     let mut unstatable: Vec<String> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dri_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-            else {
-                continue;
-            };
-            if !name.starts_with("renderD") {
-                continue;
-            }
-            match fs::metadata(&path) {
-                Ok(_) => found.push(name),
-                Err(error) => {
-                    unstatable.push(format!("cannot stat {}: {error}", path.display()));
+    let mut list_error: Option<io::Error> = None;
+    match fs::read_dir(&dri_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                if !name.starts_with("renderD") {
+                    continue;
+                }
+                match fs::metadata(&path) {
+                    Ok(_) => found.push(name),
+                    Err(error) => {
+                        unstatable.push(format!("cannot stat {}: {error}", path.display()));
+                    }
                 }
             }
         }
+        Err(error) => list_error = Some(error),
     }
     found.sort();
     unstatable.sort();
     if found.is_empty() {
-        let evidence = if unstatable.is_empty() {
+        // A failed listing never reached the entries: report
+        // the listing error, not absent entries.
+        let evidence = if let Some(error) = list_error {
+            vec![format!("cannot list {}: {error}", dri_dir.display())]
+        } else if unstatable.is_empty() {
             vec![format!("no renderD* entries under {}", dri_dir.display())]
         } else {
             let mut evidence = vec![format!(
@@ -1146,6 +1154,25 @@ fn check_render_devices(dev_root: &Path) -> DoctorCheck {
     }
 }
 
+/// `renderD*` entries under `dri_dir` (name filter only),
+/// plus the listing error when `read_dir` itself fails.
+fn render_d_candidates(dri_dir: &Path) -> (Vec<PathBuf>, Option<io::Error>) {
+    match fs::read_dir(dri_dir) {
+        Ok(entries) => (
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+                })
+                .collect(),
+            None,
+        ),
+        Err(error) => (Vec::new(), Some(error)),
+    }
+}
+
 /// S-18 tightening: a render node must be a character device,
 /// not merely a `renderD*` name (presence is not usability —
 /// a regular file at that path previously passed the whole
@@ -1157,29 +1184,24 @@ fn check_render_node_char_device(dev_root: &Path) -> DoctorCheck {
     // `fs::metadata` error (dangling symlink ⇒ `cannot stat`,
     // no char device ⇒ Fail), so a stat filter here would
     // silently drop the very entries the evidence must name.
-    let mut candidates: Vec<PathBuf> = fs::read_dir(&dri_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let (mut candidates, list_error) = render_d_candidates(&dri_dir);
     candidates.sort_by_key(|path| {
         path.file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     });
     if candidates.is_empty() {
+        // A failed listing never reached the entries: report
+        // the listing error, not absent entries.
+        let evidence = match list_error {
+            Some(error) => vec![format!("cannot list {}: {error}", dri_dir.display())],
+            None => vec![format!("no renderD* entries under {}", dri_dir.display())],
+        };
         return diagnosed(
             "render_node_char_device",
             DoctorStatus::Fail,
             DoctorConfidence::High,
             format!("no renderD* device under {} to inspect", dri_dir.display()),
-            vec![format!("no renderD* entries under {}", dri_dir.display())],
+            evidence,
             vec![install_amdgpu_step()],
         );
     }
@@ -2122,6 +2144,41 @@ mod tests {
                     .iter()
                     .any(|line| line.contains("no renderD* entries under")),
                 "{name} evidence must not falsely claim no entries: {:?}",
+                entry.evidence
+            );
+        }
+        assert!(!report.ok, "a Fail must fail the report");
+    }
+
+    #[test]
+    fn doctor_render_checks_report_dri_listing_error_not_absent_entries() {
+        // Regression (#112 review round 2): when `read_dir` on
+        // dev/dri itself fails (here: dri is a regular file),
+        // both render checks discarded the error and evidence
+        // falsely claimed "no renderD* entries under …" for a
+        // directory that was never listed. Evidence must carry
+        // the listing error; Fail status and detail unchanged.
+        let fixture = pass_fixture();
+        fs::remove_dir_all(fixture.dev.join("dri")).expect("remove dri fixture");
+        fs::write(fixture.dev.join("dri"), "not a directory\n").expect("write dri file");
+        let report = run_doctor(&fixture);
+        for name in ["dev_dri_render", "render_node_char_device"] {
+            let entry = check_named(&report, name);
+            assert_eq!(entry.status, DoctorStatus::Fail, "{name}");
+            assert!(
+                entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("cannot list") && line.contains("dev/dri")),
+                "{name} evidence must carry the listing error: {:?}",
+                entry.evidence
+            );
+            assert!(
+                !entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("no renderD* entries under")),
+                "{name} evidence must not claim absent entries: {:?}",
                 entry.evidence
             );
         }
