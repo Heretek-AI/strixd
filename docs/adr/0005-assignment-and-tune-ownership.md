@@ -1,309 +1,319 @@
-# Assignment and Tune ownership
+# Assignment and Tune ownership: slim Recipe, persistent binding, live Slot
 
 Status: Proposed
 Amends: —
 Supersedes: —
 
+> Spike record (S-58, issue #77). **Proposed**, not Accepted:
+> acceptance is the Depth-0/user decision this document is for.
+> `GLOSSARY.md` stays byte-identical (pinned hash untouched);
+> §4 carries the exact proposed text. No code accompanies it.
+> Hal0 evidence is cited by path in the pinned Hal0 tree
+> (`docs/adr/0029-profile-centric-config.md`,
+> `docs/adr/0045-slots-carry-a-sparse-tune-override-table.md`).
+
 ## Context
 
-This is a design spike (issue #77, S-58): it proposes a noun and
-field-ownership split and asks Depth-0/the user to decide. It
-changes no code. Evidence was verified in-tree at `strixd@7a97093`;
-the Hal0 synthesis/Hal0 checkout named in issue #77 provenance
-(`/tmp/opencode/hal0-report-evidence/…`, `/tmp/opencode/hal0-next2`)
-was absent on the authoring host (deviation, see Consequences), so
-Hal0 claims below rest on the issue texts (#77 here, S-26 in
-`Heretek-AI/strixd-recipes#9`) and are marked as such.
+### The conflation
 
-Verified strixd facts:
+**Recipe** — "a declarative model definition that binds model
+weights … to an **Engine**, expected unified-RAM footprint, and
+launch flags" (`GLOSSARY.md:15-17`) — carries two jobs. Its struct
+(`crates/strixd-core/src/lib.rs:914-934`) mixes file facts
+(`artifacts`, `overlays`/`drafter`/`vision` components,
+`revision`/`sha256`, `memory` at `lib.rs:758-775`) with
+how-it-runs fields: `context_length` (`lib.rs:919`) and `launch`
+(`extra_args` `lib.rs:899-900`; opt-in readiness `sentinel`
+`lib.rs:906-907`, read at `crates/strixd-runtime/src/scheduler.rs:732`).
+One weights file can therefore only run one way; two Slots wanting
+it at different contexts/flags need two Recipes duplicating
+artifacts.
 
-- `Recipe` (`crates/strixd-core/src/lib.rs:914-934`) conflates
-  file-facts with how-to-run choices: `context_length:919`,
-  `launch:926` (`RecipeLaunch{extra_args, sentinel}`, `:898-908`),
-  alongside engine/artifacts/components/`memory` (`:918,924,927-933`).
-  `RecipeMemory` (`:758-775`) holds `estimated_ram_gib`,
-  `min_host_ram_gib`, `context_assumption`, `source`, `measured_on`.
-- The same **Recipe** cannot be run two ways: one file, one
-  `context_length`, one flag set (S-26 acceptance wants the
-  opposite). Save-time S-07 screening already treats
-  `launch.extra_args` as user-tune-like input
-  (`UNIVERSAL_MANAGED_FLAGS` `:819-831`, screen in `Recipe::validate`).
-- There is no persistent placement noun. `Slot` (`:1215-1236`) is
-  live-only (pid, state, `estimated_ram_bytes`, `pinned`) and its
-  persisted form is boot-reconciled (`crates/strixd-store/migrations/0002_routes_and_slot_failure.sql`
-  adds `failure_reason`); nothing durable says "run recipe X this
-  way on this host". `Slot.pinned:1222` is an eviction hint on a
-  live process, not a placement record.
-- `Route` (`:1337-1340`) is `alias + recipe_ids: Vec<String>`;
-  resolution uses only `recipe_ids.first()`
-  (`crates/strixd-gateway/src/lib.rs:1067` in `ensure_loaded`), so
-  `recipe_ids[1..]` are currently inert yet user-visible — the open
-  question S-34 left (ordered list vs single binding).
-- Launch composition is adapter-owned today:
-  `build_command` screens `recipe.launch.extra_args`, builds
-  engine args, then `dedupe_owned_flags_last_wins`
-  (`crates/strixd-runtime/src/adapters.rs:321,603`) collapses
-  adapter-emitted managed flags only.
+No persistent placement object exists. **Slot** is live-only
+(`GLOSSARY.md:19-21`; struct `lib.rs:1215-1236`; rows in
+`crates/strixd-store/migrations/0001_init.sql:7`, `failure_reason`
+added by `0002_routes_and_slot_failure.sql`). **Route**
+(`lib.rs:1337-1340`; persisted `recipe_ids_json`,
+`crates/strixd-store/src/lib.rs:67-72`) binds an alias straight to
+Recipe ids: resolution uses `recipe_ids.first()` only
+(`crates/strixd-gateway/src/lib.rs:1066-1069`), derives Slot id
+from the alias (`slot_id_for_alias`, gateway `lib.rs:1219-1233`,
+used `:1079`), and ignores `recipe_ids[1..]`.
 
-Hal0 precedent (per #77/#9, not re-verified locally): facts, tune,
-and placement are separate nouns (`ProfileConfig` = a whole tune;
-slot-level configs refuse tuning keys), enforced by refusal at the
-wrong layer rather than by convention.
+### Hal0 ownership split (evidence)
 
-## Decision
+Hal0 separated the same conflation in
+`docs/adr/0029-profile-centric-config.md`: file facts stay on the
+model, "every tune" moves to a reusable named Profile, placement
+plus the model+tune pointers stay on the Slot (decision 1).
+Enforcement is at the load boundary: `SlotConfig` forbids unknown
+keys, slot writes reject tuning keys (`slot.tuning_key_denied`),
+`slot_tuning_keys` in `src/hal0/config/schema.py` enumerates them;
+`ProfileConfig` (`schema.py:1037-1115`) is the whole tune
+(`flags`, `ctx_size`, `enable_thinking`, `vision`,
+`reasoning_effort/budget`, `speculation`, `runner`). Its
+`docs/adr/0045-…` adds six closed sparse Slot overrides with a
+`tune_effective{…,sources}` read contract (thinking live-applies;
+ctx/vision/speculation restart). Neither noun imports verbatim:
+Hal0's Slot *is* the persistent placement, and "Profile" is
+banned for Recipe (`GLOSSARY.md:17`).
 
-Proposed, pending Depth-0. Each question: recommendation first,
-rejected alternatives in one line.
+### Constraints any design must preserve
 
-### Q1 — Adopt `Assignment` + `Tune`; `Slot` stays live-only; `Recipe` slimmed; `Route` stays an alias
+- **Screening (S-07):** save-time screen of `launch.extra_args`
+  in `Recipe::validate()` (`lib.rs:979-986`) against
+  `UNIVERSAL_MANAGED_FLAGS` (`lib.rs:819-831`); launch-time
+  per-Engine screen (`crates/strixd-runtime/src/adapters.rs:271-285`,
+  tables at `adapters.rs:157`) authoritative;
+  `dedupe_owned_flags_last_wins` (`adapters.rs:321`). Adapters
+  read tune fields off Recipe today (`LaunchRequest`
+  `adapters.rs:49-51`; `context_length==0` refused
+  `adapters.rs:252-258`; `extra_args` appended last,
+  `adapters.rs:404-409`).
+- **Readiness (S-04):** `sentinel` is a Recipe property today
+  (`scheduler.rs:732`); probe kinds are per-Engine adapter facts
+  (`adapters.rs:120-140`), not Recipe fields.
+- **Budget (S-02):** footprint provenance is Recipe memory
+  (`lib.rs:758-775`); `context_assumption` is advisory, never
+  clamps `context_length` (`lib.rs:761-765`).
+- **Strict shapes:** `deny_unknown_fields` on Recipe/launch/
+  memory/catalog (`lib.rs:913,897,757,1054`) and
+  `additionalProperties:false` in the sibling schema — a field
+  move breaks the unmoved peer in both directions.
+- **No typed toggles exist:** no thinking/vision/speculation
+  field in core/adapters; speculation is `--speculative` in
+  `extra_args` plus a `drafter` component (`lib.rs:931`). Live
+  catalog: 19 Recipes, `extra_args` ∈ {`--speculative`,
+  `--dflash2`, `--flash-attn on`} (S-07 entry, `docs/NOTES.md`);
+  sibling validator allows only `extra_args` under `[launch]`
+  (`strixd-recipes/scripts/validate-recipes.py:48`).
 
-**Recommend:** adopt two nouns. `Tune` = reusable how-it-runs
-parameters (`strixd.tune.v1`, Q6). `Assignment` = persistent
-binding of one `Recipe` + one `Tune` (the unit a `Route` points
-at, Q3/Q4). `Slot` remains the live process record and gains no
-tune fields (it may snapshot `assignment_name` for display).
-`Recipe` becomes file-facts only (Q2). `Route` remains the stable
-`/v1/*` alias — it is already purely a naming/lookup noun
-(`lib.rs:1334-1340`), no new alias concept is needed.
+## Decision needed
 
-Rejected: (a) keep `Slot` as the persistent noun — it dies with
-the process and is boot-reconciled, so placement intent would be
-lost on restart; (b) fold tune into `Route` — routes are shared
-aliases, tunes are per-deployment choices, and two aliases could
-never share one tune cleanly; (c) keep one noun ("profile") —
-glossary bans "profile" for Recipe (`GLOSSARY.md:17`) and the word
-conflates facts+tune, which is the defect being fixed.
+### Q1 — Nouns: adopt "Assignment" + "Tune"
 
-### Q2 — Field boundary
+**Adopt both.** Assignment = persistent named binding (Recipe +
+Tune + placement intent) that survives restarts and that Routes
+point at. Tune = reusable named "how it runs". Slot stays
+live-only; Route stays the alias; Recipe slims to file facts
+(§4). Rejected: *Binding* (generic); *Placement* (Hal0's Slot
+role — importing it while strixd Slot is live invites drift);
+*Profile* (banned `GLOSSARY.md:17`, Hal0 vocabulary); persistent
+*Slot* (breaks live-only meaning). Both words already head the
+S-25/S-26/S-27 issues, so adoption ratifies backlog language.
 
-**Recommend** move exactly three things to `Tune`:
+### Q2 — Recipe slimming boundary
 
-| Recipe field (today) | Verdict | Rationale |
+| Field today | Destination | Why |
 | --- | --- | --- |
-| `context_length` (`lib.rs:919`) | → Tune | A run-time budget choice; same weights run stably at 32k and 128k. `memory.context_assumption` stays as the footprint's stated assumption and already documents it "never clamps `context_length`" (`:761-765`). |
-| `launch.extra_args` (`:900`) | → Tune | Free-form run flags; already S-07-screened as user input at save (`:975-979`). |
-| `launch.sentinel` (`:907`) | → Tune | Post-spawn readiness policy for a launch, not a property of the weights. |
+| `context_length` (`lib.rs:919,961-965`) | **Tune** | A launch choice, not a file fact; budgeting already treats it separable (`lib.rs:761-765`). Rejected: keep as Recipe ceiling — two owners, Hal0's pre-0029 failure. |
+| `launch.extra_args` (`lib.rs:899-900`) | **Tune** | The core of "how it runs"; screening moves with it (Q5). |
+| `launch.sentinel` (`lib.rs:906-907`) | **Tune** | Per-launch readiness strictness, read at spawn (`scheduler.rs:732`). Least certain call — open question 1. |
+| `schema,id,name,engine` (`lib.rs:915-918`); `revision,sha256` (`:921-923`) | Recipe | Identity, engine binding, which bytes. |
+| `memory{estimated,min_host,context_assumption,source,measured_on}` (`lib.rs:758-775`) | Recipe | Footprint *provenance* (how the number was obtained) must not fork per tune. |
+| `artifacts[]`, `overlays[]`, `drafter`, `vision` (`lib.rs:927-933`) | Recipe | Component *presence* is a file fact. Whether vision *loads* / speculation *runs* is a future Tune toggle — named, not specced here (none exists today). |
+| thinking/vision/speculation toggles | **Tune, reserved names only** | New surface, not relocation; semantics are S-26/S-27 work (Q8). |
 
-Stay on `Recipe` (file-facts, identical for every run of the file):
+Interim: additive optional `Recipe.tune_ref` during migration
+(Q7), removed at the slim break. Rejected: moving `memory.*`
+to Tune (destroys the measured/vendor/estimated audit trail).
 
-| Field | Rationale |
-| --- | --- |
-| `schema`, `id`, `name`, `revision`, `sha256` (`:915-923`) | Identity/provenance of the file itself. |
-| `engine` (`:918`) | Which runtime the artifacts are for. |
-| `artifacts`, `overlays`, `drafter`, `vision` (`:927-933`) | Bytes on disk; their tiers/revisions/sha256 are facts (`:642-663`). |
-| `memory{estimated_ram_gib, min_host_ram_gib, context_assumption, source, measured_on}` (`:758-775`) | Footprint estimate + provenance; `context_assumption` describes the estimate, it does not set the run context (see above). |
+### Q3 — Assignment shape, persistence, Route answer
 
-Rejected: moving `memory.context_assumption` with `context_length`
-— it is provenance for the estimate, and moving it would let a tune
-silently rewrite a measured footprint claim; moving `engine` —
-a tune must never make llama.cpp artifacts run under another engine.
+**Recommendation:** `Assignment{name, recipe_id, tune_ref,
+execution_mode?, pinned, priority?}` persisted; **Route becomes
+`{alias, assignment_name}`** (one Assignment per Route; many
+Routes may name one Assignment).
 
-### Q3 — `Assignment` shape and persistence
+- `name` PK, operator-chosen, stable: identity derives from it,
+  so rename = delete+create, never relabel under a live Slot.
+- `recipe_id` NOT NULL — the file this binding runs.
+- `tune_ref` nullable only during migration (null = legacy tune,
+  Q7); the binding site S-26 needs.
+- `execution_mode?` nullable `native|container` (adapters
+  already branch on it, `adapters.rs:64-72`); null = default.
+- `pinned` 0/1 persistent intent mirroring live `Slot.pinned`
+  (`lib.rs:1222`): re-pinned on (re)load, LRU-exempt.
+- `priority?` nullable, reserved for S-31 tiers — column now,
+  values later; this ADR assigns no semantics.
+- No `route_alias` field: the pointer lives on Route only.
+  Slot-id derivation moves from alias
+  (`slot_id_for_alias`, gateway `lib.rs:1219`) to the same
+  encoding of Assignment name, so two aliases to one Assignment
+  share one Slot instead of spawning duplicates.
 
-**Recommend** a store-persisted record (new table, next-free
-migration — see collision note):
+**Route.recipe_ids answer (S-34): REPLACE.** `recipe_ids[1..]`
+is dead weight — resolution reads `.first()` only
+(gateway `lib.rs:1066-1069`) while validation allows lists
+(`lib.rs:1350-1370`), implying fallback that never happens.
+Migration: `[0]` → auto-created Assignment + Route rewired;
+`[1..]` preserved one release in `legacy_recipe_ids_json`,
+defined ignored/deprecated, then dropped. Future fallback is
+S-34 ranked semantics over Assignments, not a resurrected list.
+Rejected: keep as ordered fallback list (misleading field;
+fallback must not repeatedly evict, which a list can't express).
+
+Persistence sketch (S-25 implements; not this PR) —
+`migrations/0004_assignments.sql`, after `0003_audit.sql`:
+
+```sql
+CREATE TABLE assignments (
+    name TEXT PRIMARY KEY, recipe_id TEXT NOT NULL, tune_ref TEXT,
+    execution_mode TEXT CHECK (execution_mode IN ('native','container')),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)),
+    priority INTEGER, overrides_json TEXT,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+ALTER TABLE routes ADD COLUMN assignment_name TEXT;
+ALTER TABLE routes ADD COLUMN legacy_recipe_ids_json TEXT;
+```
+
+**Numbering vs S-37 (bench):** Assignments take **0004**,
+S-37 bench columns **0005** — the gated S-25/26/27 chain goes
+first; bench alters are independent. Governing rule either way:
+whoever merges first takes the lower number, the other renumbers.
+
+### Q4 — Tune binding + sparse overrides (S-27 sketch)
+
+`tune_ref` names the Tune; resolution yields one *effective
+tune* (Tune fields, sparse Assignment overrides winning) with
+per-key `sources` provenance (`tune|assignment|legacy-recipe|
+default`), mirroring Hal0's `tune_effective` read contract.
+Closed override set = Tune fields only. Recommend
+`extra_args` override as **replace-whole-vector**, never
+token-merge (keeps provenance per-key). Restart-required:
+`context_length`, `extra_args`; a future thinking toggle is the
+sole live-apply candidate. Persisted as `overrides_json`
+(Q3), validated closed-set at save — unknown key refused naming
+Tune as owner. Full merge design is S-27's.
+
+### Q5 — Launch argv composition (4 layers)
+
+Adapters compose: **(1) base** — owned flags (host/port/model;
+ctx value now from the *effective tune*; the
+`context_length==0` check at `adapters.rs:252-258` moves
+source, not existence); **(2) engine/model** — component paths
+from Recipe artifacts; **(3) tune** — `extra_args` + typed
+toggles (keeps today's last position via `finish`,
+`adapters.rs:404-409`, preserving argv parity); **(4)
+assignment overrides** — typed values emitted as adapter flags
+only (free-form change = a Tune edit). Screening: save-time in
+`Tune::validate` against `UNIVERSAL_MANAGED_FLAGS` (screen at
+`lib.rs:979-986` moves with its field); launch-time per-Engine
+screen (`adapters.rs:271-285`) authoritative over the merged
+vector. `dedupe_owned_flags_last_wins` (`adapters.rs:321`)
+applies to the owned segment as today. **Preview == launch:**
+the S-27 resolved read calls the same `build_command` over the
+effective tune with layer provenance labels; a re-implemented
+preview is rejected as a second source of truth.
+
+### Q6 — Cross-repo contract (sketch for relay)
+
+`strixd.tune.v1` (strixd-recipes owns, #9/S-26):
 
 ```text
-Assignment { name, recipe_id, tune_ref, route_alias, pinned, priority? }
+schema: "strixd.tune.v1" (const)   id: ^[a-z0-9][a-z0-9._-]*$
+name: string(min 1)   engine: <engine enum> | null (null = any)
+context_length: integer(min 1)
+launch: { extra_args: string[](default []), sentinel: bool(default false) }
+# reserved names only: enable_thinking, vision, speculation
 ```
 
-- `name` — operator-chosen stable id (what `Route` binds to, Q4).
-- `recipe_id` — the `Recipe` it runs (file-facts).
-- `tune_ref` — `Tune.name@version` (Q6); nullable only during the
-  interim phase (Q7), where "no tune" means the synthesised default.
-- `route_alias` — back-reference so a Route's binding is discoverable
-  from both sides; kept in sync transactionally with `Route`.
-- `pinned` — persistent placement intent (survives restart), unlike
-  `Slot.pinned` which only protects a live process from LRU eviction.
-- `priority?` — optional, default unset; only justified if/when two
-  assignments compete for one host. Recommend **deferring** the
-  column until a consumer exists (YAGNI), recorded here so the shape
-  can grow additively.
+Recipe sheds `context_length`+`launch`; with
+`additionalProperties:false` a tune key at Recipe top level is
+rejected — error must name `strixd.tune.v1`. Recommend bumping
+Recipe schema to `strixd.recipe.v2` (Q7). Catalog becomes
+`strixd.catalog.v2 {recipes[], tunes[]}`; cross-checks: every
+`tune_ref` resolves; Tune context vs bound Recipe's
+`memory.context_assumption` warns, never clamps
+(`lib.rs:761-765` semantics across the split). `sentinel` also
+needs the sibling mirror S-04 flagged (`LAUNCH_KEYS` is
+`{"extra_args"}` today). Glossary §4 then lands byte-identical
+×3 with pin updated in lockstep, recipes/runners mirroring
+strixd — none of that is this PR.
 
-Persistence: migration **`0004_assignments.sql`** — `0003` is taken
-by audit (`migrations/0003_audit.sql`). **Collision, explicit:** the
-S-37 bench/metrics work also expects `0004`; sqlx applies migrations
-in filename order (`0002` header), so whichever lands second takes
-the next free number — this ADR reserves `0004` for assignments and
-asks S-37 to renumber, but if S-37 lands first, assignments become
-`0005_…` with no semantic change. The number is a sequencing fact,
-not a design choice.
+### Q7 — Migration / compat plan
 
-Rejected: deriving assignments from live `Slot`s at boot — loses
-intent for recipes not currently loaded; storing the assignment
-JSON inside `routes.recipe_ids_json` — repeats the `recipe_ids`
-mistake (two nouns in one column).
+1. **strixd reads both:** catalog reader accepts v1+v2,
+   normalising v1 tune fields into an implicit legacy Tune in
+   memory (`deny_unknown_fields` stays on Recipe itself).
+2. **Assignments land** (Q3 migration): routes backfilled,
+   gateway resolves alias→Assignment→(Recipe, effective Tune),
+   slot-id derivation switches to Assignment name; live Slots
+   are disposable (`GLOSSARY.md:19-21`) so id change at restart
+   is acceptable and release-noted.
+3. **Dual-publish:** recipes repo emits v1+v2 catalogs;
+   `tunes/` backfilled from the 19 Recipes verbatim (slug
+   derived from Recipe slug; determinism spec'd in S-26).
+4. **Slim break:** Recipe v2 drops tune fields + interim
+   `tune_ref`; v1 catalogs rejected naming the migration.
+   Rollback during 1–3: prior binary + v1 catalog restores
+   service; assignments table is additive/dormant (sqlx
+   migrations are forward-only — rollback stops *using*,
+   never rewrites). `recipe_ids_json` dropped only at phase 4.
 
-### Q4 — `Route.recipe_ids`: replace with a single Assignment binding
+### Q8 — Non-goals / rejected
 
-**Recommend: replace.** `Route { alias, assignment_name }` — one
-alias binds exactly one `Assignment` at a time. This closes S-34's
-open question: the ordered list never had semantics, since
-resolution reads only `[0]` (`crates/strixd-gateway/src/lib.rs:1067`)
-while implying fallback ordering to operators.
-
-Migration from today's state:
-
-1. `recipe_ids[0]` becomes the new assignment's `recipe_id`, paired
-   with the synthesised default tune (Q7 interim); `Route` gains
-   `assignment_name` additively and `recipe_ids` is read no longer.
-2. `recipe_ids[1..]` are **not** silently dropped and **not**
-   auto-assigned: they move to a one-release inert column
-   (`legacy_recipe_ids_json`) so an operator can promote each with
-   one action; after one release that column is dropped by a later
-   migration. Loud over silent: boot logs each demoted id.
-3. Gateway resolution becomes `alias → Assignment → Recipe+Tune`
-   (today: `alias → recipe_ids.first() → Recipe`).
-
-Rejected: keep the list and define `[1..]` as cold fallbacks —
-inventing failover semantics nobody specified, and fallback across
-different recipes changes model identity under one alias, which
-clients cannot detect. (If Depth-0 wants failover, it belongs on
-`Assignment` — same recipe, alternate tune — as a later ADR.)
-
-### Q5 — argv composition and screening points
-
-**Recommend** a fixed 4-layer composition, later layers' *managed*
-flags winning, non-managed flags accumulating in order:
-
-1. **base** — adapter defaults (binary, model path, host/port the
-   supervisor owns).
-2. **engine** — adapter `build_args` from `Recipe` file-facts
-   (artifacts, `context_length` source value if the tune omits it).
-3. **tune** — `Tune.extra_args` + `Tune.context_length` (the flag
-   that sets context is engine-rendered from the tune value, never
-   a raw user `--ctx-size` — S-07 already bans user spelling of it).
-4. **assignment overrides** — reserved (Q3 defers `priority`, and no
-   override fields exist yet); the layer exists so composition
-   order is fixed before fields arrive, and is a no-op in v1.
-
-Screening (S-07) stays at three points, all already built:
-(i) tune save — universal managed set in core
-(`first_managed_flag_offense`, `lib.rs:880-893`), exactly as recipe
-save does today (`:979`); (ii) assignment save — validate
-`tune_ref` resolves and the recipe/tune engine pair is admissible;
-(iii) launch — the launching engine's adapter re-screens per-engine
-and is authoritative (`adapters.rs:601`). `dedupe_owned_flags_last_wins`
-(`adapters.rs:321`) already collapses adapter-emitted managed flags
-last-wins; composition (layers 1–2) reuses it unchanged, and tune
-flags are screened-not-deduped, so no new dedupe semantics are
-introduced. Unknown tune keys are refused at the tune layer naming
-the replacement (Q7), mirroring Hal0's refusal enforcement.
-
-Rejected: screening only at launch — save-time errors are the
-operator-feedback path and core already owns the universal set;
-letting tune `extra_args` dedupe against adapter flags silently —
-last-wins is an engine-parser behaviour, not a licence to accept
-user managed flags.
-
-### Q6 — Cross-repo schema sketch (`strixd.tune.v1`)
-
-**Recommend** tunes live beside recipes in `strixd-recipes`
-(catalogued like recipes, owned by `strixd-recipes#9`):
-
-```toml
-schema = "strixd.tune.v1"
-name = "qwen3-32b-128k-coding"      # Tune identity (glossary: Tune)
-version = "1"                       # bump = new behaviour, never edit in place
-# engine: optional applicability hint; absent = any engine serving the recipe
-engine = "llama.cpp"                # optional
-context_length = 131072             # u64 > 0; absent inherited — see Q7
-extra_args = ["--flash-attn", "on"] # S-07-screened at save + launch
-sentinel = true                     # optional; maps to today's launch.sentinel
-# thinking/vision/speculation knobs land here as they are implemented,
-# never on Recipe
-```
-
-Catalog changes (recipes repo, owned by #9): `tunes/` directory +
-`strixd.tune.v1` JSON-schema/`validate-tunes.py` mirroring
-`validate-recipes.py` (including `deny_unknown_fields` parity and
-the S-07 universal set); catalog index maps
-`(recipe_id, tune_ref) → resolved launch parameters` for the
-deterministic-rebuild acceptance in #9. Glossary sync: the diff in
-§4 applied byte-identically in all three repos with the pinned hash
-updated in each `scripts/check-drift.py` (per `AGENTS.md` drift
-rule) — this spike does **not** do that; it proposes the text.
-
-Rejected: tunes as recipe-repo-external operator files only — then
-"same recipe under two tunes" (S-26 acceptance) is unshareable and
-unvalidatable in CI; embedding tunes inside the recipe catalog
-JSON — recreates the conflation one level up.
-
-### Q7 — Migration/compat phases and non-goals
-
-**Recommend** three additive phases; `deny_unknown_fields` posture
-per phase (core types already deny, e.g. `lib.rs:641,754`):
-
-- **Phase 0 (this ADR):** decision only, no schema moves.
-- **Phase 1 (additive):** `assignments` table (Q3) + `Route.assignment_name`
-  land; recipes gain optional `tune_ref` (interim, per #9) defaulting
-  to "synthesised tune from this recipe's own
-  `context_length`/`launch` fields" — old files load byte-identically
-  and produce identical argv. Recipe/`Tune` parsers keep
-  `deny_unknown_fields`; a tune key found at recipe top level gets
-  an explicit pre-check error naming the replacement field in
-  `strixd.tune.v1` (serde's bare "unknown field" is not enough
-  operator guidance).
-- **Phase 2 (cutover):** catalog tunes published; gateway resolves
-  via Assignment (Q4 step 1–2); recipe `launch`/`context_length`
-  fields become deprecated-but-read (synthesis path), then removed
-  in a `strixd.recipe.v2` schema bump owned by #9 — never silently,
-  since `schema` is itself a Recipe field (`lib.rs:915,946`).
-
-Non-goals (explicit): no import of Hal0 vocabulary (its nouns are
-evidence, not names — "profile" stays banned); no settings UI for
-tunes/assignments in this spike's follow-ups unless separately
-scoped; no lineup/multi-recipe bundles (that is an Assignment
-*consumer*, possibly later, not part of this noun set); no
-failover semantics for `recipe_ids[1..]` (Q4).
+Hal0 vocabulary imports (Profile, persistent Slot, backend);
+per-digest lanes; lineup bundles (S-59 spike, later, separate);
+settings UI + locked writes (S-28 gate stays separate —
+Assignment writes must later share its one seam); ordered
+fallback (Q3); typed-toggle semantics (reserved names only).
 
 ## Consequences
 
-Positive: same recipe under two tunes becomes expressible and
-testable (S-26 acceptance); placement intent survives restart;
-Route semantics match implemented behaviour; refusal-at-wrong-layer
-replaces convention. Negative/costs: 3-repo schema break (tunes in
-recipes repo, core structs, gateway resolution) — effort L per #9;
-one-release `legacy_recipe_ids_json` wart; migration-number race
-with S-37 (Q3). Deviation recorded: Hal0/synthesis sources named in
-#77 were absent on the authoring host, so Hal0 evidence is cited
-from issue texts, not re-verified — Depth-0 should re-check the
-ownership claims against Hal0 before accepting.
+**Gate:** until Depth-0/the user accepts this ADR, S-25, S-26,
+and S-27 are blocked pending that decision (issue #77 gate);
+nothing in Q1–Q8 may be implemented ahead of it.
 
-## Open questions (for Depth-0 / user)
+**Unblocks (on acceptance):** S-25 (Assignments/store/gateway),
+S-26 (Tune split), S-27 (overrides+preview contract), S-28
+(write target), S-34 (a defined Route).
 
-1. Accept `Assignment`/`Tune` nouns, or rename (glossary §4 is a proposal)?
-2. Q4: single binding now, or keep `recipe_ids` list with defined
-   fallback semantics? (Recommendation: single; this closes S-34.)
-3. Q3: reserve migration `0004` for assignments ahead of S-37, or
-   take next-free at implementation time?
-4. Q2: is `memory.context_assumption` correctly staying as footprint
-   provenance, or should a tune be able to override the assumption?
-5. Q6: may `Tune.engine` be absent (any-engine tunes), and who owns
-   engine-specific tune validation — core or the recipes validator?
-6. Q7: is a `strixd.recipe.v2` bump acceptable in Phase 2, or must
-   `strixd.recipe.v1` fields stay forever-read?
-7. Does `Assignment.pinned` duplicate `Slot.pinned` semantics
-   (boot should re-pin), or is eviction protection purely per-live-slot?
-8. Hal0 re-verification: confirm the facts/tune/placement refusal
-   claims in the missing synthesis before acceptance (see Context).
+**Risks:** (a) schema-break blast radius under
+`deny_unknown_fields` — mitigated only by Q7 order (strixd
+first, dual-publish second); (b) 19-Recipe backfill must be
+byte-deterministic or every diff is noise; (c) argv parity —
+`context_length` source move (`adapters.rs:252-258`) and
+`extra_args` owner move need same-Recipe-two-Tunes argv tests
+(S-26 acceptance); (d) slot-id re-derivation orphans live Slot
+records at cutover (release-note it).
 
-## Proposed GLOSSARY.md diff (proposal only — `GLOSSARY.md` unchanged by this spike)
+**Open questions for Depth-0/user:**
+
+1. `sentinel`: Tune (recommended) vs Assignment?
+2. Tune `engine`: nullable-any (recommended) vs required?
+3. `extra_args` override: replace-whole (recommended) vs merge?
+4. `/v1/models` identity: Assignment name, alias, or both?
+5. `tunes[]` inside `catalog.v2` vs separate tune catalog?
+6. Adopt Hal0 toggle names (`vision`, `speculation`,
+   `enable_thinking`) now, or derive per-Engine in S-26/27?
+
+## Proposed glossary diff
+
+Exact proposed text, **not applied here** — applied identically
+in all three repos with the pin updated in lockstep only if
+accepted. Slot shown unchanged for completeness.
 
 ```diff
  **Recipe**:
 -A declarative model definition that binds model weights (and optional overlays, drafters, vision encoders, or NVMe engrams) to an **Engine**, expected unified-RAM footprint, and launch flags.
-+A declarative model definition that binds model weights (and optional overlays, drafters, vision encoders, or NVMe engrams) to an **Engine** and its expected unified-RAM footprint. A **Recipe** states file-facts only; how it runs is a **Tune**.
++A declarative model definition that binds model weights (and optional overlays, drafters, vision encoders, or NVMe engrams) to an **Engine** and its expected unified-RAM footprint.
  _Avoid_: Pack, profile, model config
-+
+
 +**Tune**:
-+A reusable set of run parameters for a **Recipe** — context length, extra launch flags, and readiness policy — bound to a **Recipe** by an **Assignment** rather than stored in the **Recipe** file.
-+_Avoid_: Profile, launch config
++A reusable, named launch configuration — context length and launch flags — bound to a **Recipe** by an **Assignment**; the same **Recipe** under different **Tunes** runs differently.
++_Avoid_: Profile, preset
 +
 +**Assignment**:
-+A persistent binding of one **Recipe** to one **Tune**, optionally named by a **Route** alias. An **Assignment** is placement intent; a **Slot** is the live process an **Assignment** may produce.
-+_Avoid_: Deployment, instance, placement config
-```
++A persistent, named binding of a **Recipe** to a **Tune** (with placement intent such as pinning); a **Route** alias resolves through exactly one **Assignment**, and swapping the **Recipe** or **Tune** behind the name leaves clients untouched.
++_Avoid_: Slot (a live process, not the persistent binding), binding
++
+ **Slot**:
+ A live, supervised **Engine** process or container actively serving a loaded **Recipe** within the host's unified-RAM budget.
+ _Avoid_: Instance, worker, pod
 
-(And, if Q4 is accepted, `Route`'s definition changes "one or more
-**Recipes**" → "one **Assignment**" in the same synchronized edit.)
+ **Route**:
+-A stable API model alias exposed on the `/v1/*` gateway that maps incoming inference requests to one or more **Recipes**.
++A stable API model alias exposed on the `/v1/*` gateway that maps incoming inference requests to one **Assignment**.
+ _Avoid_: Endpoint, mapping
+```

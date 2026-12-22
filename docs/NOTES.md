@@ -4284,12 +4284,36 @@ same script+pins to strixd-runners/strixd-recipes CI, pointer
 `docs/adr/README.md` files there, and the AGENTS.md drift
 rule in all three repos.
 
-## S-58 (#77) — Assignment+Tune design spike
+## S-58 (#77) — Assignment+Tune design spike (ADR-0005, Proposed)
 
-`docs/adr/0005-assignment-and-tune-ownership.md` (Status:
-Proposed): Q1–Q7 recommendations on Assignment/Tune nouns, field
-boundary, Route single-binding (closes S-34's question), argv
-composition/screening, `strixd.tune.v1` sketch, and phased
-migration, plus a proposed GLOSSARY.md diff kept inside the ADR.
-Decision pending Depth-0/user. Zero code changed;
-`GLOSSARY.md` and the pinned drift hash untouched.
+GATE: S-25/S-26/S-27 are blocked pending the Depth-0/user
+decision on ADR-0005; no implementation of Q1–Q8 ahead of it.
+
+DESIGN SPIKE ONLY — zero code changed (no `.rs`/`.ts`/`.py`
+behavior change; `GLOSSARY.md` byte-identical, drift pin intact).
+Produced `docs/adr/0005-assignment-and-tune-ownership.md`
+(Proposed, not Accepted — acceptance is the Depth-0/user
+decision the ADR is written for), its index row in
+`docs/adr/README.md`, and this entry. The glossary amendment is
+presented *inside* the ADR (§4, exact proposed text) rather
+than applied to `GLOSSARY.md`: interpretation flagged here per
+the spike brief — proposal-only means the file stays untouched
+this PR, the pinned hash in `scripts/check-drift.py` stands,
+and the diff lands (×3 repos, pin updated in lockstep) only on
+acceptance. Hal0 evidence was re-read at the pinned tree
+(`docs/adr/0029-profile-centric-config.md` ownership table +
+refusal-enforced separation in `config/schema.py`;
+`docs/adr/0045-slots-carry-a-sparse-tune-override-table.md`
+sparse overrides + `tune_effective`); every strixd claim cites
+verified `file:line` in the ADR. Recommendations: adopt
+Assignment+Tune nouns and slim Recipe to file facts (Q2 table);
+Route replaced by Assignment binding — `recipe_ids[0]`→
+Assignment, `[1..]` deprecated-ignored (Q3, the S-34 answer);
+4-layer argv with save+launch screening and preview==launch
+(Q5); `strixd.tune.v1` + `catalog.v2` sketch for recipes#9/S-26
+(Q6); additive 4-phase migration, assignments migration 0004
+before S-37's 0005 (Q7). Six open questions listed in the ADR
+for Depth-0/user (sentinel home, tune engine constraint,
+override granularity, `/v1/models` identity, catalog embedding,
+toggle names). Gate: `check-drift --all`, scripts unittest,
+cargo test — see commit report.
