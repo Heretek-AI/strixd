@@ -19,13 +19,20 @@
   outline-offset: 2px;
 }
 
+/* The `!important`s below are intentional: they must override
+   Tailwind's per-utility animation/transition shorthands
+   wherever they are applied — the Hal0 base.css pattern. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility animation shorthands */
     animation-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility animation shorthands */
     animation-iteration-count: 1 !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility animation shorthands */
     transition-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility animation shorthands */
     scroll-behavior: auto !important;
   }
 }

@@ -722,7 +722,7 @@ function GateRunnersStatus({
         </div>
       ) : null}
       {loaded && optionCount === 0 ? (
-        <p className="mt-3 text-sm text-zinc-400">No Runner has a populated nightly release yet.</p>
+        <EmptyState title="No Runner has a populated nightly release yet." className="mt-3" />
       ) : null}
     </>
   );

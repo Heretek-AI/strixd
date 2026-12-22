@@ -369,7 +369,7 @@ export function DashboardView() {
                 onRetry={() => slotsQuery.refetch()}
               />
             </div>
-          ) : (
+          ) : slotsQuery.isPending ? null : (
             <>
               <p className="mt-2 text-sm text-zinc-300">
                 {formatMemoryGiB(totalEstimatedBytes(slots))} estimated across {slots.length}{" "}

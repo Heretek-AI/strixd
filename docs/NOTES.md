@@ -4232,3 +4232,26 @@ instant send cannot silently omit the system prompt. The
 error boundary keys by view and resets on `view/id` change
 (`getDerivedStateFromProps`), so the mid-send consume-replace
 does not remount ChatView.
+
+## S-23 (#48) — Web safety/a11y quick pack
+
+Global CSS in `web/src/index.css`: `:focus-visible` 2px
+sky-400 ring (token verified in the installed Tailwind 4
+theme, hex fallback), `color-scheme: dark` (no light toggle
+exists), and a reduced-motion block whose four `!important`
+declarations are intentional (documented inline; Biome warns,
+lint still exits 0) because they must override Tailwind
+utility animation shorthands. Shared `ui/EmptyState.tsx`
+(title/detail/CTA plus a `filtered` marker only where a real
+filter exists — Runners channel; Logs has no level filter, so
+plain), `ui/Skeleton.tsx` pending regions (Dashboard doctor/
+telemetry/Memory Budget/Slot list, Logs `<pre>`; errors still
+render QueryError), and `ui/ConfirmButton.tsx` inline
+second-click confirms naming the target with a one-line
+consequence: Unload Slot, Clear UI token, route-create,
+download-create, delete chat, delete prompt. Pin/Unpin,
+gate-report export, Save token, benchmark run, and Chat Stop
+are excluded with reasons (reversible toggles, create-only
+actions, explicit abort intent). Known coverage gap, accepted:
+chat/prompt delete confirms share the e2e-proven ConfirmButton
+but have no dedicated e2e spec.

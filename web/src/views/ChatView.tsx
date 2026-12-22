@@ -43,6 +43,7 @@ function ChatSidebar({
   chatsErrorMessage,
   chatsLoaded,
   selectedChatId,
+  deletingChatId,
   onNewChat,
   onSelectChat,
   onDeleteChat,
@@ -53,6 +54,7 @@ function ChatSidebar({
   chatsErrorMessage: string | null;
   chatsLoaded: boolean;
   selectedChatId: string;
+  deletingChatId: string | null;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
   onDeleteChat: (id: string) => void;
@@ -65,7 +67,8 @@ function ChatSidebar({
         <button
           type="button"
           onClick={onNewChat}
-          className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
+          disabled={deletingChatId !== null}
+          className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
         >
           New chat
         </button>
@@ -102,6 +105,7 @@ function ChatSidebar({
                 label="Delete"
                 confirmLabel={`Delete chat ${chat.title}?`}
                 consequence="Deletes the chat and all its messages permanently."
+                disabled={deletingChatId !== null}
                 onConfirm={() => onDeleteChat(chat.id)}
                 className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
                 cancelClassName="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
@@ -399,6 +403,7 @@ export function ChatView({
   const [sending, setSending] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
+  const [deletingChatId, setDeletingChatId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const appliedPromptRef = useRef<string | null>(null);
@@ -512,6 +517,7 @@ export function ChatView({
 
   async function onDeleteChat(id: string) {
     setChatError(null);
+    setDeletingChatId(id);
     try {
       await deleteChat(id);
       if (id === selectedChatId) {
@@ -520,6 +526,8 @@ export function ChatView({
       await queryClient.invalidateQueries({ queryKey: ["chats"] });
     } catch (error) {
       setChatError(errorMessage(error));
+    } finally {
+      setDeletingChatId(null);
     }
   }
 
@@ -634,6 +642,7 @@ export function ChatView({
           chatsErrorMessage={chatsQuery.isError ? errorMessage(chatsQuery.error) : null}
           chatsLoaded={chatsQuery.data !== undefined}
           selectedChatId={selectedChatId}
+          deletingChatId={deletingChatId}
           onNewChat={onNewChat}
           onSelectChat={(id) => {
             generationRef.current += 1;
