@@ -540,7 +540,12 @@ impl DoctorConfidence {
 /// One actionable step attached to a doctor check (S-18). The
 /// `command`, when present, is a display-only shell-quoted
 /// rendering of the exact argv array (see the `setup_plan`
-/// precedent) — doctor never executes it. Label-only steps
+/// precedent) — doctor never executes it. `stdin`, when
+/// present, is the input that command requires (mirroring
+/// `SetupCommand::stdin`, e.g. the `ttm` modprobe content fed
+/// to `tee`), displayed alongside the command so an operator
+/// sees the full step; serialized only when present and
+/// defaulted on decode for older payloads. Label-only steps
 /// deliberately carry no command: distribution package steps
 /// are omitted rather than invented (see `docs/NOTES.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -548,6 +553,8 @@ pub struct FixStep {
     pub id: String,
     pub label: String,
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
 }
 
 /// Step ids shared with [`setup_plan`] (same order): the `tee`
@@ -642,6 +649,7 @@ fn fix_step(id: &str, label: &str, command: Option<String>) -> FixStep {
         id: id.to_owned(),
         label: label.to_owned(),
         command,
+        stdin: None,
     }
 }
 
@@ -703,12 +711,16 @@ fn diagnosed(
 /// The `setup_plan` `ttm` steps (ids in plan order; commands
 /// rendered from the same argv arrays `setup_plan` builds).
 fn ttm_fix_steps() -> Vec<FixStep> {
+    // The `tee` step must carry the stdin `setup_plan` feeds it:
+    // displayed alone, `tee <file>` just waits for input.
+    let mut ttm_conf = fix_step(
+        SETUP_STEP_TTM_CONF,
+        "Write /etc/modprobe.d/strixd-ttm.conf with \"options ttm pages_limit=29637704\" (run tee with privileges to write /etc)",
+        Some(shell_join(&["tee", "/etc/modprobe.d/strixd-ttm.conf"])),
+    );
+    ttm_conf.stdin = Some(MODPROBE_TTM_CONTENT.to_owned());
     vec![
-        fix_step(
-            SETUP_STEP_TTM_CONF,
-            "Write /etc/modprobe.d/strixd-ttm.conf with \"options ttm pages_limit=29637704\" (run tee with privileges to write /etc)",
-            Some(shell_join(&["tee", "/etc/modprobe.d/strixd-ttm.conf"])),
-        ),
+        ttm_conf,
         fix_step(
             SETUP_STEP_TTM_APPLY,
             "Apply the ttm module parameters (requires privileges; reboot may be required if ttm is already loaded)",
@@ -894,10 +906,23 @@ fn check_ttm_pages_limit(sys_root: &Path) -> DoctorCheck {
     }
 }
 
+/// First `host_memory` Warn evidence line: the measured
+/// sub-`GiB` `MemTotal` when it read, else the unread path.
+fn host_memory_meminfo_evidence(host: &HostMemory, meminfo: &Path) -> String {
+    match host.mem_total_bytes.filter(|value| *value > 0) {
+        Some(mem_total) => format!("MemTotal {mem_total} bytes (from {})", meminfo.display()),
+        None => format!(
+            "{} unreadable or missing (MemTotal unknown)",
+            meminfo.display()
+        ),
+    }
+}
+
 /// S-02 doctor check: the host-memory counters behind the
 /// effective `Memory Budget` ceiling, reshaped as a diagnosis
-/// by S-18 (evidence names the counters read — or, on `Warn`,
-/// the unread `meminfo` path — and a label-only next step when
+/// by S-18 (evidence names the counters read — on `Warn`, the
+/// measured sub-`GiB` `MemTotal` or the unread `meminfo` path —
+/// and a label-only next step when
 /// the ceiling is capped by a known live pool). Unknown host
 /// RAM (`Warn`, never `Fail`)
 /// skips `min_host_ram_gib` enforcement — never a silent 0 —
@@ -983,13 +1008,16 @@ fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
                          and min_host_ram_gib enforcement is skipped"
                 .to_owned(),
         };
-        // Unknown RAM is inferred from the unread counter, not
-        // observed: `medium` confidence, and the evidence names
-        // the unread path plus any counter that did read (the
-        // finite cgroup limit / live pool capping the ceiling).
-        let mut evidence = vec![format!(
-            "{} unreadable or missing (MemTotal unknown)",
-            proc_root.join("meminfo").display()
+        // Unknown whole-GiB RAM: `medium` confidence. The
+        // evidence names what actually happened — a sub-GiB
+        // MemTotal that DID read reports its measured bytes;
+        // only a genuinely unavailable MemTotal is called
+        // unreadable/missing — plus any counter that did read
+        // (the finite cgroup limit / live pool capping the
+        // ceiling).
+        let mut evidence = vec![host_memory_meminfo_evidence(
+            &host,
+            &proc_root.join("meminfo"),
         )];
         if let Some(cgroup) = host.cgroup_limit_bytes {
             evidence.push(format!("cgroup_limit_bytes = {cgroup}"));
@@ -1056,32 +1084,54 @@ fn check_present(
 
 fn check_render_devices(dev_root: &Path) -> DoctorCheck {
     let dri_dir = dev_root.join("dri");
-    let mut found: Vec<String> = fs::read_dir(&dri_dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    fs::metadata(path).is_ok()
-                        && path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-                })
-                .filter_map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // `found` stays stat-filtered (a dangling symlink is not a
+    // usable device and must not Pass), but unstatable
+    // `renderD*` names are collected separately so the Fail
+    // evidence lists them instead of falsely claiming there
+    // are no entries at all.
+    let mut found: Vec<String> = Vec::new();
+    let mut unstatable: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dri_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            if !name.starts_with("renderD") {
+                continue;
+            }
+            match fs::metadata(&path) {
+                Ok(_) => found.push(name),
+                Err(error) => {
+                    unstatable.push(format!("cannot stat {}: {error}", path.display()));
+                }
+            }
+        }
+    }
     found.sort();
+    unstatable.sort();
     if found.is_empty() {
+        let evidence = if unstatable.is_empty() {
+            vec![format!("no renderD* entries under {}", dri_dir.display())]
+        } else {
+            let mut evidence = vec![format!(
+                "{} renderD* entr{} present but unstatable under {}",
+                unstatable.len(),
+                if unstatable.len() == 1 { "y" } else { "ies" },
+                dri_dir.display()
+            )];
+            evidence.extend(unstatable);
+            evidence
+        };
         diagnosed(
             "dev_dri_render",
             DoctorStatus::Fail,
             DoctorConfidence::High,
             format!("no renderD* device under {}", dri_dir.display()),
-            vec![format!("no renderD* entries under {}", dri_dir.display())],
+            evidence,
             vec![install_amdgpu_step()],
         )
     } else {
@@ -1103,16 +1153,18 @@ fn check_render_devices(dev_root: &Path) -> DoctorCheck {
 /// run, so both outcomes are `high` confidence.
 fn check_render_node_char_device(dev_root: &Path) -> DoctorCheck {
     let dri_dir = dev_root.join("dri");
+    // Filter by name only: the loop below records each
+    // `fs::metadata` error (dangling symlink ⇒ `cannot stat`,
+    // no char device ⇒ Fail), so a stat filter here would
+    // silently drop the very entries the evidence must name.
     let mut candidates: Vec<PathBuf> = fs::read_dir(&dri_dir)
         .map(|entries| {
             entries
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| {
-                    fs::metadata(path).is_ok()
-                        && path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
                 })
                 .collect()
         })
@@ -2038,6 +2090,44 @@ mod tests {
         assert!(!report.ok, "a Fail must fail the report");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn doctor_dangling_render_symlink_evidence_lists_entry_and_cannot_stat() {
+        // Regression (#112 review): a dangling renderD128 symlink
+        // is listed by read_dir but removed by a stat filter
+        // before error recording, so both render checks falsely
+        // claimed "no renderD* entries under …". Evidence must
+        // list the entry and the cannot-stat error; the Fail
+        // classification is unchanged.
+        let fixture = pass_fixture();
+        let render = fixture.dev.join("dri/renderD128");
+        fs::remove_file(&render).expect("remove render symlink fixture");
+        std::os::unix::fs::symlink("nonexistent-render-target", &render)
+            .expect("write dangling render symlink fixture");
+        let report = run_doctor(&fixture);
+        for name in ["dev_dri_render", "render_node_char_device"] {
+            let entry = check_named(&report, name);
+            assert_eq!(entry.status, DoctorStatus::Fail, "{name}");
+            assert!(
+                entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("renderD128") && line.contains("cannot stat")),
+                "{name} evidence must list entry + cannot-stat: {:?}",
+                entry.evidence
+            );
+            assert!(
+                !entry
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("no renderD* entries under")),
+                "{name} evidence must not falsely claim no entries: {:?}",
+                entry.evidence
+            );
+        }
+        assert!(!report.ok, "a Fail must fail the report");
+    }
+
     #[test]
     fn doctor_kernel_string_passes_on_read_and_warns_when_unreadable() {
         let fixture = pass_fixture();
@@ -2163,6 +2253,21 @@ mod tests {
         assert_eq!(
             entry.next_steps[1].command.as_deref(),
             Some(plan.commands[1].argv.join(" ").as_str())
+        );
+        // Regression (#112 review): the tee step must carry the
+        // required stdin (same content `setup_plan` feeds it), or
+        // an operator running the displayed command waits on
+        // stdin instead of getting the promised configuration.
+        let step0 = serde_json::to_value(&entry.next_steps[0]).expect("step serializes");
+        assert_eq!(
+            step0["stdin"].as_str(),
+            Some(MODPROBE_TTM_CONTENT),
+            "ttm conf step must carry its required stdin: {step0}"
+        );
+        assert_eq!(
+            step0["stdin"].as_str(),
+            plan.commands[0].stdin.as_deref(),
+            "doctor stdin must mirror setup_plan stdin"
         );
         assert!(entry.fixable);
         assert!(report.ok, "a Warn must not fail the report");
@@ -2612,6 +2717,26 @@ mod tests {
             entry.detail.contains("capped by live pool 536870912 bytes"),
             "detail must report the tiny live pool: {}",
             entry.detail
+        );
+        // Regression (#112 review): MemTotal DID read (sub-GiB),
+        // so evidence must report the measured bytes, not claim
+        // meminfo unreadable/missing. `MemTotal 536870912 bytes`
+        // (not mere live-pool mention) pins this.
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("MemTotal 536870912 bytes")),
+            "evidence must report measured sub-GiB MemTotal: {:?}",
+            entry.evidence
+        );
+        assert!(
+            !entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("unreadable or missing")),
+            "readable sub-GiB MemTotal must not be called unreadable: {:?}",
+            entry.evidence
         );
         assert!(report.ok, "a Warn must not fail the report");
     }

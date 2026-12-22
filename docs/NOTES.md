@@ -3895,7 +3895,8 @@ still pinned by the S-02/M3 tests). Every check now also carries
 `id` (frozen `snake_case`, snapshot-pinned in
 `doctor_diagnosis_snapshot_pins_frozen_ids_and_fields`),
 `severity`, `confidence`, `evidence: Vec<String>`, `next_steps:
-Vec<FixStep{id,label,command}>`, and `fixable` (`true` iff some
+Vec<FixStep{id,label,command,stdin?}>` (`stdin` present only on
+steps whose command consumes input, e.g. the ttm `tee` step), and `fixable` (`true` iff some
 step carries a command). Ids are stored as owned `String`s
 (values are string literals at each site) so `DoctorReport`
 still round-trips through serde from owned buffers. Today
