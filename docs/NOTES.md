@@ -3474,6 +3474,195 @@ tombi/taplo not installed locally, so the deny.toml comment edit was
 not tombi-verified; comments are plain TOML comments and
 `cargo deny check` re-verified green on the edited file.
 
+## S-15 (#40, strixd slice) — immutable publication: tag policy, collision preflight, verify-published, release-check ritual
+
+Scope: strixd repo only. The sibling slice (the same preflight in
+`strixd-runners:.github/workflows/nightly-build.yml`) is NOT in this
+change and was not touched; see "Sibling seam" below.
+
+**Hal0 discipline adapted, not copied:** Hal0's
+`src/hal0/release/policy.py` (`ReleasePolicy.from_tag`, preview/stage
+grammar, older-line final moves no pointer, newest-final param),
+its `release.yml` collision check (fail on an asset name that
+already exists) + read-only `authorize-pointer` job (re-download by
+tag, recompute digests, compare manifest targets/prerelease/latest
+against policy), and its 8-gate `scripts/release-check.sh`
+(fail-closed gates, `--local` publication-read-only rehearsal that
+never authorizes, embedded freshness/counts checker) were read at
+the pinned Hal0 checkout and adapted to strixd's shape: strixd
+publishes a binary + `.deb`/`.rpm` + `SHA256SUMS.txt` (no PyPI, no
+channel manifests yet — those are S-16), so there are no pointer
+manifests to move; the policy's `pointer`/`github_latest` fields
+carry the eligibility decision into `gh release create` flags.
+
+**Policy grammar decisions (`scripts/release-policy.py`, stdlib
+only):** stable `vX.Y.Z`; preview `vX.Y.Z-(alpha|beta|rc).N` (the
+accepted suffix set; `alpha.0` valid). All numeric components
+reject leading zeros (semver) and are ASCII-only (`[0-9]`;
+non-ASCII digits rejected, never normalized); absurdly long digit
+strings are a clean grammar error, never an int-overflow
+traceback. Build metadata (`v1.2.3+build`) is
+REJECTED, not stripped — two tags could otherwise share one
+packaged `STRIXD_VERSION` and defeat version equality, which is
+the point of the module. `-nightly.*`/`-dev.*` are rejected for
+strixd tags (nightly Runner publication lives in strixd-runners).
+Invalid tags exit 1 with the grammar named on stderr (CLI `--check`
+is the workflow-gate spelling; plain mode prints the policy JSON).
+`rc != final` is structural: a preview is `channel=preview`,
+`is_prerelease=true`, moves only the `preview` pointer, and
+`v1.3.0-rc.1` never satisfies `v1.3.0`. Pointer rules with
+`current_stable` supplied: newer stable → `stable` pointer;
+older-line stable (v1.2.4 under current 1.3.0) → `pointer=None`,
+reason `older-line`; tag == current → `pointer=None`, reason
+`already-current` (decided: not an error — re-dispatch of the
+current line belongs to the collision preflight below, which
+decides idempotent-skip vs fail; the policy layer never moves a
+pointer onto the same version). `current_stable=None` (not told)
+keeps a stable tag pointer-eligible (Hal0 precedent); the workflow
+always supplies the line when releases exist (highest stable tag
+by numeric tuple via the policy module itself over
+`gh release list --limit 1000` — release-list order is creation
+order, so a later-created backport must not win; residual: beyond
+1000 release creations the true maximum could fall outside the
+window and mis-set `--latest` on an older-line publish — revisit
+with pagination if the release count ever approaches that).
+`current_stable` itself must be a clean final `X.Y.Z` (leading `v`
+allowed); a prerelease current line is an error.
+`SCHEMA_FLOOR = 3` duplicates `schema_version()` in
+`crates/strixd-store/src/lib.rs` (source of truth; its
+`schema_version_tracks_latest_migration` test pins 3) because
+stdlib scripts cannot import the Rust crate; `release-check.sh`
+fails on drift (see below).
+
+**release.yml changes:** new FIRST `policy` job (contents: read)
+runs `--check` on `inputs.tag || github.ref_name` and outputs
+tag/version/channel/prerelease/latest/pointer — an invalid tag
+fails pre-build. `build` now needs `policy` and forwards its
+version (the old hand-rolled tag validation is gone; policy is the
+single grammar). `publish` (contents: write, unchanged minimal
+scope) gains a collision preflight BEFORE any upload:
+`gh api repos/<repo>/releases/tags/<tag>` distinguishes absent
+(404 → plain `gh release create --verify-tag` with
+policy-derived `--prerelease`/`--latest`) from present; when
+present, every to-be-uploaded asset must already exist with the
+same `sha256:` digest and the asset sets must be exactly equal —
+all-identical → idempotent skip with a notice (re-dispatch
+succeeds, nothing uploaded); any differing/missing/extra asset,
+a missing remote digest, or a non-404 API error FAILS the job
+before upload. No `--clobber` text remains anywhere in the
+workflow (verified by grep count 0) and assets are never
+overwritten. New read-only `verify-published` job (needs policy +
+publish, contents: read only, no checkout): `gh release
+download <tag>` into a temp dir, then recomputes every asset's
+SHA-256 and requires equality with BOTH `SHA256SUMS.txt` and the
+API `assets[].digest` values, plus exact asset-set equality
+across downloaded/API/`SHA256SUMS.txt` — mismatch exits 1.
+**Dry-run dispatch:** `workflow_dispatch` gains `dry_run`
+(boolean, default FALSE — decided for backward compatibility: an
+existing dispatch already means "release this tag", and silently
+flipping the default would surprise operators; tag-push behaviour
+is unchanged). With `dry_run=true` only the policy job runs and
+prints the policy JSON; build/publish/verify are all gated on
+`github.event_name == 'push' || !inputs.dry_run`, so a dry run
+cannot publish. `ci.yml` gains a `release-policy` job (contents:
+read) running `python3 -m unittest discover -s scripts/tests`.
+
+**release-check.sh (bash, shellcheck-clean; `--local` is the only
+mode — there is no authorizing mode):** header + final line state
+`LOCAL REHEARSAL ONLY — not a release authorization`; it never
+tags/publishes/uploads. Gates: (a) `cargo fmt --check`, clippy
+`-D warnings`, `cargo test --workspace`, `cargo deny check`;
+(b) WebUI `bun run lint && bun test && bun run build` (deps
+assumed present, no install) + fallow (binary, else the CI-pinned
+`npx --yes fallow@3.53.0` fallback, else FAIL); (c) runner-pin
+readiness via `STRIXD_RUNNERS_URL` (the env var `strixd-cli`
+reads; verified at `crates/strixd-cli/src/main.rs` — no URL is
+invented): configured → the manifest must be reachable (curl, or
+an existing `file://` path); unset → SKIP-noted, never passed;
+(d) schema floor: extracts `schema_version()` from
+`crates/strixd-store/src/lib.rs` and fails on any drift from
+`SCHEMA_FLOOR` in `scripts/release-policy.py`; (e) package
+contents: builds the nfpm `.deb` (building `strixd-cli` first if
+`target/release/strixd` is absent) with stdlib-python ar/tar
+parsing and asserts `usr/bin/strixd` +
+`usr/lib/systemd/user/strixd.service` (today's `packaging/nfpm.yaml`
+paths; S-17 changes the service model and this expectation);
+(f) `--gate-report <path>` runs `scripts/check-gate-report.py`,
+otherwise SKIP-noted. STRICTNESS DECISION (fail-closed): a missing
+required tool (cargo, cargo-deny, python3, bun, fallow/npx, nfpm,
+curl when a runners URL is set) FAILS with an install hint —
+pinned versions point at the SHA-verified installs in `ci.yml`/
+`release.yml`. The two operator-supplied evidence gates (runners
+URL configured, gate report supplied) SKIP-note instead, because
+`--local` cannot fabricate that evidence; skips are listed and
+never reported as passes. Python `scripts/tests` also run as a
+gate (they guard the ritual itself, per S-13).
+
+**Gate-report checker input contract vs sibling schema (flagged
+mismatch):** the sibling schema `strixd.verified-gate.v1`
+(`strixd-runners/scripts/validate-gate-report.py`; also emitted by
+strixd's `POST /api/v1/benchmarks/gate-report`) has fields
+`schema`, `runner_id`, `result` (`pass|fail`), `sha256`, `version`,
+optional `url`/`hardware`/`metrics` (free-form objects) and
+`evaluated_at` — it has NO rows, summary counts, or named checks.
+`scripts/check-gate-report.py` therefore accepts two shapes:
+(1) a wrapper shape (Hal0 field names): `evaluated_at` (or Hal0
+`generated` epoch), `summary{total,pass,fail,skip|skipped,
+deferred,running}`, `rows[{name,status}]` with statuses
+`pass|fail|running|skip|skipped|deferred`, optional embedded
+`required` names; (2) the sibling shape, mapped to one synthesized
+row `{name: runner_id, status: result}` plus any named checks under
+`metrics.checks`/`hardware.checks` when present. Documented limits
+of the mapping: a sibling-shaped report can only satisfy a
+required-row name equal to its `runner_id` (or a `checks` entry) —
+it cannot prove other named checks, and this checker (stricter
+than the sibling validator) REQUIRES `evaluated_at` because
+freshness cannot be proven without it. Rules in both shapes:
+counts==rows (total and per-status, recomputed from rows; JSON
+booleans and unknown summary keys rejected), ≤24h old, ≤5m future
+skew (`--now` injectable, RFC 3339 or epoch), fail==0 counted from
+rows, any `running` row fails (unfinished gate is not evidence),
+at least one pass row, and NAMED-ROW PASS REQUIRED — every
+required name (embedded list ∪ `--require` CLI) must have a
+passing row; a missing required row fails even when all present
+rows pass, and a skipped/deferred/running/fail required row fails.
+Tests: tampered counts, stale, future-skew, fail row, missing
+named row, skipped-required, malformed JSON all exit 1; coherent
+fresh reports (both shapes) exit 0. NOTE the follow-up this
+implies: strixd's gate-report export (M11) emits only the sibling
+shape, so a future release gate that needs named rows must either
+wrap it (as above) or extend the export — not decided here.
+
+**Sibling seam (not touched):** `strixd-runners`'s
+`nightly-build.yml` publish job still overwrites assets in place
+when the dated release already exists (rerun-safety), and its
+bundle-attach step does the same for `runners.json.bundle`. The
+S-15 sibling slice should apply the same discipline there
+(same-name+same-digest idempotent skip, differing digest = fail,
+no overwriting upload), adapted to its rerun semantics (same run
+id + date on job rerun legitimately reproduces identical bytes).
+Until that lands, the two repos' publication guarantees differ —
+flagged for the sibling slice owner.
+
+**S-16 hook point:** signature/bundle re-verification lands inside
+`release.yml`'s read-only `verify-published` job (a marked TODO
+comment sits above the digest step; deliberately no placeholder
+step). The policy module's `channel`/`is_prerelease`/
+`github_latest` outputs are the inputs such a job would check the
+published flags against, mirroring Hal0's `authorize-pointer`.
+
+**Verification (this host):** python unittests (54: policy grammar/
+pointer/CLI + checker freshness/coherence/named-row/sibling
+mapping), `shellcheck scripts/release-check.sh`, `actionlint`,
+`grep -c clobber .github/workflows/release.yml` → 0, full Rust
+gates (`fmt --check`, clippy `-D warnings`, `cargo test
+--workspace`, `cargo deny check`), and `scripts/release-check.sh
+--local` with the pinned nfpm 2.49.2 installed into `.scratch/bin`
+(SHA-256 verified per `release.yml`) since nfpm is not on this
+host's PATH — see the commit message / PR for the verbatim trimmed
+output. `dpkg-deb` is also absent on this host, which is why the
+package gate parses the ar/tar with stdlib python instead.
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11

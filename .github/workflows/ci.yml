@@ -67,6 +67,21 @@ jobs:
       - name: Cargo deny (advisories, bans, licenses, sources)
         run: cargo deny check
 
+  release-policy:
+    name: Release policy unit tests (scripts/tests)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Stdlib-only python3 (preinstalled on ubuntu-24.04) runs the
+      # S-15 policy + gate-report checker suites; no setup action.
+      - name: Python unit tests (release-policy, check-gate-report)
+        run: python3 -m unittest discover -s scripts/tests
+
   shellcheck:
     name: ShellCheck (tracked shell scripts)
     runs-on: ubuntu-24.04
