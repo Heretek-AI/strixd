@@ -22,6 +22,10 @@ SCRIPT = REPO_ROOT / "scripts" / "release-policy.py"
 _spec = importlib.util.spec_from_file_location("release_policy", SCRIPT)
 assert _spec is not None and _spec.loader is not None
 release_policy = importlib.util.module_from_spec(_spec)
+# Register before exec: dataclasses resolves the defining
+# module via sys.modules, which importlib leaves unset for
+# manually-loaded modules (fails on Python 3.12 in CI).
+sys.modules[_spec.name] = release_policy
 _spec.loader.exec_module(release_policy)
 ReleasePolicy = release_policy.ReleasePolicy
 InvalidTagError = release_policy.InvalidTagError
