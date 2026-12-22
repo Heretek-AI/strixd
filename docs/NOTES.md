@@ -4505,3 +4505,72 @@ Without this, an operator unpin of a pinned Assignment was
 silently re-pinned at next load. Backfill: a slot-row read ERROR
 (not mere absence) now skips the route (counted, retried next
 boot) instead of permanently seeding `pinned=false`.
+
+## S-26 Phase 1 (core) — Tune types + catalog v2 reader (#9)
+
+Depth-0 contract from recipes PR #19 (`feat/issue-9-tune-dual-publish`,
+read sibling read-only and re-verified): `schemas/tune.schema.json`
+(`strixd.tune.v1`; required `schema`/`id`/`name`/`context_length`;
+id `^[a-z0-9][a-z0-9._-]*$`; `engine` enum-or-null default null with
+TOML-omit ≡ null; `launch{extra_args, sentinel}` both defaulted;
+reserved `vision`/`speculation`/`enable_thinking` booleans;
+`additionalProperties: false` throughout), `tunes/*.toml` (19 files,
+engine omitted, `sentinel = false` explicit), `dist/catalog-v2.json`
+(top keys `schema`/`recipes`/`tunes`, 19 + 19, no recipe carries
+`tune_ref` yet), `schemas/recipe.schema.json` optional `tune_ref`
+(same id pattern). `dist/catalog.json` unchanged (sha256
+`6bd5ad55…`). Core now mirrors: `TUNE_SCHEMA`/`CATALOG_V2_SCHEMA`,
+`Tune`/`TuneLaunch` (deny-unknown-fields; `engine: Option<Engine>`
+reusing the existing enum; `Tune::from_toml` + `validate`), and
+`Recipe.tune_ref: Option<String>` (shape-checked via the shared
+`is_valid_tune_id` helper, extracted from S-25's
+`Assignment.tune_ref` check; `Recipe.context_length`/`launch`
+unchanged). Phase 1 is types + reader + validation only: adapters,
+scheduler, and slot paths still consume the `Recipe` fields —
+nothing launches from a `Tune` yet.
+
+Validation mirrors the schema and the sibling
+`validate-recipes.py` tune side exactly, including where that is
+looser than house style: `name` and each `extra_args` entry reject
+only the empty string (`minLength 1`; whitespace-only passes, as
+the sibling's `not value` checks), while `context_length` 0 and
+any `UNIVERSAL_MANAGED_FLAGS` offense in `launch.extra_args`
+(screened identically to `Recipe::validate`, tokens after `--`
+passing per matcher semantics) are rejected.
+
+Catalog reader: `RecipeCatalog` gains `tunes` (serde-defaulted, so
+v1 documents parse with `tunes` empty). `validate` accepts schema
+v1 or v2 and enforces coherence: v2 requires a non-empty `tunes`
+list, v1 must carry none (both naming the schema); duplicate tune
+ids are refused; every `Recipe.tune_ref` must resolve. Engine
+coherence is a core-only stricter rule (the sibling validator does
+not check it): a bound tune with `engine: Some(e)` must match its
+recipe's engine, since `None` means any Engine and `Some(e)`
+therefore constrains the binding. `load_from_path`: an explicit
+file path is honored as-is (v1 or v2 by `schema` field); a
+directory now prefers `catalog-v2.json` over `catalog.json` — so
+pointing `catalog_path` at the sibling dual-publish `dist/`
+silently upgrades to v2 (intended dual-publish completion); a
+present-but-unreadable v2 file errors rather than falling back.
+
+`RecipeCatalog::effective_tune(recipe)` returns the bound tune
+(cloned; defensive error if unresolvable) for `tune_ref: Some`,
+else synthesizes the legacy tune verbatim from the `Recipe`:
+id = recipe id with `/` → `-` only (dots/underscores kept —
+`crucible-strix-halo/deepseek-v4.1-flash-exl3` →
+`crucible-strix-halo-deepseek-v4.1-flash-exl3`, matching the
+sibling tune filenames), name/context copied, `engine: None`,
+launch copied (`sentinel.unwrap_or(false)`), toggles false.
+Synthesized ids collide harmlessly: they are not catalog tunes.
+`tune_for(recipe)` exposes plain resolution.
+
+Parity (throwaway local test, deleted after; siblings are absent
+in CI so committed tests use inline fixtures mirroring sibling
+shapes): 19/19 `tunes/*.toml` parse via `Tune::from_toml` and
+equal their `catalog-v2.json` tunes; `catalog-v2.json` parses
+(19 recipes + 19 tunes) and synthesized `effective_tune` matched
+the sibling tune (context/extra_args/sentinel/name/engine) for
+19/19 recipes; v1 `dist/catalog.json` parses with empty tunes
+and per-recipe synthesis. Recipes-side schema/catalog already
+landed (PR #19); core now mirrors it. No consumption change:
+S-26 Phase 2 wires adapters to `effective_tune`.
