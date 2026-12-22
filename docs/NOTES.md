@@ -4008,7 +4008,9 @@ LRU-ordered evictable candidate list from the single
 `evictable_candidates()` ordering (`last_used_at_unix_ms` asc,
 slot-id tie-break) that the eviction loop's `lru_victim_index`
 now also consumes. The planned victim sequence therefore cannot
-drift from the evictions: when the plan fits, `evictable_lru` is
+drift from the evictions over the same retained map ensure
+evaluates after its entry prune (dead-unpruned slots count
+until pruned): when the plan fits, `evictable_lru` is
 the minimal prefix the eviction loop would take (same stop
 condition simulated over a shrinking used total); `ensure_loaded`
 evicts exactly that prefix, in order. When it does not fit, the

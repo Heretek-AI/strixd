@@ -52,7 +52,9 @@
 //! dry-run of the budget gate `ensure_loaded` runs. Both share the
 //! one evaluation core (`evaluate_admission` over the retained
 //! `Slot` map), so the planned victim sequence cannot drift from
-//! the eviction loop: `protected` bytes (pinned, in-use, or
+//! the eviction loop over the same retained map ensure evaluates
+//! after its entry prune; dead-unpruned slots count until pruned:
+//! `protected` bytes (pinned, in-use, or
 //! pending `Slots`) can never be reclaimed, evictable `Slots` are
 //! ordered LRU (`last_used_at_unix_ms` ascending, slot-id tie-break)
 //! exactly as eviction picks them, and the effective need is the
@@ -298,7 +300,9 @@ pub struct AdmissionPlan {
     /// in-use (`users > 0`) and pending `Slots`.
     pub protected_bytes: u64,
     /// Eviction victims in the exact order `ensure_loaded` would
-    /// evict them: the minimal LRU prefix that makes room when
+    /// evict them over the same retained map ensure evaluates
+    /// after its entry prune (dead-unpruned slots count until
+    /// pruned): the minimal LRU prefix that makes room when
     /// `fits` is true, or *all* evictable `Slots` (the maximum
     /// reclaimable evidence) when it is false.
     pub evictable_lru: Vec<EvictionCandidate>,
