@@ -1,0 +1,673 @@
+import type { Page, Request, Route } from "@playwright/test";
+import type {
+  BenchmarkRecord,
+  ChatMessageRecord,
+  ChatRecord,
+  DoctorReport,
+  DownloadRecord,
+  deleteChat,
+  deletePrompt,
+  GateReport,
+  getRoutes,
+  getRunners,
+  getSlotLogs,
+  getSlots,
+  PromptRecord,
+  pinSlot,
+  Recipe,
+  Slot,
+  TelemetrySnapshot,
+  unloadSlot,
+} from "../../../src/api";
+
+type PinAck = Awaited<ReturnType<typeof pinSlot>>;
+type UnloadAck = Awaited<ReturnType<typeof unloadSlot>>;
+type DeleteAck = Awaited<ReturnType<typeof deleteChat> | ReturnType<typeof deletePrompt>>;
+
+// S-21 route-mock layer (issue #46): network-level `page.route`
+// stubs only — no in-page application mock. Every endpoint the
+// shell and views hit is enumerated from the closed dispatch in
+// `src/api.ts` (plus the two streaming fetches: telemetry and chat
+// completions). An unmocked gateway request in EITHER namespace
+// (`/api/v1/**` catch-all or the `/v1/**` fallback) is recorded in
+// `handle.unmocked` (the guard fixture asserts it empty) and
+// answered with a 404 error envelope so the app still renders —
+// unmatched `/v1/` requests must never escape to the preview proxy.
+//
+// Polling note: views poll (Slots 5s, slot logs 2s, downloads
+// 2s/10s), so GET handlers are deliberately stateless/idempotent —
+// a refetch replays the same canned payload. Chat messages are the
+// one stateful exception (POST then GET-after-invalidate must show
+// what was posted).
+
+type RunnersManifest = Awaited<ReturnType<typeof getRunners>>;
+type SlotsEnvelope = Awaited<ReturnType<typeof getSlots>>;
+type RouteList = Awaited<ReturnType<typeof getRoutes>>;
+type SlotLogsBody = Awaited<ReturnType<typeof getSlotLogs>>;
+
+const SMOKE_CHAT_ID = "chat-smoke-1";
+const SMOKE_ROUTE_ALIAS = "smoke-route";
+export const SMOKE_REPLY = "Smoke reply from the mocked Route.";
+export const SMOKE_USER_TEXT = "Hello from the smoke spec";
+
+const FIXED_TS = 1_767_225_600_000;
+
+const defaultDoctor: DoctorReport = {
+  checks: [
+    {
+      name: "AMD card",
+      id: "amd-card",
+      status: "pass",
+      severity: "ok",
+      confidence: "high",
+      detail: "Smoke AMD card present (gfx1151).",
+      evidence: ["smoke"],
+      next_steps: [],
+      fixable: false,
+    },
+  ],
+  ok: true,
+  amd_card: "gfx1151 smoke",
+};
+
+const defaultSlots: Slot[] = [
+  {
+    id: "slot-smoke-1",
+    recipe_id: "recipe-smoke",
+    engine: "llama.cpp",
+    state: "running",
+    pinned: false,
+    estimated_ram_bytes: 8 * 1024 ** 3,
+    pid: 4242,
+    last_used_at_unix_ms: FIXED_TS,
+  },
+];
+
+const defaultRecipes: Recipe[] = [
+  {
+    schema: "strixd.recipe.v1",
+    id: "recipe-smoke",
+    name: "Smoke Recipe",
+    engine: "llama.cpp",
+    context_length: 8192,
+    memory: { estimated_ram_gib: 8, min_host_ram_gib: 16 },
+    launch: { extra_args: [] },
+    artifacts: [{ kind: "weights", tier: "model_dir", source: "smoke-weights.gguf" }],
+  },
+];
+
+const defaultRunners: RunnersManifest = {
+  schema: "strixd.runners.v1",
+  rocm_base: {
+    target: "gfx1151",
+    source_index: "smoke",
+    channels: { nightly: null, verified: null },
+  },
+  runners: [
+    {
+      id: "runner-smoke",
+      engine: "llama.cpp",
+      upstream_repo: "smoke/upstream",
+      configuration: "smoke config",
+      recipe_dir: "recipes/smoke",
+      channels: {
+        nightly: { version: "1.0.0-smoke", url: "https://example.invalid/runner-smoke" },
+        verified: null,
+      },
+    },
+  ],
+};
+
+const defaultChat: ChatRecord = {
+  id: SMOKE_CHAT_ID,
+  title: "Smoke chat",
+  route_alias: SMOKE_ROUTE_ALIAS,
+  recipe_id: "recipe-smoke",
+  created_at: FIXED_TS,
+  updated_at: FIXED_TS,
+};
+
+const defaultPrompt: PromptRecord = {
+  id: "prompt-smoke-1",
+  title: "Smoke prompt",
+  body: "Answer briefly.",
+  system_prompt: null,
+  created_at: FIXED_TS,
+  updated_at: FIXED_TS,
+};
+
+const defaultBenchmark: BenchmarkRecord = {
+  id: "benchmark-smoke-1",
+  recipe_id: "recipe-smoke",
+  route: SMOKE_ROUTE_ALIAS,
+  engine: "llama.cpp",
+  ttft_ms: 42,
+  prefill_tok_s: 10,
+  decode_tok_s: 20,
+  peak_gtt_bytes: null,
+  peak_vram_bytes: null,
+  created_at: FIXED_TS,
+  notes: "smoke benchmark",
+  report_json: null,
+};
+
+const defaultGateReport: GateReport = {
+  schema: "strixd.verified-gate.v1",
+  runner_id: "runner-smoke",
+  result: "pass",
+  sha256: "0".repeat(64),
+  version: "1.0.0-smoke",
+  evaluated_at: "2026-01-01T00:00:00Z",
+};
+
+const defaultTelemetry: TelemetrySnapshot = {
+  gpu_busy_percent: 12,
+  vram_used_bytes: 8 * 1024 ** 3,
+  gtt_used_bytes: 2 * 1024 ** 3,
+  edge_temp_millicelsius: 55_000,
+  vram_total_bytes: 32 * 1024 ** 3,
+  gtt_total_bytes: 16 * 1024 ** 3,
+  junction_temp_millicelsius: 65_000,
+  sclk_mhz: 2900,
+};
+
+interface MockApiOverrides {
+  doctor?: DoctorReport;
+  slots?: Slot[];
+  tombstones?: SlotsEnvelope["tombstones"];
+  recipes?: Recipe[];
+  runners?: RunnersManifest;
+  routes?: RouteList;
+  downloads?: DownloadRecord[];
+  chats?: ChatRecord[];
+  initialMessages?: Record<string, ChatMessageRecord[]>;
+  prompts?: PromptRecord[];
+  benchmarks?: BenchmarkRecord[];
+  gateReport?: GateReport;
+  telemetry?: TelemetrySnapshot;
+  completionText?: string;
+  slotLogLines?: string[];
+}
+
+export interface MockApiHandle {
+  /// `METHOD /pathname` for every gateway request with no stub.
+  /// The guard fixture asserts this stays empty in every spec.
+  readonly unmocked: string[];
+  /// Route patterns registered through `failRoute(..., { handle })`.
+  /// The guard exempts Chromium's 500 resource report ONLY for
+  /// these deliberate injections (see helpers/guard.ts).
+  readonly injectedFailurePatterns: string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function bodyJson(request: Request): Record<string, unknown> | null {
+  try {
+    const value: unknown = request.postDataJSON();
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fulfillJson(route: Route, body: unknown, status = 200): Promise<void> {
+  await route.fulfill({
+    status,
+    contentType: "application/json",
+    body: JSON.stringify(body),
+  });
+}
+
+function errorEnvelope(message: string, code: string): unknown {
+  return { error: { message, type: "smoke_mock", code } };
+}
+
+/// Two-delta SSE body for `POST /v1/chat/completions` in the shape
+/// `SseDeltaParser` (`src/api.ts`) consumes: `data:` frames carrying
+/// OpenAI-style `choices[].delta.content`, then `[DONE]`. Fulfilled
+/// as a single chunk — the app's fetch reader accepts that.
+function completionSseBody(text: string): string {
+  const mid = Math.ceil(text.length / 2);
+  const frame = (content: string): string =>
+    `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+  return `${frame(text.slice(0, mid))}${frame(text.slice(mid))}data: [DONE]\n\n`;
+}
+
+interface MockRouteCtx {
+  route: Route;
+  method: string;
+  path: string;
+  seg: string[];
+  body: Record<string, unknown> | null;
+}
+
+type MockRouteHandler = (ctx: MockRouteCtx) => Promise<boolean>;
+
+function strField(body: Record<string, unknown> | null, key: string): string | null {
+  const value = body?.[key];
+  return typeof value === "string" ? value : null;
+}
+
+function segIs(ctx: MockRouteCtx, resource: string, length: number): boolean {
+  return ctx.seg[2] === resource && ctx.seg.length === length;
+}
+
+export async function installMockApi(
+  page: Page,
+  overrides: MockApiOverrides = {},
+): Promise<MockApiHandle> {
+  const handle: MockApiHandle = { unmocked: [], injectedFailurePatterns: [] };
+  const chats: ChatRecord[] = [...(overrides.chats ?? [defaultChat])];
+  const routes: RouteList = [
+    ...(overrides.routes ?? [{ alias: SMOKE_ROUTE_ALIAS, recipe_ids: ["recipe-smoke"] }]),
+  ];
+  const prompts: PromptRecord[] = [...(overrides.prompts ?? [defaultPrompt])];
+  const messagesByChat = new Map<string, ChatMessageRecord[]>(
+    Object.entries(overrides.initialMessages ?? {}),
+  );
+  let createdChats = 0;
+  let messageCounter = 0;
+
+  // The built app references no favicon; answer 204 so a browser
+  // favicon probe can never surface as a guard-tripping console 404.
+  await page.route("**/favicon.ico", async (route) => {
+    await route.fulfill({ status: 204, body: "" });
+  });
+
+  // Unmatched `/v1/**` fallback, registered BEFORE the specific
+  // completions stub (Playwright runs last-registered handlers
+  // first, so completions still wins for its path, and the
+  // `/api/v1/**` catch-all registered later still wins for the
+  // management namespace). Without it, a request such as
+  // `GET /v1/models` matched neither stub, was never recorded in
+  // `unmocked`, and escaped to the `vite preview` `/v1` proxy
+  // (web/vite.config.ts) — the configured gateway — breaking test
+  // isolation. The pathname check keeps `/api/v1/...` matches
+  // (the `**/v1/**` glob also matches them) on the management
+  // catch-all instead of double-recording them here.
+  const recordUnmatchedV1 = async (route: Route): Promise<void> => {
+    const request = route.request();
+    let pathname = "";
+    try {
+      pathname = new URL(request.url()).pathname;
+    } catch {
+      pathname = "";
+    }
+    if (pathname !== "/v1" && !pathname.startsWith("/v1/")) {
+      await route.fallback();
+      return;
+    }
+    handle.unmocked.push(`${request.method()} ${pathname}`);
+    await fulfillJson(
+      route,
+      errorEnvelope(`Unmocked smoke request: ${request.method()} ${pathname}`, "unmocked"),
+      404,
+    );
+  };
+  await page.route("**/v1/**", recordUnmatchedV1);
+  await page.route("**/v1", recordUnmatchedV1);
+
+  await page.route("**/v1/chat/completions", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: completionSseBody(overrides.completionText ?? SMOKE_REPLY),
+    });
+  });
+
+  // Per-resource handlers, tried in order; each returns true when it
+  // fulfilled the request. Split by resource so no single handler
+  // carries the whole dispatch (and each stays simply reviewable).
+  const handleTelemetryAndDoctor: MockRouteHandler = async (ctx) => {
+    // Telemetry: authenticated fetch stream of SSE `data:` frames
+    // (`streamTelemetry` in src/api.ts) — a fulfilled single-chunk
+    // event-stream body is indistinguishable from the live gateway
+    // stream to the reader, so no in-page EventSource stub exists.
+    if (ctx.path === "/api/v1/telemetry/stream" && ctx.method === "GET") {
+      await ctx.route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: `data: ${JSON.stringify(overrides.telemetry ?? defaultTelemetry)}\n\n`,
+      });
+      return true;
+    }
+    if (ctx.path === "/api/v1/doctor" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.doctor ?? defaultDoctor);
+      return true;
+    }
+    return false;
+  };
+
+  const handleSlotsList: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/slots" && ctx.method === "GET") {
+      const envelope: SlotsEnvelope = {
+        slots: overrides.slots ?? defaultSlots,
+        tombstones: overrides.tombstones ?? [],
+      };
+      await fulfillJson(ctx.route, envelope);
+      return true;
+    }
+    if (segIs(ctx, "slots", 5) && ctx.seg[4] === "logs" && ctx.method === "GET") {
+      const logs: SlotLogsBody = {
+        slot_id: ctx.seg[3] ?? "",
+        lines: overrides.slotLogLines ?? ["smoke Slot log line"],
+      };
+      await fulfillJson(ctx.route, logs);
+      return true;
+    }
+    return false;
+  };
+
+  const handleSlotActions: MockRouteHandler = async (ctx) => {
+    if (segIs(ctx, "slots", 5) && ctx.seg[4] === "pin" && ctx.method === "POST") {
+      const pinAck: PinAck = {
+        id: ctx.seg[3] ?? "",
+        pinned: typeof ctx.body?.pinned === "boolean" ? ctx.body.pinned : true,
+      };
+      await fulfillJson(ctx.route, pinAck);
+      return true;
+    }
+    if (segIs(ctx, "slots", 4) && ctx.method === "DELETE") {
+      const unloadAck: UnloadAck = { id: ctx.seg[3] ?? "", unloaded: true };
+      await fulfillJson(ctx.route, unloadAck);
+      return true;
+    }
+    return false;
+  };
+
+  const handleRecipesRunners: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/recipes" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.recipes ?? defaultRecipes);
+      return true;
+    }
+    if (ctx.path === "/api/v1/runners" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.runners ?? defaultRunners);
+      return true;
+    }
+    return false;
+  };
+
+  const handleRoutes: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/routes" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, routes);
+      return true;
+    }
+    if (ctx.path === "/api/v1/routes" && ctx.method === "POST") {
+      const created = {
+        alias: strField(ctx.body, "alias") ?? "",
+        recipe_ids: Array.isArray(ctx.body?.recipe_ids) ? ctx.body.recipe_ids : [],
+      };
+      const createdRoute: RouteList[number] = {
+        alias: created.alias,
+        recipe_ids: created.recipe_ids as string[],
+      };
+      routes.push(createdRoute);
+      await fulfillJson(ctx.route, createdRoute);
+      return true;
+    }
+    return false;
+  };
+
+  const handleDownloads: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/downloads" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.downloads ?? []);
+      return true;
+    }
+    if (ctx.path === "/api/v1/downloads" && ctx.method === "POST") {
+      const created: DownloadRecord = {
+        id: "download-smoke-1",
+        recipe_id: strField(ctx.body, "recipe_id"),
+        source: strField(ctx.body, "source") ?? "",
+        dest_path: "smoke/model.gguf",
+        total_bytes: null,
+        downloaded_bytes: 0,
+        sha256: strField(ctx.body, "sha256"),
+        state: "pending",
+        created_at: FIXED_TS,
+        updated_at: FIXED_TS,
+      };
+      await fulfillJson(ctx.route, created);
+      return true;
+    }
+    return false;
+  };
+
+  const handleChats: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/chats" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, chats);
+      return true;
+    }
+    if (ctx.path === "/api/v1/chats" && ctx.method === "POST") {
+      createdChats += 1;
+      const created: ChatRecord = {
+        id: `chat-created-${createdChats}`,
+        title: strField(ctx.body, "title") ?? "Untitled chat",
+        route_alias: strField(ctx.body, "route_alias"),
+        recipe_id: strField(ctx.body, "recipe_id"),
+        created_at: FIXED_TS,
+        updated_at: FIXED_TS,
+      };
+      chats.push(created);
+      await fulfillJson(ctx.route, created);
+      return true;
+    }
+    return false;
+  };
+
+  const handleChatMessages: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "chats", 5) || ctx.seg[4] !== "messages") {
+      return false;
+    }
+    const chatId = ctx.seg[3] ?? "";
+    if (ctx.method === "GET") {
+      await fulfillJson(ctx.route, messagesByChat.get(chatId) ?? []);
+      return true;
+    }
+    if (ctx.method === "POST") {
+      messageCounter += 1;
+      const record: ChatMessageRecord = {
+        id: `msg-smoke-${messageCounter}`,
+        chat_id: chatId,
+        role: strField(ctx.body, "role") ?? "user",
+        content: strField(ctx.body, "content") ?? "",
+        created_at: FIXED_TS + messageCounter,
+      };
+      const stored = messagesByChat.get(chatId) ?? [];
+      stored.push(record);
+      messagesByChat.set(chatId, stored);
+      await fulfillJson(ctx.route, record);
+      return true;
+    }
+    return false;
+  };
+
+  const handleChatGet: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "chats", 4) || ctx.method !== "GET") {
+      return false;
+    }
+    const chatId = ctx.seg[3] ?? "";
+    await fulfillJson(
+      ctx.route,
+      chats.find((chat) => chat.id === chatId) ?? { ...defaultChat, id: chatId },
+    );
+    return true;
+  };
+
+  const handleChatUpdate: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "chats", 4) || ctx.method !== "PUT") {
+      return false;
+    }
+    const chatId = ctx.seg[3] ?? "";
+    const existing = chats.find((chat) => chat.id === chatId) ?? { ...defaultChat, id: chatId };
+    const updated: ChatRecord = {
+      ...existing,
+      title: strField(ctx.body, "title") ?? existing.title,
+      route_alias: strField(ctx.body, "route_alias") ?? existing.route_alias,
+      recipe_id: strField(ctx.body, "recipe_id") ?? existing.recipe_id,
+    };
+    const index = chats.findIndex((chat) => chat.id === chatId);
+    if (index >= 0) {
+      chats[index] = updated;
+    }
+    await fulfillJson(ctx.route, updated);
+    return true;
+  };
+
+  const handleChatDelete: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "chats", 4) || ctx.method !== "DELETE") {
+      return false;
+    }
+    const chatId = ctx.seg[3] ?? "";
+    const index = chats.findIndex((chat) => chat.id === chatId);
+    if (index >= 0) {
+      chats.splice(index, 1);
+    }
+    const chatDeleteAck: DeleteAck = { id: chatId, deleted: true };
+    await fulfillJson(ctx.route, chatDeleteAck);
+    return true;
+  };
+
+  const handlePromptsCollection: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/prompts" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, prompts);
+      return true;
+    }
+    if (ctx.path === "/api/v1/prompts" && ctx.method === "POST") {
+      const created: PromptRecord = {
+        id: "prompt-created-1",
+        title: strField(ctx.body, "title") ?? "",
+        body: strField(ctx.body, "body") ?? "",
+        system_prompt: strField(ctx.body, "system_prompt"),
+        created_at: FIXED_TS,
+        updated_at: FIXED_TS,
+      };
+      prompts.push(created);
+      await fulfillJson(ctx.route, created);
+      return true;
+    }
+    return false;
+  };
+
+  const handlePromptGet: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "prompts", 4) || ctx.method !== "GET") {
+      return false;
+    }
+    const promptId = ctx.seg[3] ?? "";
+    await fulfillJson(
+      ctx.route,
+      prompts.find((prompt) => prompt.id === promptId) ?? prompts[0] ?? defaultPrompt,
+    );
+    return true;
+  };
+
+  const handlePromptUpdateDelete: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "prompts", 4)) {
+      return false;
+    }
+    const promptId = ctx.seg[3] ?? "";
+    if (ctx.method === "PUT") {
+      const existing = prompts.find((prompt) => prompt.id === promptId) ?? defaultPrompt;
+      const updated: PromptRecord = {
+        ...existing,
+        title: strField(ctx.body, "title") ?? existing.title,
+        body: strField(ctx.body, "body") ?? existing.body,
+      };
+      await fulfillJson(ctx.route, updated);
+      return true;
+    }
+    if (ctx.method === "DELETE") {
+      const promptDeleteAck: DeleteAck = { id: promptId, deleted: true };
+      await fulfillJson(ctx.route, promptDeleteAck);
+      return true;
+    }
+    return false;
+  };
+
+  const handleBenchmarks: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/benchmarks/gate-report" && ctx.method === "POST") {
+      await fulfillJson(ctx.route, overrides.gateReport ?? defaultGateReport);
+      return true;
+    }
+    if (ctx.path === "/api/v1/benchmarks" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.benchmarks ?? [defaultBenchmark]);
+      return true;
+    }
+    if (ctx.path === "/api/v1/benchmarks" && ctx.method === "POST") {
+      await fulfillJson(ctx.route, { ...defaultBenchmark, id: "benchmark-created-1" });
+      return true;
+    }
+    return false;
+  };
+
+  const handlers: MockRouteHandler[] = [
+    handleTelemetryAndDoctor,
+    handleSlotsList,
+    handleSlotActions,
+    handleRecipesRunners,
+    handleRoutes,
+    handleDownloads,
+    handleChats,
+    handleChatMessages,
+    handleChatGet,
+    handleChatUpdate,
+    handleChatDelete,
+    handlePromptsCollection,
+    handlePromptGet,
+    handlePromptUpdateDelete,
+    handleBenchmarks,
+  ];
+
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const ctx: MockRouteCtx = {
+      route,
+      method: request.method(),
+      path: url.pathname,
+      seg: url.pathname.split("/").filter((part) => part.length > 0),
+      body: bodyJson(request),
+    };
+    for (const handler of handlers) {
+      if (await handler(ctx)) {
+        return;
+      }
+    }
+    handle.unmocked.push(`${ctx.method} ${ctx.path}`);
+    await fulfillJson(
+      route,
+      errorEnvelope(`Unmocked smoke request: ${ctx.method} ${ctx.path}`, "unmocked"),
+      404,
+    );
+  });
+
+  return handle;
+}
+
+interface FailRouteOptions {
+  status?: number;
+  message?: string;
+  /// The spec's mock handle. When supplied, `pattern` is recorded
+  /// in `handle.injectedFailurePatterns` so the guard exempts the
+  /// resulting 500 resource report for THIS pattern only — an
+  /// unregistered 500 to the same namespace still trips the guard.
+  handle?: MockApiHandle;
+}
+
+/// Failure injection: register AFTER `installMockApi` (Playwright
+/// runs the last-registered matching handler first, so this stub
+/// wins). Answers with the gateway management error envelope
+/// `{error:{message,type,code}}` so views render their QueryError.
+export async function failRoute(
+  page: Page,
+  pattern: string,
+  options: FailRouteOptions = {},
+): Promise<void> {
+  const status = options.status ?? 500;
+  const message = options.message ?? `Smoke injected failure (${status})`;
+  options.handle?.injectedFailurePatterns.push(pattern);
+  await page.route(pattern, async (route) => {
+    await fulfillJson(route, errorEnvelope(message, "smoke_injected"), status);
+  });
+}
