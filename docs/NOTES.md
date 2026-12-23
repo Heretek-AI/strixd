@@ -4786,3 +4786,22 @@ Commands run locally (trimmed):
   rollback provisionals inherit the old slot's pin, and rollback
   completion does not clear it. Rollback test pins the base slot and
   asserts the restored slot remains pinned.
+
+## S-26/S-27 fourth review pass (PR #125)
+
+- `AdmissionEvaluation` now keeps the raw Recipe `need_bytes` separate from
+  the rollback reservation floor (`reserved_need_bytes` in the snapshot
+  computation, reflected in `effective_need_bytes`); `BudgetExceeded
+  .needed_bytes` remains the raw new Recipe estimate. Test
+  `replacement_budget_refusal_reports_raw_new_recipe_need` (10 GiB
+  replacement of a 20 GiB slot with pinned 10 GiB + 5 GiB headroom
+  reports `needed_bytes == 10 GiB`).
+- Pin preservation during startup: success completion copies the
+  scheduler's current managed pin onto the installed Slot instead of
+  clearing it (fresh loads still start unpinned), so a successful
+  replacement keeps the pin; failure and starter-loss paths copy the
+  current managed pin into the rollback spec before removing the failed
+  record, so an operator unpin during pending startup survives rollback.
+  `restart_class_tune_change_respawns_with_new_argv` pins the base slot
+  and asserts the replacement keeps it; the rollback test asserts the
+  restored slot remains pinned.
