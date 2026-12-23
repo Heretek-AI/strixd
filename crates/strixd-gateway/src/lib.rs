@@ -1877,6 +1877,48 @@ impl SchedulerWorker {
         ))
     }
 
+    /// S-29 waiter join, extracted from `begin_ensure`: when a
+    /// load for this slot is already in flight, park this reply
+    /// alongside the original caller's so both share the one
+    /// starter outcome — or refuse a restart-class different-tune
+    /// joiner (never handed a process launched under the wrong
+    /// tune). Returns `None` when dispatch was handled (decision
+    /// logged exactly once, S-34) and `begin_ensure` must return;
+    /// `Some(reply)` hands the reply channel back untouched when
+    /// no load is in flight.
+    fn join_inflight_load(
+        &mut self,
+        alias: &str,
+        assignment: &Assignment,
+        slot_id: &str,
+        tune: &strixd_core::Tune,
+        reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
+    ) -> Option<tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>> {
+        let Some(entry) = self.waiters.get_mut(slot_id) else {
+            return Some(reply);
+        };
+        if tune.requires_restart_from(&entry.tune) {
+            log_route_decision(
+                alias,
+                Some(&assignment.recipe_id),
+                Some(slot_id),
+                "join-refused-different-tune",
+            );
+            let _ = reply.send(Err(GatewayError::Backend(format!(
+                "slot {slot_id} is starting under a different tune; retry after startup completes"
+            ))));
+        } else {
+            log_route_decision(
+                alias,
+                Some(&assignment.recipe_id),
+                Some(slot_id),
+                "joined-inflight-load",
+            );
+            entry.replies.push(reply);
+        }
+        None
+    }
+
     async fn begin_ensure(
         &mut self,
         alias: &str,
@@ -1886,6 +1928,7 @@ impl SchedulerWorker {
             match self.ensure_inputs(alias) {
                 Ok(inputs) => inputs,
                 Err(error) => {
+                    log_route_decision(alias, None, None, &format!("unresolved: {error}"));
                     let _ = reply.send(Err(error));
                     return;
                 }
@@ -1893,6 +1936,10 @@ impl SchedulerWorker {
         // Slot identity derives from the Assignment name (S-25),
         // so aliases naming one Assignment share one Slot.
         let slot_id = slot_id_for_assignment(&assignment.name);
+        // S-34 decision line (ADR-0006): exactly once per dispatch.
+        let decision = |recipe: &str, slot: &str, reason: &str| {
+            log_route_decision(alias, Some(recipe), Some(slot), reason);
+        };
         let now_ms = now_unix_ms();
         // S-29 join: a load for this slot is already in flight —
         // park this reply alongside the original caller's so both
@@ -1900,16 +1947,11 @@ impl SchedulerWorker {
         // restart-class different tune is refused (never handed a
         // process launched under the wrong tune); a thinking-only
         // difference may share the in-flight load.
-        if let Some(entry) = self.waiters.get_mut(&slot_id) {
-            if effective_tune.tune.requires_restart_from(&entry.tune) {
-                let _ = reply.send(Err(GatewayError::Backend(format!(
-                    "slot {slot_id} is starting under a different tune; retry after startup completes"
-                ))));
-                return;
-            }
-            entry.replies.push(reply);
+        let Some(reply) =
+            self.join_inflight_load(alias, &assignment, &slot_id, &effective_tune.tune, reply)
+        else {
             return;
-        }
+        };
         // Pre-load snapshot identity for the returned Slot
         // (finding 12+17): PID is the stable identity — equality
         // with this snapshot proves reuse (see `finish_load`).
@@ -1930,6 +1972,7 @@ impl SchedulerWorker {
         if let Some(existing) = &snapshot_slot
             && !SlotScheduler::is_ready_for_dispatch(existing)
         {
+            decision(&assignment.recipe_id, &slot_id, "slot-not-ready");
             let _ = reply.send(Err(GatewayError::SlotNotReady {
                 slot_id: slot_id.clone(),
             }));
@@ -1940,7 +1983,7 @@ impl SchedulerWorker {
             .map_or((false, None), |slot| (true, slot.pid));
         // Synchronous portion only (S-29): gates, launch build,
         // eviction stops, pending registration + starter spawn.
-        match self
+        let begin_result = self
             .scheduler
             .begin_load(
                 &slot_id,
@@ -1955,36 +1998,46 @@ impl SchedulerWorker {
                 self.health_timeout,
                 self.health_interval,
             )
-            .await
-        {
+            .await;
+        match begin_result {
             Err(error) => {
+                decision(
+                    &assignment.recipe_id,
+                    &slot_id,
+                    &format!("load-refused: {error}"),
+                );
                 // The scheduler evicts LRU Slots BEFORE spawning,
                 // so a failed replacement still evicted others
                 // (finding 6): sweep, then propagate unchanged.
                 self.delete_evicted_slot_rows().await;
                 let _ = reply.send(Err(GatewayError::from(error)));
             }
-            Ok(BeginLoad::Ready(slot)) => {
-                let result = self
-                    .finish_load(&slot, port, snapshot_pid, now_ms, assignment.pinned)
-                    .await;
-                let _ = reply.send(result);
-            }
-            Ok(BeginLoad::Pending | BeginLoad::JoinPending) => {
-                self.waiters.insert(
-                    slot_id,
-                    PendingEnsure {
-                        port,
-                        tune: effective_tune.tune,
-                        assignment_pinned: assignment.pinned,
-                        snapshot_pid,
-                        now_ms,
-                        replies: vec![reply],
-                    },
-                );
-                // A fast starter (instant spawn failure) may
-                // already have parked its outcome.
-                self.resolve_settled_ensures().await;
+            Ok(outcome) => {
+                decision(&assignment.recipe_id, &slot_id, "resolved");
+                match outcome {
+                    BeginLoad::Ready(slot) => {
+                        let result = self
+                            .finish_load(&slot, port, snapshot_pid, now_ms, assignment.pinned)
+                            .await;
+                        let _ = reply.send(result);
+                    }
+                    BeginLoad::Pending | BeginLoad::JoinPending => {
+                        self.waiters.insert(
+                            slot_id,
+                            PendingEnsure {
+                                port,
+                                tune: effective_tune.tune,
+                                assignment_pinned: assignment.pinned,
+                                snapshot_pid,
+                                now_ms,
+                                replies: vec![reply],
+                            },
+                        );
+                        // A fast starter (instant spawn failure) may
+                        // already have parked its outcome.
+                        self.resolve_settled_ensures().await;
+                    }
+                }
             }
         }
     }
@@ -2244,6 +2297,37 @@ fn slot_id_for_assignment(name: &str) -> String {
 #[allow(dead_code)]
 fn slot_id_for_alias(alias: &str) -> String {
     slot_id_for_assignment(alias)
+}
+
+/// Structured fields of the one-per-request route decision line
+/// (S-34, ADR-0006): `{alias, recipe, slot, reason}`. `recipe`/
+/// `slot` are `null` when resolution failed before they were
+/// known. Pure shape so tests can pin it without a subscriber.
+fn route_decision_fields(
+    alias: &str,
+    recipe_id: Option<&str>,
+    slot_id: Option<&str>,
+    reason: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "alias": alias,
+        "recipe": recipe_id,
+        "slot": slot_id,
+        "reason": reason,
+    })
+}
+
+/// Emit the single route decision line for one inference
+/// dispatch (S-34, ADR-0006). Called exactly once per
+/// `begin_ensure` invocation — the worker chokepoint both the
+/// `OpenAI` and Anthropic handlers funnel through — on every
+/// exit path (unresolved, joined, refused, resolved). The
+/// decision records *resolution*, not load outcome: a
+/// `resolved` line may still be followed by a starter failure
+/// the waiter observes as its reply.
+fn log_route_decision(alias: &str, recipe_id: Option<&str>, slot_id: Option<&str>, reason: &str) {
+    let fields = route_decision_fields(alias, recipe_id, slot_id, reason);
+    tracing::info!(route_decision = %fields, "route decision");
 }
 
 fn now_unix_ms() -> i64 {
@@ -3277,6 +3361,10 @@ async fn proxy_with_model(
         Err(response) => return response,
     };
     if !state.resolve_model(&model) {
+        // S-34: requests rejected here never reach the worker, so
+        // log their decision at this boundary (exactly one line
+        // per inference request, ADR-0006).
+        log_route_decision(&model, None, None, "unresolved: unknown model");
         return model_not_found(&model);
     }
     let target = match state.backend.ensure_loaded(&model).await {
@@ -3929,5 +4017,40 @@ mod tests {
         assert_ne!(slot_id_for_alias("a/b"), slot_id_for_alias("a-b"));
         assert_ne!(slot_id_for_alias("a/b"), slot_id_for_alias("a%2Fb"));
         assert_eq!(slot_id_for_alias("plain-name_1.5"), "plain-name_1.5");
+    }
+
+    #[test]
+    fn route_decision_fields_shape_is_pinned() {
+        // S-34/ADR-0006: exactly one structured line per dispatch
+        // with {alias, recipe, slot, reason}; unresolved requests
+        // carry null recipe/slot instead of omitting the fields.
+        assert_eq!(
+            route_decision_fields(
+                "strixd/muse-glimmer",
+                Some("llama-cpp/muse-glimmer-1.5"),
+                Some("strixd%2Fmuse-glimmer"),
+                "resolved",
+            ),
+            serde_json::json!({
+                "alias": "strixd/muse-glimmer",
+                "recipe": "llama-cpp/muse-glimmer-1.5",
+                "slot": "strixd%2Fmuse-glimmer",
+                "reason": "resolved",
+            })
+        );
+        assert_eq!(
+            route_decision_fields(
+                "unknown-model",
+                None,
+                None,
+                "unresolved: unknown route alias"
+            ),
+            serde_json::json!({
+                "alias": "unknown-model",
+                "recipe": null,
+                "slot": null,
+                "reason": "unresolved: unknown route alias",
+            })
+        );
     }
 }

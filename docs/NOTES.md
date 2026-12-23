@@ -4840,3 +4840,21 @@ Commands run locally (trimmed):
   v3; fresh/current → no snapshot; 20 concurrent opens succeed.
   All four failed pre-fix (0 snapshots / connect succeeded /
   UNIQUE race).
+## S-34 (#58) — route decision log line (ADR-0006 follow-up)
+
+- Semantics recorded in ADR-0006 (PR #126): a Route alias
+  resolves through exactly one Assignment (assignment-first by
+  model name, collision exception documented), no ordered
+  fallback, legacy `recipe_ids[1..]` inert, ranked selection
+  and lane-pin rejected until a named caller. `Retry-After`
+  is crash-loop-refusal-only; no Route/Assignment update
+  endpoint exists yet, so repointing is future work.
+- Code: the scheduler worker's `begin_ensure` — the single
+  chokepoint both OpenAI and Anthropic handlers funnel
+  through — now emits exactly one structured `route decision`
+  tracing line per dispatch, `{alias, recipe, slot, reason}`,
+  on every exit path (`unresolved: ...`, `resolved`,
+  `joined-inflight-load`, `join-refused-different-tune`,
+  `slot-not-ready`, `load-refused: ...`). The line records
+  resolution, not starter outcome. Field shape pinned by
+  `route_decision_fields_shape_is_pinned`.
