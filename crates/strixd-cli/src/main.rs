@@ -1501,7 +1501,13 @@ async fn run_doctor(json: bool) -> Result<()> {
                 floor,
             ),
         },
-        None => strixd_sysfs::DoctorCheck::schema_version(None, embedded, floor),
+        None => strixd_sysfs::DoctorCheck::schema_version_unreadable(
+            "no data directory resolvable: STATE_DIRECTORY, XDG_DATA_HOME and \
+             HOME are all unset or empty (serve refuses this environment)"
+                .to_string(),
+            embedded,
+            floor,
+        ),
     };
     if matches!(schema_check.status, strixd_sysfs::DoctorStatus::Fail) {
         report.ok = false;

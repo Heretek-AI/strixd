@@ -31,6 +31,11 @@ pub enum StoreError {
     /// left unchanged rather than migrated without a way back.
     #[error("migration backup failed: {0}")]
     MigrationBackup(String),
+    /// Read-only probe of an existing store failed (S-42 doctor
+    /// surface): distinct from `MigrationBackup` — no migration
+    /// was attempted.
+    #[error("store probe failed: {0}")]
+    Probe(String),
     #[error("invalid benchmark measurement: {0} must not be NaN")]
     InvalidBenchmarkMeasurement(&'static str),
 }
@@ -314,12 +319,21 @@ async fn run_migrator_with_retry(pool: &SqlitePool) -> Result<(), StoreError> {
 /// applied migrations yet. Opens a single-connection pool and
 /// runs no migrator — the on-disk schema is left untouched.
 pub async fn applied_schema_version_at(path: &Path) -> Result<Option<u32>, StoreError> {
-    if !path.exists() {
-        return Ok(None);
+    // `try_exists`, not `exists`: a permission error must surface
+    // as a probe failure, never masquerade as "no database yet".
+    match tokio::fs::try_exists(path).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(error) => {
+            return Err(StoreError::Probe(format!("{}: {error}", path.display())));
+        }
     }
+    // Strictly read-only connection: doctor must never recover a
+    // hot journal or otherwise modify the probed database.
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false)
+        .read_only(true)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new()
@@ -357,6 +371,29 @@ fn migration_backup_error(detail: String) -> StoreError {
     StoreError::MigrationBackup(detail)
 }
 
+/// Create the backups directory, tolerating a concurrent opener
+/// that won the create race (`AlreadyExists` + still a directory
+/// is success; anything else stays fatal).
+fn create_backup_dir(backups: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(backups)
+    };
+    #[cfg(not(unix))]
+    let result = std::fs::create_dir(backups);
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && backups.is_dir() => {
+            Ok(())
+        }
+        Err(error) => Err(migration_backup_error(format!(
+            "create backup dir {}: {error}",
+            backups.display()
+        ))),
+    }
+}
+
 /// Blocking filesystem preparation for the S-42 snapshot: ensure
 /// `<db_dir>/backups/` exists (`0700`), then create the empty
 /// `0600` target file `O_EXCL` (retrying suffixed names on
@@ -377,23 +414,7 @@ fn prepare_backup_file(
             )));
         }
     } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(backups)
-                .map_err(|error| {
-                    migration_backup_error(format!(
-                        "create backup dir {}: {error}",
-                        backups.display()
-                    ))
-                })?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir(backups).map_err(|error| {
-            migration_backup_error(format!("create backup dir {}: {error}", backups.display()))
-        })?;
+        create_backup_dir(backups)?;
     }
 
     for attempt in 0..100u32 {
@@ -2948,6 +2969,32 @@ mod tests {
             store.pool().close().await;
         }
         assert_eq!(applied_max_version(&path).await, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn s42_probe_reads_version_without_creating() {
+        // Doctor probe: missing file => None and still missing
+        // afterwards; existing current DB => Some(4) read-only.
+        let dir = s42_temp_dir("probe");
+        let missing = dir.join("strixd.db");
+        assert_eq!(
+            applied_schema_version_at(&missing)
+                .await
+                .expect("probe missing"),
+            None
+        );
+        assert!(!missing.exists(), "probe must not create the database");
+
+        let path = dir.join("live.db");
+        let store = Store::connect(&path).await.expect("connect");
+        store.pool().close().await;
+        assert_eq!(
+            applied_schema_version_at(&path)
+                .await
+                .expect("probe existing"),
+            Some(4)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
