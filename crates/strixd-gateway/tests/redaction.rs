@@ -100,6 +100,7 @@ fn sample_effective_tune_with_secret_args() -> EffectiveTune {
                     "extraargssecret1".to_string(),
                     "--api_key".to_string(),
                     "underscoresecret2".to_string(),
+                    "--password=alpha beta".to_string(),
                     "--speculative".to_string(),
                     "--flash-attn".to_string(),
                     "on".to_string(),
@@ -136,8 +137,11 @@ async fn effective_tune_echo_redacts_extra_args() {
     assert_eq!(status, 200);
     let serialized = body.to_string();
     assert!(
-        !serialized.contains("extraargssecret1") && !serialized.contains("underscoresecret2"),
-        "extra_arg secrets must not echo: {serialized}"
+        !serialized.contains("extraargssecret1")
+            && !serialized.contains("underscoresecret2")
+            && !serialized.contains("alpha")
+            && !serialized.contains(" beta"),
+        "extra_arg secrets (including inline spaces) must not echo: {serialized}"
     );
     assert_eq!(
         body["launch"]["extra_args"],
@@ -146,11 +150,12 @@ async fn effective_tune_echo_redacts_extra_args() {
             "***REDACTED***",
             "--api_key",
             "***REDACTED***",
+            "--password=***REDACTED***",
             "--speculative",
             "--flash-attn",
             "on"
         ]),
-        "legitimate extra_args intact, both flag spellings masked: {serialized}"
+        "legitimate extra_args intact, secrets masked: {serialized}"
     );
     assert_eq!(body["sources"]["context_length"], "tune");
     assert_eq!(body["restart_required"], false);

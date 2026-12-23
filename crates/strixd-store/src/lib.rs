@@ -688,6 +688,26 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Updates one `Assignment`'s `tune_ref` and `updated_at` only;
+    /// returns `true` if a row matched. Used by the S-26 boot
+    /// migration so an unparseable/operator `overrides_json` is
+    /// preserved untouched instead of being rewritten as NULL.
+    pub async fn update_assignment_tune_ref(
+        &self,
+        name: &str,
+        tune_ref: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE assignments SET tune_ref = ?, updated_at = ? WHERE name = ?")
+                .bind(tune_ref)
+                .bind(now_ms)
+                .bind(name)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Deletes one `Assignment` by name; returns `true` if a row
     /// was removed. (Rename = delete+create, ADR-0005 Q3.)
     pub async fn delete_assignment(&self, name: &str) -> Result<bool, StoreError> {
@@ -2155,6 +2175,43 @@ mod tests {
                 .delete_assignment("fast-chat")
                 .await
                 .expect("delete missing assignment")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_assignment_tune_ref_preserves_overrides_and_created_at() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let mut record = sample_assignment();
+        record.overrides_json = Some(r#"{"context_length":4096}"#.to_string());
+        record.tune_ref = None;
+        let seeded = store
+            .insert_assignment(&record)
+            .await
+            .expect("seed assignment");
+        assert!(
+            store
+                .update_assignment_tune_ref("fast-chat", "recipes-test", 1_700_000_080_000)
+                .await
+                .expect("update assignment tune_ref")
+        );
+        let updated = store
+            .get_assignment("fast-chat")
+            .await
+            .expect("get assignment")
+            .expect("present");
+        assert_eq!(updated.tune_ref.as_deref(), Some("recipes-test"));
+        assert_eq!(
+            updated.overrides_json.as_deref(),
+            Some(r#"{"context_length":4096}"#),
+            "tune_ref migration must not rewrite overrides_json"
+        );
+        assert_eq!(updated.updated_at, 1_700_000_080_000);
+        assert_eq!(updated.created_at, seeded.created_at);
+        assert!(
+            !store
+                .update_assignment_tune_ref("missing", "tune", 1)
+                .await
+                .expect("update missing assignment tune_ref")
         );
     }
 

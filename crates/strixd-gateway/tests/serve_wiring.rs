@@ -2913,6 +2913,12 @@ async fn bind_unbound_assignments_migrates_to_derived_tune() {
     let store = Store::connect_memory().await.expect("memory store");
     let mut unbound = test_assignment("legacy-chat", "recipes/test");
     unbound.tune_ref = None;
+    let mut seed = strixd_gateway::assignment_record_from_core(&unbound, 1_700_000_000_000);
+    seed.overrides_json = Some("{not-valid-json".to_string());
+    store
+        .upsert_assignment(&seed)
+        .await
+        .expect("seed unbound assignment");
     let mut assignments = HashMap::from([(unbound.name.clone(), unbound)]);
     let recipes = HashMap::from([("recipes/test".to_string(), fake_recipe())]);
     let resolver = TuneResolver::from_tunes(vec![Tune {
@@ -2937,6 +2943,11 @@ async fn bind_unbound_assignments_migrates_to_derived_tune() {
         .expect("get assignment")
         .expect("persisted assignment");
     assert_eq!(stored.tune_ref.as_deref(), Some("recipes-test"));
+    assert_eq!(
+        stored.overrides_json.as_deref(),
+        Some("{not-valid-json"),
+        "boot migration must not clobber an operator-edited overrides_json"
+    );
     let again = strixd_gateway::bind_unbound_assignments(
         &mut assignments,
         &recipes,
