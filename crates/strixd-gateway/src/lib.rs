@@ -80,7 +80,9 @@ use strixd_core::{
     ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, Route, Slot,
     SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
-use strixd_runtime::{BeginLoad, DEFAULT_SLOT_PRIORITY, RuntimeError, SlotScheduler};
+use strixd_runtime::{
+    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, RuntimeError, SlotScheduler,
+};
 use strixd_store::{AssignmentRecord, SlotRecord, Store};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -235,6 +237,16 @@ pub trait SlotBackend: Send + Sync {
     /// no death history).
     fn tombstones(&self) -> BackendFuture<Vec<SlotTombstone>> {
         Box::pin(async move { Vec::new() })
+    }
+
+    /// Advisory fit assessment for one catalog `Recipe` (S-32).
+    /// Default: unavailable (mock/unavailable backends).
+    fn assess_fit(&self, _recipe_id: &str) -> BackendFuture<Result<FitAssessment, GatewayError>> {
+        Box::pin(async move {
+            Err(GatewayError::Backend(
+                "fit assessment unavailable".to_string(),
+            ))
+        })
     }
 
     /// Marks `slot_id` pinned or unpinned. Returns `Ok(false)`
@@ -415,6 +427,11 @@ enum BackendCommand {
     ValidateAssignment {
         assignment: Assignment,
         reply: tokio::sync::oneshot::Sender<Result<Assignment, GatewayError>>,
+    },
+    /// Read-only fit assessment for one catalog `Recipe` (S-32).
+    AssessFit {
+        recipe_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<FitAssessment, GatewayError>>,
     },
     ListSlots {
         reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
@@ -726,6 +743,7 @@ impl SchedulerBackend {
             assignments,
             TuneResolver::default(),
             Duration::ZERO,
+            PathBuf::from("/sys"),
         )
     }
 
@@ -754,6 +772,7 @@ impl SchedulerBackend {
         assignments: HashMap<String, Assignment>,
         resolver: TuneResolver,
         idle_ttl: Duration,
+        sysfs_root: PathBuf,
     ) -> Self {
         Self::with_tune_resolver(
             budget,
@@ -772,6 +791,7 @@ impl SchedulerBackend {
             assignments,
             resolver,
             idle_ttl,
+            sysfs_root,
         )
     }
 
@@ -800,6 +820,7 @@ impl SchedulerBackend {
         assignments: HashMap<String, Assignment>,
         resolver: TuneResolver,
         idle_ttl: Duration,
+        sysfs_root: PathBuf,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -838,7 +859,8 @@ impl SchedulerBackend {
                         live_pool_bytes,
                         host_ram_gib,
                     )
-                    .with_idle_ttl(idle_ttl);
+                    .with_idle_ttl(idle_ttl)
+                    .with_live_probe(live_probe_for(sysfs_root));
                     // S-29 starter-completion wake: detached starter
                     // threads `try_send` here when an outcome parks;
                     // the loop below reconciles + replies waiters
@@ -1614,19 +1636,32 @@ impl SchedulerWorker {
         }
     }
 
+    fn mark_for_model(&mut self, model: &str) -> bool {
+        self.resolve_assignment_name(model)
+            .is_some_and(|name| self.scheduler.mark_in_use(&slot_id_for_assignment(&name)))
+    }
+
+    fn unmark_for_model(&mut self, model: &str) {
+        if let Some(name) = self.resolve_assignment_name(model) {
+            self.scheduler.unmark_in_use(&slot_id_for_assignment(&name));
+        }
+    }
+
+    fn assess_fit_recipe(&self, recipe_id: &str) -> Result<FitAssessment, GatewayError> {
+        match self.recipes.get(recipe_id) {
+            Some(recipe) => Ok(self.scheduler.assess_recipe(recipe)),
+            None => Err(GatewayError::Backend(format!(
+                "recipe {recipe_id} not found"
+            ))),
+        }
+    }
+
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::MarkInUse { model, reply } => {
-                let marked = self
-                    .resolve_assignment_name(&model)
-                    .is_some_and(|name| self.scheduler.mark_in_use(&slot_id_for_assignment(&name)));
-                let _ = reply.send(marked);
+                let _ = reply.send(self.mark_for_model(&model));
             }
-            BackendCommand::UnmarkInUse { model } => {
-                if let Some(name) = self.resolve_assignment_name(&model) {
-                    self.scheduler.unmark_in_use(&slot_id_for_assignment(&name));
-                }
-            }
+            BackendCommand::UnmarkInUse { model } => self.unmark_for_model(&model),
             BackendCommand::Shutdown { ack } => {
                 let _ = ack.send(());
             }
@@ -1645,6 +1680,9 @@ impl SchedulerWorker {
             }
             BackendCommand::ValidateAssignment { assignment, reply } => {
                 let _ = reply.send(self.validate_assignment_binding(assignment));
+            }
+            BackendCommand::AssessFit { recipe_id, reply } => {
+                let _ = reply.send(self.assess_fit_recipe(&recipe_id));
             }
             BackendCommand::ListSlots { reply } => {
                 let _ = reply.send(self.scheduler.list_slots());
@@ -2329,6 +2367,18 @@ fn slot_id_for_alias(alias: &str) -> String {
     slot_id_for_assignment(alias)
 }
 
+/// Build the scheduler's live-footprint probe (S-32) over a
+/// sysfs root: fresh telemetry per admission evaluation.
+fn live_probe_for(sysfs_root: PathBuf) -> strixd_runtime::LiveProbe {
+    Arc::new(move || {
+        let snapshot = strixd_sysfs::read_telemetry(&sysfs_root);
+        strixd_sysfs::live_used_total(&snapshot).map(|(used, total)| LiveFootprint {
+            used_bytes: used,
+            total_bytes: total,
+        })
+    })
+}
+
 /// Default admission wait budget (S-30): a request that cannot
 /// get a permit within this budget sheds with 503 +
 /// `Retry-After` instead of queueing unboundedly behind a
@@ -2622,6 +2672,26 @@ impl SlotBackend for SchedulerBackend {
                 return false;
             }
             response.await.unwrap_or(false)
+        })
+    }
+
+    fn assess_fit(&self, recipe_id: &str) -> BackendFuture<Result<FitAssessment, GatewayError>> {
+        let sender = self.sender.clone();
+        let recipe_id = recipe_id.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::AssessFit { recipe_id, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
         })
     }
 

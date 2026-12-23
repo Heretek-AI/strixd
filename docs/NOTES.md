@@ -4910,3 +4910,28 @@ Commands run locally (trimmed):
 - Tests: plan ordering by priority-then-LRU, watchdog idle
   eviction (pinned/in-use/fresh survive), core priority range
   validation, API clamp via RouteRequest.
+
+## S-32 (#56) — live footprint reconciliation + advisory fit assessor
+
+- Probe: `strixd_sysfs::live_used_total` prefers the GTT
+  used/total pair, falls back to VRAM, `None` when neither pair
+  is complete (unknown, never zero). The gateway injects it as
+  the scheduler's `LiveProbe` (sysfs root via
+  `with_tune_resolver`; CLI passes `/sys`, tests pass a
+  nonexistent fixture root so CI stays estimate-only).
+- Tightening: when the probe returns a footprint, admission
+  caps the ceiling at the live total and counts live usage
+  beyond slot estimates as protected (unattributed pressure
+  cannot be evicted), with a warn log. Probe `None` is
+  behaviour-identical to pre-S-32 (parity test). Live data
+  never evicts by itself — victims still come only from the
+  existing ordered candidate list.
+- Assessor: `SlotScheduler::assess_recipe` (read-only) +
+  `GET /api/v1/recipes/{id}/fit` (Management class). Verdicts:
+  `fits` / `tight` (leaves <10% of allocatable free; the
+  boundary itself is `fits`) / `exceeds` (incl. host-RAM floor)
+  / `unknown` (no live counters, or invalid estimate — never
+  `fits` on estimates alone).
+- Tests: sysfs pair selection; assessor unknown/parity,
+  fits/tight/exceeds boundaries; live-pressure plan flipping
+  fits→shortfall; gateway unknown-verdict wiring test.

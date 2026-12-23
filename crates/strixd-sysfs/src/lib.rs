@@ -157,6 +157,22 @@ fn read_temperatures(device: &Path) -> (Option<i64>, Option<i64>) {
     (edge, junction)
 }
 
+/// Live GPU memory pair `(used_bytes, total_bytes)` from a
+/// telemetry snapshot (S-32): the GTT pair wins (Strix Halo
+/// unified memory), falling back to the VRAM pair. `None` when
+/// neither pair is complete — callers must treat that as
+/// "unknown", never as zero usage.
+#[must_use]
+pub fn live_used_total(snapshot: &TelemetrySnapshot) -> Option<(u64, u64)> {
+    match (snapshot.gtt_used_bytes, snapshot.gtt_total_bytes) {
+        (Some(used), Some(total)) => Some((used, total)),
+        _ => match (snapshot.vram_used_bytes, snapshot.vram_total_bytes) {
+            (Some(used), Some(total)) => Some((used, total)),
+            _ => None,
+        },
+    }
+}
+
 /// Read a full [`TelemetrySnapshot`] from the AMD card under `root`.
 ///
 /// `root` is the `sysfs` root (normally `/sys`); tests inject a fixture
@@ -3017,5 +3033,36 @@ mod tests {
         }
         let anonymous = setup_plan("");
         assert_eq!(anonymous.commands[2].argv[3], "<user>");
+    }
+
+    #[test]
+    fn live_used_total_prefers_gtt_then_vram_then_none() {
+        // S-32: complete GTT pair wins over VRAM; incomplete
+        // pairs are unknown (None), never partial zeros.
+        let both = TelemetrySnapshot {
+            gtt_used_bytes: Some(11),
+            gtt_total_bytes: Some(100),
+            vram_used_bytes: Some(22),
+            vram_total_bytes: Some(200),
+            ..TelemetrySnapshot::default()
+        };
+        assert_eq!(live_used_total(&both), Some((11, 100)));
+
+        let vram_only = TelemetrySnapshot {
+            vram_used_bytes: Some(22),
+            vram_total_bytes: Some(200),
+            ..TelemetrySnapshot::default()
+        };
+        assert_eq!(live_used_total(&vram_only), Some((22, 200)));
+
+        let partial_gtt = TelemetrySnapshot {
+            gtt_used_bytes: Some(11),
+            vram_used_bytes: Some(22),
+            vram_total_bytes: Some(200),
+            ..TelemetrySnapshot::default()
+        };
+        assert_eq!(live_used_total(&partial_gtt), Some((22, 200)));
+
+        assert_eq!(live_used_total(&TelemetrySnapshot::default()), None);
     }
 }

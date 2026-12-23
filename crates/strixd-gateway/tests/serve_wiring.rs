@@ -474,6 +474,7 @@ fn fake_backend_with_resolver(
         assignments,
         resolver,
         std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
     )
 }
 
@@ -512,6 +513,7 @@ fn fake_backend_with_watchdog_interval(
         assignments,
         test_resolver(),
         std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
     )
 }
 
@@ -762,6 +764,7 @@ fn fixture_catalog_backend(
             assignments,
             catalog.tune_resolver(),
             std::time::Duration::ZERO,
+            std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         ),
     );
     (backend, recipe, route)
@@ -1010,6 +1013,7 @@ async fn container_mode_launch_carries_configured_image() {
             assignments,
             test_resolver(),
             std::time::Duration::ZERO,
+            std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         );
     assert_eq!(
         backend.container_image(),
@@ -1430,6 +1434,7 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
             assignments,
             test_resolver(),
             std::time::Duration::ZERO,
+            std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         );
     let error = backend
         .ensure_loaded("big-model")
@@ -1621,6 +1626,7 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
             assignments,
             test_resolver(),
             std::time::Duration::ZERO,
+            std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         );
 
     backend.ensure_loaded("model-a").await.expect("load a");
@@ -2188,6 +2194,7 @@ fn gated_backend(
         assignments,
         test_resolver(),
         std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
     ))
 }
 
@@ -2761,6 +2768,7 @@ fn two_recipe_backend(
         assignments,
         test_resolver(),
         std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
     )
 }
 
@@ -3143,6 +3151,7 @@ async fn two_aliases_one_assignment_share_one_slot() {
             },
             test_resolver(),
             std::time::Duration::ZERO,
+            std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         );
     backend
         .ensure_loaded("alias-one")
@@ -3415,6 +3424,7 @@ async fn assignment_execution_mode_overrides_backend_default() {
         },
         test_resolver(),
         std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
     );
     backend
         .ensure_loaded("mode-model")
@@ -3462,6 +3472,7 @@ async fn assignment_execution_mode_overrides_backend_default() {
         },
         test_resolver(),
         std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
     );
     backend
         .ensure_loaded("mode-model")
@@ -3515,5 +3526,21 @@ async fn gateway_pending_join_with_different_tune_is_refused() {
         .expect("first load task")
         .expect("first load still succeeds");
     kill_live_child(&backend, "lane-a").await;
+    drop(backend);
+}
+
+#[tokio::test]
+async fn assess_fit_reports_unknown_without_live_counters() {
+    // S-32: fake_backend injects a nonexistent sysfs root, so
+    // the live probe returns None and the assessor reports
+    // Unknown (never Fits on estimates alone).
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let backend = fake_backend(None);
+    let assessment = backend
+        .assess_fit("recipes/test")
+        .await
+        .expect("assess succeeds");
+    assert_eq!(assessment.verdict.as_str(), "unknown");
+    assert_eq!(assessment.free_bytes, None);
     drop(backend);
 }
