@@ -39,13 +39,23 @@ function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | n
         setSnapshot(next);
         setError(null);
       }
-    }).catch((caught: unknown) => {
-      if (!cancelled) {
-        // Keep the last-good snapshot (if any) and surface the
-        // failure so the panel does not spin in "waiting" forever.
-        setError(errorMessage(caught));
-      }
-    });
+    })
+      .then(() => {
+        // A clean end-of-body (or null body) also ends the stream:
+        // without this, a close before the first sample leaves the
+        // waiting skeleton up forever. Generic message — the close
+        // may equally happen after samples (readings then go stale).
+        if (!cancelled) {
+          setError("Telemetry stream closed.");
+        }
+      })
+      .catch((caught: unknown) => {
+        if (!cancelled) {
+          // Keep the last-good snapshot (if any) and surface the
+          // failure so the panel does not spin in "waiting" forever.
+          setError(errorMessage(caught));
+        }
+      });
     return () => {
       cancelled = true;
       controller.abort();
@@ -64,6 +74,8 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
   if (severity === "fail") {
     return (
       <div
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable region must be keyboard-focusable (axe scrollable-region-focusable; Safari adds no tab stop)
+        tabIndex={0}
         className="max-h-full overflow-auto rounded-lg border border-red-900 bg-red-950/40 p-4 text-sm text-red-200"
         role="alert"
       >
@@ -78,6 +90,8 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
   if (severity === "warn") {
     return (
       <div
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable region must be keyboard-focusable (axe scrollable-region-focusable; Safari adds no tab stop)
+        tabIndex={0}
         className="max-h-full overflow-auto rounded-lg border border-amber-900 bg-amber-950/40 p-4 text-sm text-amber-200"
         role="alert"
       >
@@ -87,9 +101,14 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
     );
   }
   return (
-    <div className="max-h-full overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-300">
+    <section
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable region must be keyboard-focusable (axe scrollable-region-focusable; Safari adds no tab stop)
+      tabIndex={0}
+      aria-label="Doctor report"
+      className="max-h-full overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-300"
+    >
       <p>Doctor checks pass (AMD card: {failedCard}).</p>
-    </div>
+    </section>
   );
 }
 function MetricBar({
@@ -137,10 +156,15 @@ function TelemetryPanel({
   const sclk = snapshot?.sclk_mhz ?? null;
   let content: ReactNode;
   if (snapshot === null && telemetryError !== null) {
+    // Min-height matches the skeleton/loaded body (mt-4 + two
+    // metric bars + detail grid) so pending -> error does not
+    // shrink the panel; longer messages grow beyond it.
     content = (
-      <p className="mt-4 text-sm text-red-300" role="alert">
-        Telemetry unavailable: {telemetryError}
-      </p>
+      <div className="mt-4 min-h-[12.25rem] 2xl:min-h-[9rem]">
+        <p className="text-sm text-red-300" role="alert">
+          Telemetry unavailable: {telemetryError}
+        </p>
+      </div>
     );
   } else if (snapshot === null) {
     content = (
@@ -160,7 +184,10 @@ function TelemetryPanel({
             </div>
             <SkeletonBlock className="mt-2 h-2 rounded-full" />
           </div>
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-4">
+          {/* 2xl breakpoint: measured "Junction temp" wraps at
+              md/lg widths (e.g. 1024px) in four columns but fits
+              in two; skeleton and loaded dl share the class. */}
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm 2xl:grid-cols-4">
             <div>
               <SkeletonBlock className="h-4 w-16" />
               <SkeletonBlock className="mt-1 h-5 w-12" />
@@ -183,28 +210,39 @@ function TelemetryPanel({
     );
   } else {
     content = (
-      <div className="mt-4 grid gap-4">
-        <MetricBar label="VRAM" used={snapshot.vram_used_bytes} total={snapshot.vram_total_bytes} />
-        <MetricBar label="GTT" used={snapshot.gtt_used_bytes} total={snapshot.gtt_total_bytes} />
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-4">
-          <div>
-            <dt className="text-zinc-500">GPU busy</dt>
-            <dd className="text-zinc-200">{gpuBusy === null ? "—" : `${gpuBusy}%`}</dd>
-          </div>
-          <div>
-            <dt className="text-zinc-500">Edge temp</dt>
-            <dd className="text-zinc-200">{formatTemp(snapshot.edge_temp_millicelsius)}</dd>
-          </div>
-          <div>
-            <dt className="text-zinc-500">Junction temp</dt>
-            <dd className="text-zinc-200">{formatTemp(snapshot.junction_temp_millicelsius)}</dd>
-          </div>
-          <div>
-            <dt className="text-zinc-500">Core clock</dt>
-            <dd className="text-zinc-200">{sclk === null ? "—" : `${sclk} MHz`}</dd>
-          </div>
-        </dl>
-      </div>
+      <>
+        {telemetryError !== null ? (
+          <p className="mt-4 text-sm text-amber-300" role="alert">
+            Telemetry stream failed — showing last readings ({telemetryError})
+          </p>
+        ) : null}
+        <div className="mt-4 grid gap-4">
+          <MetricBar
+            label="VRAM"
+            used={snapshot.vram_used_bytes}
+            total={snapshot.vram_total_bytes}
+          />
+          <MetricBar label="GTT" used={snapshot.gtt_used_bytes} total={snapshot.gtt_total_bytes} />
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm 2xl:grid-cols-4">
+            <div>
+              <dt className="text-zinc-500">GPU busy</dt>
+              <dd className="text-zinc-200">{gpuBusy === null ? "—" : `${gpuBusy}%`}</dd>
+            </div>
+            <div>
+              <dt className="text-zinc-500">Edge temp</dt>
+              <dd className="text-zinc-200">{formatTemp(snapshot.edge_temp_millicelsius)}</dd>
+            </div>
+            <div>
+              <dt className="text-zinc-500">Junction temp</dt>
+              <dd className="text-zinc-200">{formatTemp(snapshot.junction_temp_millicelsius)}</dd>
+            </div>
+            <div>
+              <dt className="text-zinc-500">Core clock</dt>
+              <dd className="text-zinc-200">{sclk === null ? "—" : `${sclk} MHz`}</dd>
+            </div>
+          </dl>
+        </div>
+      </>
     );
   }
   return (

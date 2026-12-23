@@ -1,10 +1,64 @@
 import type { Page } from "@playwright/test";
 import type { DoctorReport } from "../../../src/api";
-import { failRoute, installMockApi } from "../fixtures/mockApi";
+import {
+  failRoute,
+  installMockApi,
+  type MockApiHandle,
+  type MockApiOverrides,
+} from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
 
 // S-23 (issue #48): keyboard focus ring, reduced-motion kill,
 // skeleton CLS reservation, and inline second-click confirms.
+
+/// Per-spec mock overrides through the fixture override path
+/// (fixtures/test.ts): the auto-guard asserts THIS handle's
+/// unmocked list, unlike a second installMockApi call in a test.
+function mockTest(overrides: MockApiOverrides) {
+  return test.extend<{ mockApi: MockApiHandle }>({
+    mockApi: async ({ page }, use) => {
+      const handle = await installMockApi(page, overrides);
+      await use(handle);
+    },
+  });
+}
+
+const WARN_DOCTOR: DoctorReport = {
+  checks: [
+    {
+      name: "user_groups",
+      id: "user_groups",
+      status: "warn",
+      severity: "warn",
+      confidence: "high",
+      detail: "Smoke warning detail.",
+      evidence: ["smoke"],
+      next_steps: [],
+      fixable: false,
+    },
+  ],
+  ok: true,
+  amd_card: "gfx1151 smoke",
+};
+
+const LONG_FAIL_DOCTOR: DoctorReport = {
+  checks: Array.from({ length: 12 }, (_, index) => {
+    const name = `failing_check_${index}`;
+    return {
+      name,
+      id: name,
+      status: "fail" as const,
+      severity: "fail" as const,
+      confidence: "high",
+      detail: "Smoke failure detail.",
+      evidence: ["smoke"],
+      next_steps: [],
+      fixable: false,
+    };
+  }),
+  ok: false,
+  amd_card: "gfx1151 smoke",
+};
 
 async function tabUntil(
   page: Page,
@@ -110,176 +164,144 @@ test("keyboard walk shows a visible focus outline on Dashboard controls and form
   expect(inputOutline.width).toBe("2px");
 });
 
-test("reduced-motion emulation kills transitions and the skeleton pulse", async ({ page }) => {
-  // Shadow the fixture mock with a delayed Slots response so the
-  // skeleton is on screen when the computed styles are sampled.
-  await installMockApi(page, { slotsDelayMs: 1500 });
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.goto("/");
+mockTest({ slotsDelayMs: 1500 })(
+  "reduced-motion emulation kills transitions and the skeleton pulse",
+  async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/");
 
-  const skeleton = page.getByRole("status", { name: "Loading Slot list" });
-  await expect(skeleton).toBeVisible();
-  const durations = await skeleton.evaluate((region) => {
-    const block = region.querySelector(".animate-pulse");
-    const blockStyle = block === null ? null : getComputedStyle(block);
-    const heading = document.querySelector("h2");
-    const headingStyle = heading === null ? null : getComputedStyle(heading);
-    return {
-      animationDuration:
-        blockStyle === null
-          ? Number.POSITIVE_INFINITY
-          : Number.parseFloat(blockStyle.animationDuration),
-      transitionDuration:
-        headingStyle === null
-          ? Number.POSITIVE_INFINITY
-          : Number.parseFloat(headingStyle.transitionDuration),
-      reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
-    };
-  });
-  expect(durations.reducedMotion).toBe(true);
-  expect(durations.animationDuration).toBeLessThan(0.001);
-  expect(durations.transitionDuration).toBeLessThan(0.001);
-});
-
-test("slot-list skeleton reserves the loaded height (no CLS pending to loaded)", async ({
-  page,
-}) => {
-  await installMockApi(page, { slotsDelayMs: 1500 });
-  await page.goto("/");
-
-  const skeleton = page.getByRole("status", { name: "Loading Slot list" });
-  await expect(skeleton).toBeVisible();
-  const skeletonBox = await skeleton.boundingBox();
-  expect(skeletonBox).not.toBeNull();
-
-  const card = page.locator("article").filter({ hasText: "slot-smoke-1" });
-  await expect(card).toBeVisible();
-  const cardBox = await card.boundingBox();
-  expect(cardBox).not.toBeNull();
-
-  // Tightened from 40px: the skeleton must reserve the loaded
-  // height, so only sub-pixel/rounding slack is tolerated. An
-  // unequal reservation (e.g. the old h-4 telemetry labels, the
-  // h-14 Doctor box, or the 84px Memory Budget skeleton) fails.
-  const heightDelta = Math.abs((skeletonBox?.height ?? 0) - (cardBox?.height ?? 0));
-  expect(heightDelta).toBeLessThanOrEqual(1);
-});
-
-test("dashboard skeletons reserve loaded heights (Doctor, Telemetry, Memory Budget)", async ({
-  page,
-}) => {
-  await installMockApi(page, {
-    slotsDelayMs: 2500,
-    doctorDelayMs: 2500,
-    telemetryDelayMs: 2500,
-  });
-  await page.goto("/");
-
-  const doctorSkeletonHeight = await pendingDoctorRegionHeight(page);
-  await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toBeVisible();
-  const doctorSkeletonBox = { height: doctorSkeletonHeight };
-  const telemetryPanel = page.locator('section[aria-label="Telemetry"]');
-  const memoryPanel = page.locator('section[aria-label="Memory Budget"]');
-  const telemetrySkeletonBox = await telemetryPanel.boundingBox();
-  const memorySkeletonBox = await memoryPanel.boundingBox();
-  expect(doctorSkeletonBox).not.toBeNull();
-  expect(telemetrySkeletonBox).not.toBeNull();
-  expect(memorySkeletonBox).not.toBeNull();
-
-  const banner = loadedDoctorRegion(page, /Doctor checks pass/);
-  await expect(banner).toBeVisible();
-  await expect(page.getByText("GPU busy")).toBeVisible();
-  await expect(page.getByText(/estimated across 1 Slot/)).toBeVisible();
-  const bannerBox = await banner.boundingBox();
-  const telemetryLoadedBox = await telemetryPanel.boundingBox();
-  const memoryLoadedBox = await memoryPanel.boundingBox();
-  expect(bannerBox).not.toBeNull();
-  expect(telemetryLoadedBox).not.toBeNull();
-  expect(memoryLoadedBox).not.toBeNull();
-
-  const tolerance = 1;
-  expect(Math.abs((doctorSkeletonBox?.height ?? 0) - (bannerBox?.height ?? 0))).toBeLessThanOrEqual(
-    tolerance,
-  );
-  expect(
-    Math.abs((telemetrySkeletonBox?.height ?? 0) - (telemetryLoadedBox?.height ?? 0)),
-  ).toBeLessThanOrEqual(tolerance);
-  expect(
-    Math.abs((memorySkeletonBox?.height ?? 0) - (memoryLoadedBox?.height ?? 0)),
-  ).toBeLessThanOrEqual(tolerance);
-});
-
-test("warn Doctor report reserves the same region height as its skeleton", async ({ page }) => {
-  const warnDoctor: DoctorReport = {
-    checks: [
-      {
-        name: "user_groups",
-        id: "user_groups",
-        status: "warn",
-        severity: "warn",
-        confidence: "high",
-        detail: "Smoke warning detail.",
-        evidence: ["smoke"],
-        next_steps: [],
-        fixable: false,
-      },
-    ],
-    ok: true,
-    amd_card: "gfx1151 smoke",
-  };
-  await installMockApi(page, { doctorDelayMs: 2500, doctor: warnDoctor });
-  await page.goto("/");
-
-  const regionSkeletonHeight = await pendingDoctorRegionHeight(page);
-
-  const bannerRegion = loadedDoctorRegion(page, /Doctor checks have warnings/);
-  await expect(bannerRegion).toBeVisible();
-  const regionLoadedBox = await bannerRegion.boundingBox();
-  expect(regionLoadedBox).not.toBeNull();
-  expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
-});
-
-test("long failing Doctor report stays bounded to the shared region height", async ({ page }) => {
-  const longFailDoctor: DoctorReport = {
-    checks: Array.from({ length: 12 }, (_, index) => {
-      const name = `failing_check_${index}`;
+    const skeleton = page.getByRole("status", { name: "Loading Slot list" });
+    await expect(skeleton).toBeVisible();
+    const durations = await skeleton.evaluate((region) => {
+      const block = region.querySelector(".animate-pulse");
+      const blockStyle = block === null ? null : getComputedStyle(block);
+      const heading = document.querySelector("h2");
+      const headingStyle = heading === null ? null : getComputedStyle(heading);
       return {
-        name,
-        id: name,
-        status: "fail" as const,
-        severity: "fail" as const,
-        confidence: "high",
-        detail: "Smoke failure detail.",
-        evidence: ["smoke"],
-        next_steps: [],
-        fixable: false,
+        animationDuration:
+          blockStyle === null
+            ? Number.POSITIVE_INFINITY
+            : Number.parseFloat(blockStyle.animationDuration),
+        transitionDuration:
+          headingStyle === null
+            ? Number.POSITIVE_INFINITY
+            : Number.parseFloat(headingStyle.transitionDuration),
+        reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
       };
-    }),
-    ok: false,
-    amd_card: "gfx1151 smoke",
-  };
-  await installMockApi(page, { doctorDelayMs: 2500, doctor: longFailDoctor });
-  await page.goto("/");
+    });
+    expect(durations.reducedMotion).toBe(true);
+    expect(durations.animationDuration).toBeLessThan(0.001);
+    expect(durations.transitionDuration).toBeLessThan(0.001);
+  },
+);
 
-  const regionSkeletonHeight = await pendingDoctorRegionHeight(page);
+mockTest({ slotsDelayMs: 1500 })(
+  "slot-list skeleton reserves the loaded height (no CLS pending to loaded)",
+  async ({ page }) => {
+    await page.goto("/");
 
-  const bannerRegion = loadedDoctorRegion(page, /Doctor checks are failing/);
-  await expect(bannerRegion).toBeVisible();
-  const regionLoadedBox = await bannerRegion.boundingBox();
-  expect(regionLoadedBox).not.toBeNull();
-  expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+    const skeleton = page.getByRole("status", { name: "Loading Slot list" });
+    await expect(skeleton).toBeVisible();
+    const skeletonBox = await skeleton.boundingBox();
+    expect(skeletonBox).not.toBeNull();
 
-  // The long detail list is user-scrollable inside the bounded
-  // banner: computed overflow permits scrolling (scrollHeight alone
-  // would also hold for overflow:hidden clipping), and a real
-  // wheel scroll actually moves the banner's scrollTop.
-  const banner = page.getByText(/Doctor checks are failing/).locator("..");
-  const overflowY = await banner.evaluate((element) => getComputedStyle(element).overflowY);
-  expect(["auto", "scroll"]).toContain(overflowY);
-  await banner.hover();
-  await page.mouse.wheel(0, 600);
-  await expect.poll(() => banner.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-});
+    const card = page.locator("article").filter({ hasText: "slot-smoke-1" });
+    await expect(card).toBeVisible();
+    const cardBox = await card.boundingBox();
+    expect(cardBox).not.toBeNull();
+
+    // Tightened from 40px: the skeleton must reserve the loaded
+    // height, so only sub-pixel/rounding slack is tolerated. An
+    // unequal reservation (e.g. the old h-4 telemetry labels, the
+    // h-14 Doctor box, or the 84px Memory Budget skeleton) fails.
+    const heightDelta = Math.abs((skeletonBox?.height ?? 0) - (cardBox?.height ?? 0));
+    expect(heightDelta).toBeLessThanOrEqual(1);
+  },
+);
+
+mockTest({ slotsDelayMs: 2500, doctorDelayMs: 2500, telemetryDelayMs: 2500 })(
+  "dashboard skeletons reserve loaded heights (Doctor, Telemetry, Memory Budget)",
+  async ({ page }) => {
+    await page.goto("/");
+
+    const doctorSkeletonHeight = await pendingDoctorRegionHeight(page);
+    await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toBeVisible();
+    const doctorSkeletonBox = { height: doctorSkeletonHeight };
+    const telemetryPanel = page.locator('section[aria-label="Telemetry"]');
+    const memoryPanel = page.locator('section[aria-label="Memory Budget"]');
+    const telemetrySkeletonBox = await telemetryPanel.boundingBox();
+    const memorySkeletonBox = await memoryPanel.boundingBox();
+    expect(doctorSkeletonBox).not.toBeNull();
+    expect(telemetrySkeletonBox).not.toBeNull();
+    expect(memorySkeletonBox).not.toBeNull();
+
+    const banner = loadedDoctorRegion(page, /Doctor checks pass/);
+    await expect(banner).toBeVisible();
+    await expect(page.getByText("GPU busy")).toBeVisible();
+    await expect(page.getByText(/estimated across 1 Slot/)).toBeVisible();
+    const bannerBox = await banner.boundingBox();
+    const telemetryLoadedBox = await telemetryPanel.boundingBox();
+    const memoryLoadedBox = await memoryPanel.boundingBox();
+    expect(bannerBox).not.toBeNull();
+    expect(telemetryLoadedBox).not.toBeNull();
+    expect(memoryLoadedBox).not.toBeNull();
+
+    const tolerance = 1;
+    expect(
+      Math.abs((doctorSkeletonBox?.height ?? 0) - (bannerBox?.height ?? 0)),
+    ).toBeLessThanOrEqual(tolerance);
+    expect(
+      Math.abs((telemetrySkeletonBox?.height ?? 0) - (telemetryLoadedBox?.height ?? 0)),
+    ).toBeLessThanOrEqual(tolerance);
+    expect(
+      Math.abs((memorySkeletonBox?.height ?? 0) - (memoryLoadedBox?.height ?? 0)),
+    ).toBeLessThanOrEqual(tolerance);
+  },
+);
+
+mockTest({ doctorDelayMs: 2500, doctor: WARN_DOCTOR })(
+  "warn Doctor report reserves the same region height as its skeleton",
+  async ({ page }) => {
+    await page.goto("/");
+
+    const regionSkeletonHeight = await pendingDoctorRegionHeight(page);
+
+    const bannerRegion = loadedDoctorRegion(page, /Doctor checks have warnings/);
+    await expect(bannerRegion).toBeVisible();
+    const regionLoadedBox = await bannerRegion.boundingBox();
+    expect(regionLoadedBox).not.toBeNull();
+    expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+  },
+);
+
+mockTest({ doctorDelayMs: 2500, doctor: LONG_FAIL_DOCTOR })(
+  "long failing Doctor report stays bounded to the shared region height",
+  async ({ page }) => {
+    await page.goto("/");
+
+    const regionSkeletonHeight = await pendingDoctorRegionHeight(page);
+
+    const bannerRegion = loadedDoctorRegion(page, /Doctor checks are failing/);
+    await expect(bannerRegion).toBeVisible();
+    const regionLoadedBox = await bannerRegion.boundingBox();
+    expect(regionLoadedBox).not.toBeNull();
+    expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+
+    // The long detail list is user-scrollable inside the bounded
+    // banner: computed overflow permits scrolling (scrollHeight alone
+    // would also hold for overflow:hidden clipping), and a real
+    // wheel scroll actually moves the banner's scrollTop.
+    const banner = page.getByText(/Doctor checks are failing/).locator("..");
+    // Keyboard-focusable scroller (Safari does not add scrollers to
+    // the tab sequence on its own).
+    expect(await banner.evaluate((element) => element.tabIndex)).toBe(0);
+    const overflowY = await banner.evaluate((element) => getComputedStyle(element).overflowY);
+    expect(["auto", "scroll"]).toContain(overflowY);
+    await banner.hover();
+    await page.mouse.wheel(0, 600);
+    await expect.poll(() => banner.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  },
+);
 
 test("Doctor query error stays bounded to the shared region height with Retry reachable", async ({
   page,
@@ -300,15 +322,57 @@ test("Doctor query error stays bounded to the shared region height with Retry re
   await expect(retry).toBeVisible();
 });
 
-test("telemetry failure before the first sample shows an error, not the skeleton", async ({
-  page,
-  mockApi,
-}) => {
-  await failRoute(page, "**/api/v1/telemetry/stream", { handle: mockApi });
-  await page.goto("/");
-  await expect(page.getByText(/Telemetry unavailable:/)).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toHaveCount(0);
-});
+mockTest({ telemetryDelayMs: 1500, telemetryFailure: true })(
+  "telemetry failure before the first sample shows an error at skeleton height",
+  async ({ page }) => {
+    await page.goto("/");
+    const panel = page.locator('section[aria-label="Telemetry"]');
+    await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toBeVisible();
+    const skeletonBox = await panel.boundingBox();
+    await expect(page.getByText(/Telemetry unavailable:/)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toHaveCount(0);
+    const errorBox = await panel.boundingBox();
+    expect(skeletonBox).not.toBeNull();
+    expect(errorBox).not.toBeNull();
+    expect(Math.abs((skeletonBox?.height ?? 0) - (errorBox?.height ?? 0))).toBeLessThanOrEqual(1);
+  },
+);
+
+mockTest({ telemetryCloseAfterFrames: 0 })(
+  "telemetry stream closing before the first sample shows an error, not the skeleton",
+  async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByText(/Telemetry unavailable: Telemetry stream closed\./)).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toHaveCount(0);
+  },
+);
+
+mockTest({ telemetryCloseAfterFrames: 1 })(
+  "telemetry stream closing after a sample keeps readings and marks them stale",
+  async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByText("GPU busy")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/showing last readings/)).toBeVisible({ timeout: 10_000 });
+  },
+);
+
+mockTest({ telemetryDelayMs: 2000 })(
+  "telemetry skeleton reserves the loaded height at 1024px width",
+  async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.goto("/");
+    const panel = page.locator('section[aria-label="Telemetry"]');
+    await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toBeVisible();
+    const skeletonBox = await panel.boundingBox();
+    await expect(page.getByText("GPU busy")).toBeVisible({ timeout: 10_000 });
+    const loadedBox = await panel.boundingBox();
+    expect(skeletonBox).not.toBeNull();
+    expect(loadedBox).not.toBeNull();
+    expect(Math.abs((skeletonBox?.height ?? 0) - (loadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+  },
+);
 
 test("failed Doctor refetch stacks error and cached banner inside the bounded region", async ({
   page,
@@ -529,93 +593,99 @@ test("chat delete uses the shared confirmation as its final step", async ({ page
   await expect(page.getByText("Smoke chat")).toHaveCount(0);
 });
 
-test("log skeleton reserves the loaded panel height for long logs", async ({ page }) => {
-  const longLines = longLogLines();
-  await installMockApi(page, { slotLogsDelayMs: 1500, slotLogLines: longLines });
-  await page.goto("/");
-  await openView(page, "Logs");
+mockTest({ slotLogsDelayMs: 1500, slotLogLines: longLogLines() })(
+  "log skeleton reserves the loaded panel height for long logs",
+  async ({ page }) => {
+    await page.goto("/");
+    await openView(page, "Logs");
 
-  const skeleton = page.getByRole("status", { name: "Loading logs…" });
-  await expect(skeleton).toBeVisible();
-  const skeletonBox = await skeleton.boundingBox();
-  expect(skeletonBox).not.toBeNull();
+    const skeleton = page.getByRole("status", { name: "Loading logs…" });
+    await expect(skeleton).toBeVisible();
+    const skeletonBox = await skeleton.boundingBox();
+    expect(skeletonBox).not.toBeNull();
 
-  const pre = page.locator("pre").first();
-  await expect(pre).toBeVisible();
-  const preBox = await pre.boundingBox();
-  expect(preBox).not.toBeNull();
-  expect(Math.abs((skeletonBox?.height ?? 0) - (preBox?.height ?? 0))).toBeLessThanOrEqual(1);
+    const pre = page.locator("pre").first();
+    await expect(pre).toBeVisible();
+    const preBox = await pre.boundingBox();
+    expect(preBox).not.toBeNull();
+    expect(Math.abs((skeletonBox?.height ?? 0) - (preBox?.height ?? 0))).toBeLessThanOrEqual(1);
 
-  // Auto-scroll (enabled by default) lands at the bottom of the
-  // long log panel.
-  const scrollGap = await pre.evaluate(
-    (element) => element.scrollHeight - element.scrollTop - element.clientHeight,
-  );
-  expect(scrollGap).toBeLessThanOrEqual(1);
-});
+    // Auto-scroll (enabled by default) lands at the bottom of the
+    // long log panel.
+    const scrollGap = await pre.evaluate(
+      (element) => element.scrollHeight - element.scrollTop - element.clientHeight,
+    );
+    expect(scrollGap).toBeLessThanOrEqual(1);
+  },
+);
 
-test("empty Slot logs render only the empty state, no blank log panel", async ({ page }) => {
-  await installMockApi(page, { slotLogLines: [] });
-  await page.goto("/");
-  await openView(page, "Logs");
-  await expect(page.getByText("No log lines yet for this Slot.")).toBeVisible();
-  await expect(page.locator("pre")).toHaveCount(0);
-  // The empty state fills the same fixed-height container as the
-  // skeleton and populated panel (32rem), so its arrival does not
-  // collapse then re-expand the panel on the next poll.
-  const emptyBox = await page
-    .getByText("No log lines yet for this Slot.")
-    .locator("..")
-    .boundingBox();
-  expect(emptyBox).not.toBeNull();
-  expect(Math.abs((emptyBox?.height ?? 0) - 512)).toBeLessThanOrEqual(1);
-});
+mockTest({ slotLogLines: [] })(
+  "empty Slot logs render only the empty state, no blank log panel",
+  async ({ page }) => {
+    await page.goto("/");
+    await openView(page, "Logs");
+    await expect(page.getByText("No log lines yet for this Slot.")).toBeVisible();
+    await expect(page.locator("pre")).toHaveCount(0);
+    // The empty state fills the same fixed-height container as the
+    // skeleton and populated panel (32rem), so its arrival does not
+    // collapse then re-expand the panel on the next poll.
+    const emptyBox = await page
+      .getByText("No log lines yet for this Slot.")
+      .locator("..")
+      .boundingBox();
+    expect(emptyBox).not.toBeNull();
+    expect(Math.abs((emptyBox?.height ?? 0) - 512)).toBeLessThanOrEqual(1);
+  },
+);
 
-test("Auto-scroll setting survives the Slot list emptying and repopulating", async ({ page }) => {
-  const longLines = longLogLines();
-  const handle = await installMockApi(page, { slotLogLines: longLines });
-  await page.goto("/");
-  await openView(page, "Logs");
-  await expect(page.locator("pre").first()).toBeVisible();
+mockTest({ slotLogLines: longLogLines() })(
+  "Auto-scroll setting survives the Slot list emptying and repopulating",
+  async ({ page, mockApi: handle }) => {
+    await page.goto("/");
+    await openView(page, "Logs");
+    await expect(page.locator("pre").first()).toBeVisible();
 
-  const autoScroll = page.getByRole("checkbox", { name: "Auto-scroll" });
-  await autoScroll.uncheck();
-  await expect(autoScroll).not.toBeChecked();
+    const autoScroll = page.getByRole("checkbox", { name: "Auto-scroll" });
+    await autoScroll.uncheck();
+    await expect(autoScroll).not.toBeChecked();
 
-  // Empty the Slot list: the panel unmounts (polls every 5s).
-  handle.setSlots([]);
-  await expect(page.getByText("No Slots yet, so there are no logs to show.")).toBeVisible({
-    timeout: 20_000,
-  });
+    // Empty the Slot list: the panel unmounts (polls every 5s).
+    handle.setSlots([]);
+    await expect(page.getByText("No Slots yet, so there are no logs to show.")).toBeVisible({
+      timeout: 20_000,
+    });
 
-  // Repopulate: the panel remounts — the disabled setting and the
-  // unscrolled log position must survive.
-  handle.setSlots([
-    {
-      id: "slot-smoke-1",
-      recipe_id: "recipe-smoke",
-      engine: "llama.cpp",
-      state: "running",
-      pinned: false,
-      estimated_ram_bytes: 8 * 1024 ** 3,
-      pid: 4242,
-      last_used_at_unix_ms: 1_767_225_600_000,
-    },
-  ]);
-  await expect(page.getByRole("combobox", { name: "Slot" })).toBeVisible({ timeout: 20_000 });
-  await expect(autoScroll).not.toBeChecked();
-  const pre = page.locator("pre").first();
-  await expect(pre).toBeVisible();
-  const scrollTop = await pre.evaluate((element) => element.scrollTop);
-  expect(scrollTop).toBe(0);
+    // Repopulate: the panel remounts — the disabled setting and the
+    // unscrolled log position must survive.
+    handle.setSlots([
+      {
+        id: "slot-smoke-1",
+        recipe_id: "recipe-smoke",
+        engine: "llama.cpp",
+        state: "running",
+        pinned: false,
+        estimated_ram_bytes: 8 * 1024 ** 3,
+        pid: 4242,
+        last_used_at_unix_ms: 1_767_225_600_000,
+      },
+    ]);
+    await expect(page.getByRole("combobox", { name: "Slot" })).toBeVisible({ timeout: 20_000 });
+    await expect(autoScroll).not.toBeChecked();
+    const pre = page.locator("pre").first();
+    await expect(pre).toBeVisible();
+    const scrollTop = await pre.evaluate((element) => element.scrollTop);
+    expect(scrollTop).toBe(0);
 
-  // Re-enabling resumes scroll-to-bottom on the next log refresh.
-  await autoScroll.check();
-  await expect
-    .poll(
-      async () =>
-        pre.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight),
-      { timeout: 15_000 },
-    )
-    .toBeLessThanOrEqual(1);
-});
+    // Re-enabling resumes scroll-to-bottom on the next log refresh.
+    await autoScroll.check();
+    await expect
+      .poll(
+        async () =>
+          pre.evaluate(
+            (element) => element.scrollHeight - element.scrollTop - element.clientHeight,
+          ),
+        { timeout: 15_000 },
+      )
+      .toBeLessThanOrEqual(1);
+  },
+);
