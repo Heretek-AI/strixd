@@ -1458,7 +1458,7 @@ async fn run_setup(apply: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_doctor(json: bool) -> Result<()> {
+async fn run_doctor(json: bool) -> Result<()> {
     // `doctor` command body (config-aware `O_DIRECT` probe).
     // Config load so the `O_DIRECT` probe sees the configured
     // `nvme_tier_dir`; a corrupt existing config becomes a
@@ -1487,6 +1487,26 @@ fn run_doctor(json: bool) -> Result<()> {
             )));
         report.ok = false;
     }
+    // S-42: surface the on-disk store schema against this
+    // binary's embedded version + upgrade floor. Read-only: the
+    // probe never creates or migrates the database.
+    let embedded = strixd_store::schema_version();
+    let floor = strixd_store::MIN_SCHEMA_VERSION;
+    let schema_check = match data_db_path() {
+        Some(db_path) => match strixd_store::applied_schema_version_at(&db_path).await {
+            Ok(applied) => strixd_sysfs::DoctorCheck::schema_version(applied, embedded, floor),
+            Err(error) => strixd_sysfs::DoctorCheck::schema_version_unreadable(
+                format!("{}: {error}", db_path.display()),
+                embedded,
+                floor,
+            ),
+        },
+        None => strixd_sysfs::DoctorCheck::schema_version(None, embedded, floor),
+    };
+    if matches!(schema_check.status, strixd_sysfs::DoctorStatus::Fail) {
+        report.ok = false;
+    }
+    report.checks.push(schema_check);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1504,7 +1524,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { bind } => run_serve(bind.as_deref()).await?,
-        Command::Doctor { json } => run_doctor(json)?,
+        Command::Doctor { json } => run_doctor(json).await?,
         Command::VerifyChannel {
             manifest,
             bundle,
