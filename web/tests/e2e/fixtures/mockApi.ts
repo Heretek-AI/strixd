@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Page, Request, Route } from "@playwright/test";
 import type {
   BenchmarkRecord,
@@ -171,7 +173,7 @@ const defaultTelemetry: TelemetrySnapshot = {
   sclk_mhz: 2900,
 };
 
-interface MockApiOverrides {
+export interface MockApiOverrides {
   doctor?: DoctorReport;
   slots?: Slot[];
   tombstones?: SlotsEnvelope["tombstones"];
@@ -187,12 +189,38 @@ interface MockApiOverrides {
   telemetry?: TelemetrySnapshot;
   completionText?: string;
   slotLogLines?: string[];
+  /// S-23: delay the GET /api/v1/slots response so specs can observe
+  /// the Dashboard slot-list skeleton before data arrives (CLS check).
+  slotsDelayMs?: number;
+  /// S-23 CLS checks: delay the Doctor report / telemetry stream /
+  /// Slot logs responses so the pending skeletons can be measured
+  /// against the loaded boxes before data arrives.
+  doctorDelayMs?: number;
+  telemetryDelayMs?: number;
+  slotLogsDelayMs?: number;
+  /// Telemetry stream answers 500 instead of SSE frames.
+  telemetryFailure?: boolean;
+  /// Telemetry stream fulfills this many frames, then closes
+  /// cleanly (0 = closes before the first sample).
+  telemetryCloseAfterFrames?: number;
 }
 
 export interface MockApiHandle {
   /// `METHOD /pathname` for every gateway request with no stub.
   /// The guard fixture asserts this stays empty in every spec.
   readonly unmocked: string[];
+  /// S-23: Slot ids passed to DELETE /api/v1/slots/<id> (Unload).
+  readonly unloadedSlots: string[];
+  /// S-23: aliases passed to POST /api/v1/routes.
+  readonly createdRouteAliases: string[];
+  /// S-23: sources passed to POST /api/v1/downloads.
+  readonly createdDownloadSources: string[];
+  /// Chat ids passed to DELETE /api/v1/chats/<id>.
+  readonly deletedChatIds: string[];
+  /// Replace the Slots returned by later GET /api/v1/slots calls,
+  /// like the real gateway converging to a new Slot list (specs use
+  /// this to drive empty -> repopulated transitions across polls).
+  setSlots: (slots: Slot[]) => void;
   /// Route patterns registered through `failRoute(..., { handle })`.
   /// The guard exempts Chromium's 500 resource report ONLY for
   /// these deliberate injections (see helpers/guard.ts).
@@ -258,7 +286,23 @@ export async function installMockApi(
   page: Page,
   overrides: MockApiOverrides = {},
 ): Promise<MockApiHandle> {
-  const handle: MockApiHandle = { unmocked: [], injectedFailurePatterns: [] };
+  const handle: MockApiHandle = {
+    unmocked: [],
+    unloadedSlots: [],
+    createdRouteAliases: [],
+    createdDownloadSources: [],
+    deletedChatIds: [],
+    injectedFailurePatterns: [],
+    // Assigned below, once slotsState exists.
+    setSlots: () => undefined,
+  };
+  // Mutable so a DELETE (Unload) removes the Slot from later GETs,
+  // like the real gateway (S-23 confirm-flow specs assert it is gone).
+  const slotsState: Slot[] = [...(overrides.slots ?? defaultSlots)];
+  handle.setSlots = (slots: Slot[]) => {
+    slotsState.length = 0;
+    slotsState.push(...slots);
+  };
   const chats: ChatRecord[] = [...(overrides.chats ?? [defaultChat])];
   const routes: RouteList = [
     ...(overrides.routes ?? [{ alias: SMOKE_ROUTE_ALIAS, recipe_ids: ["recipe-smoke"] }]),
@@ -320,36 +364,115 @@ export async function installMockApi(
   // Per-resource handlers, tried in order; each returns true when it
   // fulfilled the request. Split by resource so no single handler
   // carries the whole dispatch (and each stays simply reviewable).
-  const handleTelemetryAndDoctor: MockRouteHandler = async (ctx) => {
+  const delayMs = async (ms: number | undefined): Promise<void> => {
+    if (ms !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    }
+  };
+
+  const handleTelemetry: MockRouteHandler = async (ctx) => {
     // Telemetry: authenticated fetch stream of SSE `data:` frames
     // (`streamTelemetry` in src/api.ts) — a fulfilled single-chunk
     // event-stream body is indistinguishable from the live gateway
     // stream to the reader, so no in-page EventSource stub exists.
     if (ctx.path === "/api/v1/telemetry/stream" && ctx.method === "GET") {
-      await ctx.route.fulfill({
-        status: 200,
-        contentType: "text/event-stream",
-        body: `data: ${JSON.stringify(overrides.telemetry ?? defaultTelemetry)}\n\n`,
+      await delayMs(overrides.telemetryDelayMs);
+      if (overrides.telemetryFailure === true) {
+        // Guard exemption for the deliberate 500 (see failRoute).
+        handle.injectedFailurePatterns.push("**/api/v1/telemetry/stream");
+        await fulfillJson(
+          ctx.route,
+          errorEnvelope("Smoke injected telemetry failure", "smoke"),
+          500,
+        );
+        return true;
+      }
+      if (overrides.telemetryCloseAfterFrames !== undefined) {
+        const frame = `data: ${JSON.stringify(overrides.telemetry ?? defaultTelemetry)}\n\n`;
+        await ctx.route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          body: frame.repeat(overrides.telemetryCloseAfterFrames),
+        });
+        return true;
+      }
+      // Default: proxy to the loopback streaming server below so
+      // the body stays open like the real gateway's infinite SSE
+      // stream (a fulfilled body would close it, which the app now
+      // — correctly — surfaces as a stream failure).
+      const streamPort = await ensureTelemetryServer();
+      await ctx.route.continue({
+        url: `http://127.0.0.1:${streamPort}/api/v1/telemetry/stream`,
       });
       return true;
     }
+    return false;
+  };
+
+  const handleDoctor: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/doctor" && ctx.method === "GET") {
+      await delayMs(overrides.doctorDelayMs);
       await fulfillJson(ctx.route, overrides.doctor ?? defaultDoctor);
       return true;
     }
     return false;
   };
 
+  // Loopback SSE server for the default telemetry stream: writes
+  // one frame immediately, then one per second, never ending the
+  // response (the real gateway's unfold stream behaves the same).
+  // Started lazily on the first default-stream request (unit-test
+  // fake pages never reach it) and closed when the page closes.
+  let telemetryServerPort: number | null = null;
+  async function ensureTelemetryServer(): Promise<number> {
+    if (telemetryServerPort !== null) {
+      return telemetryServerPort;
+    }
+    const server = createServer((req, res) => {
+      if (req.method === "OPTIONS") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.url?.startsWith("/api/v1/telemetry/stream")) {
+        // No CORS headers: route.continue() presents this response
+        // as same-origin to the page, so none are needed.
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        const frame = `data: ${JSON.stringify(overrides.telemetry ?? defaultTelemetry)}\n\n`;
+        res.write(frame);
+        const timer = setInterval(() => res.write(frame), 1000);
+        req.on("close", () => clearInterval(timer));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    telemetryServerPort = (server.address() as AddressInfo).port;
+    page.on("close", () => {
+      server.closeAllConnections();
+      server.close();
+    });
+    return telemetryServerPort;
+  }
+
   const handleSlotsList: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/slots" && ctx.method === "GET") {
+      await delayMs(overrides.slotsDelayMs);
       const envelope: SlotsEnvelope = {
-        slots: overrides.slots ?? defaultSlots,
+        slots: slotsState,
         tombstones: overrides.tombstones ?? [],
       };
       await fulfillJson(ctx.route, envelope);
       return true;
     }
     if (segIs(ctx, "slots", 5) && ctx.seg[4] === "logs" && ctx.method === "GET") {
+      await delayMs(overrides.slotLogsDelayMs);
       const logs: SlotLogsBody = {
         slot_id: ctx.seg[3] ?? "",
         lines: overrides.slotLogLines ?? ["smoke Slot log line"],
@@ -370,7 +493,13 @@ export async function installMockApi(
       return true;
     }
     if (segIs(ctx, "slots", 4) && ctx.method === "DELETE") {
-      const unloadAck: UnloadAck = { id: ctx.seg[3] ?? "", unloaded: true };
+      const slotId = ctx.seg[3] ?? "";
+      handle.unloadedSlots.push(slotId);
+      const index = slotsState.findIndex((slot) => slot.id === slotId);
+      if (index >= 0) {
+        slotsState.splice(index, 1);
+      }
+      const unloadAck: UnloadAck = { id: slotId, unloaded: true };
       await fulfillJson(ctx.route, unloadAck);
       return true;
     }
@@ -403,6 +532,7 @@ export async function installMockApi(
         alias: created.alias,
         recipe_ids: created.recipe_ids as string[],
       };
+      handle.createdRouteAliases.push(created.alias);
       routes.push(createdRoute);
       await fulfillJson(ctx.route, createdRoute);
       return true;
@@ -428,6 +558,7 @@ export async function installMockApi(
         created_at: FIXED_TS,
         updated_at: FIXED_TS,
       };
+      handle.createdDownloadSources.push(created.source);
       await fulfillJson(ctx.route, created);
       return true;
     }
@@ -520,6 +651,7 @@ export async function installMockApi(
       return false;
     }
     const chatId = ctx.seg[3] ?? "";
+    handle.deletedChatIds.push(chatId);
     const index = chats.findIndex((chat) => chat.id === chatId);
     if (index >= 0) {
       chats.splice(index, 1);
@@ -578,6 +710,10 @@ export async function installMockApi(
       return true;
     }
     if (ctx.method === "DELETE") {
+      const index = prompts.findIndex((prompt) => prompt.id === promptId);
+      if (index >= 0) {
+        prompts.splice(index, 1);
+      }
       const promptDeleteAck: DeleteAck = { id: promptId, deleted: true };
       await fulfillJson(ctx.route, promptDeleteAck);
       return true;
@@ -602,7 +738,8 @@ export async function installMockApi(
   };
 
   const handlers: MockRouteHandler[] = [
-    handleTelemetryAndDoctor,
+    handleTelemetry,
+    handleDoctor,
     handleSlotsList,
     handleSlotActions,
     handleRecipesRunners,

@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { type ChannelName, filterRunnersByChannel, getRunners, shortDigest } from "../api";
 import { errorMessage } from "../lib/errors";
+import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";
 
 export function RunnersView() {
@@ -59,7 +60,12 @@ export function RunnersView() {
         </div>
       ) : null}
       {runnersQuery.data !== undefined && entries.length === 0 ? (
-        <p className="mt-6 text-sm text-zinc-400">No Runner has a {channel} release yet.</p>
+        <EmptyState
+          title={`No Runner has a ${channel} release yet.`}
+          detail="No Runner matches the selected Channel."
+          filtered
+          className="mt-6"
+        />
       ) : null}
 
       <div className="mt-6 grid gap-4 md:grid-cols-2">

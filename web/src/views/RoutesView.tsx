@@ -9,6 +9,8 @@ import {
   saveToken,
 } from "../api";
 import { errorMessage } from "../lib/errors";
+import { ConfirmButton } from "../ui/ConfirmButton";
+import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";
 
 function snippetCopies(origin: string): { label: string; text: string }[] {
@@ -56,6 +58,11 @@ export function RoutesView() {
 
   function onCreateRoute(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // Block pending submissions even when implicit submission
+    // (Enter) reaches the handler without clicking the button.
+    if (createRouteMutation.isPending) {
+      return;
+    }
     const trimmedAlias = alias.trim();
     const recipeIds = parseRecipeIds(recipeIdsInput);
     if (trimmedAlias.length === 0) {
@@ -104,6 +111,8 @@ export function RoutesView() {
     ? errorMessage(createRouteMutation.error)
     : null;
 
+  const routeFormValid = alias.trim().length > 0 && parseRecipeIds(recipeIdsInput).length > 0;
+
   return (
     <section aria-label="Routes and API">
       <h2 className="text-xl font-semibold">Routes &amp; API</h2>
@@ -121,7 +130,11 @@ export function RoutesView() {
         </div>
       ) : null}
       {routesQuery.data !== undefined && routesQuery.data.length === 0 ? (
-        <p className="mt-6 text-sm text-zinc-400">No Routes yet. Create one below.</p>
+        <EmptyState
+          title="No Routes yet."
+          detail="Create one below — requests use the Route alias as the model name."
+          className="mt-6"
+        />
       ) : null}
       {routesQuery.data !== undefined && routesQuery.data.length > 0 ? (
         <div className="mt-6 overflow-x-auto rounded-lg border border-zinc-800">
@@ -183,13 +196,18 @@ export function RoutesView() {
             {mutationError}
           </p>
         ) : null}
-        <button
-          type="submit"
-          disabled={createRouteMutation.isPending}
-          className="mt-4 rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
-        >
-          {createRouteMutation.isPending ? "Creating…" : "Create Route"}
-        </button>
+        <div className="mt-4">
+          <ConfirmButton
+            label={createRouteMutation.isPending ? "Creating…" : "Create Route"}
+            confirmLabel={`Create Route ${alias.trim()}?`}
+            consequence={`Requests to ${alias.trim()} will go to ${parseRecipeIds(recipeIdsInput).join(", ")}.`}
+            disabled={createRouteMutation.isPending}
+            variant="primary"
+            submitWhenArmed={routeFormValid}
+            className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
+            cancelClassName="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+          />
+        </div>
       </form>
 
       <div className="mt-8 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
@@ -229,13 +247,13 @@ export function RoutesView() {
           >
             Save token
           </button>
-          <button
-            type="button"
-            onClick={onClearToken}
+          <ConfirmButton
+            label="Clear token"
+            confirmLabel="Clear the UI token?"
+            consequence="Removes the bearer token from this browser (localStorage key strixd-token); you will need it again to manage a gateway that requires one."
+            onConfirm={() => void onClearToken()}
             className="rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700"
-          >
-            Clear token
-          </button>
+          />
         </div>
       </div>
 

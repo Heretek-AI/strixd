@@ -431,7 +431,9 @@ test("first-send creation completing after unmount does not navigate back to Cha
   await holdChatCreates(page, heldCreates, []);
 
   await page.goto("/#/chat");
-  await expect(page.getByText("No chats yet. Send a message to start one.")).toBeVisible();
+  // S-23 EmptyState splits title/detail into separate paragraphs.
+  await expect(page.getByText("No chats yet.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Send a message below to start one.")).toBeVisible();
 
   const box = page.getByPlaceholder("Message via the selected Route…");
   await box.fill("create on send");

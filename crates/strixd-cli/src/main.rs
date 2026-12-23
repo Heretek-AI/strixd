@@ -1994,12 +1994,17 @@ mod tests {
         } else {
             let _ = writeln!(script, "exit {exit_code}");
         }
-        std::fs::write(&shim_path, script).expect("write cosign shim");
-        let mut perms = std::fs::metadata(&shim_path)
+        // Write-then-rename: exec'ing a just-written file can
+        // race the writer's flush under parallel test load
+        // (ETXTBSY); the rename publishes the complete file.
+        let staged_path = dir.join("cosign-shim.tmp");
+        std::fs::write(&staged_path, script).expect("write cosign shim");
+        let mut perms = std::fs::metadata(&staged_path)
             .expect("shim metadata")
             .permissions();
         perms.set_mode(0o755);
-        std::fs::set_permissions(&shim_path, perms).expect("chmod cosign shim");
+        std::fs::set_permissions(&staged_path, perms).expect("chmod cosign shim");
+        std::fs::rename(&staged_path, &shim_path).expect("publish cosign shim");
         (shim_path, args_path)
     }
 

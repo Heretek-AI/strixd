@@ -13,6 +13,8 @@ import {
   shortDigest,
 } from "../api";
 import { errorMessage } from "../lib/errors";
+import { ConfirmButton } from "../ui/ConfirmButton";
+import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";
 
 function destinationName(path: string): string {
@@ -85,7 +87,11 @@ export function ModelsView() {
         </div>
       ) : null}
       {recipesQuery.data !== undefined && recipesQuery.data.length === 0 ? (
-        <p className="mt-6 text-sm text-zinc-400">No Recipes are available yet.</p>
+        <EmptyState
+          title="No Recipes are available yet."
+          detail="Recipes appear here when the gateway catalog has entries; the download form below adds artifacts to the Tier Store."
+          className="mt-6"
+        />
       ) : null}
 
       <div className="mt-6 grid gap-4 md:grid-cols-2">
@@ -150,7 +156,11 @@ export function ModelsView() {
         </div>
       ) : null}
       {downloadsQuery.data !== undefined && downloadsQuery.data.length === 0 ? (
-        <p className="mt-3 text-sm text-zinc-400">No downloads yet.</p>
+        <EmptyState
+          title="No downloads yet."
+          detail="Start one with the download form below."
+          className="mt-3"
+        />
       ) : null}
       <ul className="mt-4 grid gap-3 md:grid-cols-2">
         {downloadsQuery.data?.map((download) => (
@@ -193,6 +203,11 @@ function DownloadCreateForm({
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // Block pending submissions even when implicit submission
+    // (Enter) reaches the handler without clicking the button.
+    if (mutation.isPending) {
+      return;
+    }
     if (source.trim().length === 0) {
       setFormError("Source URL must not be empty.");
       return;
@@ -231,13 +246,17 @@ function DownloadCreateForm({
             <option value="nvme_tier_dir">nvme_tier_dir (NVMe)</option>
           </select>
         </label>
-        <button
-          type="submit"
-          disabled={mutation.isPending || source.trim().length === 0}
-          className="self-end rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
-        >
-          {mutation.isPending ? "Starting…" : "Start download"}
-        </button>
+        <div className="self-end">
+          <ConfirmButton
+            label={mutation.isPending ? "Starting…" : "Start download"}
+            confirmLabel={`Start download of ${source.trim()}?`}
+            consequence={`Writes the artifact into the Tier Store (${tier}).`}
+            disabled={mutation.isPending || source.trim().length === 0}
+            variant="primary"
+            submitWhenArmed
+            className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
+          />
+        </div>
       </div>
       {recipes.length > 0 ? (
         <p className="mt-2 text-xs text-zinc-500">

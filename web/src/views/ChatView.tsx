@@ -29,6 +29,8 @@ import {
   updateChat,
 } from "../api";
 import { errorMessage } from "../lib/errors";
+import { ConfirmButton } from "../ui/ConfirmButton";
+import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";
 
 export function downloadText(filename: string, text: string, mimeType: string): void {
@@ -51,26 +53,24 @@ function ChatSidebar({
   chatsErrorMessage,
   chatsLoaded,
   selectedChatId,
-  confirmDeleteId,
+  deletingChatId,
   newChatDisabled,
   onNewChat,
   onSelectChat,
   onDeleteChat,
   onRetryChats,
-  onConfirmDeleteChange,
 }: {
   chats: ChatRecord[];
   chatsPending: boolean;
   chatsErrorMessage: string | null;
   chatsLoaded: boolean;
   selectedChatId: string;
-  confirmDeleteId: string | null;
+  deletingChatId: string | null;
   newChatDisabled: boolean;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
   onDeleteChat: (id: string) => void;
   onRetryChats: () => void;
-  onConfirmDeleteChange: (id: string | null) => void;
 }) {
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
@@ -78,7 +78,7 @@ function ChatSidebar({
         <h3 className="font-medium">Chats</h3>
         <button
           type="button"
-          disabled={newChatDisabled}
+          disabled={newChatDisabled || deletingChatId !== null}
           onClick={onNewChat}
           className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
         >
@@ -92,7 +92,11 @@ function ChatSidebar({
         </div>
       ) : null}
       {chatsLoaded && chats.length === 0 ? (
-        <p className="mt-3 text-sm text-zinc-400">No chats yet. Send a message to start one.</p>
+        <EmptyState
+          title="No chats yet."
+          detail="Send a message below to start one."
+          className="mt-3"
+        />
       ) : null}
       <ul className="mt-3 grid gap-2">
         {chats.map((chat) => (
@@ -108,33 +112,17 @@ function ChatSidebar({
                 {chat.route_alias ?? "no Route"} · {new Date(chat.updated_at).toISOString()}
               </span>
             </button>
-            {confirmDeleteId === chat.id ? (
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-                <span className="text-red-300">Delete this chat?</span>
-                <button
-                  type="button"
-                  onClick={() => onDeleteChat(chat.id)}
-                  className="rounded-md bg-red-900 px-2 py-1 text-xs font-medium text-red-100 hover:bg-red-800"
-                >
-                  Confirm delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onConfirmDeleteChange(null)}
-                  className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onConfirmDeleteChange(chat.id)}
-                className="mt-2 rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
-              >
-                Delete
-              </button>
-            )}
+            <div className="mt-2">
+              <ConfirmButton
+                label="Delete"
+                confirmLabel={`Delete chat ${chat.title}?`}
+                consequence="Deletes the chat and all its messages permanently."
+                disabled={deletingChatId !== null}
+                onConfirm={() => onDeleteChat(chat.id)}
+                className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+                cancelClassName="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+              />
+            </div>
           </li>
         ))}
       </ul>
@@ -176,7 +164,7 @@ function ChatThread({
         <QueryError message={messagesErrorMessage} onRetry={onRetryMessages} />
       ) : null}
       {selectedChatId.length > 0 && messages.length === 0 && !sending ? (
-        <p className="text-sm text-zinc-400">No messages in this chat yet.</p>
+        <EmptyState title="No messages in this chat yet." />
       ) : null}
       {messages.map((message) => (
         <article
@@ -638,7 +626,7 @@ export function ChatView({
   const [sending, setSending] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingChatId, setDeletingChatId] = useState<string | null>(null);
   const [handoffPrompt, setHandoffPrompt] = useState<PromptRecord | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
@@ -826,15 +814,17 @@ export function ChatView({
 
   async function onDeleteChat(id: string) {
     setChatError(null);
+    setDeletingChatId(id);
     try {
       await deleteChat(id);
-      setConfirmDeleteId(null);
       if (id === selectedChatId) {
         setSelectedChatId("");
       }
       await queryClient.invalidateQueries({ queryKey: ["chats"] });
     } catch (error) {
       setChatError(errorMessage(error));
+    } finally {
+      setDeletingChatId(null);
     }
   }
 
@@ -992,7 +982,7 @@ export function ChatView({
           chatsErrorMessage={chatsQuery.isError ? errorMessage(chatsQuery.error) : null}
           chatsLoaded={chatsQuery.data !== undefined}
           selectedChatId={selectedChatId}
-          confirmDeleteId={confirmDeleteId}
+          deletingChatId={deletingChatId}
           newChatDisabled={promptApplyPending}
           onNewChat={onNewChat}
           onSelectChat={(id) => {
@@ -1005,7 +995,6 @@ export function ChatView({
           }}
           onDeleteChat={onDeleteChat}
           onRetryChats={() => chatsQuery.refetch()}
-          onConfirmDeleteChange={setConfirmDeleteId}
         />
         <div>
           <div className="flex flex-wrap items-end gap-4">
