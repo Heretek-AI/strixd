@@ -884,6 +884,13 @@ export function ChatView({
             // lands on this chat). App's boundary key is the view
             // only, so this mid-send replace does not remount us.
             onConsumePrompt(chatId);
+          } else if (generationRef.current === generation) {
+            // Adoption rejected by the epoch check above: revoke
+            // this send's view ownership so its deltas and errors
+            // cannot paint into the newer selection. The created
+            // chat's history sync (postMessage, finish save,
+            // invalidation) is unaffected.
+            generationRef.current += 1;
           }
         },
         onDelta: (delta) => {

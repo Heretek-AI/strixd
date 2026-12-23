@@ -1,4 +1,5 @@
 import type { Page, Route } from "@playwright/test";
+import type { MockApiHandle } from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
 
 // Round-2 races (CodeRabbit re-review of the round-1 fix):
@@ -42,6 +43,54 @@ async function holdChatCreates(
   });
 }
 
+/// Chats list fails with a registered 500; creations are held
+/// when `heldCreates` is given, otherwise fall through to the mock.
+async function routeFailedChatsList(
+  page: Page,
+  mockApi: MockApiHandle,
+  heldCreates: Route[] | null,
+): Promise<void> {
+  mockApi.injectedFailurePatterns.push("**/api/v1/chats");
+  await page.route("**/api/v1/chats", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { message: "chats list unavailable", type: "smoke_mock", code: "smoke_injected" },
+        }),
+      });
+      return;
+    }
+    if (method === "POST" && heldCreates !== null) {
+      heldCreates.push(route);
+      return;
+    }
+    await route.fallback();
+  });
+}
+
+/// First completions POST is held; the client's pre-content
+/// fallback (stream:false) answers immediately with an empty completion.
+async function holdCompletionsErrorThenEmptyFallback(page: Page): Promise<Route[]> {
+  const held: Route[] = [];
+  let seen = 0;
+  await page.route("**/v1/chat/completions", async (route) => {
+    seen += 1;
+    if (seen === 1) {
+      held.push(route);
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ choices: [{ message: { content: "" } }] }),
+    });
+  });
+  return held;
+}
+
 /// Hash-switch to the second chat and wait until it is selected.
 async function switchToSecondChat(page: Page): Promise<void> {
   await page.evaluate(() => {
@@ -50,6 +99,22 @@ async function switchToSecondChat(page: Page): Promise<void> {
   await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
     "aria-current",
     "true",
+  );
+}
+
+/// Navigate to an unresolved route chat carrying a held prompt
+/// param; the disabled New chat button proves the new props
+/// rendered, and the double-rAF settles passive effects.
+async function navigateToSecondWithHeldPrompt(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-second?prompt=prompt-smoke-1";
+  });
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toBeDisabled();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }),
   );
 }
 
@@ -365,20 +430,7 @@ test("New chat adopted while the chats list failed still allows Send", async ({
   page,
   mockApi,
 }) => {
-  mockApi.injectedFailurePatterns.push("**/api/v1/chats");
-  await page.route("**/api/v1/chats", async (route) => {
-    if (route.request().method() === "GET") {
-      await route.fulfill({
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: { message: "chats list unavailable", type: "smoke_mock", code: "smoke_injected" },
-        }),
-      });
-      return;
-    }
-    await route.fallback();
-  });
+  await routeFailedChatsList(page, mockApi, null);
 
   await page.goto("/#/chat");
   await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
@@ -423,23 +475,7 @@ test("send failure after switching chats does not paint the error onto the new c
   page,
 }) => {
   await fulfillTwoChats(page);
-  const heldCompletions: Route[] = [];
-  // First completions POST is held; the client's pre-content
-  // fallback (stream:false) answers immediately with an empty
-  // completion, which surfaces through the finish-error branch.
-  let completionsSeen = 0;
-  await page.route("**/v1/chat/completions", async (route) => {
-    completionsSeen += 1;
-    if (completionsSeen === 1) {
-      heldCompletions.push(route);
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ choices: [{ message: { content: "" } }] }),
-    });
-  });
+  const heldCompletions = await holdCompletionsErrorThenEmptyFallback(page);
 
   await page.goto("/#/chat/chat-smoke-1");
   await expect(page.getByRole("button", { name: /Second chat/ })).toBeVisible();
@@ -564,26 +600,8 @@ test("first-send creation superseded by navigation to an unresolved route chat",
   page,
   mockApi,
 }) => {
-  mockApi.injectedFailurePatterns.push("**/api/v1/chats");
   const heldCreates: Route[] = [];
-  await page.route("**/api/v1/chats", async (route) => {
-    const method = route.request().method();
-    if (method === "GET") {
-      await route.fulfill({
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: { message: "chats list unavailable", type: "smoke_mock", code: "smoke_injected" },
-        }),
-      });
-      return;
-    }
-    if (method === "POST") {
-      heldCreates.push(route);
-      return;
-    }
-    await route.fallback();
-  });
+  await routeFailedChatsList(page, mockApi, heldCreates);
   const heldDetail: Route[] = [];
   await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
 
@@ -597,24 +615,51 @@ test("first-send creation superseded by navigation to an unresolved route chat",
   await expect.poll(() => heldCreates.length).toBe(1);
 
   // Newer navigation: route selection stays unresolved (the list
-  // failed), so no selection callback bumps the generation. The
-  // prompt param makes the epoch bump observable: the held detail
-  // fetch disables New chat once the new props have rendered.
-  await page.evaluate(() => {
-    window.location.hash = "#/chat/chat-second?prompt=prompt-smoke-1";
-  });
-  await expect(page.getByRole("button", { name: "New chat", exact: true })).toBeDisabled();
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-      }),
-  );
+  // failed), so no selection callback bumps the generation.
+  await navigateToSecondWithHeldPrompt(page);
 
   await releaseHeld(heldCreates, chatRecord("chat-created-1", "create then navigate"));
   await page.waitForLoadState("networkidle");
 
   await expect(page).toHaveURL(/#\/chat\/chat-second\?prompt=prompt-smoke-1$/);
+
+  await releaseHeld(heldDetail, promptRecord("prompt-smoke-1", "Answer briefly."));
+});
+
+test("epoch-rejected first send does not paint its failure onto the newer route", async ({
+  page,
+  mockApi,
+}) => {
+  const heldCreates: Route[] = [];
+  await routeFailedChatsList(page, mockApi, heldCreates);
+  const heldCompletions = await holdCompletionsErrorThenEmptyFallback(page);
+  const heldDetail: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
+
+  await page.goto("/#/chat");
+  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("create then fail");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  await navigateToSecondWithHeldPrompt(page);
+
+  // Creation completes superseded (epoch changed): the send's
+  // generation is revoked, so its empty-reply failure (stream
+  // error -> empty fallback) must not surface on the new route.
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "create then fail"));
+  await releaseHeld(
+    heldCompletions,
+    'data: {"error":{"message":"route exploded"}}\n\n',
+    "text/event-stream",
+  );
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+
+  await expect(page).toHaveURL(/#\/chat\/chat-second\?prompt=prompt-smoke-1$/);
+  await expect(page.getByText(/Engine returned an empty response/)).toHaveCount(0);
 
   await releaseHeld(heldDetail, promptRecord("prompt-smoke-1", "Answer briefly."));
 });
