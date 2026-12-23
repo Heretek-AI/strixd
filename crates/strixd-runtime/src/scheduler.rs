@@ -243,6 +243,10 @@ struct ManagedSlot {
     /// timeout consume every pre-park backoff before the first
     /// retry could even be attempted (review defect 1).
     started_at_ms: i64,
+    /// Load-completion stamp for idle-age measurement (S-31):
+    /// set at registration to the load-start stamp, then to
+    /// the real completion time in `apply_start_outcome`.
+    ready_at_ms: i64,
     /// Real monotonic start of this spawn attempt (S-03):
     /// completion stamp = `started_at_ms + started_instant.elapsed()`.
     started_instant: Instant,
@@ -1516,6 +1520,7 @@ impl SlotScheduler {
             // The provisional Slot's `last_used_at_unix_ms` is the
             // spawning call's `now_ms` (set in `build_validated_launch`).
             started_at_ms: fallback.last_used_at_unix_ms,
+            ready_at_ms: fallback.last_used_at_unix_ms,
             started_instant: Instant::now(),
             state_rx: Some(state_rx),
             health_url: Some(probe_health_url),
@@ -1685,17 +1690,19 @@ impl SlotScheduler {
                     SlotState::Running,
                     "starter outcome sync refused",
                 );
-                // Recency (LRU + S-31 idle age) measures from
-                // load COMPLETION, not load start: a slow startup
-                // must not make a just-ready slot look idle or
-                // LRU-stale. Caller stamps on poll paths are
-                // load-start times, so take the max with the
-                // real completion stamp.
+                if let Some(now_ms) = stamp_ms {
+                    slot.last_used_at_unix_ms = now_ms;
+                }
+                // S-31 idle age measures from load COMPLETION,
+                // not load start (kept separate from last_used/
+                // LRU caller-clock semantics above): a slow
+                // startup must not make a just-ready slot
+                // instantly idle.
                 let completion_ms = crash_loop_completion_ms(
                     self.slots[index].started_at_ms,
                     self.slots[index].started_instant,
                 );
-                slot.last_used_at_unix_ms =
+                self.slots[index].ready_at_ms =
                     stamp_ms.map_or(completion_ms, |now_ms| now_ms.max(completion_ms));
                 slot.pinned = self.slots[index].slot.pinned;
                 self.slots[index].slot = slot.clone();
@@ -2610,7 +2617,9 @@ impl SlotScheduler {
                         && managed.users == 0
                         && !managed.slot.pinned
                         && managed.slot.state == SlotState::Running
-                        && now_ms.saturating_sub(managed.slot.last_used_at_unix_ms) > ttl_ms
+                        && now_ms.saturating_sub(
+                            managed.ready_at_ms.max(managed.slot.last_used_at_unix_ms),
+                        ) > ttl_ms
                 })
                 .map(|managed| managed.slot.id.clone())
                 .collect();
@@ -4246,6 +4255,7 @@ mod tests {
             control: None,
             users: 0,
             started_at_ms: 0,
+            ready_at_ms: 500,
             started_instant: Instant::now(),
             state_rx: None,
             health_url: None,
