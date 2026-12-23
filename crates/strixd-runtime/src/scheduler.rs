@@ -164,6 +164,36 @@ struct LaunchSpec {
     image: Option<String>,
     health_timeout: Duration,
     health_interval: Duration,
+    /// Pin state captured for rollback preservation.
+    pinned: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_launch_spec(
+    slot_id: &str,
+    recipe: &Recipe,
+    tune: &Tune,
+    model_path: &std::path::Path,
+    host: &str,
+    port: u16,
+    mode: ExecutionMode,
+    image: Option<&str>,
+    health_timeout: Duration,
+    health_interval: Duration,
+) -> LaunchSpec {
+    LaunchSpec {
+        slot_id: slot_id.to_string(),
+        recipe: recipe.clone(),
+        tune: tune.clone(),
+        model_path: model_path.to_path_buf(),
+        host: host.to_string(),
+        port,
+        mode,
+        image: image.map(ToString::to_string),
+        health_timeout,
+        health_interval,
+        pinned: false,
+    }
 }
 
 /// One loaded `Slot` plus the supervisor running its child process.
@@ -229,6 +259,10 @@ struct ManagedSlot {
     /// repeat request for this same restart-class tune reuses the
     /// restored working slot instead of reapplying the failure.
     rejected_tune: Option<Tune>,
+    /// Extra capacity reserved while a replacement is pending so a
+    /// rollback can be respawned without overcommitting the budget
+    /// (S-27 review). Released when the replacement settles.
+    held_reserve_bytes: u64,
 }
 
 /// Commands understood by a starter-owned Slot thread.
@@ -877,6 +911,23 @@ impl SlotScheduler {
         }
     }
 
+    /// Budget preflight selector for a new vs replacement load
+    /// (S-27: replacement excludes the old slot and floors capacity at
+    /// max(replacement, rollback)).
+    fn check_load_budget(
+        &self,
+        recipe: &Recipe,
+        slot_id: &str,
+        replacing: bool,
+        rollback_bytes: u64,
+    ) -> Result<AdmissionEvaluation, RuntimeError> {
+        if replacing {
+            self.check_budget_excluding_with_min_need(recipe, Some(slot_id), rollback_bytes)
+        } else {
+            self.check_budget(recipe)
+        }
+    }
+
     /// Non-blocking load entry (S-29): runs the synchronous
     /// preflight/registration portion of [`Self::ensure_loaded`]
     /// — slot-id/clock validation, entry prune, existing-slot
@@ -940,6 +991,8 @@ impl SlotScheduler {
             .position(|managed| managed.slot.id == slot_id);
         let mut replacing = false;
         let mut rollback_spec = None;
+        let mut rollback_bytes = 0_u64;
+        let mut old_pinned = false;
         if let Some(index) = existing {
             if self.slots[index].pending {
                 return self.resolve_pending_existing(slot_id, tune, now_ms);
@@ -958,7 +1011,11 @@ impl SlotScheduler {
                 .is_some_and(|rejected| !tune.requires_restart_from(rejected));
             if tune.requires_restart_from(&self.slots[index].tune) && !rejected_compatible {
                 replacing = true;
-                rollback_spec = Some(self.slots[index].launch.clone());
+                rollback_bytes = self.slots[index].slot.estimated_ram_bytes;
+                old_pinned = self.slots[index].slot.pinned;
+                let mut spec = self.slots[index].launch.clone();
+                spec.pinned = old_pinned;
+                rollback_spec = Some(spec);
             } else {
                 // Retained-child `Failed` reservation (S-03 review
                 // defect 2): never hand it out as `Ok` while the
@@ -987,54 +1044,42 @@ impl SlotScheduler {
         // effective need (raw + configured headroom, saturating).
         // A replacement excludes the old slot it will stop, so its
         // bytes do not count against the new launch.
-        let evaluation = if replacing {
-            self.check_budget_excluding(recipe, Some(slot_id))?
-        } else {
-            self.check_budget(recipe)?
-        };
+        let evaluation = self.check_load_budget(recipe, slot_id, replacing, rollback_bytes)?;
         // Crash-loop gate (S-03): after the budget preflight (its
         // errors surface unchanged and never count) but before any
         // adapter build, so a refused retry costs zero builds and
         // zero spawns.
         self.crash_loop_gate(slot_id, now_ms)?;
-        let need = evaluation.need_bytes;
-        let launch_spec = LaunchSpec {
-            slot_id: slot_id.to_string(),
-            recipe: recipe.clone(),
-            tune: tune.clone(),
-            model_path: model_path.clone(),
-            host: host.clone(),
+        let new_need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
+        let held_reserve_bytes = if replacing {
+            evaluation.need_bytes.saturating_sub(new_need)
+        } else {
+            0
+        };
+        let launch_spec = make_launch_spec(
+            slot_id,
+            recipe,
+            tune,
+            &model_path,
+            &host,
             port,
             mode,
-            image: image.clone(),
+            image.as_deref(),
             health_timeout,
             health_interval,
-        };
+        );
 
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
-        let (health_url, readiness_url, command, provisional) = self.build_validated_launch(
-            slot_id, recipe, tune, model_path, host, port, mode, image, need, now_ms,
+        let (health_url, readiness_url, command, mut provisional) = self.build_validated_launch(
+            slot_id, recipe, tune, model_path, host, port, mode, image, new_need, now_ms,
         )?;
+        if replacing {
+            provisional.pinned = old_pinned;
+        }
 
         if replacing {
-            // Victim evictions run first (with the old slot excluded
-            // from accounting): a victim TerminationUnconfirmed then
-            // leaves the old process running. Only after eviction
-            // succeeds is the old slot stopped and removed.
-            self.evict_until_fits_excluding(&evaluation, Some(slot_id))
-                .await?;
-            let index = self
-                .slots
-                .iter()
-                .position(|managed| managed.slot.id == slot_id)
-                .ok_or_else(|| {
-                    RuntimeError::InvalidLaunch(format!(
-                        "slot {slot_id} disappeared during replacement"
-                    ))
-                })?;
-            self.stop_managed(index).await?;
-            self.slots.remove(index);
+            self.evict_and_stop_replaced(&evaluation, slot_id).await?;
         } else {
             self.evict_until_fits(&evaluation).await?;
         }
@@ -1052,6 +1097,7 @@ impl SlotScheduler {
             launch_spec,
             rollback_spec,
             None,
+            held_reserve_bytes,
         );
         Ok(BeginLoad::Pending)
     }
@@ -1083,7 +1129,20 @@ impl SlotScheduler {
         recipe: &Recipe,
         exclude_slot_id: Option<&str>,
     ) -> Result<AdmissionEvaluation, RuntimeError> {
-        let evaluation = self.evaluate_admission_excluding(recipe, exclude_slot_id)?;
+        self.check_budget_excluding_with_min_need(recipe, exclude_slot_id, 0)
+    }
+
+    /// [`Self::check_budget_excluding`] with a capacity floor
+    /// (S-27 replacement: hold enough for whichever of replacement or
+    /// rollback is larger until startup settles).
+    fn check_budget_excluding_with_min_need(
+        &self,
+        recipe: &Recipe,
+        exclude_slot_id: Option<&str>,
+        min_need: u64,
+    ) -> Result<AdmissionEvaluation, RuntimeError> {
+        let evaluation =
+            self.evaluate_admission_excluding_with_min_need(recipe, exclude_slot_id, min_need)?;
         if evaluation.fits {
             Ok(evaluation)
         } else {
@@ -1115,6 +1174,17 @@ impl SlotScheduler {
         recipe: &Recipe,
         exclude_slot_id: Option<&str>,
     ) -> Result<AdmissionEvaluation, RuntimeError> {
+        self.evaluate_admission_excluding_with_min_need(recipe, exclude_slot_id, 0)
+    }
+
+    /// [`Self::evaluate_admission_excluding`] with a minimum capacity
+    /// floor (S-27 replacement reserves max(replacement, rollback)).
+    fn evaluate_admission_excluding_with_min_need(
+        &self,
+        recipe: &Recipe,
+        exclude_slot_id: Option<&str>,
+        min_need: u64,
+    ) -> Result<AdmissionEvaluation, RuntimeError> {
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
         {
@@ -1124,7 +1194,7 @@ impl SlotScheduler {
                 host_ram_gib: host_gib,
             });
         }
-        let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
+        let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?.max(min_need);
         Ok(self.admission_snapshot_excluding(need, self.allocatable(), exclude_slot_id))
     }
 
@@ -1313,6 +1383,31 @@ impl SlotScheduler {
         Ok(())
     }
 
+    /// Victim evictions run first (with the old slot excluded from
+    /// accounting): a victim `TerminationUnconfirmed` then leaves the
+    /// old process running. Only after eviction succeeds is the old
+    /// slot stopped and removed (S-27 replacement ordering).
+    async fn evict_and_stop_replaced(
+        &mut self,
+        evaluation: &AdmissionEvaluation,
+        slot_id: &str,
+    ) -> Result<(), RuntimeError> {
+        self.evict_until_fits_excluding(evaluation, Some(slot_id))
+            .await?;
+        let index = self
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == slot_id)
+            .ok_or_else(|| {
+                RuntimeError::InvalidLaunch(format!(
+                    "slot {slot_id} disappeared during replacement"
+                ))
+            })?;
+        self.stop_managed(index).await?;
+        self.slots.remove(index);
+        Ok(())
+    }
+
     /// Registers the Pending reservation and spawns the detached
     /// starter thread owning the real supervisor. Returns the
     /// reservation index.
@@ -1331,6 +1426,7 @@ impl SlotScheduler {
         launch_spec: LaunchSpec,
         rollback: Option<LaunchSpec>,
         rejected_tune: Option<Tune>,
+        held_reserve_bytes: u64,
     ) -> usize {
         let fallback = provisional.clone();
         // Retained for watchdog re-probes (S-05) after the launch
@@ -1373,6 +1469,7 @@ impl SlotScheduler {
             launch: launch_spec,
             rollback,
             rejected_tune,
+            held_reserve_bytes,
         });
         // Detached starter owns the real supervisor on a dedicated
         // current-thread runtime thread (the supervisor is `!Send`:
@@ -1516,6 +1613,8 @@ impl SlotScheduler {
         self.slots[index].pending = false;
         let failed_tune = self.slots[index].tune.clone();
         let rollback = self.slots[index].rollback.take();
+        let was_rollback = self.slots[index].rejected_tune.is_some();
+        self.slots[index].held_reserve_bytes = 0;
         match outcome.result {
             Ok(()) => {
                 // Success clears the breaker (S-03).
@@ -1530,7 +1629,9 @@ impl SlotScheduler {
                     "starter outcome sync refused",
                 );
                 if let Some(now_ms) = stamp_ms {
-                    slot.pinned = false;
+                    if !was_rollback {
+                        slot.pinned = false;
+                    }
                     slot.last_used_at_unix_ms = now_ms;
                 }
                 self.slots[index].slot = slot.clone();
@@ -1632,7 +1733,8 @@ impl SlotScheduler {
             need,
             now_ms,
         ) {
-            Ok((health_url, readiness_url, command, provisional)) => {
+            Ok((health_url, readiness_url, command, mut provisional)) => {
+                provisional.pinned = old.pinned;
                 let tune = old.tune.clone();
                 let sentinel = tune.launch.sentinel;
                 let engine = old.recipe.engine;
@@ -1651,6 +1753,7 @@ impl SlotScheduler {
                     old,
                     None,
                     Some(failed_tune),
+                    0,
                 );
             }
             Err(error) => warn!(
@@ -2452,7 +2555,9 @@ impl SlotScheduler {
             .iter()
             .filter(|managed| Some(managed.slot.id.as_str()) != exclude_slot_id)
             .fold(0_u64, |total, managed| {
-                total.saturating_add(managed.slot.estimated_ram_bytes)
+                total
+                    .saturating_add(managed.slot.estimated_ram_bytes)
+                    .saturating_add(managed.held_reserve_bytes)
             })
     }
 
@@ -2464,7 +2569,9 @@ impl SlotScheduler {
             .filter(|managed| Some(managed.slot.id.as_str()) != exclude_slot_id)
             .filter(|managed| managed.slot.pinned || managed.users > 0 || managed.pending)
             .fold(0_u64, |total, managed| {
-                total.saturating_add(managed.slot.estimated_ram_bytes)
+                total
+                    .saturating_add(managed.slot.estimated_ram_bytes)
+                    .saturating_add(managed.held_reserve_bytes)
             })
     }
 
@@ -4034,9 +4141,11 @@ mod tests {
                 image: None,
                 health_timeout: Duration::from_secs(1),
                 health_interval: Duration::from_millis(10),
+                pinned: false,
             },
             rollback: None,
             rejected_tune: None,
+            held_reserve_bytes: 0,
         });
         let before = retained_snapshot(&scheduler);
 
@@ -6526,6 +6635,7 @@ mod tests {
         )
         .await
         .expect("base load");
+        scheduler.pin("tuned", true).expect("pin base slot");
         let bad = Tune {
             context_length: 65_536,
             ..base
@@ -6566,6 +6676,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert_eq!(rolled_back.recipe_id, "test/tuned");
+        assert!(rolled_back.pinned, "rollback must preserve the slot pin");
         {
             let builds = recorded.lock().expect("builds");
             // Recorded adapter builds: base + rollback (the failing
@@ -6604,5 +6715,98 @@ mod tests {
         );
         unload_all(&mut scheduler).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn replacement_pending_reserves_rollback_capacity() {
+        // S-27 review fix: while a replacement is pending, reserve
+        // max(replacement, rollback) so an intervening load cannot
+        // consume the capacity a rollback would need.
+        let (base_port, base_server) = spawn_health_server().await;
+        let (new_port, gate, new_server) = spawn_gated_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let base_tune = tune();
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &recipe("tuned", 20.0),
+            &base_tune,
+            t0,
+            base_port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("base 20 GiB load");
+        let changed = Tune {
+            context_length: 65_536,
+            ..base_tune.clone()
+        };
+        // Replacement estimate 10 GiB, rollback 20 GiB: 10 GiB of the
+        // released capacity stays reserved until startup settles.
+        let started = scheduler
+            .begin_load(
+                "tuned",
+                &recipe("tuned", 10.0),
+                &changed,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                new_port,
+                ExecutionMode::Native,
+                None,
+                t0 + 1_000,
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect("replacement begin");
+        assert!(matches!(started, BeginLoad::Pending));
+        // 15 GiB cannot fit alongside the reserved 20 GiB.
+        let error = load_recipe_result_with_tune(
+            &mut scheduler,
+            "b",
+            &recipe("b", 15.0),
+            &base_tune,
+            t0 + 2_000,
+            base_port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("intervening load must not consume rollback reserve");
+        assert!(
+            matches!(error, RuntimeError::BudgetExceeded { .. }),
+            "got {error:?}"
+        );
+        gate.release();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "tuned" && slot.state == SlotState::Running)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "replacement did not reach Running"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Surplus released after success: 10 (tuned) + 15 (b) = 25 fits.
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "b",
+            &recipe("b", 15.0),
+            &base_tune,
+            t0 + 3_000,
+            base_port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("load after replacement settles");
+        unload_all(&mut scheduler).await;
+        base_server.abort();
+        new_server.abort();
     }
 }

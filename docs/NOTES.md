@@ -4774,3 +4774,15 @@ Commands run locally (trimmed):
   the old context 32768 slot is respawned and reaches `Running`; a
   repeat request with the same failing tune is served by the restored
   slot with zero additional builds.
+- Rollback capacity reserve: while a replacement is pending, the
+  scheduler holds `held_reserve_bytes` so total accounting is
+  `max(replacement, rollback)` until startup settles; the surplus is
+  released on success. New test
+  `replacement_pending_reserves_rollback_capacity` proves an
+  intervening 15 GiB load is refused while a 10 GiB replacement of a
+  20 GiB slot is pending, then succeeds after success releases the
+  surplus.
+- Pin preservation: `LaunchSpec` captures `pinned`; replacement and
+  rollback provisionals inherit the old slot's pin, and rollback
+  completion does not clear it. Rollback test pins the base slot and
+  asserts the restored slot remains pinned.
