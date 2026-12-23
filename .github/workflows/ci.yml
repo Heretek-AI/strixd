@@ -219,6 +219,79 @@ jobs:
             grep -Fq "systemctl" "$RUNNER_TEMP/pkg/deb-control/$script"
             echo "deb $script: present, drives systemctl"
           done
+          # PR #111 review: deb start/stop must route through the
+          # policy-rc.d-aware helper when present (direct systemctl
+          # bypasses an operator denial); the systemctl fallback
+          # stays for rpm hosts without the helper.
+          grep -Fq "deb-systemd-invoke restart strixd.service" "$RUNNER_TEMP/pkg/deb-control/postinst"
+          grep -Fq "deb-systemd-invoke start strixd.service" "$RUNNER_TEMP/pkg/deb-control/postinst"
+          grep -Fq "deb-systemd-invoke stop strixd.service" "$RUNNER_TEMP/pkg/deb-control/prerm"
+          grep -Fq "systemctl start strixd.service" "$RUNNER_TEMP/pkg/deb-control/postinst"
+          grep -Fq "systemctl stop strixd.service" "$RUNNER_TEMP/pkg/deb-control/prerm"
+          echo "deb maintainer scripts: policy-aware helper routing present, systemctl fallback kept"
+          # PR #111 review (systemd minimum): the unit sets the
+          # directory env vars explicitly and documents >= 244,
+          # and the README EnvironmentFile example carries no
+          # inline comment (systemd only ignores lines whose
+          # first character is #).
+          grep -Fq "Environment=STATE_DIRECTORY=/var/lib/strixd" packaging/strixd.service
+          grep -Fq "Environment=CONFIGURATION_DIRECTORY=/etc/strixd" packaging/strixd.service
+          grep -Fq "systemd ≥ 244" README.md
+          if grep -Eq 'EnvironmentFile=/etc/strixd/strixd\.env[[:space:]]+#' README.md; then
+            echo "ERROR: README EnvironmentFile example has an inline comment systemd would treat as a filename" >&2
+            exit 1
+          fi
+          # PR #111 review round 3+4 (migration runbook): snapshot in
+          # a private temp dir from the XDG-effective source guarded
+          # by an existence test; .backup fed on stdin with .bail on
+          # and a dot-command-escaped path (argv/.backup-string forms
+          # break on whitespace in TMPDIR); fail-fast before removal;
+          # destination backup glob expanded inside sudo sh -c into a
+          # rollback dir outside \$snapdir; ownership via sudo stat
+          # -Lc %u/%g (dereferenced numeric IDs, not the symlink's);
+          # config source via the CLI XDG_CONFIG_HOME rule.
+          grep -Fq 'src="${XDG_DATA_HOME:-$HOME/.local/share}/strixd/strixd.db"' README.md
+          grep -Fq 'test -f "$src"' README.md
+          grep -Fq 'snapdir="$(mktemp -d)"' README.md
+          grep -Fq "printf '.bail on\\n.backup %s\\n' \"\$snapq\" | sqlite3 \"\$src\" || exit 1" README.md
+          grep -Fq 'test -s "$snap"' README.md
+          grep -Fq 'destbak="$(mktemp -d)"' README.md
+          grep -Fq "for f in /var/lib/strixd/strixd.db*; do [ -e \"\$f\" ] || continue; cp -a \"\$f\" \"\$1/\" || exit 1; done" README.md
+          grep -Fq "destination backup failed; keeping \$destbak, not removing anything" README.md
+          grep -Fq "install failed; keep \$snapdir and do not start the service" README.md
+          grep -Fq '/var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm' README.md
+          grep -Fq 'sudo stat -Lc %u /var/lib/strixd' README.md
+          grep -Fq 'sudo stat -Lc %g /var/lib/strixd' README.md
+          grep -Fq 'cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"' README.md
+          grep -Fq 'test -f "$cfg"' README.md
+          if grep -Fq 'sqlite3 ~/.local/share/strixd/strixd.db' README.md; then
+            echo "ERROR: README migration backup ignores \$XDG_DATA_HOME (CLI uses it ahead of ~/.local/share)" >&2
+            exit 1
+          fi
+          if grep -Fq '".backup /tmp/strixd.db"' README.md; then
+            echo "ERROR: README migration snapshot goes to a world-accessible path instead of a mktemp -d directory" >&2
+            exit 1
+          fi
+          if grep -Fq 'sqlite3 "$src" ".backup' README.md; then
+            echo "ERROR: README .backup as a command-string argument breaks on whitespace in the snapshot path (use stdin + .bail on)" >&2
+            exit 1
+          fi
+          if grep -Fq 'sudo cp -a /var/lib/strixd/strixd.db*' README.md; then
+            echo "ERROR: README destination backup glob expands in the unprivileged shell (use sudo sh -c)" >&2
+            exit 1
+          fi
+          if grep -Fq "sudo sh -c 'cp -a /var/lib/strixd/strixd.db* \"\$1/\"' _ \"\$destbak\"" README.md; then
+            echo "ERROR: README destination backup is ungated (rm would run after a failed cp) and fails fresh installs" >&2
+            exit 1
+          fi
+          if grep -Eq 'stat -c %(U|G) /var/lib/strixd' README.md; then
+            echo "ERROR: README ownership lookup reads the /var/lib/strixd symlink itself (use sudo stat -Lc %u/%g)" >&2
+            exit 1
+          fi
+          if grep -Fq '~/.config/strixd/config.toml /etc/strixd/config.toml' README.md; then
+            echo "ERROR: README config source ignores \$XDG_CONFIG_HOME (CLI uses it ahead of ~/.config)" >&2
+            exit 1
+          fi
 
           echo "== .rpm file list"
           rpm -qpl "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-list.txt"
