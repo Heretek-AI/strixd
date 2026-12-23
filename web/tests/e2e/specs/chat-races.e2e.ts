@@ -478,3 +478,143 @@ test("handoff prompt appears in the selector while the prompts list is held", as
   await releaseHeld(heldPrompts, [promptRecord("prompt-smoke-1", "Answer briefly.")]);
   await expect(page.getByLabel("System prompt")).toHaveValue("prompt-smoke-1");
 });
+
+test("sidebar selection supersedes a held New chat creation", async ({ page }) => {
+  const heldCreates: Route[] = [];
+  await holdChatCreates(page, heldCreates, twoChatRecords());
+
+  await page.goto("/#/chat");
+  await expect(page.getByText("Smoke chat")).toBeVisible();
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  // Route id unchanged (still #/chat): only the selection moved.
+  await page.getByRole("button", { name: /Second chat/ }).click();
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/chat$/);
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+});
+
+test("navigating A to B and back to A still supersedes a held New chat creation", async ({
+  page,
+}) => {
+  const heldCreates: Route[] = [];
+  await holdChatCreates(page, heldCreates, twoChatRecords());
+
+  await page.goto("/#/chat/chat-smoke-1");
+  await expect(page.getByRole("button", { name: /Smoke chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  await switchToSecondChat(page);
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-smoke-1";
+  });
+  await expect(page.getByRole("button", { name: /Smoke chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/chat\/chat-smoke-1$/);
+  await expect(page.getByRole("button", { name: /Smoke chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+});
+
+test("prompt-only navigation supersedes a held New chat creation", async ({ page }) => {
+  const heldCreates: Route[] = [];
+  await holdChatCreates(page, heldCreates, twoChatRecords());
+
+  await page.goto("/#/chat");
+  await expect(page.getByText("Smoke chat")).toBeVisible();
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  // Route chat id stays undefined; only the prompt param arrives.
+  await page.evaluate(() => {
+    window.location.hash = "#/chat?prompt=prompt-smoke-1";
+  });
+  await expect(page.getByLabel("System prompt")).toHaveValue("prompt-smoke-1");
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/chat\?prompt=prompt-smoke-1$/);
+  await expect(page.getByLabel("System prompt")).toHaveValue("prompt-smoke-1");
+});
+
+test("first-send creation superseded by navigation to an unresolved route chat", async ({
+  page,
+  mockApi,
+}) => {
+  mockApi.injectedFailurePatterns.push("**/api/v1/chats");
+  const heldCreates: Route[] = [];
+  await page.route("**/api/v1/chats", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { message: "chats list unavailable", type: "smoke_mock", code: "smoke_injected" },
+        }),
+      });
+      return;
+    }
+    if (method === "POST") {
+      heldCreates.push(route);
+      return;
+    }
+    await route.fallback();
+  });
+  const heldDetail: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
+
+  await page.goto("/#/chat");
+  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("create then navigate");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  // Newer navigation: route selection stays unresolved (the list
+  // failed), so no selection callback bumps the generation. The
+  // prompt param makes the epoch bump observable: the held detail
+  // fetch disables New chat once the new props have rendered.
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-second?prompt=prompt-smoke-1";
+  });
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toBeDisabled();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }),
+  );
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "create then navigate"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/chat\/chat-second\?prompt=prompt-smoke-1$/);
+
+  await releaseHeld(heldDetail, promptRecord("prompt-smoke-1", "Answer briefly."));
+});

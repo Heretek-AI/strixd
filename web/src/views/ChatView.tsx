@@ -285,16 +285,22 @@ async function finishChatSend(params: {
   return null;
 }
 
-/// Ownership predicate for a New chat creation: the view must
-/// still be mounted AND no newer route navigation may have
-/// intervened (same-view navigation keeps ChatView mounted, so
-/// mounted alone does not settle ownership).
+/// Ownership predicate for a creation operation: the view must
+/// still be mounted AND the selection epoch must be unchanged.
+/// The epoch is monotonic (sidebar selections and any route-id
+/// or prompt-param change bump it), so returning to a previously
+/// captured route id cannot revive a superseded operation —
+/// unlike comparing route ids, which A -> B -> A defeats.
+function isEpochUnchanged(input: { currentEpoch: number; capturedEpoch: number }): boolean {
+  return input.currentEpoch === input.capturedEpoch;
+}
+
 function isCurrentNewChatOperation(input: {
   mounted: boolean;
-  currentRouteChatId?: string;
-  capturedRouteChatId?: string;
+  currentEpoch: number;
+  capturedEpoch: number;
 }): boolean {
-  return input.mounted && input.currentRouteChatId === input.capturedRouteChatId;
+  return input.mounted && isEpochUnchanged(input);
 }
 
 /// New-chat creation (S-22 guards): held while a `?prompt=`
@@ -622,7 +628,7 @@ export function ChatView({
   const generationRef = useRef(0);
   const appliedPromptRef = useRef<string | null>(null);
   const mountedRef = useRef(false);
-  const routeChatIdRef = useRef(routeChatId);
+  const selectionEpochRef = useRef(0);
   const selectedChatIdRef = useRef("");
   // Navigating away mid-generation aborts the stream and
   // invalidates the generation, so no further saves/setState or
@@ -637,13 +643,20 @@ export function ChatView({
     };
   }, []);
 
-  // Same-view navigation (#/chat/A -> #/chat/B) keeps this view
-  // mounted, so in-flight New chat creations key their ownership
-  // on the route id captured at click time (routeChatIdRef): any
-  // route-id change supersedes them.
+  // Selection epoch: bumped by any route-id or prompt-param
+  // change (including prompt-only navigation, where the route
+  // chat id is unchanged). Sidebar selections bump it in their
+  // handler. In-flight creations capture it at start and are
+  // superseded by any later bump, even if the route id later
+  // returns to the captured value.
+  const seenRouteRef = useRef({ routeChatId, promptParamId });
   useEffect(() => {
-    routeChatIdRef.current = routeChatId;
-  }, [routeChatId]);
+    const seen = seenRouteRef.current;
+    if (seen.routeChatId !== routeChatId || seen.promptParamId !== promptParamId) {
+      seenRouteRef.current = { routeChatId, promptParamId };
+      selectionEpochRef.current += 1;
+    }
+  }, [routeChatId, promptParamId]);
 
   // Route navigation to a DIFFERENT chat gets the same generation
   // invalidation + display cleanup as sidebar selection; adopting
@@ -766,15 +779,15 @@ export function ChatView({
 
   async function onNewChat() {
     setChatError(null);
-    const capturedRouteChatId = routeChatIdRef.current;
+    const capturedEpoch = selectionEpochRef.current;
     const error = await performNewChat({
       routeAlias,
       promptApplyPending,
       isCurrent: () =>
         isCurrentNewChatOperation({
           mounted: mountedRef.current,
-          currentRouteChatId: routeChatIdRef.current,
-          capturedRouteChatId,
+          currentEpoch: selectionEpochRef.current,
+          capturedEpoch,
         }),
       onCreated: (chatId) => {
         selectedChatIdRef.current = chatId;
@@ -826,6 +839,7 @@ export function ChatView({
       return;
     }
     const generation = ++generationRef.current;
+    const creationEpoch = selectionEpochRef.current;
     const submittedDraft = draft;
     setChatError(null);
     setSending(true);
@@ -846,10 +860,21 @@ export function ChatView({
         onChatCreated: (chatId) => {
           activeChatId = chatId;
           // Scoped: only adopt the new chat if this generation is
-          // still the selected one (no stale switch mid-send).
-          // Unmount bumps the generation, so a late createChat
-          // completion cannot navigate either.
-          if (generationRef.current === generation) {
+          // still the selected one (no stale switch mid-send) and
+          // no newer selection/navigation intervened (the epoch
+          // is bumped by route changes even while list selection
+          // is still waiting, unlike the generation). Unmount
+          // bumps the generation, so a late createChat completion
+          // after unmount is rejected by the same check. Our own
+          // adoption below changes the route afterwards, which
+          // preserves the live generation via selectedChatIdRef.
+          if (
+            generationRef.current === generation &&
+            isEpochUnchanged({
+              currentEpoch: selectionEpochRef.current,
+              capturedEpoch: creationEpoch,
+            })
+          ) {
             selectedChatIdRef.current = chatId;
             setSelectedChatId(chatId);
             markRouteChatApplied(chatId);
@@ -941,6 +966,7 @@ export function ChatView({
           onNewChat={onNewChat}
           onSelectChat={(id) => {
             generationRef.current += 1;
+            selectionEpochRef.current += 1;
             selectedChatIdRef.current = id;
             setSelectedChatId(id);
             setStreamingText("");
