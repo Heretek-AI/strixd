@@ -67,6 +67,37 @@ describe("isInjectedFailureConsoleError", () => {
   test("an unparseable resource URL is never exempt", () => {
     expect(isInjectedFailureConsoleError(TEXT_500, "not a url", ["**/**"])).toBe(false);
   });
+
+  // CodeRabbit PR #115 (round 2): the guard converter must mirror
+  // Playwright's glob semantics (playwright-core globToRegexPattern):
+  // `{a,b}` is alternation and `?` is a LITERAL char, not a wildcard.
+  test("brace alternatives match like Playwright registration", () => {
+    const pattern = ["**/api/v1/{doctor,slots}"];
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, pattern)).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/slots`, pattern)).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts`, pattern)).toBe(false);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, [])).toBe(false);
+  });
+
+  test("? is a literal, not a single-char wildcard", () => {
+    const pattern = ["**/api/v1/s?ots"];
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/s?ots`, pattern)).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/slots`, pattern)).toBe(false);
+  });
+
+  test("invalid brace patterns never match (Playwright rejects them)", () => {
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, [
+        "**/api/v1/{doctor,{slots}}",
+      ]),
+    ).toBe(false);
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, ["**/api/v1/doctor}"]),
+    ).toBe(false);
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, ["**/api/v1/{doctor"]),
+    ).toBe(false);
+  });
 });
 
 describe("assertGuardClean (negative control)", () => {

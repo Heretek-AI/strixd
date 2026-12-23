@@ -112,8 +112,20 @@ that 500's Chromium resource report.
    method + path/segments, return the `src/api.ts`-typed shape).
 2. If a view now calls it during an existing spec, no spec change
    is needed — the unmocked guard will tell you if you missed one.
-3. To vary a payload per spec, pass `overrides` when calling
-   `installMockApi` directly instead of using the fixture.
+3. To vary a payload per spec, extend the fixture **locally in
+   that spec file** so overrides and the auto-guard share ONE
+   handle — declare a fixture named `mockApi` that calls
+   `installMockApi(page, overrides)` once and provides that
+   handle (see the comment in `fixtures/test.ts`). Do **not**
+   call `installMockApi` a second time inside a test body: it
+   returns a new handle the automatic guard never asserts on, so
+   its `unmocked` list is invisible at teardown, and passing it
+   to `failRoute(..., { handle })` records the pattern on the
+   wrong handle — the guard (watching the fixture handle) then
+   collects the injected 500 and fails the spec. Passing the
+   fixture's original handle to `failRoute` avoids that 500
+   failure but still does not make the guard observe the second
+   handle's unmocked requests.
 
 ## Local setup
 

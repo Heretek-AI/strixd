@@ -16,36 +16,84 @@ export interface GuardCollector {
 const INJECTED_500_TEXT =
   /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/;
 
-function globToRegExpSource(pattern: string): string {
-  let source = "";
-  let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern.charAt(i);
-    if (ch === "*" && pattern.charAt(i + 1) === "*") {
-      // `**/` spans zero or more path segments; bare `**` any chars.
-      if (pattern.charAt(i + 2) === "/") {
-        source += "(?:.*/)?";
-        i += 3;
-      } else {
-        source += ".*";
-        i += 2;
+/// Port of Playwright's `globToRegexPattern` (playwright-core
+/// 1.66.1) for a pathname/URL target: `*` matches within a segment,
+/// `**` across segments (`**/` also matches zero segments), `{a,b}`
+/// is alternation (nested/unmatched braces throw, as Playwright
+/// does at registration — here the pattern simply never matches),
+/// `\` escapes the next char literally, and `?` is a LITERAL char
+/// (Playwright has no single-char wildcard).
+function globToRegExpSource(pattern: string): string | null {
+  const tokens: string[] = ["^"];
+  let inGroup = false;
+  const chars = [...pattern];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i] ?? "";
+    if (ch === "\\" && i + 1 < chars.length) {
+      tokens.push(escapeLiteral(chars[++i] ?? ""));
+      continue;
+    }
+    if (ch === "*") {
+      const charBefore = chars[i - 1];
+      let starCount = 1;
+      while (chars[i + 1] === "*") {
+        starCount++;
+        i++;
       }
-    } else if (ch === "*") {
-      source += "[^/]*";
-      i += 1;
-    } else if (ch === "?") {
-      source += "[^/]";
-      i += 1;
+      if (starCount > 1) {
+        if (chars[i + 1] === "/") {
+          tokens.push(charBefore === "/" ? "((.+/)|)" : "(.*/)");
+          i++;
+        } else {
+          tokens.push("(.*)");
+        }
+      } else {
+        tokens.push("([^/]*)");
+      }
+      continue;
+    }
+    if (ch === "{") {
+      if (inGroup) {
+        return null;
+      }
+      inGroup = true;
+      tokens.push("(");
+    } else if (ch === "}") {
+      if (!inGroup) {
+        return null;
+      }
+      inGroup = false;
+      tokens.push(")");
+    } else if (ch === "," && inGroup) {
+      tokens.push("|");
     } else {
-      source += /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-      i += 1;
+      tokens.push(escapeLiteral(ch));
     }
   }
-  return source;
+  if (inGroup) {
+    return null;
+  }
+  tokens.push("$");
+  return tokens.join("");
+}
+
+function escapeLiteral(ch: string): string {
+  // `?`/`*` must be escaped too: they reach here as literals (the
+  // caller handles real wildcards first), and an unescaped `?` would
+  // become a regex quantifier instead of matching a literal `?`.
+  return /[.+^${}()|[\]\\?*]/.test(ch) ? `\\${ch}` : ch;
 }
 
 function globMatches(pattern: string, value: string): boolean {
-  return new RegExp(`^${globToRegExpSource(pattern)}$`).test(value);
+  const source = globToRegExpSource(pattern);
+  if (source === null) {
+    return false;
+  }
+  try {
+    return new RegExp(source).test(value);
+  } catch {
+    return false;
+  }
 }
 
 /// Narrow exemption predicate (exported for unit tests): Chromium's
@@ -72,6 +120,10 @@ export function isInjectedFailureConsoleError(
   } catch {
     return false;
   }
+  // Match the pathname first (the usual `**/api/v1/...` shape), then
+  // the full URL string — Playwright globs test against the full
+  // URL, so a literal `?` in a pattern (a query separator in a URL)
+  // is only visible there.
   return injectedFailurePatterns.some(
     (pattern) => globMatches(pattern, pathname) || globMatches(pattern, resourceUrl),
   );
