@@ -4935,3 +4935,29 @@ Commands run locally (trimmed):
 - Tests: sysfs pair selection; assessor unknown/parity,
   fits/tight/exceeds boundaries; live-pressure plan flipping
   fits→shortfall; gateway unknown-verdict wiring test.
+
+## S-33 (#57) — streaming stall guard (idle + total, distinct from read timeout)
+
+- Semantics pinned by unit tests first: reqwest's 30s
+  `read_timeout` (S-06 budget) is per-read idle — a slow-drip
+  stream with gaps under the bound completes however long it
+  runs. The S-33 guard mirrors that: idle bound applies only
+  AFTER the first chunk (first-byte latency stays the read
+  timeout's job), optional total bounds whole-stream lifetime.
+- Config: `stream_idle_timeout_secs` (default 300 via the
+  budget module's health-timeout constant, Hal0 parity) and
+  `stream_total_timeout_secs` (default 0 = off), both
+  restart-required settings wired CLI -> `GatewayState`
+  builders. Zero idle disables the idle bound.
+- Implementation: `stall_guarded_stream` wraps streamed
+  successes in the OpenAI proxy, the Anthropic native
+  passthrough, and the Anthropic translated output. On stall
+  it yields one `TimedOut` error item and ends the body
+  (warn-logged with slot/bound/idle/total durations), which
+  drops the slot guard + admission permit via the existing
+  closure-capture holds. Error-status bodies forward verbatim
+  unguarded, as before.
+- Tests: guard unit tests (drip completes, idle gap terminates
+  with `TimedOut` then EOF) and a handler test (held stream
+  tail terminates promptly with an error item under a 150ms
+  idle bound).

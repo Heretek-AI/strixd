@@ -343,6 +343,55 @@ async fn chat_completion_admission_sheds_over_cap_while_stream_holds_permit() {
 }
 
 #[tokio::test]
+async fn chat_completion_stream_stall_guard_terminates_idle_stream() {
+    // S-33: with a short idle bound, a held stream tail (mock
+    // never releases) terminates the body with an error instead
+    // of hanging; the slot guard + admission permit drop with it.
+    let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
+    let backend = backend_for(&mock, Engine::LlamaCpp);
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new())
+        .with_stream_idle_timeout(std::time::Duration::from_millis(150));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "test-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("stream request");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut stream = response.bytes_stream();
+    let mut text = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !text.contains("\n\n") {
+            let chunk = stream.next().await.expect("stream chunk")?;
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        Ok::<(), reqwest::Error>(())
+    })
+    .await
+    .expect("first frame arrives before the stall")
+    .expect("first frame bytes");
+    assert!(text.contains("\"hel\""), "first frame missing hel: {text}");
+
+    let stalled = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("stall termination must be prompt")
+        .expect("stream must yield an item");
+    assert!(
+        stalled.is_err(),
+        "idle stall must terminate with an error item: {stalled:?}"
+    );
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
 async fn unknown_model_returns_openai_404() {
     let state = loopback_state(
         vec![test_route("test-model")],

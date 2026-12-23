@@ -208,6 +208,21 @@ pub struct StrixdConfig {
     /// `0` (default) disables idle eviction.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub idle_ttl_secs: u64,
+    /// Streaming idle timeout in seconds (S-33): max gap
+    /// between chunks after the first chunk of a streamed
+    /// response (Hal0 parity default 300s). `0` = no idle bound.
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
+    /// Streaming total timeout in seconds (S-33): hard cap on
+    /// one streamed response's lifetime. `0` (default) = off.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub stream_total_timeout_secs: u64,
+}
+
+fn default_stream_idle_timeout_secs() -> u64 {
+    // Hal0 parity idle bound; single-sourced from the lifecycle
+    // budget module (S-06) so the numbers cannot drift.
+    budget::HEALTH_TIMEOUT_S
 }
 
 // Serde `skip_serializing_if` predicate: signature must take
@@ -229,6 +244,8 @@ impl Default for StrixdConfig {
             memory_budget: default_memory_budget(),
             tier_store: default_tier_store(),
             idle_ttl_secs: 0,
+            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            stream_total_timeout_secs: 0,
         }
     }
 }
