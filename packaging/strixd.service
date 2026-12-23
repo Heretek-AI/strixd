@@ -21,18 +21,29 @@ RestartSec=3
 # /var/lib/strixd and /etc/strixd for the runtime user and export
 # $STATE_DIRECTORY / $CONFIGURATION_DIRECTORY, which strixd serve
 # honors ahead of the XDG/HOME user-mode paths (a DynamicUser
-# service has no HOME).
+# service has no usable HOME).
+#
+# Minimum systemd: 244 (see README). The man page annotates
+# $STATE_DIRECTORY / $CONFIGURATION_DIRECTORY "Added in version
+# 244" (the 240 NEWS entry introduced the directory env vars;
+# either way 237 does not export them, and the CLI would fall
+# back to HOME-based paths under this hardening). The explicit
+# Environment= lines below duplicate the paths the directory
+# directives define: same values, so whichever source wins on a
+# given systemd gives identical paths. Keep them in sync with
+# StateDirectory=/ConfigurationDirectory=.
 User=strixd
 Group=strixd
 DynamicUser=yes
 StateDirectory=strixd
 ConfigurationDirectory=strixd
+Environment=STATE_DIRECTORY=/var/lib/strixd
+Environment=CONFIGURATION_DIRECTORY=/etc/strixd
 
 # GPU device access: /dev/kfd and /dev/dri/renderD* are group
 # render/video (this is why PrivateDevices= is deliberately NOT
 # set — it would hide the GPU nodes). The group names exist on
-# systemd systems; DynamicUser + SupplementaryGroups needs
-# systemd >= 237.
+# systemd systems.
 SupplementaryGroups=render video
 
 # Hardening (defense in depth, kept functional): the filesystem

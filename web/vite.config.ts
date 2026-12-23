@@ -23,16 +23,22 @@ export default defineConfig(({ mode }) => {
   // Fail at config load (not mid-request) on a malformed target:
   // Vite's proxy would otherwise crash the dev server on the
   // first proxied request with an opaque TypeError.
+  let targetUrl: URL;
   try {
-    const parsed = new URL(apiTarget);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`unsupported protocol ${parsed.protocol}`);
+    targetUrl = new URL(apiTarget);
+    if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+      throw new Error(`unsupported protocol ${targetUrl.protocol}`);
     }
   } catch {
     throw new Error(
       `Invalid VITE_API_TARGET: ${JSON.stringify(apiTarget)} (expected an http(s) URL, e.g. http://127.0.0.1:8080)`,
     );
   }
+  // Pass the normalized href to the proxies: abbreviated forms
+  // that `new URL` accepts (e.g. `http:localhost:8080`) parse to
+  // a different href, and Vite's legacy proxy URL parser would
+  // lose host/port on the raw string.
+  const target = targetUrl.href;
   return {
     plugins: [react(), tailwindcss(), versionHtmlPlugin(appVersion)],
     resolve: {
@@ -43,16 +49,18 @@ export default defineConfig(({ mode }) => {
     server: {
       proxy: {
         "/api": {
-          target: apiTarget,
+          target,
           changeOrigin: true,
-          // `secure` only gates TLS verification: off for the plain
-          // loopback http default, on (verify) for an https target.
-          secure: apiTarget.startsWith("https://"),
+          // `secure` gates TLS certificate verification; keep it
+          // on unconditionally (a case-sensitive `"https://"`
+          // prefix check silently disabled verification for
+          // `HTTPS://…` targets). Plain-http targets ignore it.
+          secure: true,
         },
         "/v1": {
-          target: apiTarget,
+          target,
           changeOrigin: true,
-          secure: apiTarget.startsWith("https://"),
+          secure: true,
         },
       },
     },

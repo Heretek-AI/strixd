@@ -22,7 +22,9 @@ SCRIPT = REPO_ROOT / "scripts" / "check-gate-report.py"
 NOW = "2026-12-21T12:00:00+00:00"
 
 
-def run_checker(document, *extra_args: str) -> subprocess.CompletedProcess:
+def run_checker(
+    document, *extra_args: str, now: str = NOW
+) -> subprocess.CompletedProcess:
     text = document if isinstance(document, str) else json.dumps(document)
     with tempfile.NamedTemporaryFile(
         "w", suffix=".json", delete=False, encoding="utf-8"
@@ -31,7 +33,7 @@ def run_checker(document, *extra_args: str) -> subprocess.CompletedProcess:
         path = handle.name
     try:
         return subprocess.run(
-            [sys.executable, str(SCRIPT), path, "--now", NOW, *extra_args],
+            [sys.executable, str(SCRIPT), path, "--now", now, *extra_args],
             capture_output=True,
             text=True,
             check=False,
@@ -219,6 +221,33 @@ class WrapperShapeTests(unittest.TestCase):
         result = run_checker({"hello": "world"})
         self.assertEqual(result.returncode, 1)
 
+    def test_fresh_but_shapeless_document_fails(self):
+        # Regression (S-15 review): a document with only a fresh
+        # evaluated_at has no rows in either shape. It must fail on
+        # shape, not pass on freshness alone -- even (especially)
+        # when a required check is named.
+        document = {"evaluated_at": "2026-12-21T11:00:00+00:00"}
+        result = run_checker(document, "--require", "cargo-test")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unrecognized", result.stderr)
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+
+    def test_epoch_now_string_accepted(self):
+        # Regression (S-15 review): --help promises epoch seconds,
+        # but CLI values arrive as strings; "1797854400" is
+        # 2026-12-21T12:00:00Z, exactly NOW.
+        result = run_checker(wrapper(good_rows()), now="1797854400")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_epoch_now_string_still_enforces_freshness(self):
+        # 1797768000 == 2026-12-20T12:00:00Z: the good wrapper's
+        # evaluated_at (2026-12-21T11:00:00Z) is then >5m in the
+        # future, so the epoch path must reach the freshness checks.
+        result = run_checker(wrapper(good_rows()), now="1797768000")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("future", result.stderr)
+
     def test_stdin_input(self):
         document = json.dumps(wrapper(good_rows()))
         result = subprocess.run(
@@ -310,6 +339,33 @@ class SiblingShapeTests(unittest.TestCase):
         )
         result = run_checker(document, "--require", "cargo-test")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_sibling_fail_with_wrapper_fields_cannot_bypass(self):
+        # Regression (S-15 review): wrapper rows/summary grafted
+        # onto a sibling document must not short-circuit synthesis
+        # of the sibling's explicit "fail" result. The mixed shape
+        # is rejected outright, so --require runner cannot pass.
+        document = self.sibling(
+            result="fail",
+            runner_id="runner",
+            rows=[{"name": "runner", "status": "pass"}],
+            summary={"total": 1, "pass": 1},
+        )
+        result = run_checker(document, "--require", "runner")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("wrapper fields", result.stderr)
+
+    def test_sibling_pass_with_wrapper_fields_rejected(self):
+        # The mixed shape is ambiguous regardless of result: reject
+        # it rather than guessing which field set is authoritative.
+        document = self.sibling(
+            result="pass",
+            rows=[{"name": "cargo-test", "status": "pass"}],
+            summary={"total": 1, "pass": 1},
+        )
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("wrapper fields", result.stderr)
 
     def test_sibling_metrics_checks_skipped_required_fails(self):
         document = self.sibling(

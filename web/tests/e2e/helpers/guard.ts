@@ -13,7 +13,162 @@ export interface GuardCollector {
   disableAutoAssert(): void;
 }
 
-export function attachGuard(page: Page, baseOrigin: string): GuardCollector {
+const INJECTED_500_TEXT =
+  /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/;
+
+/// Port of Playwright's `globToRegexPattern` (playwright-core
+/// 1.66.1) for a pathname/URL target: `*` matches within a segment,
+/// `**` across segments (`**/` also matches zero segments), `{a,b}`
+/// is alternation (nested/unmatched braces throw, as Playwright
+/// does at registration — here the pattern simply never matches),
+/// `\` escapes the next char literally, and `?` is a LITERAL char
+/// (Playwright has no single-char wildcard).
+interface GlobScan {
+  chars: string[];
+  index: number;
+  inGroup: boolean;
+}
+
+/// Token for a `*`/`**` run starting at `scan.index` (Playwright: a
+/// lone `*` stays in-segment; `**` crosses segments, and `**/`
+/// also matches zero segments when preceded by `/`).
+function starToken(scan: GlobScan): string {
+  const charBefore = scan.chars[scan.index - 1];
+  let starCount = 1;
+  while (scan.chars[scan.index + 1] === "*") {
+    starCount++;
+    scan.index++;
+  }
+  if (starCount === 1) {
+    return "([^/]*)";
+  }
+  if (scan.chars[scan.index + 1] === "/") {
+    scan.index++;
+    return charBefore === "/" ? "((.+/)|)" : "(.*/)";
+  }
+  return "(.*)";
+}
+
+/// Token for one non-star char; returns null for an invalid brace
+/// (nested `{`, unmatched `}`, or — checked by the caller — an
+/// unclosed group), mirroring Playwright's registration errors.
+function charToken(scan: GlobScan, ch: string): string | null {
+  if (ch === "{") {
+    if (scan.inGroup) {
+      return null;
+    }
+    scan.inGroup = true;
+    return "(";
+  }
+  if (ch === "}") {
+    if (!scan.inGroup) {
+      return null;
+    }
+    scan.inGroup = false;
+    return ")";
+  }
+  if (ch === "," && scan.inGroup) {
+    return "|";
+  }
+  return escapeLiteral(ch);
+}
+
+function globToRegExpSource(pattern: string): string | null {
+  const tokens: string[] = ["^"];
+  const scan: GlobScan = { chars: [...pattern], index: 0, inGroup: false };
+  while (scan.index < scan.chars.length) {
+    const ch = scan.chars[scan.index] ?? "";
+    if (ch === "\\" && scan.index + 1 < scan.chars.length) {
+      scan.index++;
+      tokens.push(escapeLiteral(scan.chars[scan.index] ?? ""));
+    } else if (ch === "*") {
+      tokens.push(starToken(scan));
+    } else {
+      const token = charToken(scan, ch);
+      if (token === null) {
+        return null;
+      }
+      tokens.push(token);
+    }
+    scan.index++;
+  }
+  return scan.inGroup ? null : `${tokens.join("")}$`;
+}
+
+function escapeLiteral(ch: string): string {
+  // `?`/`*` must be escaped too: they reach here as literals (the
+  // caller handles real wildcards first), and an unescaped `?` would
+  // become a regex quantifier instead of matching a literal `?`.
+  if (/[.+^${}()|[\]\\?*]/.test(ch)) {
+    return `\\${ch}`;
+  }
+  // Playwright parity (`literalToRegexPattern`): chars matching
+  // /[ "<>\u0080-\u{10ffff}]/u also match their percent-encoded form,
+  // since a request URL's pathname holds e.g. `caf%C3%A9`, never raw
+  // `é`. Playwright guards this with `char.isWellFormed()` (ES2024,
+  // absent from this repo's ES2022 lib); `encodeURIComponent` throws
+  // URIError on exactly the ill-formed (lone-surrogate) inputs that
+  // guard rejects, so try/catch is the equivalent guard here.
+  if (/[ "<>\u0080-\u{10ffff}]/u.test(ch)) {
+    try {
+      return `(?:${ch}|${encodeURIComponent(ch)})`;
+    } catch {
+      return ch;
+    }
+  }
+  return ch;
+}
+
+function globMatches(pattern: string, value: string): boolean {
+  const source = globToRegExpSource(pattern);
+  if (source === null) {
+    return false;
+  }
+  try {
+    return new RegExp(source).test(value);
+  } catch {
+    return false;
+  }
+}
+
+/// Narrow exemption predicate (exported for unit tests): Chromium's
+/// browser-generated 500 report is exempt ONLY when its resource
+/// matches a pattern a spec deliberately registered through
+/// `failRoute(..., { handle })` (recorded in the handle's
+/// `injectedFailurePatterns`, shared live with the collector).
+/// A pathname-only check could not tell an injected 500 from a
+/// real proxy/network 500 to the same `/api/v1/` or `/v1/` path,
+/// so no namespace prefix is exempt on its own. Any other console
+/// error — app `console.error` calls, 404s, unregistered 500s —
+/// is collected and trips the guard at teardown.
+export function isInjectedFailureConsoleError(
+  text: string,
+  resourceUrl: string,
+  injectedFailurePatterns: readonly string[],
+): boolean {
+  if (!INJECTED_500_TEXT.test(text)) {
+    return false;
+  }
+  let pathname: string;
+  try {
+    pathname = new URL(resourceUrl).pathname;
+  } catch {
+    return false;
+  }
+  // Match the pathname first (the usual `**/api/v1/...` shape), then
+  // the full URL string — Playwright globs test against the full
+  // URL, so a literal `?` in a pattern (a query separator in a URL)
+  // is only visible there.
+  return injectedFailurePatterns.some(
+    (pattern) => globMatches(pattern, pathname) || globMatches(pattern, resourceUrl),
+  );
+}
+
+export function attachGuard(
+  page: Page,
+  baseOrigin: string,
+  injectedFailurePatterns: readonly string[] = [],
+): GuardCollector {
   const collector: GuardCollector = {
     consoleErrors: [],
     pageErrors: [],
@@ -28,24 +183,7 @@ export function attachGuard(page: Page, baseOrigin: string): GuardCollector {
       return;
     }
     const text = message.text();
-    // Narrow allowlist: Chromium's own "Failed to load resource"
-    // report for a deliberately injected 500 (`failRoute`),
-    // bound to BOTH the exact message text AND an /api/v1/ or
-    // /v1/ pathname on the resource URL — a preview-server 500
-    // on a static asset cannot hide behind this. App
-    // `console.error` calls and other resource failures trip.
-    let resourcePath = "";
-    try {
-      resourcePath = new URL(message.location().url).pathname;
-    } catch {
-      resourcePath = "";
-    }
-    if (
-      /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/.test(
-        text,
-      ) &&
-      (resourcePath.startsWith("/api/v1/") || resourcePath.startsWith("/v1/"))
-    ) {
+    if (isInjectedFailureConsoleError(text, message.location().url, injectedFailurePatterns)) {
       return;
     }
     collector.consoleErrors.push(text);

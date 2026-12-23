@@ -82,6 +82,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import re
 import sys
 from collections import Counter
 
@@ -94,6 +95,9 @@ MAX_SKEW = datetime.timedelta(minutes=5)
 _STATUS_ALIASES = {"skipped": "skip"}
 _ROW_STATUSES = {"pass", "fail", "running", "skip", "deferred"}
 _SUMMARY_KEYS = {"total", "pass", "fail", "skip", "skipped", "deferred", "running"}
+# Bare epoch-seconds spelling (CLI --now values arrive as strings;
+# int/float values take the numeric branch in _parse_timestamp).
+_EPOCH_RE = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 
 
 def _normalize_status(value: object) -> str | None:
@@ -115,6 +119,12 @@ def _parse_timestamp(value: object) -> datetime.datetime | None:
     if not isinstance(value, str):
         return None
     candidate = value.strip()
+    if _EPOCH_RE.fullmatch(candidate):
+        try:
+            epoch = float(candidate) if "." in candidate else int(candidate)
+            return datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if candidate.endswith(("Z", "z")):
         candidate = candidate[:-1] + "+00:00"
     try:
@@ -156,15 +166,25 @@ def _named_checks(document: dict, errors: list[str]) -> list[dict]:
 
 
 def _collect_rows(document: dict, errors: list[str]) -> list[dict] | None:
-    """Return normalized rows, or None when the shape is unrecognized/invalid."""
-    if "rows" in document or "summary" in document:
-        rows = document.get("rows")
-        if not isinstance(rows, list):
-            errors.append("wrapper gate report: rows must be present and an array")
-            return None
-        return rows
+    """Return normalized rows, or None when the shape is unrecognized/invalid.
 
+    Every ``None`` path appends at least one error: ``check_report``
+    returns ``errors`` verbatim on ``None``, so an error-free ``None``
+    would pass on freshness alone and bypass every row/required check.
+    """
+    # Dispatch on the explicit sibling schema FIRST. A sibling
+    # document carrying wrapper fields (rows/summary) is ambiguous:
+    # taking the wrapper path would silently drop the sibling's
+    # explicit result (a "fail" could pass on wrapper rows alone),
+    # so reject the mixture instead. Ordinary wrapper reports
+    # (wrapper schema, or no schema) are unaffected.
     if document.get("schema") == SIBLING_SCHEMA:
+        if "rows" in document or "summary" in document:
+            errors.append(
+                "verified-gate report must not contain wrapper fields "
+                "(rows/summary); refusing ambiguous report shape"
+            )
+            return None
         runner_id = document.get("runner_id")
         result = document.get("result")
         if not isinstance(runner_id, str) or not runner_id:
@@ -178,6 +198,18 @@ def _collect_rows(document: dict, errors: list[str]) -> list[dict] | None:
             else []
         )
         return synthesized + named
+
+    if "rows" in document or "summary" in document:
+        rows = document.get("rows")
+        if not isinstance(rows, list):
+            errors.append("wrapper gate report: rows must be present and an array")
+            return None
+        return rows
+
+    errors.append(
+        "gate report shape unrecognized: expected wrapper rows/summary "
+        f"or schema {SIBLING_SCHEMA!r}"
+    )
     return None
 
 
