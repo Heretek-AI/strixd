@@ -8,6 +8,18 @@
 # again by this script — that is the documented fresh-install
 # behavior of this package.
 #
+# On deb installs the start/restart goes through
+# deb-systemd-invoke when present: it asks /usr/sbin/policy-rc.d
+# before the systemctl call, so an operator's denial is honored
+# instead of bypassed by a direct systemctl start. The helper
+# has no try-restart action (start|stop|restart only), so the
+# upgrade branch emulates try-restart with an is-active check:
+# restart when already running, start otherwise — the same end
+# state systemctl try-restart + start-if-inactive produced. The
+# rpm path (no helper) keeps the plain systemctl calls. Enable,
+# daemon-reload, and is-active are not policy-gated starts and
+# stay direct systemctl calls on both packagers.
+#
 # Fail-soft by contract: idempotent, and on systems without
 # systemd (containers, LXC without systemd as PID 1, chroots) it
 # does nothing and still exits 0 — a packaging script must never
@@ -18,8 +30,15 @@ set -u
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   systemctl enable strixd.service || true
-  systemctl try-restart strixd.service || true
-  if ! systemctl is-active --quiet strixd.service; then
+  if command -v deb-systemd-invoke >/dev/null 2>&1; then
+    if systemctl is-active --quiet strixd.service; then
+      deb-systemd-invoke restart strixd.service || true
+    else
+      deb-systemd-invoke start strixd.service || true
+    fi
+  elif systemctl is-active --quiet strixd.service; then
+    systemctl restart strixd.service || true
+  else
     systemctl start strixd.service || true
   fi
 fi

@@ -56,6 +56,19 @@ describe("parseHash", () => {
     });
   });
 
+  test("preserves __proto__ as an own param (last wins, no setter, survives toHash)", () => {
+    // Regression (CodeQL js/remote-property-injection + CR):
+    // params[key] = value invoked the inherited __proto__ setter
+    // and silently dropped the parameter on serialization.
+    const route = parseHash("#/logs?__proto__=first&x=1&__proto__=second");
+    expect(Object.hasOwn(route.params, "__proto__")).toBe(true);
+    expect(route.params.__proto__).toBe("second");
+    expect(Object.getPrototypeOf(route.params)).toBe(Object.prototype);
+    expect(({} as Record<string, string>).x).toBeUndefined();
+    expect(toHash(route)).toBe("#/logs?__proto__=second&x=1");
+    expect(parseHash(toHash(route)).params.__proto__).toBe("second");
+  });
+
   test("decodes id segments, falling back to raw on malformed escapes", () => {
     expect(parseHash("#/chat/a%20b")).toEqual({ view: "chat", id: "a b", params: {} });
     expect(parseHash("#/chat/%zz")).toEqual({ view: "chat", id: "%zz", params: {} });

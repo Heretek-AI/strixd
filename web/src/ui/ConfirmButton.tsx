@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type MouseEvent, useEffect, useState } from "react";
+import { type MouseEvent, useEffect, useState } from "react";
 
 /// How long an armed confirm stays armed before disarming itself
 /// (S-23): long enough to read the consequence line and click
@@ -12,16 +12,20 @@ const CONFIRM_ARM_TIMEOUT_MS = 10_000;
 /// shows. Second click executes `onConfirm`. Cancel, Escape, or the
 /// 10s arm timeout disarm without firing anything.
 ///
-/// With `submitWhenArmed` (and no `onConfirm`), the button stays
-/// `type="button"` always: the first click only arms, the second
-/// calls `form.requestSubmit()` (the form handler validates and
-/// mutates). The type must NEVER flip button->submit in response to
-/// the arming click: React flushes that re-render before the
-/// browser's click activation behavior, so a single click would
-/// both arm AND submit. With NEITHER `onConfirm` nor
-/// `submitWhenArmed`, the button is a plain `type="submit"`: callers
-/// pass that while a form is invalid so the click reaches the
-/// form's validation immediately instead of arming around it.
+/// With `submitWhenArmed` (and no `onConfirm`), the button is a
+/// REAL `type="submit"` from the start and never flips type: the
+/// first activation (click, or implicit submission via Enter in a
+/// text input — which clicks the form's submit button) only arms
+/// and `preventDefault()`s so no submission escapes; the second
+/// activation is allowed through and submits the enclosing form
+/// exactly once (the form handler validates and mutates). The type
+/// must NEVER flip button->submit in response to the arming click:
+/// React flushes that re-render before the browser's click
+/// activation behavior, so a single click would both arm AND
+/// submit. With NEITHER `onConfirm` nor `submitWhenArmed`, the
+/// button is a plain `type="submit"`: callers pass that while a
+/// form is invalid so the click reaches the form's validation
+/// immediately instead of arming around it.
 export function ConfirmButton({
   label,
   confirmLabel,
@@ -50,17 +54,24 @@ export function ConfirmButton({
       return;
     }
     const timer = setTimeout(() => setArmed(false), CONFIRM_ARM_TIMEOUT_MS);
-    return () => clearTimeout(timer);
+    // Escape must disarm even when focus has moved off the confirm
+    // buttons (e.g. back into a form input) — a button-local
+    // keydown handler never sees those keypresses, and the armed
+    // confirmation would otherwise fire on the next click.
+    const onDocumentKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setArmed(false);
+      }
+    };
+    window.addEventListener("keydown", onDocumentKeyDown);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("keydown", onDocumentKeyDown);
+    };
   }, [armed]);
 
   function disarm() {
     setArmed(false);
-  }
-
-  function onKeyDown(event: KeyboardEvent<HTMLSpanElement>) {
-    if (armed && event.key === "Escape") {
-      disarm();
-    }
   }
 
   const plainSubmit = onConfirm === undefined && !submitWhenArmed;
@@ -71,15 +82,20 @@ export function ConfirmButton({
     }
     if (!armed) {
       setArmed(true);
+      if (submitWhenArmed) {
+        // First activation of the (always-submit) button: arm only.
+        // Preventing the click's default activation keeps the form
+        // from submitting on this same click/Enter.
+        event.preventDefault();
+      }
       return;
     }
     // Armed: disarm first so a pending/success relabel from the
     // caller shows instead of the confirm text. Button mode runs
-    // onConfirm; submit mode submits the enclosing form.
+    // onConfirm; submit mode lets this second activation submit
+    // the enclosing form exactly once via its native behavior
+    // (no requestSubmit, which would double-submit alongside it).
     disarm();
-    if (submitWhenArmed) {
-      event.currentTarget.form?.requestSubmit();
-    }
     onConfirm?.();
   }
 
@@ -92,16 +108,15 @@ export function ConfirmButton({
     <span className="inline-flex flex-col gap-1">
       <span className="flex flex-wrap gap-2">
         <button
-          type={plainSubmit ? "submit" : "button"}
+          type={plainSubmit || submitWhenArmed ? "submit" : "button"}
           disabled={disabled}
           onClick={onClick}
-          onKeyDown={onKeyDown}
           className={armed ? `${className} ${armedClassName} disabled:opacity-50` : `${className}`}
         >
           {armed ? confirmLabel : label}
         </button>
         {armed ? (
-          <button type="button" onClick={disarm} onKeyDown={onKeyDown} className={cancelClassName}>
+          <button type="button" onClick={disarm} className={cancelClassName}>
             Cancel
           </button>
         ) : null}
