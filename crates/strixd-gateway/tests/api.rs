@@ -469,6 +469,68 @@ async fn effective_tune_unknown_assignment_returns_404() {
 }
 
 #[tokio::test]
+async fn route_create_carries_tune_ref_and_refuses_invalid_binding() {
+    // S-26/S-27: route creation passes the optional tune_ref to the
+    // implicit Assignment and validates it before registration.
+    let backend = Arc::new(MockBackend::empty());
+    let state = loopback_state(vec![test_route("test-model")], backend.clone(), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({
+            "alias": "tuned-model",
+            "recipe_ids": ["recipes/test"],
+            "tune_ref": "tuned-1"
+        }))
+        .send()
+        .await
+        .expect("create tuned route");
+    assert_eq!(response.status().as_u16(), 201);
+    let validated = backend.validated_assignments();
+    assert_eq!(validated.len(), 1);
+    assert_eq!(validated[0].tune_ref.as_deref(), Some("tuned-1"));
+    handle.abort();
+
+    // A backend refusal (slim recipe with no resolvable binding)
+    // answers 400 and registers nothing.
+    let refusing = Arc::new(MockBackend::empty().with_validate_error(
+        "assignment bad has no tune_ref: bind a strixd.tune.v1 Tune via Assignment.tune_ref",
+    ));
+    let state = loopback_state(vec![test_route("test-model")], refusing.clone(), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "bad-model", "recipe_ids": ["recipes/test"] }))
+        .send()
+        .await
+        .expect("refused route");
+    assert_eq!(response.status().as_u16(), 400);
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["error"]["details"]["fields"][0]["loc"][0], "tune_ref");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("strixd.tune.v1")),
+        "body: {body}"
+    );
+    let (_, routes) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    let aliases: Vec<&str> = routes
+        .as_array()
+        .expect("routes array")
+        .iter()
+        .map(|route| route["alias"].as_str().expect("alias"))
+        .collect();
+    assert_eq!(
+        aliases,
+        vec!["test-model"],
+        "refused route must not register"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn slot_logs_stream_redacts_secrets_on_read() {
     // S-11: engine stdout lines carrying secrets are masked
     // (prefix-preserved) in the SSE payload; the secret bodies

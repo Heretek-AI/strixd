@@ -1206,7 +1206,7 @@ fn redact_secret_argv(value: &mut Value) {
                                 && !flag.contains('=')
                                 && ["secret", "token", "password", "pass", "api-key", "apikey", "private-key"]
                                     .iter()
-                                    .any(|word| flag.to_ascii_lowercase().contains(word))
+                                    .any(|word| flag.to_ascii_lowercase().replace('_', "-").contains(word))
                         );
                         if is_secret_flag {
                             args[index + 1] = Value::String(MASK.to_string());
@@ -1419,6 +1419,12 @@ struct RouteRequest {
     assignment_name: Option<String>,
     #[serde(default)]
     recipe_ids: Option<Vec<String>>,
+    /// Optional `Tune` binding for the implicit Assignment created
+    /// from `recipe_ids` (S-26/S-27). When omitted, the backend may
+    /// default it to the recipe's derived tune id; a slim Recipe
+    /// with no resolvable binding is refused before registration.
+    #[serde(default)]
+    tune_ref: Option<String>,
 }
 
 /// Cancellation-safe rollback for the PRE-REGISTRATION phase of
@@ -1600,6 +1606,7 @@ async fn normalize_route_request(
     request: RouteRequest,
 ) -> Result<NormalizedRoute, Response> {
     let alias = request.alias;
+    let requested_tune_ref = request.tune_ref;
     let mut implicit_assignment: Option<Assignment> = None;
     let mut explicit_recipe_id: Option<String> = None;
     let mut legacy_full_ids: Option<Vec<String>> = None;
@@ -1626,15 +1633,29 @@ async fn normalize_route_request(
                 } else {
                     None
                 };
-                implicit_assignment = Some(Assignment {
+                let candidate = Assignment {
                     name: alias.clone(),
                     recipe_id: ids[0].clone(),
-                    tune_ref: None,
+                    tune_ref: requested_tune_ref,
                     execution_mode: None,
                     pinned: false,
                     priority: None,
                     overrides: strixd_core::TuneOverrides::default(),
-                });
+                };
+                // S-26/S-27: validate the Tune binding against the
+                // backend's catalog before accepting the route. A
+                // missing tune_ref on a slim Recipe defaults to the
+                // derived tune id when present; otherwise the
+                // resolver's error refuses registration (400) so a
+                // created route can never be unresolvable.
+                let validated = match state.backend.validate_assignment(candidate).await {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        let message = redact_log_line(&error.to_string());
+                        return Err(bad_request_field("tune_ref", &message));
+                    }
+                };
+                implicit_assignment = Some(validated);
                 legacy_full_ids = Some(ids);
                 (alias.clone(), tail)
             }

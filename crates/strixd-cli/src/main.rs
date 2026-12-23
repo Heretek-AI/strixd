@@ -161,6 +161,10 @@ enum RoutesCommand {
         /// Recipe id the alias maps to (repeatable).
         #[arg(long = "recipe", required = true)]
         recipes: Vec<String>,
+        /// Tune id bound to the implicit Assignment (S-26/S-27);
+        /// omitted defaults to the recipe's derived tune when present.
+        #[arg(long = "tune-ref")]
+        tune_ref: Option<String>,
     },
 }
 
@@ -949,10 +953,27 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         },
     );
     let routes = persisted_routes(&store).await;
-    let assignments = persisted_assignments(&store).await;
+    let mut assignments = persisted_assignments(&store).await;
     let resolver = catalog
         .as_ref()
         .map_or_else(TuneResolver::default, RecipeCatalog::tune_resolver);
+    // S-26 slim-break migration: an existing Assignment with no
+    // tune_ref is bound to the recipe's derived catalog tune when
+    // one exists (persisted best-effort) so pre-slim routes keep
+    // resolving against a slim catalog.
+    let bound = strixd_gateway::bind_unbound_assignments(
+        &mut assignments,
+        &recipes,
+        &resolver,
+        Some(&store),
+    )
+    .await;
+    if bound > 0 {
+        info!(
+            bound,
+            "bound unbound assignments to derived catalog tunes (S-26)"
+        );
+    }
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
@@ -1550,8 +1571,15 @@ async fn main() -> Result<()> {
                 RoutesCommand::List => {
                     print_json(&api.get_json("/api/v1/routes").await?)?;
                 }
-                RoutesCommand::Create { alias, recipes } => {
-                    let body = json!({ "alias": alias, "recipe_ids": recipes });
+                RoutesCommand::Create {
+                    alias,
+                    recipes,
+                    tune_ref,
+                } => {
+                    let mut body = json!({ "alias": alias, "recipe_ids": recipes });
+                    if let Some(tune_ref) = tune_ref {
+                        body["tune_ref"] = json!(tune_ref);
+                    }
                     print_json(&api.post_json("/api/v1/routes", &body).await?)?;
                 }
             }

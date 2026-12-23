@@ -4627,8 +4627,9 @@ replace-whole-vector; unknown keys refused via
 `overrides_json` persistence is wired through
 `assignment_record_from_core` / `assignment_from_record` (empty
 overrides persist NULL). `enable_thinking` is the sole
-live-apply key; `context_length`, `launch`, `vision`,
-`speculation`, and `engine` changes are restart-class
+non-restart key (recorded without restarting; the reserved toggle is
+not yet consumed by engine argv); `context_length`, `launch`,
+`vision`, `speculation`, and `engine` changes are restart-class
 (`Tune::requires_restart_from`). The scheduler records each live
 Slot's launched tune; a restart-class change stops/respawns with
 the new argv, a thinking-only change reuses the same slot/pid.
@@ -4650,11 +4651,11 @@ Tests added: same Recipe + two Tunes → different adapter argv
 (adapters unit); tune-key rejection naming `strixd.tune.v1`
 (TOML + catalog JSON); legacy normalization / malformed legacy
 rejection; effective-tune sources for legacy/tune/bound/error
-paths; sparse overrides (thinking-only live-apply, ctx/args
-restart marker, replace-whole extra_args, closed-set unknown key
-naming Tune); scheduler fake-adapter restart semantics (thinking
-reuses pid with zero extra builds; ctx/extra_args respawn with new
-argv); gateway effective-tune echo redaction + 404 + assignment
+paths; sparse overrides (thinking-only recorded without restart,
+ctx/args restart marker, replace-whole extra_args, closed-set
+unknown key naming Tune); scheduler fake-adapter restart semantics
+(thinking reuses pid with zero extra builds; ctx/extra_args respawn
+with new argv); gateway effective-tune echo redaction + 404 + assignment
 record overrides round-trip.
 
 Commands run locally (trimmed):
@@ -4690,10 +4691,38 @@ catalog updated likewise. Local throwaway parity check (deleted
 after): sibling `strixd-recipes/dist/catalog-v2.json` parses
 (19 recipes + 19 tunes) and resolves the derived tune for recipe 0.
 
+## S-26/S-27 review fixes (PR #125)
+
+- Restart marker: `restart_required_keys` now lists only restart-class
+  keys whose override actually changed the effective value relative to
+  the bound Tune (an equal override keeps `assignment` provenance but
+  needs no restart). Covered in `effective_tune_sparse_overrides...`.
+- Secret argv redaction: `redact_secret_argv` normalizes `_` to `-`
+  before matching sensitive flag names, so `--api_key` is masked like
+  `--api-key`; paired regression test in `redaction.rs`.
+- Tune-binding path: `POST /api/v1/routes` accepts optional `tune_ref`
+  for the implicit Assignment and validates the binding through
+  `SlotBackend::validate_assignment` before registration (400 naming
+  `tune_ref` on failure). Unbound slim recipes default to the derived
+  tune id (`recipe.id` `/` -> `-`) when that tune exists. CLI `routes
+  create --tune-ref` and web Routes form carry the optional binding.
+  Boot migration `bind_unbound_assignments` binds existing unbound
+  Assignments to the derived tune when present (persisted best-effort).
+- Pending loads: joining a pending starter under a restart-class
+  different tune is refused in both scheduler (`InvalidLaunch`) and
+  gateway waiter map (`Backend` error); same-tune joins still work.
+- Replacement preflight: a restart-class tune change evaluates budget
+  excluding the old slot and builds/validates the replacement launch
+  BEFORE stopping the live slot; invalid container image / budget
+  refusal leaves the working slot running. Valid replacement accounting
+  excludes the old slot's bytes. Covered by new scheduler tests.
+- Comments/docs describe `enable_thinking` as recorded without restart
+  (reserved toggle, not yet consumed by engine argv), not live-applied.
+
 Commands run locally (trimmed):
 - `cargo fmt --all -- --check` → exit 0
 - `cargo clippy --workspace --all-targets -- -D warnings` → no issues
-- `cargo test -p strixd-core` → 97 passed
-- `cargo test -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → all passed (CLI 24 passed)
-- `cargo test -p strixd-gateway` → `cargo test: 168 passed (12 suites, 87.78s)`
+- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 291 passed (9 suites, 1.54s)`
+- `cargo test -p strixd-gateway` → `cargo test: 172 passed (12 suites, 87.76s)`
+- `cd web && bun test` → 96 pass, 0 fail; `bun run lint` / `bun run dead-code` clean
 - Not verified here: GitHub Actions CI / CodeQL / e2e Playwright.
