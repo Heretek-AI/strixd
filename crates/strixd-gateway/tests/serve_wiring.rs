@@ -441,6 +441,15 @@ fn fake_backend(store: Option<Store>) -> SchedulerBackend {
 }
 
 fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -> SchedulerBackend {
+    fake_backend_with_resolver(routes, max_bytes, store, test_resolver())
+}
+
+fn fake_backend_with_resolver(
+    routes: Vec<Route>,
+    max_bytes: u64,
+    store: Option<Store>,
+    resolver: TuneResolver,
+) -> SchedulerBackend {
     let recipe = fake_recipe();
     let mut recipes = HashMap::new();
     recipes.insert(recipe.id.clone(), recipe);
@@ -462,7 +471,7 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
         store,
         None,
         assignments,
-        test_resolver(),
+        resolver,
     )
 }
 
@@ -2849,6 +2858,88 @@ async fn backfill_rewires_legacy_rows_and_is_idempotent() {
     assert_eq!(second.skipped, 1);
 }
 
+#[tokio::test]
+async fn validate_assignment_binding_defaults_derived_tune_and_refuses_unbound() {
+    let derived = Tune {
+        id: "recipes-test".to_string(),
+        ..test_tune()
+    };
+    let backend = fake_backend_with_resolver(
+        Vec::new(),
+        4 * 1024 * 1024 * 1024,
+        None,
+        TuneResolver::from_tunes(vec![derived, test_tune()]),
+    );
+    let mut unbound = test_assignment("shared", "recipes/test");
+    unbound.tune_ref = None;
+    let validated = backend
+        .validate_assignment(unbound.clone())
+        .await
+        .expect("derived tune defaults the binding");
+    assert_eq!(validated.tune_ref.as_deref(), Some("recipes-test"));
+    let explicit = test_assignment("shared", "recipes/test");
+    let validated = backend
+        .validate_assignment(explicit.clone())
+        .await
+        .expect("explicit tune_ref validates");
+    assert_eq!(validated.tune_ref.as_deref(), Some("test-tune"));
+    // A slim recipe with no derived tune and no explicit tune_ref is
+    // refused before registration.
+    let no_derived = fake_backend_with_resolver(
+        Vec::new(),
+        4 * 1024 * 1024 * 1024,
+        None,
+        TuneResolver::default(),
+    );
+    let err = no_derived
+        .validate_assignment(unbound)
+        .await
+        .expect_err("unbound slim recipe must be refused");
+    assert!(err.to_string().contains("tune_ref"), "got {err}");
+}
+
+#[tokio::test]
+async fn bind_unbound_assignments_migrates_to_derived_tune() {
+    // S-26 slim-break migration: an existing Assignment with no
+    // tune_ref binds to the recipe's derived catalog tune and
+    // persists the update; a second pass is a no-op.
+    let store = Store::connect_memory().await.expect("memory store");
+    let mut unbound = test_assignment("legacy-chat", "recipes/test");
+    unbound.tune_ref = None;
+    let mut assignments = HashMap::from([(unbound.name.clone(), unbound)]);
+    let recipes = HashMap::from([("recipes/test".to_string(), fake_recipe())]);
+    let resolver = TuneResolver::from_tunes(vec![Tune {
+        id: "recipes-test".to_string(),
+        ..test_tune()
+    }]);
+    let bound = strixd_gateway::bind_unbound_assignments(
+        &mut assignments,
+        &recipes,
+        &resolver,
+        Some(&store),
+    )
+    .await;
+    assert_eq!(bound, 1);
+    assert_eq!(
+        assignments["legacy-chat"].tune_ref.as_deref(),
+        Some("recipes-test")
+    );
+    let stored = store
+        .get_assignment("legacy-chat")
+        .await
+        .expect("get assignment")
+        .expect("persisted assignment");
+    assert_eq!(stored.tune_ref.as_deref(), Some("recipes-test"));
+    let again = strixd_gateway::bind_unbound_assignments(
+        &mut assignments,
+        &recipes,
+        &resolver,
+        Some(&store),
+    )
+    .await;
+    assert_eq!(again, 0, "already-bound assignment is untouched");
+}
+
 #[test]
 fn assignment_record_round_trips_sparse_overrides() {
     // S-27: sparse Tune overrides persist through overrides_json;
@@ -3348,5 +3439,51 @@ async fn assignment_execution_mode_overrides_backend_default() {
         );
     }
     kill_live_child(&backend, "mode-model").await;
+    drop(backend);
+}
+
+#[tokio::test]
+async fn gateway_pending_join_with_different_tune_is_refused() {
+    // S-27 review fix: a joiner resolving a restart-class different
+    // tune while a load is pending must not join and receive the
+    // wrong process.
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-tune-mismatch");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(25),
+    );
+    let first_backend = Arc::clone(&backend);
+    let first = tokio::spawn(async move { first_backend.ensure_loaded("lane-a").await });
+    wait_lane_listed(&backend, "lane-a").await;
+
+    // Rebinding the Assignment to a different context_length while
+    // the first load is still pending makes the next ensure resolve
+    // a different restart-class tune.
+    let mut changed = test_assignment("lane-a", "recipes/test");
+    changed.overrides.context_length = Some(65_536);
+    backend
+        .add_assignment(changed)
+        .await
+        .expect("refresh assignment binding");
+    let error = backend
+        .ensure_loaded("lane-a")
+        .await
+        .expect_err("different-tune pending join must be refused");
+    assert!(
+        error.to_string().contains("different tune"),
+        "error names the tune mismatch: {error}"
+    );
+    release_lane_gate(&dir, "lane-a");
+    first
+        .await
+        .expect("first load task")
+        .expect("first load still succeeds");
+    kill_live_child(&backend, "lane-a").await;
     drop(backend);
 }

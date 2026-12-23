@@ -1048,8 +1048,9 @@ impl Tune {
     ///
     /// Restart-required: `context_length`, `launch` (`extra_args`,
     /// `sentinel`), `vision`, `speculation`, and `engine`.
-    /// `enable_thinking` is the sole live-apply candidate: a change
-    /// limited to it reuses the running `Slot`.
+    /// `enable_thinking` is the sole non-restart key: a change
+    /// limited to it reuses the running `Slot` (the reserved toggle
+    /// is recorded on the slot, not yet consumed by engine argv).
     #[must_use]
     pub fn requires_restart_from(&self, other: &Tune) -> bool {
         self.engine != other.engine
@@ -1428,8 +1429,99 @@ pub struct EffectiveTune {
     pub restart_required: bool,
     /// The overridden restart-class keys (`context_length`,
     /// `extra_args`, `sentinel`, `vision`, `speculation`); empty
-    /// when only `enable_thinking` was overridden (live-apply).
+    /// when only `enable_thinking` was overridden (recorded without
+    /// restart; reserved toggle not yet consumed by engines).
     pub restart_required_keys: Vec<&'static str>,
+}
+
+/// Base tune values captured before sparse overrides, for the
+/// S-27 restart marker comparison.
+struct BaseTuneValues {
+    context_length: u64,
+    launch: TuneLaunch,
+    vision: bool,
+    speculation: bool,
+}
+
+impl BaseTuneValues {
+    fn from_tune(tune: &Tune) -> Self {
+        Self {
+            context_length: tune.context_length,
+            launch: tune.launch.clone(),
+            vision: tune.vision,
+            speculation: tune.speculation,
+        }
+    }
+}
+
+fn apply_tune_overrides(tune: &mut Tune, sources: &mut TuneSources, overrides: &TuneOverrides) {
+    if let Some(context_length) = overrides.context_length {
+        tune.context_length = context_length;
+        sources.context_length = TuneSource::Assignment;
+    }
+    if let Some(launch) = &overrides.launch {
+        if let Some(extra_args) = &launch.extra_args {
+            tune.launch.extra_args.clone_from(extra_args);
+            sources.extra_args = TuneSource::Assignment;
+        }
+        if let Some(sentinel) = launch.sentinel {
+            tune.launch.sentinel = sentinel;
+            sources.sentinel = TuneSource::Assignment;
+        }
+    }
+    if let Some(vision) = overrides.vision {
+        tune.vision = vision;
+        sources.vision = TuneSource::Assignment;
+    }
+    if let Some(speculation) = overrides.speculation {
+        tune.speculation = speculation;
+        sources.speculation = TuneSource::Assignment;
+    }
+    if let Some(enable_thinking) = overrides.enable_thinking {
+        tune.enable_thinking = enable_thinking;
+        sources.enable_thinking = TuneSource::Assignment;
+    }
+}
+
+/// Restart-class keys whose override changed the effective value
+/// relative to the bound tune (an equal override keeps assignment
+/// provenance but does not require a restart).
+fn restart_required_keys(
+    tune: &Tune,
+    sources: TuneSources,
+    base: &BaseTuneValues,
+) -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    for (key, changed) in [
+        (
+            "context_length",
+            sources.context_length == TuneSource::Assignment
+                && tune.context_length != base.context_length,
+        ),
+        (
+            "extra_args",
+            sources.extra_args == TuneSource::Assignment
+                && tune.launch.extra_args != base.launch.extra_args,
+        ),
+        (
+            "sentinel",
+            sources.sentinel == TuneSource::Assignment
+                && tune.launch.sentinel != base.launch.sentinel,
+        ),
+        (
+            "vision",
+            sources.vision == TuneSource::Assignment && tune.vision != base.vision,
+        ),
+        (
+            "speculation",
+            sources.speculation == TuneSource::Assignment && tune.speculation != base.speculation,
+        ),
+    ] {
+        if changed {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 /// Resolves `Assignment`s to [`EffectiveTune`]s against a catalog's
@@ -1454,6 +1546,12 @@ impl TuneResolver {
                 .collect(),
             legacy: std::collections::HashMap::new(),
         }
+    }
+
+    /// Whether a catalog `Tune` with this id is known.
+    #[must_use]
+    pub fn has_tune(&self, id: &str) -> bool {
+        self.tunes.contains_key(id)
     }
 
     /// Resolves the effective tune for `recipe` under `assignment`
@@ -1522,46 +1620,10 @@ impl TuneResolver {
                 assignment.name, recipe.id
             )));
         };
-        let overrides = &assignment.overrides;
-        if let Some(context_length) = overrides.context_length {
-            tune.context_length = context_length;
-            sources.context_length = TuneSource::Assignment;
-        }
-        if let Some(launch) = &overrides.launch {
-            if let Some(extra_args) = &launch.extra_args {
-                tune.launch.extra_args.clone_from(extra_args);
-                sources.extra_args = TuneSource::Assignment;
-            }
-            if let Some(sentinel) = launch.sentinel {
-                tune.launch.sentinel = sentinel;
-                sources.sentinel = TuneSource::Assignment;
-            }
-        }
-        if let Some(vision) = overrides.vision {
-            tune.vision = vision;
-            sources.vision = TuneSource::Assignment;
-        }
-        if let Some(speculation) = overrides.speculation {
-            tune.speculation = speculation;
-            sources.speculation = TuneSource::Assignment;
-        }
-        if let Some(enable_thinking) = overrides.enable_thinking {
-            tune.enable_thinking = enable_thinking;
-            sources.enable_thinking = TuneSource::Assignment;
-        }
+        let base = BaseTuneValues::from_tune(&tune);
+        apply_tune_overrides(&mut tune, &mut sources, &assignment.overrides);
         tune.validate()?;
-        let mut restart_required_keys = Vec::new();
-        for (key, source) in [
-            ("context_length", sources.context_length),
-            ("extra_args", sources.extra_args),
-            ("sentinel", sources.sentinel),
-            ("vision", sources.vision),
-            ("speculation", sources.speculation),
-        ] {
-            if source == TuneSource::Assignment {
-                restart_required_keys.push(key);
-            }
-        }
+        let restart_required_keys = restart_required_keys(&tune, sources, &base);
         Ok(EffectiveTune {
             tune,
             sources,
@@ -2210,6 +2272,14 @@ impl Assignment {
             .validate(&format!("assignment {}", self.name))?;
         Ok(())
     }
+}
+
+/// Derived tune-id slug for a recipe (`/` -> `-` only; dots and
+/// underscores kept). Shared by legacy v1 synthesis and the gateway's
+/// default `Assignment.tune_ref` binding for unbound assignments.
+#[must_use]
+pub fn derived_tune_id(recipe_id: &str) -> String {
+    recipe_id.replace('/', "-")
 }
 
 /// Hand-checked `^[a-z0-9][a-z0-9._-]*$` tune-id shape (S-26
@@ -3786,7 +3856,7 @@ sha256 = "{sha}"
             schema: CATALOG_SCHEMA.to_string(),
             recipes: vec![one.recipes[0].clone(), one.recipes[0].clone()],
             tunes: Vec::new(),
-            legacy: std::collections::HashMap::new(),
+            legacy: one.legacy.clone(),
         };
         assert!(duplicated.validate().is_err(), "duplicate ids must fail");
 
@@ -4213,8 +4283,9 @@ vision = true
         assert_eq!(base.tune.context_length, 524_288);
         assert_eq!(base.tune.launch.extra_args, ["--speculative"]);
 
-        // Thinking-only override: differs only there, live-apply (no
-        // restart marker), provenance assignment on that key only.
+        // Thinking-only override: differs only there, recorded
+        // without restart (no restart marker; reserved toggle not yet
+        // consumed by engines), provenance assignment on that key only.
         let mut thinking = base_assignment.clone();
         thinking.overrides.enable_thinking = Some(true);
         let effective = catalog
@@ -4262,8 +4333,33 @@ vision = true
         assert_eq!(effective.sources.sentinel, TuneSource::Tune);
         assert_eq!(effective.restart_required_keys, vec!["extra_args"]);
 
+        // Overrides equal to the bound Tune's values keep their
+        // assignment provenance but do not mark a restart (nothing
+        // changed for the running Slot).
+        let mut same = base_assignment.clone();
+        same.overrides.context_length = Some(base.tune.context_length);
+        same.overrides.launch = Some(TuneLaunchOverrides {
+            extra_args: Some(base.tune.launch.extra_args.clone()),
+            sentinel: Some(base.tune.launch.sentinel),
+        });
+        same.overrides.vision = Some(base.tune.vision);
+        same.overrides.speculation = Some(base.tune.speculation);
+        let effective = catalog
+            .effective_tune_for_assignment(&same)
+            .expect("equal overrides");
+        assert_eq!(effective.sources.context_length, TuneSource::Assignment);
+        assert_eq!(effective.sources.extra_args, TuneSource::Assignment);
+        assert_eq!(effective.sources.sentinel, TuneSource::Assignment);
+        assert_eq!(effective.sources.vision, TuneSource::Assignment);
+        assert_eq!(effective.sources.speculation, TuneSource::Assignment);
+        assert!(!effective.restart_required);
+        assert_eq!(effective.restart_required_keys, Vec::<&str>::new());
+
         // Serialized read contract is flat Tune fields + sources +
-        // restart marker.
+        // restart marker (recompute the changed extra_args case).
+        let effective = catalog
+            .effective_tune_for_assignment(&args)
+            .expect("extra_args override again");
         let json = serde_json::to_value(&effective).expect("effective tune serializes");
         assert_eq!(json["context_length"], 524_288);
         assert_eq!(json["sources"]["extra_args"], "assignment");
@@ -4353,7 +4449,7 @@ vision = true
         thinking.enable_thinking = true;
         assert!(
             !base.requires_restart_from(&thinking),
-            "thinking-only change live-applies"
+            "thinking-only change needs no restart (recorded, reserved)"
         );
         let mut ctx = base.clone();
         ctx.context_length += 1;

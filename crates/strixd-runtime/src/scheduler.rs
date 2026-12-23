@@ -155,7 +155,8 @@ struct ManagedSlot {
     /// Effective `Tune` this `Slot` was launched with (S-26/S-27).
     /// A later load whose effective tune changes a restart-class key
     /// restarts the `Slot`; a change limited to `enable_thinking`
-    /// live-applies (no restart) and updates this record.
+    /// updates this record without restarting (reserved toggle, not
+    /// yet consumed by engine argv).
     tune: Tune,
     /// The live supervisor once startup finalized. `None` while a
     /// detached starter thread owns startup/operation (the
@@ -792,6 +793,53 @@ impl SlotScheduler {
         }
     }
 
+    /// Join-or-settle an existing pending slot (S-03/S-29 verdicts),
+    /// refusing a restart-class different tune rather than handing
+    /// the caller a process started under the wrong tune (S-27).
+    fn resolve_pending_existing(
+        &mut self,
+        slot_id: &str,
+        tune: &Tune,
+        now_ms: i64,
+    ) -> Result<BeginLoad, RuntimeError> {
+        self.reconcile_pending();
+        match self
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == slot_id)
+        {
+            None => {
+                self.crash_loop_gate(slot_id, now_ms)?;
+                Err(RuntimeError::InvalidLaunch(format!(
+                    "slot {slot_id} startup did not complete"
+                )))
+            }
+            Some(index) if self.slots[index].pending => {
+                if tune.requires_restart_from(&self.slots[index].tune) {
+                    return Err(RuntimeError::InvalidLaunch(format!(
+                        "slot {slot_id} is starting under a different tune; retry after startup completes"
+                    )));
+                }
+                Ok(BeginLoad::JoinPending)
+            }
+            Some(index) => {
+                if self.slots[index].slot.state == SlotState::Failed {
+                    self.crash_loop_gate(slot_id, now_ms)?;
+                    return Err(RuntimeError::InvalidLaunch(format!(
+                        "slot {slot_id} startup failed"
+                    )));
+                }
+                if tune.requires_restart_from(&self.slots[index].tune) {
+                    return Err(RuntimeError::InvalidLaunch(format!(
+                        "slot {slot_id} startup completed under a different tune; retry to restart it"
+                    )));
+                }
+                self.slots[index].slot.last_used_at_unix_ms = now_ms;
+                Ok(BeginLoad::Ready(self.slots[index].slot.clone()))
+            }
+        }
+    }
+
     /// Non-blocking load entry (S-29): runs the synchronous
     /// preflight/registration portion of [`Self::ensure_loaded`]
     /// — slot-id/clock validation, entry prune, existing-slot
@@ -853,47 +901,21 @@ impl SlotScheduler {
             .slots
             .iter()
             .position(|managed| managed.slot.id == slot_id);
+        let mut replacing = false;
         if let Some(index) = existing {
             if self.slots[index].pending {
-                // Join-or-settle (S-03 defect 3 verdicts): a parked
-                // outcome applies via reconcile; still-pending
-                // joins the detached starter with zero builds.
-                self.reconcile_pending();
-                match self
-                    .slots
-                    .iter()
-                    .position(|managed| managed.slot.id == slot_id)
-                {
-                    None => {
-                        self.crash_loop_gate(slot_id, now_ms)?;
-                        return Err(RuntimeError::InvalidLaunch(format!(
-                            "slot {slot_id} startup did not complete"
-                        )));
-                    }
-                    Some(index) if self.slots[index].pending => {
-                        return Ok(BeginLoad::JoinPending);
-                    }
-                    Some(index) => {
-                        if self.slots[index].slot.state == SlotState::Failed {
-                            self.crash_loop_gate(slot_id, now_ms)?;
-                            return Err(RuntimeError::InvalidLaunch(format!(
-                                "slot {slot_id} startup failed"
-                            )));
-                        }
-                        self.slots[index].slot.last_used_at_unix_ms = now_ms;
-                        return Ok(BeginLoad::Ready(self.slots[index].slot.clone()));
-                    }
-                }
+                return self.resolve_pending_existing(slot_id, tune, now_ms);
             }
             // S-27 restart semantics: a live slot launched under a
             // tune that differs in a restart-class key (`context_length`,
-            // `launch`, `vision`, `speculation`, `engine`) is stopped
-            // and replaced; a change limited to the live-apply
-            // `enable_thinking` toggle reuses it and records the new
-            // effective tune.
+            // `launch`, `vision`, `speculation`, `engine`) is replaced
+            // after the replacement's budget + launch build preflight
+            // succeeds (never stop the working slot first); a change
+            // limited to the reserved `enable_thinking` toggle reuses
+            // it and records the new effective tune without restarting
+            // (not yet consumed by engine argv).
             if tune.requires_restart_from(&self.slots[index].tune) {
-                self.stop_managed(index).await?;
-                self.slots.remove(index);
+                replacing = true;
             } else {
                 // Retained-child `Failed` reservation (S-03 review
                 // defect 2): never hand it out as `Ok` while the
@@ -917,7 +939,13 @@ impl SlotScheduler {
         // this gate's evictions cannot drift. The raw need still
         // stamps the provisional Slot; fits/eviction run on the
         // effective need (raw + configured headroom, saturating).
-        let evaluation = self.check_budget(recipe)?;
+        // A replacement excludes the old slot it will stop, so its
+        // bytes do not count against the new launch.
+        let evaluation = if replacing {
+            self.check_budget_excluding(recipe, Some(slot_id))?
+        } else {
+            self.check_budget(recipe)?
+        };
         // Crash-loop gate (S-03): after the budget preflight (its
         // errors surface unchanged and never count) but before any
         // adapter build, so a refused retry costs zero builds and
@@ -930,6 +958,23 @@ impl SlotScheduler {
         let (health_url, readiness_url, command, provisional) = self.build_validated_launch(
             slot_id, recipe, tune, model_path, host, port, mode, image, need, now_ms,
         )?;
+
+        if replacing {
+            // Only now that the replacement passed budget + launch
+            // validation, stop and remove the old slot; a failed
+            // preflight above leaves it running untouched.
+            let index = self
+                .slots
+                .iter()
+                .position(|managed| managed.slot.id == slot_id)
+                .ok_or_else(|| {
+                    RuntimeError::InvalidLaunch(format!(
+                        "slot {slot_id} disappeared during replacement"
+                    ))
+                })?;
+            self.stop_managed(index).await?;
+            self.slots.remove(index);
+        }
 
         self.evict_until_fits(&evaluation).await?;
 
@@ -962,7 +1007,19 @@ impl SlotScheduler {
     /// pre-launch-build: zero adapter builds and zero evictions.
     /// Unknown host RAM (`None`) skips the check entirely.
     fn check_budget(&self, recipe: &Recipe) -> Result<AdmissionEvaluation, RuntimeError> {
-        let evaluation = self.evaluate_admission(recipe)?;
+        self.check_budget_excluding(recipe, None)
+    }
+
+    /// Like [`Self::check_budget`], optionally excluding one retained
+    /// slot id from the accounting (S-27 replacement preflight: the
+    /// live slot a restart will stop must not count against its own
+    /// replacement).
+    fn check_budget_excluding(
+        &self,
+        recipe: &Recipe,
+        exclude_slot_id: Option<&str>,
+    ) -> Result<AdmissionEvaluation, RuntimeError> {
+        let evaluation = self.evaluate_admission_excluding(recipe, exclude_slot_id)?;
         if evaluation.fits {
             Ok(evaluation)
         } else {
@@ -984,6 +1041,16 @@ impl SlotScheduler {
     /// estimate [`RuntimeError::InvalidLaunch`]; budget overflow
     /// is data (`fits: false`), not an error, at this layer.
     fn evaluate_admission(&self, recipe: &Recipe) -> Result<AdmissionEvaluation, RuntimeError> {
+        self.evaluate_admission_excluding(recipe, None)
+    }
+
+    /// [`Self::evaluate_admission`] over the retained map excluding
+    /// one slot id (replacement preflight, S-27).
+    fn evaluate_admission_excluding(
+        &self,
+        recipe: &Recipe,
+        exclude_slot_id: Option<&str>,
+    ) -> Result<AdmissionEvaluation, RuntimeError> {
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
         {
@@ -994,7 +1061,7 @@ impl SlotScheduler {
             });
         }
         let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
-        Ok(self.admission_snapshot(need, self.allocatable()))
+        Ok(self.admission_snapshot_excluding(need, self.allocatable(), exclude_slot_id))
     }
 
     /// Retained-map accounting for one admission (S-19): used and
@@ -1010,9 +1077,20 @@ impl SlotScheduler {
     /// defensive `evict_until_fits` exhaustion refusal over the
     /// post-eviction map.
     fn admission_snapshot(&self, need_bytes: u64, allocatable_bytes: u64) -> AdmissionEvaluation {
-        let used_bytes = self.used_bytes_unpruned();
-        let protected_bytes = self.protected_used_bytes();
-        let evictable_lru = self.evictable_candidates();
+        self.admission_snapshot_excluding(need_bytes, allocatable_bytes, None)
+    }
+
+    /// [`Self::admission_snapshot`] optionally excluding one slot id
+    /// (S-27 replacement preflight).
+    fn admission_snapshot_excluding(
+        &self,
+        need_bytes: u64,
+        allocatable_bytes: u64,
+        exclude_slot_id: Option<&str>,
+    ) -> AdmissionEvaluation {
+        let used_bytes = self.used_bytes_unpruned_excluding(exclude_slot_id);
+        let protected_bytes = self.protected_used_bytes_excluding(exclude_slot_id);
+        let evictable_lru = self.evictable_candidates_excluding(exclude_slot_id);
         let evictable_bytes = evictable_lru.iter().fold(0_u64, |total, candidate| {
             total.saturating_add(candidate.estimated_ram_bytes)
         });
@@ -2215,16 +2293,24 @@ impl SlotScheduler {
     }
 
     fn used_bytes_unpruned(&self) -> u64 {
-        self.slots.iter().fold(0_u64, |total, managed| {
-            total.saturating_add(managed.slot.estimated_ram_bytes)
-        })
+        self.used_bytes_unpruned_excluding(None)
+    }
+
+    fn used_bytes_unpruned_excluding(&self, exclude_slot_id: Option<&str>) -> u64 {
+        self.slots
+            .iter()
+            .filter(|managed| Some(managed.slot.id.as_str()) != exclude_slot_id)
+            .fold(0_u64, |total, managed| {
+                total.saturating_add(managed.slot.estimated_ram_bytes)
+            })
     }
 
     /// Bytes that can never be evicted right now: pinned Slots plus
     /// Slots with in-flight requests and pending starts.
-    fn protected_used_bytes(&self) -> u64 {
+    fn protected_used_bytes_excluding(&self, exclude_slot_id: Option<&str>) -> u64 {
         self.slots
             .iter()
+            .filter(|managed| Some(managed.slot.id.as_str()) != exclude_slot_id)
             .filter(|managed| managed.slot.pinned || managed.users > 0 || managed.pending)
             .fold(0_u64, |total, managed| {
                 total.saturating_add(managed.slot.estimated_ram_bytes)
@@ -2237,9 +2323,17 @@ impl SlotScheduler {
     /// (S-19: the single ordering both the admission evaluation
     /// and the eviction loop consume).
     fn evictable_candidates(&self) -> Vec<EvictionCandidate> {
+        self.evictable_candidates_excluding(None)
+    }
+
+    fn evictable_candidates_excluding(
+        &self,
+        exclude_slot_id: Option<&str>,
+    ) -> Vec<EvictionCandidate> {
         let mut candidates: Vec<EvictionCandidate> = self
             .slots
             .iter()
+            .filter(|managed| Some(managed.slot.id.as_str()) != exclude_slot_id)
             .filter(|managed| !managed.slot.pinned && managed.users == 0 && !managed.pending)
             .map(|managed| EvictionCandidate {
                 slot_id: managed.slot.id.clone(),
@@ -2549,6 +2643,11 @@ mod tests {
         }
 
         fn build_command(&self, req: &LaunchRequest) -> Result<crate::LaunchCommand, RuntimeError> {
+            if req.mode == ExecutionMode::Container && req.container_image.is_none() {
+                return Err(RuntimeError::InvalidLaunch(
+                    "container mode requires a container image".to_string(),
+                ));
+            }
             self.builds
                 .lock()
                 .expect("recorded builds lock")
@@ -5776,10 +5875,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thinking_only_tune_change_live_applies_without_restart() {
+    async fn thinking_only_tune_change_records_without_restart() {
         // S-27 acceptance (fake adapter): a change limited to the
-        // live-apply `enable_thinking` toggle reuses the live slot
-        // (same pid, zero extra adapter builds).
+        // reserved `enable_thinking` toggle is recorded on the live
+        // slot without restarting it (same pid, zero extra builds;
+        // the toggle is not yet consumed by engine argv).
         let (port, server) = spawn_health_server().await;
         let (factory, recorded) = recording_factory();
         let mut scheduler = SlotScheduler::new(budget(30 * GIB), factory);
@@ -5838,7 +5938,7 @@ mod tests {
                 .iter()
                 .find(|managed| managed.slot.id == "tuned")
                 .is_some_and(|managed| managed.tune.enable_thinking),
-            "live-applied thinking toggle is recorded on the slot"
+            "thinking toggle is recorded on the slot without restart"
         );
         unload_all(&mut scheduler).await;
         server.abort();
@@ -5916,6 +6016,208 @@ mod tests {
             assert_eq!(builds[2], (65_536, vec!["--flash-attn".to_string()]));
         }
         assert_eq!(slot_ids(&mut scheduler), ["tuned"]);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_preflight_failure_keeps_live_slot_running() {
+        // S-27 review fix: a replacement that fails budget or launch
+        // validation must not stop the working slot first.
+        let (port, server) = spawn_health_server().await;
+        let (factory, recorded) = recording_factory();
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), factory);
+        let small_recipe = recipe("tuned", 10.0);
+        let base = tune();
+        let t0 = 1_700_000_000_000_i64;
+        let first = load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &small_recipe,
+            &base,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("base tune load");
+        let changed = Tune {
+            context_length: 65_536,
+            ..base
+        };
+        // Invalid replacement: container mode without an image fails
+        // build_command; the old slot must stay live and untouched.
+        let err = scheduler
+            .ensure_loaded(
+                "tuned",
+                &small_recipe,
+                &changed,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Container,
+                None,
+                t0 + 1_000,
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("missing container image must fail preflight");
+        assert!(matches!(err, RuntimeError::InvalidLaunch(_)), "got {err:?}");
+        let live = scheduler.list_slots();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].state, SlotState::Running);
+        assert_eq!(live[0].pid, first.pid, "old slot must keep running");
+        assert_eq!(recorded.lock().expect("builds").len(), 1);
+
+        // Budget refusal on the replacement also leaves the old slot.
+        let huge = recipe("tuned", 35.0);
+        let err = scheduler
+            .ensure_loaded(
+                "tuned",
+                &huge,
+                &changed,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                t0 + 2_000,
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("over-budget replacement must fail");
+        assert!(
+            matches!(err, RuntimeError::BudgetExceeded { .. }),
+            "got {err:?}"
+        );
+        let live = scheduler.list_slots();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].state, SlotState::Running);
+        assert_eq!(live[0].pid, first.pid);
+        assert_eq!(recorded.lock().expect("builds").len(), 1);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restart_replacement_budget_excludes_old_slot() {
+        // A valid replacement is evaluated excluding the old slot it
+        // will stop: 10 GiB live + 12 GiB replacement in a 15 GiB
+        // budget fits only under replacement accounting.
+        let (port, server) = spawn_health_server().await;
+        let (factory, recorded) = recording_factory();
+        let mut scheduler = SlotScheduler::new(budget(15 * GIB), factory);
+        let base = tune();
+        let t0 = 1_700_000_000_000_i64;
+        let first = load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &recipe("tuned", 10.0),
+            &base,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("base load");
+        let bigger = recipe("tuned", 12.0);
+        let changed = Tune {
+            context_length: 65_536,
+            ..base
+        };
+        let restarted = load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &bigger,
+            &changed,
+            t0 + 1_000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("replacement fits when old slot excluded");
+        assert_ne!(restarted.pid, first.pid);
+        assert_eq!(recorded.lock().expect("builds").len(), 2);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_join_with_different_tune_is_refused() {
+        // S-27 review fix: joining an in-flight starter under a
+        // different restart-class tune must not silently succeed.
+        let gate = Arc::new(GateLatch::default());
+        let (port, server) = spawn_fake_upstream(
+            MODELS_OK_BODY.to_string(),
+            MODELS_OK_BODY.to_string(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let recipe = recipe("slow", 10.0);
+        let tune_a = tune();
+        let tune_b = Tune {
+            context_length: 65_536,
+            ..tune()
+        };
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200),
+            scheduler.ensure_loaded(
+                "slow",
+                &recipe,
+                &tune_a,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                2000,
+                Duration::from_secs(10),
+                Duration::from_millis(25),
+            ),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "caller must time out during gated readiness"
+        );
+        let err = scheduler
+            .ensure_loaded(
+                "slow",
+                &recipe,
+                &tune_b,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                3000,
+                Duration::from_secs(1),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("different-tune pending join must be refused");
+        assert!(matches!(err, RuntimeError::InvalidLaunch(_)), "got {err:?}");
+        gate.release();
+        let slot = scheduler
+            .ensure_loaded(
+                "slow",
+                &recipe,
+                &tune_a,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                4000,
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect("same-tune join succeeds");
+        assert_eq!(slot.state, SlotState::Running);
         unload_all(&mut scheduler).await;
         server.abort();
     }
