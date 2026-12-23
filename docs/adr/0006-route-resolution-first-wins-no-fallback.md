@@ -47,17 +47,36 @@ selection heuristics nobody asked for.
    through exactly one `Assignment`. There is no ordered
    fallback across Recipes or Assignments: if the bound
    Assignment's Slot cannot load or serve, the failure
-   surfaces (crash-loop breaker error with `Retry-After`,
-   S-03) instead of silently loading a second Recipe. This
-   also guarantees first-Recipe success never triggers a
-   second load, and a both-failed scenario can never become
-   a spawn storm.
+   surfaces instead of silently loading a second Recipe —
+   crash-loop breaker refusals carry `Retry-After` (S-03);
+   other load failures (e.g. a missing Recipe) and upstream
+   serve errors use their existing generic 503/pass-through
+   paths without it. This also guarantees first-Recipe
+   success never triggers a second load, and a both-failed
+   scenario can never become a spawn storm.
+
+   Qualification (shipped behavior): model-name resolution
+   is *assignment-first* — `resolve_assignment_name` checks
+   the Assignment map before the Route map, so a model
+   string equal to an Assignment name resolves to that
+   Assignment even if a Route alias of the same string binds
+   elsewhere (alias uniqueness is checked only against
+   Routes, so such a collision is reachable). Binding-based
+   resolution is the guarantee for non-colliding aliases;
+   the collision case is the documented exception, not a
+   fallback path.
 2. **Explicit repointing instead of implicit failover.** An
    operator who wants a different Recipe/Tune behind an
-   alias repoints the Route's Assignment deliberately
-   (changeset write path, S-28). Clients keep one stable
-   alias; failover is an operator act, not a request-time
-   heuristic.
+   alias must change the binding deliberately; failover is
+   an operator act, not a request-time heuristic. Note: no
+   supported Route/Assignment update operation exists today
+   (the Routes API is create-only — a duplicate alias 409s —
+   and S-28 changesets write `StrixdConfig`, not
+   Routes/Assignments), so repointing is future work needing
+   its own endpoint. Until then, recovery from a failing
+   bound Recipe/Tune means fixing that Recipe/Tune (or
+   correcting persisted state out-of-band), never expecting
+   request-time fallback.
 3. **Legacy tail stays inert.** `legacy_recipe_ids_json`
    (`recipe_ids[1..]`) is preserved for one release for
    downgrade/inspection and is ignored by resolution; it is
@@ -86,8 +105,8 @@ selection heuristics nobody asked for.
 - Negative: a bound Recipe that starts OOM-looping fails
   requests until an operator repoints or fixes it — there
   is no automatic second chance. That is the explicitness
-  trade S-34 chose; the breaker/`Retry-After` surface makes
-  it loud rather than silent.
+  trade S-34 chose; the breaker surface (`Retry-After` on
+  crash-loop refusals) makes it loud rather than silent.
 - Follow-ups: #58 code acceptance (decision log line +
   shape-asserting test); drop `legacy_recipe_ids_json` at
   the next wire break (already noted on the field).
