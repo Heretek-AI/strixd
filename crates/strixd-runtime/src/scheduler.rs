@@ -4923,7 +4923,40 @@ mod tests {
         // health-checked against the stale server and could
         // reach Running instead of timing out.)
         server.abort();
-        // abort() only schedules cancellation: the listener stays
+        // Both post-kill conditions must hold before the next
+        // load, or it can succeed instead of health-timing-out:
+        // (1) the corpse is pruned, else ensure reattaches to the
+        // not-yet-pruned Running record instead of spawning
+        // fresh; (2) the aborted listener refuses connects, else
+        // the fresh child is health-checked against the stale
+        // server and can reach Running. Sequential bounded polls
+        // (house pattern), not fixed sleeps.
+        //
+        // (1) Synchronize on the corpse being pruned before the
+        // post-kill load: `kill` signals the child but the
+        // zombie is only reaped when the scheduler next polls
+        // it, and under parallel load the post-kill ensure
+        // could otherwise reattach to the not-yet-pruned
+        // Running record instead of spawning fresh. Bounded
+        // state poll (house pattern), not a fixed sleep.
+        // `list_slots` prunes dead slots first, so polling it
+        // drives the reap.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "a" && slot.pid == Some(pid))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "killed child must be pruned before the post-kill load"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // (2) abort() only schedules cancellation: the listener stays
         // bound until the task is polled again, which under load
         // can lose the race above. Wait until connects are
         // refused so the closed port is a fact, not a hope.

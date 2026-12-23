@@ -4078,6 +4078,122 @@ at 0 → refuse at +11 GiB) + `u64::MAX` saturation, protected =
 pinned+in-use+pending exactly, preflight `Err` classes with zero
 builds, already-loaded semantics, dead-unpruned retention.
 
+## S-20 — web shell seams: per-view split + tuned QueryClient + `ApiError` + error boundary + dev proxy
+
+Web-only change (no Rust touched; `cargo fmt --all -- --check` still
+green, gateway SPA test below). Patterns adapted from Hal0
+`lib/queryClient.ts:93-125`, `Shell.tsx` `AreaBoundary`, and
+`vite.config.ts:19-48` (read-only; strixd keeps its closed-dispatch
+transport, which is stronger). All UI copy keeps the canonical
+glossary (Engine/Runner/Recipe/Slot/Route/Channel/Memory Budget/
+Tier Store); no Hal0 vocabulary terms appear as labels.
+
+**Move inventory (verbatim; verified block-substring against HEAD).**
+`views.tsx` deleted; `Dashboard` (embedded in `App.tsx`) →
+`views/DashboardView.tsx` (`DashboardView`, plus its private
+`DoctorBanner`/`MetricBar`/`TelemetryPanel`/`SlotCard`/
+`stateBadgeClass`/`useTelemetry` and exported `formatMemoryGiB`).
+From `views.tsx`: `ModelsView` (+`DownloadRow`/`DownloadCreateForm`/
+`destinationName`) → `views/ModelsView.tsx`; `RunnersView` →
+`views/RunnersView.tsx`; `snippetCopies`+`RoutesView` →
+`views/RoutesView.tsx`; `LogsView` → `views/LogsView.tsx`;
+`downloadText`/`previewText`/`ChatSidebar`/`ChatThread`/helpers+
+`ChatView` → `views/ChatView.tsx`; `PromptsView` →
+`views/PromptsView.tsx`; benchmark/gate helpers+`BenchmarksView` →
+`views/BenchmarksView.tsx`; shared `QueryError` →
+`views/QueryError.tsx` (deliberately NOT re-exported from the barrel:
+fallow flagged the barrel re-export as unused once the shell stopped
+importing it — views import it directly). `views/index.ts` barrel
+re-exports the 8 views. `downloadText`/`previewText` are now exported
+from `ChatView.tsx` (their original home) for their cross-view
+callers in Benchmarks/Prompts — the only signature-level change in
+the split (plus `Dashboard`→`DashboardView` rename). `App.tsx` keeps
+shell/nav/`pendingPrompt` lift, status dot, and both navs verbatim.
+
+**`lib/queryClient.ts`.** Singleton `QueryClient`: queries
+`staleTime 30_000`, `gcTime 5*60_000`, `refetchOnWindowFocus: false`,
+`retry: shouldRetry`; mutations `retry: 0`. `shouldRetry` is exported
+for tests: `failureCount < 1` except `ApiError` 401 → false. Verified
+against installed TanStack v5.108 `retryer.js`: `failureCount` starts
+at 0 on the first failure, so `< 1` = exactly one retry (2 attempts).
+`main.tsx` uses the singleton via the `@` alias (below); no other
+`new QueryClient()` remains.
+
+**`lib/errors.ts` + transport.** `ApiError extends Error
+{status, code, type}` (defaults `unknown`), `isApiError` guard,
+single `errorMessage` (absorbs the two duplicated copies in
+`App.tsx`/`views.tsx`; non-empty strings pass through, everything
+else non-`Error` falls back to "Something went wrong.").
+`apiErrorFromEnvelope(status, body, fallback?)` parses both gateway
+envelopes — mgmt `api_error` `{error:{message,type,code}}`
+(api.rs:133) and OpenAI `openai_error` (+`param`, code may be null →
+`unknown`) (lib.rs:1922) — and a null/non-envelope body yields
+`Request failed (<status>)` with `unknown` code/type, status
+preserved. **Decision (network):** a rejected `fetch` in `request()`
+is wrapped as `ApiError{status:0, code:"network_error",
+type:"network_error"}` via `networkApiError`, keeping `isApiError`
+uniform and the retry predicate retryable; the `Refusing …` origin
+guards rethrow verbatim. The closed-dispatch switch is byte-identical
+(diff shows no URL-construction change — only a `.catch` on the
+dispatch promise). `responseError` (chat completions) also returns
+`ApiError` now, preserving its `Chat request failed (<status>)`
+fallback; streamed-telemetry/SSE plain-`Error` throws are unchanged
+(mid-stream failures, not HTTP envelopes; callers already degrade).
+
+**`ui/ErrorBoundary.tsx`.** Class boundary, `console.error` in
+`componentDidCatch` (targeted `biome-ignore noConsole` — deliberate
+last-resort logging), QueryError-style fallback (heading + message
+via `errorMessage` + Retry). Retry resets boundary state and calls
+optional `onReset`; no Sign-in action (strixd has no sign-in flow —
+explicit non-goal with Hal0's MutationCache auth-replay). Wired in
+`App.tsx` as `<ErrorBoundary key={view} resetKey={view}>` around the
+active view; `resetKey` change also clears caught state without a
+remount. No render test (no DOM harness until S-49, by design).
+
+**`vite.config.ts` / `index.html` / `tsconfig.json`.** `server.proxy`
+for `/api` and `/v1` → `loadEnv(mode, cwd, "VITE_")` `VITE_API_TARGET`
+or `http://127.0.0.1:8080`, `changeOrigin: true`, `secure` = target is
+https (TLS verification on for https targets, irrelevant/off for the
+http loopback default; verified against installed Vite 6.4.6
+`ProxyOptions` types). **Decision (version stamp):** custom
+`%APP_VERSION%` cannot use Vite's built-in HTML replacement, so a
+`transformIndexHtml` plugin replaces it with the `package.json`
+version read via `readFileSync` (Hal0 mechanism); `index.html` gained
+`<meta name="app-version" content="%APP_VERSION%">`, stamped `0.1.0`
+in both dev and build output. `@` alias added to both configs
+(tsconfig `baseUrl`+`paths`, Vite `resolve.alias`); used by
+`main.tsx` (`@/lib/queryClient`) and the new tests, proving tsc +
+Vite build + bun test resolution. Existing relative imports were not
+rewritten (verbatim moves).
+
+**Tests.** `App.test.tsx` 28 tests unchanged in assertions (only the
+`formatMemoryGiB` import path moved to `./views/DashboardView`, per
+Biome import organizing). New `src/lib/errors.test.ts` (envelope
+parse: mgmt, OpenAI, null-code, non-JSON/non-envelope; `isApiError`;
+`errorMessage` incl. string/fallback; `networkApiError`; transport
+integration through `getDoctor` with stubbed `window`/`fetch`:
+401 envelope fields, non-JSON 500, rejected fetch → status 0) and
+`src/lib/queryClient.test.ts` (`shouldRetry`: 401→false, 500
+first→true/second→false, network→true then false, plain errors;
+singleton defaults). 48 pass total.
+
+**Live checks (this machine).** `bun run build` green; `vite preview`
+served `/` and SPA fallback `/benchmarks` with 200 and the stamped
+meta. Dev proxy: stub upstream on `127.0.0.1:18080` +
+`VITE_API_TARGET=http://127.0.0.1:18080 bunx vite --port 5199`
+→ `curl 127.0.0.1:5199/api/v1/health` and `/v1/models` both returned
+the stub body with the proxied path (servers killed after; first
+probe without `--host` hit Vite's IPv6-only localhost bind, rerun
+with `--host 127.0.0.1`). Embedded smoke: `cargo test -p
+strixd-gateway --test api spa_fallback_matrix` passed with the local
+`web/dist` build present (test asserts the 200 text/html branch when
+dist is built, else `embedded_ui_missing` 503); `web/dist` artifacts
+are not committed (tracked `.gitkeep` restored after build's
+`emptyOutDir` removed it).
+
+**Gates.** `cd web && bun run lint` clean (25 files),
+`bun test` 48 pass, `bun run build` green, `fallow dead-code
+--no-cache` no issues. No Rust files changed.
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11

@@ -16,6 +16,8 @@
 // - Downloads rows: `download_json` in crates/strixd-gateway/src/api.rs.
 // - Error envelope `{error:{message,type,code}}`: `api_error` in api.rs.
 
+import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
+
 export type ChannelName = "nightly" | "verified";
 
 interface DoctorFixStep {
@@ -523,19 +525,24 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
         return fetch(url, options);
       }
     }
-  })();
+  })().catch((error: unknown) => {
+    // The origin guards in the dispatch above throw plain
+    // `Refusing …` errors before any fetch; preserve those verbatim.
+    // A rejected fetch (network failure, no HTTP response) becomes
+    // an `ApiError` with status 0 so `isApiError` stays uniform.
+    if (error instanceof Error && error.message.startsWith("Refusing ")) {
+      throw error;
+    }
+    throw networkApiError(error);
+  });
   if (!response.ok) {
-    let message = `Request failed (${response.status})`;
     let body: unknown = null;
     try {
       body = await response.json();
     } catch {
       body = null;
     }
-    if (isRecord(body) && isRecord(body.error) && typeof body.error.message === "string") {
-      message = body.error.message;
-    }
-    throw new Error(message);
+    throw apiErrorFromEnvelope(response.status, body);
   }
   return (await response.json()) as T;
 }
@@ -1117,17 +1124,14 @@ function postChatCompletion(
   });
 }
 
-async function responseError(response: Response): Promise<Error> {
-  let message = `Chat request failed (${response.status})`;
+async function responseError(response: Response): Promise<ApiError> {
+  let body: unknown = null;
   try {
-    const body = (await response.json()) as unknown;
-    if (isRecord(body) && isRecord(body.error) && typeof body.error.message === "string") {
-      message = body.error.message;
-    }
+    body = await response.json();
   } catch {
     // Keep the status-based message when the body is not JSON.
   }
-  return new Error(message);
+  return apiErrorFromEnvelope(response.status, body, `Chat request failed (${response.status})`);
 }
 
 function completionContentFromJson(value: unknown): string {
