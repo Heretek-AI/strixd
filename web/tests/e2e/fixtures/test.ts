@@ -21,7 +21,7 @@ export const test = baseTest.extend<HarnessFixtures>({
   guard: [
     async ({ page, mockApi }, use, testInfo) => {
       const baseURL = testInfo.project.use.baseURL ?? "http://127.0.0.1:4173";
-      const collector = attachGuard(page, new URL(baseURL).origin);
+      const collector = attachGuard(page, new URL(baseURL).origin, mockApi.injectedFailurePatterns);
       await use(collector);
       if (collector.autoAssert) {
         assertGuardClean(collector, mockApi.unmocked);

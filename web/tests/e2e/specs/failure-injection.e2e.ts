@@ -1,11 +1,14 @@
 import { failRoute } from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
 
-test("doctor 500 shows QueryError and navigation still works", async ({ page }) => {
+test("doctor 500 shows QueryError and navigation still works", async ({ page, mockApi }) => {
   // Registered after the fixture's installMockApi, so this stub wins.
+  // Passing the handle registers the pattern with the guard, so ONLY
+  // this deliberate 500's resource report is exempt in this spec.
   await failRoute(page, "**/api/v1/doctor", {
     status: 500,
     message: "Smoke doctor failure",
+    handle: mockApi,
   });
 
   await page.goto("/");

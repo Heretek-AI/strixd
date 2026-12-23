@@ -13,7 +13,75 @@ export interface GuardCollector {
   disableAutoAssert(): void;
 }
 
-export function attachGuard(page: Page, baseOrigin: string): GuardCollector {
+const INJECTED_500_TEXT =
+  /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/;
+
+function globToRegExpSource(pattern: string): string {
+  let source = "";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern.charAt(i);
+    if (ch === "*" && pattern.charAt(i + 1) === "*") {
+      // `**/` spans zero or more path segments; bare `**` any chars.
+      if (pattern.charAt(i + 2) === "/") {
+        source += "(?:.*/)?";
+        i += 3;
+      } else {
+        source += ".*";
+        i += 2;
+      }
+    } else if (ch === "*") {
+      source += "[^/]*";
+      i += 1;
+    } else if (ch === "?") {
+      source += "[^/]";
+      i += 1;
+    } else {
+      source += /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+      i += 1;
+    }
+  }
+  return source;
+}
+
+function globMatches(pattern: string, value: string): boolean {
+  return new RegExp(`^${globToRegExpSource(pattern)}$`).test(value);
+}
+
+/// Narrow exemption predicate (exported for unit tests): Chromium's
+/// browser-generated 500 report is exempt ONLY when its resource
+/// matches a pattern a spec deliberately registered through
+/// `failRoute(..., { handle })` (recorded in the handle's
+/// `injectedFailurePatterns`, shared live with the collector).
+/// A pathname-only check could not tell an injected 500 from a
+/// real proxy/network 500 to the same `/api/v1/` or `/v1/` path,
+/// so no namespace prefix is exempt on its own. Any other console
+/// error — app `console.error` calls, 404s, unregistered 500s —
+/// is collected and trips the guard at teardown.
+export function isInjectedFailureConsoleError(
+  text: string,
+  resourceUrl: string,
+  injectedFailurePatterns: readonly string[],
+): boolean {
+  if (!INJECTED_500_TEXT.test(text)) {
+    return false;
+  }
+  let pathname: string;
+  try {
+    pathname = new URL(resourceUrl).pathname;
+  } catch {
+    return false;
+  }
+  return injectedFailurePatterns.some(
+    (pattern) => globMatches(pattern, pathname) || globMatches(pattern, resourceUrl),
+  );
+}
+
+export function attachGuard(
+  page: Page,
+  baseOrigin: string,
+  injectedFailurePatterns: readonly string[] = [],
+): GuardCollector {
   const collector: GuardCollector = {
     consoleErrors: [],
     pageErrors: [],
@@ -28,24 +96,7 @@ export function attachGuard(page: Page, baseOrigin: string): GuardCollector {
       return;
     }
     const text = message.text();
-    // Narrow allowlist: Chromium's own "Failed to load resource"
-    // report for a deliberately injected 500 (`failRoute`),
-    // bound to BOTH the exact message text AND an /api/v1/ or
-    // /v1/ pathname on the resource URL — a preview-server 500
-    // on a static asset cannot hide behind this. App
-    // `console.error` calls and other resource failures trip.
-    let resourcePath = "";
-    try {
-      resourcePath = new URL(message.location().url).pathname;
-    } catch {
-      resourcePath = "";
-    }
-    if (
-      /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/.test(
-        text,
-      ) &&
-      (resourcePath.startsWith("/api/v1/") || resourcePath.startsWith("/v1/"))
-    ) {
+    if (isInjectedFailureConsoleError(text, message.location().url, injectedFailurePatterns)) {
       return;
     }
     collector.consoleErrors.push(text);

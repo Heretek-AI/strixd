@@ -35,18 +35,26 @@ never be hidden by a retry. Target: whole suite < 2 min locally.
   unmocked-request list must be empty, or the spec fails.
 
 `specs/guard.e2e.ts` proves the wiring: it disables the
-auto-assert (`guard.disableAutoAssert()`) and asserts the collector
-captured a deliberate `console.error`.
+auto-assert (`guard.disableAutoAssert()`), asserts the collector
+captured a deliberate `console.error`, and runs the negative
+control inline — `assertGuardClean` on the tripped collection
+must throw, so the proof fails if enforcement ever becomes a
+no-op. The same file proves an unmatched `/v1/` request is
+recorded as unmocked, answered locally (404), and trips the
+guard. Unit equivalents live in `helpers/guard.test.ts` and
+`fixtures/mockApi.test.ts` (run by `bun test`).
 
 One narrow allowlist exists: Chromium's browser-generated
 `Failed to load resource: … status of 500` report for a
-deliberately injected failure (`failRoute`), bound to both the
-exact message text **and** an `/api/v1/` or `/v1/` pathname on
-the resource URL (so a preview-server 500 on a static asset
-cannot hide behind it). The mock layer answers everything
-else 200 (404 only for unmocked paths, caught by the
-unmocked-list assert); app `console.error` calls still trip
-the guard.
+deliberately injected failure, bound to the exact message text
+**and** a resource URL matching a pattern the spec registered
+through `failRoute(..., { handle })` (see `isInjectedFailureConsoleError`
+in `helpers/guard.ts`). A pathname-only exemption would also
+pass a real proxy/network 500 to an unmocked `/v1/` or
+`/api/v1/` path, so no namespace prefix is exempt on its own.
+The mock layer answers everything else 200 (404 only for
+unmocked paths, caught by the unmocked-list assert); app
+`console.error` calls still trip the guard.
 
 Specs are named `*.e2e.ts`, not `*.spec.ts`: `bun test`
 discovers `*.spec.*` files, so the Playwright config sets
@@ -63,6 +71,12 @@ from claiming each other's files.
   benchmarks/gate-report), typed via the `src/api.ts` response
   types. Default canned payloads use canonical glossary terms
   (Recipe/Runner/Slot/Route/Channel/Memory Budget).
+- `**/v1/**` (and bare `**/v1`) — fallback registered **before**
+  the completions stub: any other `/v1/...` path is recorded in
+  `unmocked` and answered 404 locally, so it can never escape to
+  the `vite preview` `/v1` proxy (the configured gateway).
+  `/api/v1/...` matches of the glob delegate to the management
+  catch-all above.
 - `**/v1/chat/completions` — a single-chunk `text/event-stream`
   body of OpenAI-shaped `choices[].delta.content` frames plus
   `[DONE]`, matching `SseDeltaParser`.
@@ -84,10 +98,13 @@ then fails the spec with the `METHOD /path` list.
 
 ### Failure injection
 
-`failRoute(page, pattern, {status, message})` registers a stub
-answering with the management error envelope. Register it **after**
-`installMockApi` (the fixture does): Playwright runs
-last-registered handlers first, so the failure stub wins.
+`failRoute(page, pattern, {status, message, handle})` registers a
+stub answering with the management error envelope. Register it
+**after** `installMockApi` (the fixture does): Playwright runs
+last-registered handlers first, so the failure stub wins. Pass
+the spec's `handle` (the `mockApi` fixture) so the pattern is
+recorded as an injected failure — only then does the guard exempt
+that 500's Chromium resource report.
 
 ### Adding a route
 
@@ -124,7 +141,8 @@ regenerated per run.
 ## CI
 
 The `web` job in `.github/workflows/ci.yml` installs Chromium
-with OS dependencies (`bunx playwright install --with-deps
-chromium`) and runs `bun run test:e2e` after the build/fallow
+with OS dependencies (`bunx playwright@1.66.1 install --with-deps
+chromium`, pinned to match `@playwright/test`) and runs
+`bun run test:e2e` after the build/fallow
 steps. `CI=true` makes the webServer build fresh and never reuse
 an existing server.

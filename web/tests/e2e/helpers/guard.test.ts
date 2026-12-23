@@ -1,0 +1,92 @@
+import { describe, expect, test } from "bun:test";
+import { assertGuardClean, type GuardCollector, isInjectedFailureConsoleError } from "./guard";
+
+const TEXT_500 =
+  "Failed to load resource: the server responded with a status of 500 (Internal Server Error)";
+const TEXT_404 = "Failed to load resource: the server responded with a status of 404 (Not Found)";
+const BASE = "http://127.0.0.1:4173";
+
+function collectorWith(overrides: Partial<GuardCollector> = {}): GuardCollector {
+  return {
+    consoleErrors: [],
+    pageErrors: [],
+    offOriginRequests: [],
+    autoAssert: true,
+    disableAutoAssert() {},
+    ...overrides,
+  };
+}
+
+describe("isInjectedFailureConsoleError", () => {
+  test("exempts a 500 only for a pattern registered via failRoute", () => {
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, ["**/api/v1/doctor"]),
+    ).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, [])).toBe(false);
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, ["**/api/v1/slots"]),
+    ).toBe(false);
+  });
+
+  test("an unregistered /v1/ 500 is not exempt (proxy-500 regression)", () => {
+    // Pre-fix the exemption was pathname-only: any 500 on /v1/ or
+    // /api/v1/ passed, so a proxy 500 for an unmocked /v1/models
+    // request slipped through with an empty unmocked list.
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/v1/models`, [])).toBe(false);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/v1/models`, ["**/api/v1/doctor"])).toBe(
+      false,
+    );
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/v1/models`, ["**/v1/**"])).toBe(true);
+  });
+
+  test("wildcard registered patterns match nested paths", () => {
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/slots/1/logs`, ["**/api/v1/**"]),
+    ).toBe(true);
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/v1/chat/completions`, [
+        "**/v1/chat/completions",
+      ]),
+    ).toBe(true);
+  });
+
+  test("non-500 reports and app console errors are never exempt", () => {
+    expect(
+      isInjectedFailureConsoleError(TEXT_404, `${BASE}/api/v1/doctor`, ["**/api/v1/doctor"]),
+    ).toBe(false);
+    expect(
+      isInjectedFailureConsoleError("deliberate smoke guard trip", `${BASE}/api/v1/doctor`, [
+        "**/api/v1/doctor",
+      ]),
+    ).toBe(false);
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/assets/index.js`, ["**/api/v1/**"]),
+    ).toBe(false);
+  });
+
+  test("an unparseable resource URL is never exempt", () => {
+    expect(isInjectedFailureConsoleError(TEXT_500, "not a url", ["**/**"])).toBe(false);
+  });
+});
+
+describe("assertGuardClean (negative control)", () => {
+  test("passes when every collection is empty", () => {
+    expect(() => assertGuardClean(collectorWith(), [])).not.toThrow();
+  });
+
+  test("throws on a deliberate console error", () => {
+    const collector = collectorWith({ consoleErrors: ["deliberate smoke guard trip"] });
+    expect(() => assertGuardClean(collector, [])).toThrow();
+  });
+
+  test("throws on unmocked gateway requests", () => {
+    expect(() => assertGuardClean(collectorWith(), ["GET /v1/models"])).toThrow();
+  });
+
+  test("throws on page errors and off-origin requests", () => {
+    expect(() => assertGuardClean(collectorWith({ pageErrors: ["boom"] }), [])).toThrow();
+    expect(() =>
+      assertGuardClean(collectorWith({ offOriginRequests: ["https://evil.example/x"] }), []),
+    ).toThrow();
+  });
+});
