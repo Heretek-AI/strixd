@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use strixd_core::{ApiKeyConfig, Engine, Recipe, Route, Slot};
+use strixd_core::{ApiKeyConfig, Assignment, EffectiveTune, Engine, Recipe, Route, Slot};
 use strixd_gateway::{GatewayState, SlotBackend, UpstreamTarget};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -212,6 +212,13 @@ pub struct MockBackend {
     slots: Arc<Mutex<Vec<Slot>>>,
     logs: Vec<String>,
     recipes: Vec<Recipe>,
+    /// Optional effective-tune fixture returned by `effective_tune` (S-27).
+    effective_tune: Option<EffectiveTune>,
+    /// Assignments passed to `validate_assignment` (S-26 route
+    /// creation binding seam).
+    validated_assignments: Arc<Mutex<Vec<Assignment>>>,
+    /// When set, `validate_assignment` refuses with this message.
+    validate_error: Option<String>,
     /// Registered routes (`add_route`/`remove_route` seam,
     /// finding 20 regression): alias -> route, insertion order
     /// irrelevant (assertions read by alias).
@@ -237,6 +244,9 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            effective_tune: None,
+            validated_assignments: Arc::new(Mutex::new(Vec::new())),
+            validate_error: None,
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
@@ -252,6 +262,9 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            effective_tune: None,
+            validated_assignments: Arc::new(Mutex::new(Vec::new())),
+            validate_error: None,
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
@@ -267,6 +280,9 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            effective_tune: None,
+            validated_assignments: Arc::new(Mutex::new(Vec::new())),
+            validate_error: None,
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
@@ -285,6 +301,9 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            effective_tune: None,
+            validated_assignments: Arc::new(Mutex::new(Vec::new())),
+            validate_error: None,
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
@@ -300,6 +319,9 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            effective_tune: None,
+            validated_assignments: Arc::new(Mutex::new(Vec::new())),
+            validate_error: None,
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
@@ -318,6 +340,9 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
+            effective_tune: None,
+            validated_assignments: Arc::new(Mutex::new(Vec::new())),
+            validate_error: None,
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
@@ -364,6 +389,28 @@ impl MockBackend {
     pub fn with_recipes(mut self, recipes: Vec<Recipe>) -> Self {
         self.recipes = recipes;
         self
+    }
+
+    /// Sets the effective tune returned by `effective_tune` (S-27).
+    #[must_use]
+    pub fn with_effective_tune(mut self, effective_tune: EffectiveTune) -> Self {
+        self.effective_tune = Some(effective_tune);
+        self
+    }
+
+    /// Refuses `validate_assignment` with this message (S-26).
+    #[must_use]
+    pub fn with_validate_error(mut self, error: &str) -> Self {
+        self.validate_error = Some(error.to_string());
+        self
+    }
+
+    /// Assignments recorded by `validate_assignment`.
+    pub fn validated_assignments(&self) -> Vec<Assignment> {
+        self.validated_assignments
+            .lock()
+            .expect("validated assignments lock")
+            .clone()
     }
 }
 
@@ -465,6 +512,32 @@ impl SlotBackend for MockBackend {
     fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
         let recipes = self.recipes.clone();
         Box::pin(async move { recipes })
+    }
+
+    fn effective_tune(
+        &self,
+        _assignment_name: &str,
+    ) -> BackendFuture<Result<Option<EffectiveTune>, strixd_gateway::GatewayError>> {
+        let effective = self.effective_tune.clone();
+        Box::pin(async move { Ok(effective) })
+    }
+
+    fn validate_assignment(
+        &self,
+        assignment: Assignment,
+    ) -> BackendFuture<Result<Assignment, strixd_gateway::GatewayError>> {
+        let recorded = Arc::clone(&self.validated_assignments);
+        let error = self.validate_error.clone();
+        Box::pin(async move {
+            recorded
+                .lock()
+                .expect("validated assignments lock")
+                .push(assignment.clone());
+            match error {
+                Some(message) => Err(strixd_gateway::GatewayError::Backend(message)),
+                None => Ok(assignment),
+            }
+        })
     }
 
     fn add_route(&self, route: Route) -> BackendFuture<Result<(), strixd_gateway::GatewayError>> {

@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory,
+    ArtifactTier, EffectiveTune, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeMemory,
+    Tune, TuneLaunch, TuneSource, TuneSources,
 };
 use strixd_gateway::GatewayState;
 use strixd_store::Store;
@@ -28,12 +29,10 @@ async fn get_json(client: &reqwest::Client, url: &str) -> (u16, Value) {
 
 fn sample_recipe_with_secrets() -> Recipe {
     Recipe {
-        schema: "strixd.recipe.v1".to_string(),
+        schema: "strixd.recipe.v2".to_string(),
         id: "recipes/leaky".to_string(),
         name: "Leaky Recipe".to_string(),
         engine: Engine::LlamaCpp,
-        context_length: 32_768,
-        tune_ref: None,
         revision: None,
         sha256: None,
         memory: RecipeMemory {
@@ -42,16 +41,6 @@ fn sample_recipe_with_secrets() -> Recipe {
             context_assumption: None,
             source: FootprintSource::default(),
             measured_on: None,
-        },
-        launch: RecipeLaunch {
-            extra_args: vec![
-                "--api-key".to_string(),
-                "extraargssecret1".to_string(),
-                "--speculative".to_string(),
-                "--flash-attn".to_string(),
-                "on".to_string(),
-            ],
-            ..RecipeLaunch::default()
         },
         artifacts: vec![RecipeArtifact {
             kind: "weights".to_string(),
@@ -67,9 +56,12 @@ fn sample_recipe_with_secrets() -> Recipe {
 }
 
 #[tokio::test]
-async fn recipes_echo_redacts_extra_args_and_source_userinfo() {
+async fn recipes_echo_redacts_source_userinfo() {
     // LOW 5: secrets hide in string arrays / innocent keys; the
-    // text-tree pass masks them while legitimate args stay intact.
+    // text-tree pass masks them while legitimate values stay
+    // intact. Slim `strixd.recipe.v2` Recipes carry no launch
+    // fields (S-26); argv redaction is covered on the S-27
+    // effective-tune echo below.
     let backend = Arc::new(MockBackend::empty().with_recipes(vec![sample_recipe_with_secrets()]));
     let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
     let (base, handle) = spawn_gateway(state).await;
@@ -79,29 +71,94 @@ async fn recipes_echo_redacts_extra_args_and_source_userinfo() {
     assert_eq!(status, 200);
     let serialized = body.to_string();
     assert!(
-        !serialized.contains("extraargssecret1"),
-        "extra_arg secret must not echo: {serialized}"
-    );
-    assert!(
         !serialized.contains("sourcepassword1"),
         "source password must not echo: {serialized}"
     );
     let recipe = &body[0];
-    assert_eq!(
-        recipe["launch"]["extra_args"],
-        json!([
-            "--api-key",
-            "***REDACTED***",
-            "--speculative",
-            "--flash-attn",
-            "on"
-        ]),
-        "legitimate extra_args intact, secret masked: {serialized}"
+    assert_eq!(recipe["schema"], "strixd.recipe.v2");
+    assert!(
+        recipe.get("launch").is_none() && recipe.get("context_length").is_none(),
+        "slim Recipe echo carries no tune fields: {serialized}"
     );
     assert_eq!(
         recipe["artifacts"][0]["source"],
         "https://user:***REDACTED***@example.invalid/model.gguf"
     );
+}
+
+fn sample_effective_tune_with_secret_args() -> EffectiveTune {
+    EffectiveTune {
+        tune: Tune {
+            schema: "strixd.tune.v1".to_string(),
+            id: "leaky-tune".to_string(),
+            name: "Leaky Tune".to_string(),
+            engine: None,
+            context_length: 32_768,
+            launch: TuneLaunch {
+                extra_args: vec![
+                    "--api-key".to_string(),
+                    "extraargssecret1".to_string(),
+                    "--api_key".to_string(),
+                    "underscoresecret2".to_string(),
+                    "--password=alpha beta".to_string(),
+                    "--speculative".to_string(),
+                    "--flash-attn".to_string(),
+                    "on".to_string(),
+                ],
+                sentinel: false,
+            },
+            vision: false,
+            speculation: false,
+            enable_thinking: false,
+        },
+        sources: TuneSources::all(TuneSource::Tune),
+        restart_required: false,
+        restart_required_keys: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn effective_tune_echo_redacts_extra_args() {
+    // S-27 read contract: the resolved tune echoes its effective
+    // extra_args (argv secrets masked, legitimate args intact) and
+    // per-key sources provenance.
+    let backend = Arc::new(
+        MockBackend::empty().with_effective_tune(sample_effective_tune_with_secret_args()),
+    );
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/assignments/leaky/effective-tune"),
+    )
+    .await;
+    handle.abort();
+    assert_eq!(status, 200);
+    let serialized = body.to_string();
+    assert!(
+        !serialized.contains("extraargssecret1")
+            && !serialized.contains("underscoresecret2")
+            && !serialized.contains("alpha")
+            && !serialized.contains(" beta"),
+        "extra_arg secrets (including inline spaces) must not echo: {serialized}"
+    );
+    assert_eq!(
+        body["launch"]["extra_args"],
+        json!([
+            "--api-key",
+            "***REDACTED***",
+            "--api_key",
+            "***REDACTED***",
+            "--password=***REDACTED***",
+            "--speculative",
+            "--flash-attn",
+            "on"
+        ]),
+        "legitimate extra_args intact, secrets masked: {serialized}"
+    );
+    assert_eq!(body["sources"]["context_length"], "tune");
+    assert_eq!(body["restart_required"], false);
 }
 
 #[tokio::test]

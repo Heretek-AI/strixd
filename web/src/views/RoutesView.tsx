@@ -39,6 +39,7 @@ export function RoutesView() {
   const routesQuery = useQuery({ queryKey: ["routes"], queryFn: getRoutes });
   const [alias, setAlias] = useState("");
   const [recipeIdsInput, setRecipeIdsInput] = useState("");
+  const [tuneRefInput, setTuneRefInput] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState("");
   const [tokenStored, setTokenStored] = useState<boolean>(() => hasStoredToken());
@@ -51,6 +52,7 @@ export function RoutesView() {
     onSuccess: async () => {
       setAlias("");
       setRecipeIdsInput("");
+      setTuneRefInput("");
       setFormError(null);
       await queryClient.invalidateQueries({ queryKey: ["routes"] });
     },
@@ -74,7 +76,12 @@ export function RoutesView() {
       return;
     }
     setFormError(null);
-    createRouteMutation.mutate({ alias: trimmedAlias, recipe_ids: recipeIds });
+    const trimmedTuneRef = tuneRefInput.trim();
+    createRouteMutation.mutate({
+      alias: trimmedAlias,
+      recipe_ids: recipeIds,
+      ...(trimmedTuneRef.length > 0 ? { tune_ref: trimmedTuneRef } : {}),
+    });
   }
 
   async function onSaveToken() {
@@ -187,6 +194,15 @@ export function RoutesView() {
               value={recipeIdsInput}
               onChange={(event) => setRecipeIdsInput(event.target.value)}
               placeholder="recipe-a, recipe-b"
+              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="text-zinc-400">Tune id (optional)</span>
+            <input
+              value={tuneRefInput}
+              onChange={(event) => setTuneRefInput(event.target.value)}
+              placeholder="recipe-derived-tune"
               className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
             />
           </label>

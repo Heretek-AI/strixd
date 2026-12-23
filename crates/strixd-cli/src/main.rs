@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use strixd_core::{Recipe, RecipeCatalog, Route, StrixdConfig, TierStore};
+use strixd_core::{Recipe, RecipeCatalog, Route, StrixdConfig, TierStore, TuneResolver};
 use strixd_gateway::{GatewayState, SchedulerBackend};
 use strixd_runtime::TierStoreManager;
 use strixd_store::Store;
@@ -161,6 +161,10 @@ enum RoutesCommand {
         /// Recipe id the alias maps to (repeatable).
         #[arg(long = "recipe", required = true)]
         recipes: Vec<String>,
+        /// Tune id bound to the implicit Assignment (S-26/S-27);
+        /// omitted defaults to the recipe's derived tune when present.
+        #[arg(long = "tune-ref")]
+        tune_ref: Option<String>,
     },
 }
 
@@ -668,6 +672,7 @@ fn build_scheduler_backend(
     recipes: HashMap<String, Recipe>,
     model_paths: HashMap<String, PathBuf>,
     assignments: HashMap<String, strixd_core::Assignment>,
+    resolver: TuneResolver,
     store: Option<Store>,
 ) -> SchedulerBackend {
     let host_memory = strixd_sysfs::HostMemoryReader::live().read();
@@ -696,7 +701,7 @@ fn build_scheduler_backend(
             );
         }
     }
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
@@ -708,6 +713,7 @@ fn build_scheduler_backend(
         store,
         Some(host_memory),
         assignments,
+        resolver,
     )
 }
 
@@ -947,13 +953,34 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         },
     );
     let routes = persisted_routes(&store).await;
-    let assignments = persisted_assignments(&store).await;
+    let mut assignments = persisted_assignments(&store).await;
+    let resolver = catalog
+        .as_ref()
+        .map_or_else(TuneResolver::default, RecipeCatalog::tune_resolver);
+    // S-26 slim-break migration: an existing Assignment with no
+    // tune_ref is bound to the recipe's derived catalog tune when
+    // one exists (persisted best-effort) so pre-slim routes keep
+    // resolving against a slim catalog.
+    let bound = strixd_gateway::bind_unbound_assignments(
+        &mut assignments,
+        &recipes,
+        &resolver,
+        Some(&store),
+    )
+    .await;
+    if bound > 0 {
+        info!(
+            bound,
+            "bound unbound assignments to derived catalog tunes (S-26)"
+        );
+    }
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
         recipes,
         model_paths,
         assignments,
+        resolver,
         Some(store.clone()),
     ));
     // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
@@ -1544,8 +1571,15 @@ async fn main() -> Result<()> {
                 RoutesCommand::List => {
                     print_json(&api.get_json("/api/v1/routes").await?)?;
                 }
-                RoutesCommand::Create { alias, recipes } => {
-                    let body = json!({ "alias": alias, "recipe_ids": recipes });
+                RoutesCommand::Create {
+                    alias,
+                    recipes,
+                    tune_ref,
+                } => {
+                    let mut body = json!({ "alias": alias, "recipe_ids": recipes });
+                    if let Some(tune_ref) = tune_ref {
+                        body["tune_ref"] = json!(tune_ref);
+                    }
                     print_json(&api.post_json("/api/v1/routes", &body).await?)?;
                 }
             }
@@ -1908,6 +1942,7 @@ mod tests {
             recipes,
             model_paths,
             HashMap::new(),
+            TuneResolver::default(),
             None,
         );
         assert_eq!(

@@ -116,22 +116,14 @@ interface RecipeMemory {
   measured_on?: string;
 }
 
-interface RecipeLaunch {
-  extra_args: string[];
-  // S-04 opt-in sentinel completion; omitted when off.
-  sentinel?: boolean;
-}
-
 export interface Recipe {
   schema: string;
   id: string;
   name: string;
   engine: string;
-  context_length: number;
   revision?: string;
   sha256?: string;
   memory: RecipeMemory;
-  launch: RecipeLaunch;
   artifacts: RecipeArtifact[];
 }
 
@@ -145,6 +137,7 @@ interface Route {
 interface CreateRouteInput {
   alias: string;
   recipe_ids: string[];
+  tune_ref?: string;
 }
 
 interface RunnerRelease {
@@ -593,10 +586,16 @@ export function getRoutes(): Promise<Route[]> {
 
 export function createRoute(route: CreateRouteInput): Promise<Route> {
   // One-release legacy shape: the API derives an implicit
-  // Assignment (name := alias) from recipe_ids (S-25).
+  // Assignment (name := alias) from recipe_ids (S-25). Optional
+  // tune_ref binds a Tune (S-26/S-27); omitted defaults to the
+  // recipe's derived tune when present.
+  const body: CreateRouteInput = { alias: route.alias, recipe_ids: route.recipe_ids };
+  if (route.tune_ref !== undefined && route.tune_ref.trim().length > 0) {
+    body.tune_ref = route.tune_ref.trim();
+  }
   return request<Route>("routes", [], {
     method: "POST",
-    body: JSON.stringify({ alias: route.alias, recipe_ids: route.recipe_ids }),
+    body: JSON.stringify(body),
   });
 }
 

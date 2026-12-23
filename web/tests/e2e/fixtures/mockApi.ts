@@ -87,13 +87,11 @@ const defaultSlots: Slot[] = [
 
 const defaultRecipes: Recipe[] = [
   {
-    schema: "strixd.recipe.v1",
+    schema: "strixd.recipe.v2",
     id: "recipe-smoke",
     name: "Smoke Recipe",
     engine: "llama.cpp",
-    context_length: 8192,
     memory: { estimated_ram_gib: 8, min_host_ram_gib: 16 },
-    launch: { extra_args: [] },
     artifacts: [{ kind: "weights", tier: "model_dir", source: "smoke-weights.gguf" }],
   },
 ];

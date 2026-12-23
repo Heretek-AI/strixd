@@ -15,8 +15,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory,
-    Slot, SlotState, SlotTombstone, StrixdConfig, TierStore,
+    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeMemory, Slot, SlotState,
+    SlotTombstone, StrixdConfig, TierStore,
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
 use strixd_store::Store;
@@ -41,12 +41,10 @@ fn sample_slot(id: &str, pinned: bool) -> Slot {
 
 fn sample_recipe() -> Recipe {
     Recipe {
-        schema: "strixd.recipe.v1".to_string(),
+        schema: "strixd.recipe.v2".to_string(),
         id: "recipes/test".to_string(),
         name: "Test Recipe".to_string(),
         engine: Engine::LlamaCpp,
-        context_length: 32_768,
-        tune_ref: None,
         revision: None,
         sha256: None,
         memory: RecipeMemory {
@@ -56,7 +54,6 @@ fn sample_recipe() -> Recipe {
             source: FootprintSource::default(),
             measured_on: None,
         },
-        launch: RecipeLaunch::default(),
         artifacts: vec![RecipeArtifact {
             kind: "weights".to_string(),
             tier: ArtifactTier::ModelDir,
@@ -451,6 +448,85 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
     let recipes = body.as_array().expect("recipes array");
     assert_eq!(recipes.len(), 1);
     assert_eq!(recipes[0]["id"], "recipes/test");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn effective_tune_unknown_assignment_returns_404() {
+    // S-27 effective-tune read contract: unknown assignment is 404.
+    let backend = Arc::new(MockBackend::empty());
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/assignments/nope/effective-tune"),
+    )
+    .await;
+    handle.abort();
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn route_create_carries_tune_ref_and_refuses_invalid_binding() {
+    // S-26/S-27: route creation passes the optional tune_ref to the
+    // implicit Assignment and validates it before registration.
+    let backend = Arc::new(MockBackend::empty());
+    let state = loopback_state(vec![test_route("test-model")], backend.clone(), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({
+            "alias": "tuned-model",
+            "recipe_ids": ["recipes/test"],
+            "tune_ref": "tuned-1"
+        }))
+        .send()
+        .await
+        .expect("create tuned route");
+    assert_eq!(response.status().as_u16(), 201);
+    let validated = backend.validated_assignments();
+    assert_eq!(validated.len(), 1);
+    assert_eq!(validated[0].tune_ref.as_deref(), Some("tuned-1"));
+    handle.abort();
+
+    // A backend refusal (slim recipe with no resolvable binding)
+    // answers 400 and registers nothing.
+    let refusing = Arc::new(MockBackend::empty().with_validate_error(
+        "assignment bad has no tune_ref: bind a strixd.tune.v1 Tune via Assignment.tune_ref",
+    ));
+    let state = loopback_state(vec![test_route("test-model")], refusing.clone(), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "bad-model", "recipe_ids": ["recipes/test"] }))
+        .send()
+        .await
+        .expect("refused route");
+    assert_eq!(response.status().as_u16(), 400);
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["error"]["details"]["fields"][0]["loc"][0], "tune_ref");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("strixd.tune.v1")),
+        "body: {body}"
+    );
+    let (_, routes) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    let aliases: Vec<&str> = routes
+        .as_array()
+        .expect("routes array")
+        .iter()
+        .map(|route| route["alias"].as_str().expect("alias"))
+        .collect();
+    assert_eq!(
+        aliases,
+        vec!["test-model"],
+        "refused route must not register"
+    );
     handle.abort();
 }
 

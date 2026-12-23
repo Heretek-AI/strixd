@@ -94,6 +94,10 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/routes", get(list_routes).post(create_route))
         .route("/api/v1/routes/{alias}", get(get_route))
         .route(
+            "/api/v1/assignments/{name}/effective-tune",
+            get(get_effective_tune),
+        )
+        .route(
             "/api/v1/downloads",
             get(list_downloads).post(create_download),
         )
@@ -1194,17 +1198,22 @@ fn redact_secret_argv(value: &mut Value) {
                     && let Value::Array(args) = entry
                 {
                     let mut index = 0;
-                    while index + 1 < args.len() {
-                        let is_secret_flag = matches!(
-                            &args[index],
-                            Value::String(flag)
-                            if flag.starts_with("--")
-                                && !flag.contains('=')
-                                && ["secret", "token", "password", "pass", "api-key", "apikey", "private-key"]
-                                    .iter()
-                                    .any(|word| flag.to_ascii_lowercase().contains(word))
-                        );
-                        if is_secret_flag {
+                    while index < args.len() {
+                        let flag = match &args[index] {
+                            Value::String(flag) if is_secret_argv_flag(flag) => flag.clone(),
+                            _ => {
+                                index += 1;
+                                continue;
+                            }
+                        };
+                        if let Some((name, _)) = flag.split_once('=') {
+                            // Inline `--flag=value` masks everything
+                            // after `=` (including spaces/punctuation);
+                            // the per-string text scan alone stops at
+                            // whitespace.
+                            args[index] = Value::String(format!("{name}={MASK}"));
+                            index += 1;
+                        } else if index + 1 < args.len() {
                             args[index + 1] = Value::String(MASK.to_string());
                             index += 2;
                         } else {
@@ -1223,6 +1232,24 @@ fn redact_secret_argv(value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Whether a `--flag` (or `--flag=value`) argv token names a
+/// sensitive option; `_` and `-` spellings normalize together.
+fn is_secret_argv_flag(flag: &str) -> bool {
+    let name = flag.split('=').next().unwrap_or(flag);
+    name.starts_with("--")
+        && [
+            "secret",
+            "token",
+            "password",
+            "pass",
+            "api-key",
+            "apikey",
+            "private-key",
+        ]
+        .iter()
+        .any(|word| name.to_ascii_lowercase().replace('_', "-").contains(word))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1378,6 +1405,28 @@ async fn get_route(State(state): State<GatewayState>, Path(alias): Path<String>)
     }
 }
 
+/// `GET /api/v1/assignments/{name}/effective-tune` (S-27 read
+/// contract): the resolved effective tune for one `Assignment` —
+/// flat `Tune` fields plus per-key `sources` provenance and the
+/// `restart_required` / `restart_required_keys` marker. `404` when
+/// the assignment is unknown.
+async fn get_effective_tune(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+) -> Response {
+    match state.backend.effective_tune(&name).await {
+        Ok(Some(effective)) => {
+            let mut value = serde_json::to_value(&effective).unwrap_or(Value::Null);
+            redact_text_tree(&mut value);
+            redact_config(&mut value);
+            redact_secret_argv(&mut value);
+            Json(value).into_response()
+        }
+        Ok(None) => not_found(&format!("assignment {name} not found")),
+        Err(error) => backend_error(&error),
+    }
+}
+
 /// `POST /api/v1/routes` body (S-25): either
 /// `{alias, assignment_name}` (the assignment must already exist
 /// in the store) or the one-release legacy `{alias, recipe_ids}`
@@ -1393,6 +1442,12 @@ struct RouteRequest {
     assignment_name: Option<String>,
     #[serde(default)]
     recipe_ids: Option<Vec<String>>,
+    /// Optional `Tune` binding for the implicit Assignment created
+    /// from `recipe_ids` (S-26/S-27). When omitted, the backend may
+    /// default it to the recipe's derived tune id; a slim Recipe
+    /// with no resolvable binding is refused before registration.
+    #[serde(default)]
+    tune_ref: Option<String>,
 }
 
 /// Cancellation-safe rollback for the PRE-REGISTRATION phase of
@@ -1574,6 +1629,7 @@ async fn normalize_route_request(
     request: RouteRequest,
 ) -> Result<NormalizedRoute, Response> {
     let alias = request.alias;
+    let requested_tune_ref = request.tune_ref;
     let mut implicit_assignment: Option<Assignment> = None;
     let mut explicit_recipe_id: Option<String> = None;
     let mut legacy_full_ids: Option<Vec<String>> = None;
@@ -1600,14 +1656,29 @@ async fn normalize_route_request(
                 } else {
                     None
                 };
-                implicit_assignment = Some(Assignment {
+                let candidate = Assignment {
                     name: alias.clone(),
                     recipe_id: ids[0].clone(),
-                    tune_ref: None,
+                    tune_ref: requested_tune_ref,
                     execution_mode: None,
                     pinned: false,
                     priority: None,
-                });
+                    overrides: strixd_core::TuneOverrides::default(),
+                };
+                // S-26/S-27: validate the Tune binding against the
+                // backend's catalog before accepting the route. A
+                // missing tune_ref on a slim Recipe defaults to the
+                // derived tune id when present; otherwise the
+                // resolver's error refuses registration (400) so a
+                // created route can never be unresolvable.
+                let validated = match state.backend.validate_assignment(candidate).await {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        let message = redact_log_line(&error.to_string());
+                        return Err(bad_request_field("tune_ref", &message));
+                    }
+                };
+                implicit_assignment = Some(validated);
                 legacy_full_ids = Some(ids);
                 (alias.clone(), tail)
             }

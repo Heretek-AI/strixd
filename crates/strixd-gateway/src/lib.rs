@@ -77,8 +77,8 @@ use strixd_core::budget::{
 };
 use strixd_core::redaction::redact_log_line;
 use strixd_core::{
-    ApiKeyConfig, Assignment, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone,
-    StrixdConfig, TierStore,
+    ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, Route, Slot,
+    SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
 use strixd_runtime::{BeginLoad, RuntimeError, SlotScheduler};
 use strixd_store::{AssignmentRecord, SlotRecord, Store};
@@ -288,6 +288,28 @@ pub trait SlotBackend: Send + Sync {
     fn add_assignment(&self, _assignment: Assignment) -> BackendFuture<Result<(), GatewayError>> {
         Box::pin(async move { Ok(()) })
     }
+
+    /// Resolved effective tune for `assignment_name` (S-27 read
+    /// contract): `Ok(None)` when no such `Assignment` is known.
+    /// Default: `Ok(None)` (mock backends resolve no assignments).
+    fn effective_tune(
+        &self,
+        _assignment_name: &str,
+    ) -> BackendFuture<Result<Option<EffectiveTune>, GatewayError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Validates an `Assignment`'s tune binding against the backend's
+    /// catalog (S-26/S-27), returning it with a defaulted
+    /// `tune_ref` (derived recipe slug) when the recipe is slim and
+    /// that derived tune exists. Default: `Ok(assignment)` (mock
+    /// backends accept any binding).
+    fn validate_assignment(
+        &self,
+        assignment: Assignment,
+    ) -> BackendFuture<Result<Assignment, GatewayError>> {
+        Box::pin(async move { Ok(assignment) })
+    }
 }
 
 /// Backend that always fails: the default for a bare local gateway
@@ -379,6 +401,14 @@ enum BackendCommand {
     },
     AddAssignment {
         assignment: Assignment,
+    },
+    ResolveTune {
+        assignment_name: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<EffectiveTune>, GatewayError>>,
+    },
+    ValidateAssignment {
+        assignment: Assignment,
+        reply: tokio::sync::oneshot::Sender<Result<Assignment, GatewayError>>,
     },
     ListSlots {
         reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
@@ -673,6 +703,94 @@ impl SchedulerBackend {
         health_interval: Duration,
         assignments: HashMap<String, Assignment>,
     ) -> Self {
+        Self::with_tune_resolver(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            default_channel,
+            store,
+            host_memory,
+            watchdog_interval,
+            health_timeout,
+            health_interval,
+            assignments,
+            TuneResolver::default(),
+        )
+    }
+
+    /// Like [`Self::with_mode_and_store_and_host_memory_and_assignments`],
+    /// additionally carrying the catalog's [`TuneResolver`]
+    /// (S-26/S-27): the worker resolves each `Assignment` to its
+    /// effective `Tune` (bound tune + sparse overrides) before every
+    /// load.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+        host_memory: Option<strixd_sysfs::HostMemory>,
+        assignments: HashMap<String, Assignment>,
+        resolver: TuneResolver,
+    ) -> Self {
+        Self::with_tune_resolver(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            default_channel,
+            store,
+            host_memory,
+            DEFAULT_WATCHDOG_INTERVAL,
+            HEALTH_TIMEOUT,
+            HEALTH_INTERVAL,
+            assignments,
+            resolver,
+        )
+    }
+
+    /// Longest constructor: every tunable plus the S-27 tune
+    /// resolver the worker uses to resolve effective tunes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_tune_resolver(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+        host_memory: Option<strixd_sysfs::HostMemory>,
+        watchdog_interval: Duration,
+        health_timeout: Duration,
+        health_interval: Duration,
+        assignments: HashMap<String, Assignment>,
+        resolver: TuneResolver,
+    ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
         } else {
@@ -725,6 +843,7 @@ impl SchedulerBackend {
                         assignments,
                         recipes,
                         model_paths,
+                        resolver,
                         ports: HashMap::new(),
                         next_port: FIRST_SLOT_PORT,
                         mode,
@@ -890,6 +1009,10 @@ impl Drop for SchedulerBackend {
 struct PendingEnsure {
     /// Allocated slot port for the eventual `UpstreamTarget`.
     port: u16,
+    /// Effective tune this pending load was started with: a joiner
+    /// requesting a restart-class different tune is refused rather
+    /// than handed the wrong process.
+    tune: Tune,
     /// Whether the resolved `Assignment` carries persistent pin
     /// intent (S-25 pin mirror at finish).
     assignment_pinned: bool,
@@ -952,6 +1075,8 @@ struct SchedulerWorker {
     assignments: HashMap<String, Assignment>,
     recipes: HashMap<String, Recipe>,
     model_paths: HashMap<String, PathBuf>,
+    /// S-26/S-27 tune resolver (catalog tunes + legacy v1 fields).
+    resolver: TuneResolver,
     ports: HashMap<String, u16>,
     next_port: u16,
     mode: ExecutionMode,
@@ -988,6 +1113,11 @@ fn slot_record(slot: &Slot, now_ms: i64) -> SlotRecord {
 /// `now_ms` (fresh-write shape; upserts preserve `created_at`).
 #[must_use]
 pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> AssignmentRecord {
+    let overrides_json = if assignment.overrides.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&assignment.overrides).ok()
+    };
     AssignmentRecord {
         name: assignment.name.clone(),
         recipe_id: assignment.recipe_id.clone(),
@@ -998,7 +1128,7 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
         }),
         pinned: assignment.pinned,
         priority: assignment.priority,
-        overrides_json: None,
+        overrides_json,
         created_at: now_ms,
         updated_at: now_ms,
     }
@@ -1010,6 +1140,20 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
 /// default rather than failing boot).
 #[must_use]
 pub fn assignment_from_record(record: &AssignmentRecord) -> Assignment {
+    let overrides = match record.overrides_json.as_deref() {
+        None => TuneOverrides::default(),
+        Some(raw) => match TuneOverrides::from_json(raw) {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                warn!(
+                    assignment = %record.name,
+                    error = %error,
+                    "ignoring invalid assignment overrides_json (S-27 closed set)"
+                );
+                TuneOverrides::default()
+            }
+        },
+    };
     Assignment {
         name: record.name.clone(),
         recipe_id: record.recipe_id.clone(),
@@ -1021,7 +1165,68 @@ pub fn assignment_from_record(record: &AssignmentRecord) -> Assignment {
         },
         pinned: record.pinned,
         priority: record.priority,
+        overrides,
     }
+}
+
+/// Binds persisted `Assignment`s with no `tune_ref` to the derived
+/// tune id (`recipe.id` with `/` -> `-`) when the loaded catalog has
+/// that tune (S-26 slim-break migration). Returns the number bound;
+/// each binding is persisted best-effort (a store failure warns and
+/// leaves the in-memory assignment bound).
+pub async fn bind_unbound_assignments<S: std::hash::BuildHasher>(
+    assignments: &mut HashMap<String, Assignment, S>,
+    recipes: &HashMap<String, Recipe, S>,
+    resolver: &TuneResolver,
+    store: Option<&Store>,
+) -> usize {
+    let now_ms = now_unix_ms();
+    let mut bound = 0;
+    for assignment in assignments.values_mut() {
+        if assignment.tune_ref.is_some() {
+            continue;
+        }
+        let Some(recipe) = recipes.get(&assignment.recipe_id) else {
+            continue;
+        };
+        // Preserve a normalized legacy v1 recipe's own tune
+        // selection (its legacy `tune_ref` or synthesized fields)
+        // when the unbound assignment already resolves; only a
+        // genuinely unbound slim recipe gets the derived default.
+        if resolver.effective_tune(recipe, assignment).is_ok() {
+            continue;
+        }
+        let derived = strixd_core::derived_tune_id(&recipe.id);
+        if !resolver.has_tune(&derived) {
+            continue;
+        }
+        let mut candidate = assignment.clone();
+        candidate.tune_ref = Some(derived.clone());
+        if resolver.effective_tune(recipe, &candidate).is_err() {
+            continue;
+        }
+        assignment.tune_ref = Some(derived.clone());
+        let name = assignment.name.clone();
+        bound += 1;
+        if let Some(store) = store {
+            match store
+                .update_assignment_tune_ref(&name, &derived, now_ms)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => warn!(
+                    assignment = %name,
+                    "unbound assignment row not found; keeping derived tune binding in memory only"
+                ),
+                Err(error) => warn!(
+                    assignment = %name,
+                    error = %error,
+                    "failed to persist derived tune binding for unbound assignment (continuing in memory)"
+                ),
+            }
+        }
+    }
+    bound
 }
 
 /// Counts from one [`backfill_assignments`] pass (S-25).
@@ -1109,6 +1314,7 @@ pub async fn backfill_assignments(
             execution_mode: None,
             pinned,
             priority: None,
+            overrides: TuneOverrides::default(),
         };
         store
             .upsert_assignment(&assignment_record_from_core(&assignment, now_ms))
@@ -1403,14 +1609,18 @@ impl SchedulerWorker {
             BackendCommand::Ensure { alias, reply } => {
                 self.begin_ensure(&alias, reply).await;
             }
-            BackendCommand::Touch { model } => {
-                if let Some(name) = self.resolve_assignment_name(&model) {
-                    self.scheduler
-                        .touch(&slot_id_for_assignment(&name), now_unix_ms());
-                }
-            }
+            BackendCommand::Touch { model } => self.touch_model(&model),
             BackendCommand::AddAssignment { assignment } => {
                 self.assignments.insert(assignment.name.clone(), assignment);
+            }
+            BackendCommand::ResolveTune {
+                assignment_name,
+                reply,
+            } => {
+                let _ = reply.send(self.resolve_effective_tune(&assignment_name));
+            }
+            BackendCommand::ValidateAssignment { assignment, reply } => {
+                let _ = reply.send(self.validate_assignment_binding(assignment));
             }
             BackendCommand::ListSlots { reply } => {
                 let _ = reply.send(self.scheduler.list_slots());
@@ -1482,15 +1692,7 @@ impl SchedulerWorker {
                 let _ = reply.send(result);
             }
             BackendCommand::SlotLogs { slot_id, reply } => {
-                // `logs_for` blocks briefly on the starter-thread
-                // control channel (bounded `recv_timeout` inside the
-                // scheduler); the worker is the dedicated scheduler
-                // thread, so this never stalls gateway workers.
-                let result = match self.scheduler.logs_for(&slot_id) {
-                    Some(lines) => Ok(lines),
-                    None => Err(GatewayError::SlotNotFound(slot_id)),
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(self.slot_logs_result(&slot_id));
             }
             BackendCommand::AddRoute { route } => {
                 self.routes.insert(route.alias.clone(), route);
@@ -1539,18 +1741,102 @@ impl SchedulerWorker {
             .map(|route| route.assignment_name.clone())
     }
 
-    /// Resolves a model name to its `(Assignment, Recipe, model
-    /// path, allocated port)` launch inputs (S-29 synchronous
-    /// Ensure inputs; errors are the historical backend-string
-    /// refusals). The port is keyed by the assignment-derived slot
-    /// id, so two aliases naming one `Assignment` share one `Slot`.
-    /// The assignment's `execution_mode` overrides the backend
-    /// default per load. `tune_ref` is carried on the `Assignment`
-    /// unused until S-26.
+    /// `logs_for` blocks briefly on the starter-thread control channel
+    /// (bounded `recv_timeout` inside the scheduler); the worker is
+    /// the dedicated scheduler thread, so this never stalls gateway
+    /// workers.
+    fn slot_logs_result(&self, slot_id: &str) -> Result<Vec<String>, GatewayError> {
+        match self.scheduler.logs_for(slot_id) {
+            Some(lines) => Ok(lines),
+            None => Err(GatewayError::SlotNotFound(slot_id.to_string())),
+        }
+    }
+
+    /// LRU touch for a model name (alias or assignment name).
+    fn touch_model(&mut self, model: &str) {
+        if let Some(name) = self.resolve_assignment_name(model) {
+            self.scheduler
+                .touch(&slot_id_for_assignment(&name), now_unix_ms());
+        }
+    }
+
+    /// Validates an `Assignment`'s tune binding against the worker's
+    /// catalog (S-26/S-27). An unbound slim recipe defaults to the
+    /// derived tune id (`recipe.id` with `/` -> `-`) when that tune
+    /// exists; otherwise the resolver's error (missing/dangling
+    /// `tune_ref`, engine mismatch, bad override) is returned.
+    fn validate_assignment_binding(
+        &self,
+        mut assignment: Assignment,
+    ) -> Result<Assignment, GatewayError> {
+        let recipe = self.recipes.get(&assignment.recipe_id).ok_or_else(|| {
+            GatewayError::Backend(format!("recipe {} not found", assignment.recipe_id))
+        })?;
+        // Try the binding as-is first: a normalized legacy v1
+        // recipe resolves through its own legacy tune selection
+        // even with no Assignment.tune_ref. Only when that fails
+        // and the caller supplied no tune_ref does the slim-recipe
+        // derived-tune default apply.
+        if self.resolver.effective_tune(recipe, &assignment).is_err()
+            && assignment.tune_ref.is_none()
+        {
+            let derived = strixd_core::derived_tune_id(&recipe.id);
+            if self.resolver.has_tune(&derived) {
+                assignment.tune_ref = Some(derived);
+            }
+        }
+        self.resolver
+            .effective_tune(recipe, &assignment)
+            .map_err(|error| GatewayError::Backend(error.to_string()))?;
+        Ok(assignment)
+    }
+
+    /// Resolves an `Assignment` name to its effective tune (S-27
+    /// read contract). `Ok(None)` for an unknown assignment; a
+    /// missing recipe or unresolved `tune_ref`/override error is a
+    /// backend error naming the cause.
+    fn resolve_effective_tune(
+        &self,
+        assignment_name: &str,
+    ) -> Result<Option<EffectiveTune>, GatewayError> {
+        let Some(assignment) = self.assignments.get(assignment_name) else {
+            return Ok(None);
+        };
+        let recipe = self.recipes.get(&assignment.recipe_id).ok_or_else(|| {
+            GatewayError::Backend(format!(
+                "recipe {} not found for assignment {assignment_name}",
+                assignment.recipe_id
+            ))
+        })?;
+        self.resolver
+            .effective_tune(recipe, assignment)
+            .map(Some)
+            .map_err(|error| GatewayError::Backend(error.to_string()))
+    }
+
+    /// Resolves a model name to its `(Assignment, Recipe, effective
+    /// Tune, model path, allocated port, execution mode)` launch
+    /// inputs (S-29 synchronous Ensure inputs; errors are the
+    /// historical backend-string refusals). The port is keyed by
+    /// the assignment-derived slot id, so two aliases naming one
+    /// `Assignment` share one `Slot`. The assignment's
+    /// `execution_mode` overrides the backend default per load, and
+    /// its effective tune (S-26/S-27: bound `tune_ref` + sparse
+    /// overrides) supplies `context_length` and launch flags.
     fn ensure_inputs(
         &mut self,
         model: &str,
-    ) -> Result<(Assignment, Recipe, PathBuf, u16, ExecutionMode), GatewayError> {
+    ) -> Result<
+        (
+            Assignment,
+            Recipe,
+            EffectiveTune,
+            PathBuf,
+            u16,
+            ExecutionMode,
+        ),
+        GatewayError,
+    > {
         let assignment_name = self
             .resolve_assignment_name(model)
             .ok_or_else(|| GatewayError::Backend(format!("unknown route alias: {model}")))?;
@@ -1576,8 +1862,19 @@ impl SchedulerWorker {
         let port = self.port_for(&slot_id).ok_or_else(|| {
             GatewayError::Backend("slot port range exhausted (19000-19999)".to_string())
         })?;
+        let effective_tune = self
+            .resolver
+            .effective_tune(&recipe, &assignment)
+            .map_err(|error| GatewayError::Backend(error.to_string()))?;
         let effective_mode = assignment.execution_mode.unwrap_or(self.mode);
-        Ok((assignment, recipe, model_path, port, effective_mode))
+        Ok((
+            assignment,
+            recipe,
+            effective_tune,
+            model_path,
+            port,
+            effective_mode,
+        ))
     }
 
     async fn begin_ensure(
@@ -1585,22 +1882,31 @@ impl SchedulerWorker {
         alias: &str,
         reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
     ) {
-        let (assignment, recipe, model_path, port, effective_mode) = match self.ensure_inputs(alias)
-        {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
+        let (assignment, recipe, effective_tune, model_path, port, effective_mode) =
+            match self.ensure_inputs(alias) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
         // Slot identity derives from the Assignment name (S-25),
         // so aliases naming one Assignment share one Slot.
         let slot_id = slot_id_for_assignment(&assignment.name);
         let now_ms = now_unix_ms();
         // S-29 join: a load for this slot is already in flight —
         // park this reply alongside the original caller's so both
-        // share the one starter outcome.
+        // share the one starter outcome. A joiner asking for a
+        // restart-class different tune is refused (never handed a
+        // process launched under the wrong tune); a thinking-only
+        // difference may share the in-flight load.
         if let Some(entry) = self.waiters.get_mut(&slot_id) {
+            if effective_tune.tune.requires_restart_from(&entry.tune) {
+                let _ = reply.send(Err(GatewayError::Backend(format!(
+                    "slot {slot_id} is starting under a different tune; retry after startup completes"
+                ))));
+                return;
+            }
             entry.replies.push(reply);
             return;
         }
@@ -1639,6 +1945,7 @@ impl SchedulerWorker {
             .begin_load(
                 &slot_id,
                 &recipe,
+                &effective_tune.tune,
                 model_path,
                 "127.0.0.1".to_string(),
                 port,
@@ -1668,6 +1975,7 @@ impl SchedulerWorker {
                     slot_id,
                     PendingEnsure {
                         port,
+                        tune: effective_tune.tune,
                         assignment_pinned: assignment.pinned,
                         snapshot_pid,
                         now_ms,
@@ -2143,6 +2451,54 @@ impl SlotBackend for SchedulerBackend {
                 .send(BackendCommand::AddAssignment { assignment })
                 .await
                 .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))
+        })
+    }
+
+    fn effective_tune(
+        &self,
+        assignment_name: &str,
+    ) -> BackendFuture<Result<Option<EffectiveTune>, GatewayError>> {
+        let sender = self.sender.clone();
+        let assignment_name = assignment_name.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::ResolveTune {
+                    assignment_name,
+                    reply,
+                })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn validate_assignment(
+        &self,
+        assignment: Assignment,
+    ) -> BackendFuture<Result<Assignment, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::ValidateAssignment { assignment, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
         })
     }
 

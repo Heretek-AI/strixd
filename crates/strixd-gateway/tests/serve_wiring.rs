@@ -19,7 +19,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use strixd_core::{
     ArtifactTier, Assignment, Engine, FootprintSource, MemoryBudget, Recipe, RecipeArtifact,
-    RecipeCatalog, RecipeLaunch, RecipeMemory, Route, TierStore,
+    RecipeCatalog, RecipeMemory, Route, TierStore, Tune, TuneLaunchOverrides, TuneOverrides,
+    TuneResolver,
 };
 use strixd_gateway::{
     FIRST_SLOT_PORT, GatewayState, SchedulerBackend, SlotBackend, UnavailableBackend,
@@ -315,12 +316,10 @@ fn fake_factory() -> strixd_runtime::AdapterFactory {
 
 fn fake_recipe() -> Recipe {
     Recipe {
-        schema: "strixd.recipe.v1".to_string(),
+        schema: "strixd.recipe.v2".to_string(),
         id: "recipes/test".to_string(),
         name: "Test Recipe".to_string(),
         engine: Engine::LlamaCpp,
-        context_length: 32_768,
-        tune_ref: None,
         revision: None,
         sha256: None,
         memory: RecipeMemory {
@@ -330,7 +329,6 @@ fn fake_recipe() -> Recipe {
             source: FootprintSource::default(),
             measured_on: None,
         },
-        launch: RecipeLaunch::default(),
         artifacts: vec![RecipeArtifact {
             kind: "weights".to_string(),
             tier: ArtifactTier::ModelDir,
@@ -390,11 +388,30 @@ fn test_assignment(name: &str, recipe_id: &str) -> Assignment {
     Assignment {
         name: name.to_string(),
         recipe_id: recipe_id.to_string(),
-        tune_ref: None,
+        tune_ref: Some("test-tune".to_string()),
         execution_mode: None,
         pinned: false,
         priority: None,
+        overrides: TuneOverrides::default(),
     }
+}
+
+fn test_tune() -> Tune {
+    Tune {
+        schema: strixd_core::TUNE_SCHEMA.to_string(),
+        id: "test-tune".to_string(),
+        name: "Test Tune".to_string(),
+        engine: None,
+        context_length: 32_768,
+        launch: strixd_core::TuneLaunch::default(),
+        vision: false,
+        speculation: false,
+        enable_thinking: false,
+    }
+}
+
+fn test_resolver() -> TuneResolver {
+    TuneResolver::from_tunes(vec![test_tune()])
 }
 
 /// Assignments map binding every route's `assignment_name` to
@@ -424,13 +441,22 @@ fn fake_backend(store: Option<Store>) -> SchedulerBackend {
 }
 
 fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -> SchedulerBackend {
+    fake_backend_with_resolver(routes, max_bytes, store, test_resolver())
+}
+
+fn fake_backend_with_resolver(
+    routes: Vec<Route>,
+    max_bytes: u64,
+    store: Option<Store>,
+    resolver: TuneResolver,
+) -> SchedulerBackend {
     let recipe = fake_recipe();
     let mut recipes = HashMap::new();
     recipes.insert(recipe.id.clone(), recipe);
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     let assignments = assignments_for_routes(&routes, "recipes/test");
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
         MemoryBudget {
             max_bytes,
             reserve_bytes: 0,
@@ -445,6 +471,7 @@ fn fake_backend_with(routes: Vec<Route>, max_bytes: u64, store: Option<Store>) -
         store,
         None,
         assignments,
+        resolver,
     )
 }
 
@@ -463,7 +490,7 @@ fn fake_backend_with_watchdog_interval(
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     let assignments = assignments_for_routes(&routes, "recipes/test");
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
+    SchedulerBackend::with_tune_resolver(
         MemoryBudget {
             max_bytes,
             reserve_bytes: 0,
@@ -481,6 +508,7 @@ fn fake_backend_with_watchdog_interval(
         strixd_core::budget::HEALTH_TIMEOUT,
         strixd_core::budget::HEALTH_INTERVAL,
         assignments,
+        test_resolver(),
     )
 }
 
@@ -707,7 +735,7 @@ fn fixture_catalog_backend(
         test_assignment(&route.assignment_name, &recipe.id),
     );
     let backend = Arc::new(
-        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
             MemoryBudget {
                 max_bytes: 4 * 1024 * 1024 * 1024,
                 reserve_bytes: 0,
@@ -722,6 +750,7 @@ fn fixture_catalog_backend(
             Some(store),
             None,
             assignments,
+            test_resolver(),
         ),
     );
     (backend, recipe, route)
@@ -948,26 +977,28 @@ async fn container_mode_launch_carries_configured_image() {
         "container-model".to_string(),
         test_assignment("container-model", "recipes/test"),
     );
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
-        MemoryBudget {
-            max_bytes: 4 * 1024 * 1024 * 1024,
-            reserve_bytes: 0,
-        },
-        recording_factory(Arc::clone(&recorded)),
-        vec![Route {
-            alias: "container-model".to_string(),
-            assignment_name: "container-model".to_string(),
-            legacy_recipe_ids_json: None,
-        }],
-        recipes,
-        model_paths,
-        strixd_core::ExecutionMode::Container,
-        Some("example.test/runner:1".to_string()),
-        strixd_core::Channel::Nightly,
-        None,
-        None,
-        assignments,
-    );
+    let backend =
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+            MemoryBudget {
+                max_bytes: 4 * 1024 * 1024 * 1024,
+                reserve_bytes: 0,
+            },
+            recording_factory(Arc::clone(&recorded)),
+            vec![Route {
+                alias: "container-model".to_string(),
+                assignment_name: "container-model".to_string(),
+                legacy_recipe_ids_json: None,
+            }],
+            recipes,
+            model_paths,
+            strixd_core::ExecutionMode::Container,
+            Some("example.test/runner:1".to_string()),
+            strixd_core::Channel::Nightly,
+            None,
+            None,
+            assignments,
+            test_resolver(),
+        );
     assert_eq!(
         backend.container_image(),
         Some("example.test/runner:1"),
@@ -1360,31 +1391,33 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
         "big-model".to_string(),
         test_assignment("big-model", "recipes/test"),
     );
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
-        MemoryBudget {
-            max_bytes: 100 * gib,
-            reserve_bytes: 0,
-        },
-        recording_factory(Arc::clone(&recorded)),
-        vec![Route {
-            alias: "big-model".to_string(),
-            assignment_name: "big-model".to_string(),
-            legacy_recipe_ids_json: None,
-        }],
-        recipes,
-        model_paths,
-        strixd_core::ExecutionMode::Native,
-        None,
-        strixd_core::Channel::Nightly,
-        None,
-        Some(strixd_sysfs::HostMemory {
-            mem_total_bytes: Some(64 * gib),
-            cgroup_limit_bytes: None,
-            gtt_total_bytes: Some(32 * gib),
-            vram_total_bytes: Some(64 * gib),
-        }),
-        assignments,
-    );
+    let backend =
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+            MemoryBudget {
+                max_bytes: 100 * gib,
+                reserve_bytes: 0,
+            },
+            recording_factory(Arc::clone(&recorded)),
+            vec![Route {
+                alias: "big-model".to_string(),
+                assignment_name: "big-model".to_string(),
+                legacy_recipe_ids_json: None,
+            }],
+            recipes,
+            model_paths,
+            strixd_core::ExecutionMode::Native,
+            None,
+            strixd_core::Channel::Nightly,
+            None,
+            Some(strixd_sysfs::HostMemory {
+                mem_total_bytes: Some(64 * gib),
+                cgroup_limit_bytes: None,
+                gtt_total_bytes: Some(32 * gib),
+                vram_total_bytes: Some(64 * gib),
+            }),
+            assignments,
+            test_resolver(),
+        );
     let error = backend
         .ensure_loaded("big-model")
         .await
@@ -1545,34 +1578,36 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
         "model-b".to_string(),
         test_assignment("model-b", "recipes/broken"),
     );
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
-        MemoryBudget {
-            // Fits one 1.0 GiB recipe, never two: B evicts A.
-            max_bytes: 3 * 1024 * 1024 * 1024 / 2,
-            reserve_bytes: 0,
-        },
-        Arc::new(|engine| Box::new(FlakyAdapter { engine }) as Box<dyn EngineAdapter>),
-        vec![
-            Route {
-                alias: "model-a".to_string(),
-                assignment_name: "model-a".to_string(),
-                legacy_recipe_ids_json: None,
+    let backend =
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+            MemoryBudget {
+                // Fits one 1.0 GiB recipe, never two: B evicts A.
+                max_bytes: 3 * 1024 * 1024 * 1024 / 2,
+                reserve_bytes: 0,
             },
-            Route {
-                alias: "model-b".to_string(),
-                assignment_name: "model-b".to_string(),
-                legacy_recipe_ids_json: None,
-            },
-        ],
-        recipes,
-        model_paths,
-        strixd_core::ExecutionMode::Native,
-        None,
-        strixd_core::Channel::Nightly,
-        Some(store.clone()),
-        None,
-        assignments,
-    );
+            Arc::new(|engine| Box::new(FlakyAdapter { engine }) as Box<dyn EngineAdapter>),
+            vec![
+                Route {
+                    alias: "model-a".to_string(),
+                    assignment_name: "model-a".to_string(),
+                    legacy_recipe_ids_json: None,
+                },
+                Route {
+                    alias: "model-b".to_string(),
+                    assignment_name: "model-b".to_string(),
+                    legacy_recipe_ids_json: None,
+                },
+            ],
+            recipes,
+            model_paths,
+            strixd_core::ExecutionMode::Native,
+            None,
+            strixd_core::Channel::Nightly,
+            Some(store.clone()),
+            None,
+            assignments,
+            test_resolver(),
+        );
 
     backend.ensure_loaded("model-a").await.expect("load a");
     assert!(
@@ -2119,27 +2154,26 @@ fn gated_backend(
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     let assignments = assignments_for_routes(&routes, "recipes/test");
-    Arc::new(
-        SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
-            MemoryBudget {
-                max_bytes: 200 * 1024 * 1024 * 1024,
-                reserve_bytes: 0,
-            },
-            gated_factory(gate_dir, builds),
-            routes,
-            recipes,
-            model_paths,
-            strixd_core::ExecutionMode::Native,
-            None,
-            strixd_core::Channel::Nightly,
-            store,
-            None,
-            std::time::Duration::from_millis(50),
-            health_timeout,
-            health_interval,
-            assignments,
-        ),
-    )
+    Arc::new(SchedulerBackend::with_tune_resolver(
+        MemoryBudget {
+            max_bytes: 200 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        gated_factory(gate_dir, builds),
+        routes,
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        store,
+        None,
+        std::time::Duration::from_millis(50),
+        health_timeout,
+        health_interval,
+        assignments,
+        test_resolver(),
+    ))
 }
 
 fn lane_routes(aliases: &[&str]) -> Vec<Route> {
@@ -2695,7 +2729,7 @@ fn two_recipe_backend(
     let mut model_paths = HashMap::new();
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     model_paths.insert("recipes/other".to_string(), PathBuf::from("other.gguf"));
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
         MemoryBudget {
             max_bytes: 4 * 1024 * 1024 * 1024,
             reserve_bytes: 0,
@@ -2710,6 +2744,7 @@ fn two_recipe_backend(
         None,
         None,
         assignments,
+        test_resolver(),
     )
 }
 
@@ -2824,6 +2859,135 @@ async fn backfill_rewires_legacy_rows_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn validate_assignment_binding_defaults_derived_tune_and_refuses_unbound() {
+    let derived = Tune {
+        id: "recipes-test".to_string(),
+        ..test_tune()
+    };
+    let backend = fake_backend_with_resolver(
+        Vec::new(),
+        4 * 1024 * 1024 * 1024,
+        None,
+        TuneResolver::from_tunes(vec![derived, test_tune()]),
+    );
+    let mut unbound = test_assignment("shared", "recipes/test");
+    unbound.tune_ref = None;
+    let validated = backend
+        .validate_assignment(unbound.clone())
+        .await
+        .expect("derived tune defaults the binding");
+    assert_eq!(validated.tune_ref.as_deref(), Some("recipes-test"));
+    let explicit = test_assignment("shared", "recipes/test");
+    let validated = backend
+        .validate_assignment(explicit.clone())
+        .await
+        .expect("explicit tune_ref validates");
+    assert_eq!(validated.tune_ref.as_deref(), Some("test-tune"));
+    // A slim recipe with no derived tune and no explicit tune_ref is
+    // refused before registration.
+    let no_derived = fake_backend_with_resolver(
+        Vec::new(),
+        4 * 1024 * 1024 * 1024,
+        None,
+        TuneResolver::default(),
+    );
+    let err = no_derived
+        .validate_assignment(unbound)
+        .await
+        .expect_err("unbound slim recipe must be refused");
+    assert!(err.to_string().contains("tune_ref"), "got {err}");
+}
+
+#[tokio::test]
+async fn bind_unbound_assignments_migrates_to_derived_tune() {
+    // S-26 slim-break migration: an existing Assignment with no
+    // tune_ref binds to the recipe's derived catalog tune and
+    // persists the update; a second pass is a no-op.
+    let store = Store::connect_memory().await.expect("memory store");
+    let mut unbound = test_assignment("legacy-chat", "recipes/test");
+    unbound.tune_ref = None;
+    let mut seed = strixd_gateway::assignment_record_from_core(&unbound, 1_700_000_000_000);
+    seed.overrides_json = Some("{not-valid-json".to_string());
+    store
+        .upsert_assignment(&seed)
+        .await
+        .expect("seed unbound assignment");
+    let mut assignments = HashMap::from([(unbound.name.clone(), unbound)]);
+    let recipes = HashMap::from([("recipes/test".to_string(), fake_recipe())]);
+    let resolver = TuneResolver::from_tunes(vec![Tune {
+        id: "recipes-test".to_string(),
+        ..test_tune()
+    }]);
+    let bound = strixd_gateway::bind_unbound_assignments(
+        &mut assignments,
+        &recipes,
+        &resolver,
+        Some(&store),
+    )
+    .await;
+    assert_eq!(bound, 1);
+    assert_eq!(
+        assignments["legacy-chat"].tune_ref.as_deref(),
+        Some("recipes-test")
+    );
+    let stored = store
+        .get_assignment("legacy-chat")
+        .await
+        .expect("get assignment")
+        .expect("persisted assignment");
+    assert_eq!(stored.tune_ref.as_deref(), Some("recipes-test"));
+    assert_eq!(
+        stored.overrides_json.as_deref(),
+        Some("{not-valid-json"),
+        "boot migration must not clobber an operator-edited overrides_json"
+    );
+    let again = strixd_gateway::bind_unbound_assignments(
+        &mut assignments,
+        &recipes,
+        &resolver,
+        Some(&store),
+    )
+    .await;
+    assert_eq!(again, 0, "already-bound assignment is untouched");
+}
+
+#[test]
+fn assignment_record_round_trips_sparse_overrides() {
+    // S-27: sparse Tune overrides persist through overrides_json;
+    // an empty override set writes NULL.
+    let mut assignment = test_assignment("tuned", "recipes/test");
+    assignment.overrides.context_length = Some(4096);
+    assignment.overrides.launch = Some(TuneLaunchOverrides {
+        extra_args: Some(vec!["--flash-attn".to_string()]),
+        sentinel: Some(true),
+    });
+    assignment.overrides.enable_thinking = Some(true);
+    let record = strixd_gateway::assignment_record_from_core(&assignment, 1_700_000_000_000);
+    let raw = record
+        .overrides_json
+        .as_deref()
+        .expect("non-empty overrides serialize");
+    assert!(raw.contains("\"context_length\":4096"), "got {raw}");
+    assert!(raw.contains("\"enable_thinking\":true"), "got {raw}");
+    let restored = strixd_gateway::assignment_from_record(&record);
+    assert_eq!(restored, assignment);
+
+    let plain = test_assignment("plain", "recipes/test");
+    assert_eq!(
+        strixd_gateway::assignment_record_from_core(&plain, 1).overrides_json,
+        None,
+        "empty overrides must persist as NULL"
+    );
+
+    // Corrupt/unknown override JSON is ignored (defaults empty) and
+    // never breaks boot conversion.
+    let mut corrupt = record.clone();
+    corrupt.overrides_json = Some(r#"{"bogus":1}"#.to_string());
+    let restored = strixd_gateway::assignment_from_record(&corrupt);
+    assert!(restored.overrides.is_empty());
+}
+
+#[tokio::test]
 async fn assignment_recipe_swap_leaves_alias_and_model_untouched() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
     let store = Store::connect_memory().await.expect("memory store");
@@ -2927,40 +3091,42 @@ async fn two_aliases_one_assignment_share_one_slot() {
         builds_in_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>
     });
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
-        MemoryBudget {
-            max_bytes: 4 * 1024 * 1024 * 1024,
-            reserve_bytes: 0,
-        },
-        factory,
-        vec![
-            assignment_route("alias-one", "shared"),
-            assignment_route("alias-two", "shared"),
-        ],
-        {
-            let mut recipes = HashMap::new();
-            recipes.insert("recipes/test".to_string(), fake_recipe());
-            recipes
-        },
-        {
-            let mut model_paths = HashMap::new();
-            model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
-            model_paths
-        },
-        strixd_core::ExecutionMode::Native,
-        None,
-        strixd_core::Channel::Nightly,
-        None,
-        None,
-        {
-            let mut assignments = HashMap::new();
-            assignments.insert(
-                "shared".to_string(),
-                test_assignment("shared", "recipes/test"),
-            );
-            assignments
-        },
-    );
+    let backend =
+        SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+            MemoryBudget {
+                max_bytes: 4 * 1024 * 1024 * 1024,
+                reserve_bytes: 0,
+            },
+            factory,
+            vec![
+                assignment_route("alias-one", "shared"),
+                assignment_route("alias-two", "shared"),
+            ],
+            {
+                let mut recipes = HashMap::new();
+                recipes.insert("recipes/test".to_string(), fake_recipe());
+                recipes
+            },
+            {
+                let mut model_paths = HashMap::new();
+                model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+                model_paths
+            },
+            strixd_core::ExecutionMode::Native,
+            None,
+            strixd_core::Channel::Nightly,
+            None,
+            None,
+            {
+                let mut assignments = HashMap::new();
+                assignments.insert(
+                    "shared".to_string(),
+                    test_assignment("shared", "recipes/test"),
+                );
+                assignments
+            },
+            test_resolver(),
+        );
     backend
         .ensure_loaded("alias-one")
         .await
@@ -3180,13 +3346,14 @@ async fn kill_live_child(backend: &SchedulerBackend, slot_id: &str) {
 #[tokio::test]
 async fn assignment_execution_mode_overrides_backend_default() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let build = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver;
 
     // Container assignment under a Native backend: the launch
     // goes out Container with the configured image.
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut assignment = test_assignment("mode-model", "recipes/test");
     assignment.execution_mode = Some(strixd_core::ExecutionMode::Container);
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+    let backend = build(
         MemoryBudget {
             max_bytes: 4 * 1024 * 1024 * 1024,
             reserve_bytes: 0,
@@ -3213,6 +3380,7 @@ async fn assignment_execution_mode_overrides_backend_default() {
             assignments.insert("mode-model".to_string(), assignment);
             assignments
         },
+        test_resolver(),
     );
     backend
         .ensure_loaded("mode-model")
@@ -3239,7 +3407,7 @@ async fn assignment_execution_mode_overrides_backend_default() {
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut assignment = test_assignment("mode-model", "recipes/test");
     assignment.execution_mode = Some(strixd_core::ExecutionMode::Native);
-    let backend = SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+    let backend = build(
         MemoryBudget {
             max_bytes: 4 * 1024 * 1024 * 1024,
             reserve_bytes: 0,
@@ -3266,6 +3434,7 @@ async fn assignment_execution_mode_overrides_backend_default() {
             assignments.insert("mode-model".to_string(), assignment);
             assignments
         },
+        test_resolver(),
     );
     backend
         .ensure_loaded("mode-model")
@@ -3282,4 +3451,112 @@ async fn assignment_execution_mode_overrides_backend_default() {
     }
     kill_live_child(&backend, "mode-model").await;
     drop(backend);
+}
+
+#[tokio::test]
+async fn gateway_pending_join_with_different_tune_is_refused() {
+    // S-27 review fix: a joiner resolving a restart-class different
+    // tune while a load is pending must not join and receive the
+    // wrong process.
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-tune-mismatch");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-a"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(25),
+    );
+    let first_backend = Arc::clone(&backend);
+    let first = tokio::spawn(async move { first_backend.ensure_loaded("lane-a").await });
+    wait_lane_listed(&backend, "lane-a").await;
+
+    // Rebinding the Assignment to a different context_length while
+    // the first load is still pending makes the next ensure resolve
+    // a different restart-class tune.
+    let mut changed = test_assignment("lane-a", "recipes/test");
+    changed.overrides.context_length = Some(65_536);
+    backend
+        .add_assignment(changed)
+        .await
+        .expect("refresh assignment binding");
+    let error = backend
+        .ensure_loaded("lane-a")
+        .await
+        .expect_err("different-tune pending join must be refused");
+    assert!(
+        error.to_string().contains("different tune"),
+        "error names the tune mismatch: {error}"
+    );
+    release_lane_gate(&dir, "lane-a");
+    first
+        .await
+        .expect("first load task")
+        .expect("first load still succeeds");
+    kill_live_child(&backend, "lane-a").await;
+    drop(backend);
+}
+
+#[tokio::test]
+async fn legacy_tune_selection_is_not_overridden_by_derived_default() {
+    // S-26 review fix: a normalized legacy v1 recipe that selects a
+    // custom tune must keep that selection; the derived-tune default
+    // applies only to genuinely unbound slim recipes.
+    let catalog = RecipeCatalog::from_json(
+        r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "source": "hf://example/test/model.gguf", "tier": "model_dir"}
+      ],
+      "context_length": 32768,
+      "engine": "llama-cpp",
+      "id": "recipes/test",
+      "launch": {"extra_args": []},
+      "memory": {"estimated_ram_gib": 1.0, "min_host_ram_gib": 32},
+      "name": "Legacy Test Recipe",
+      "schema": "strixd.recipe.v1",
+      "tune_ref": "custom"
+    }
+  ],
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 262144,
+      "id": "custom",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Custom Tune",
+      "schema": "strixd.tune.v1"
+    },
+    {
+      "context_length": 32768,
+      "id": "recipes-test",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Derived Tune",
+      "schema": "strixd.tune.v1"
+    }
+  ]
+}"#,
+    )
+    .expect("legacy catalog");
+    let resolver = catalog.tune_resolver();
+    let mut unbound = test_assignment("shared", "recipes/test");
+    unbound.tune_ref = None;
+    let mut assignments = HashMap::from([(unbound.name.clone(), unbound.clone())]);
+    let recipes = HashMap::from([("recipes/test".to_string(), fake_recipe())]);
+    let bound =
+        strixd_gateway::bind_unbound_assignments(&mut assignments, &recipes, &resolver, None).await;
+    assert_eq!(bound, 0, "legacy selection must not be rebound");
+    assert_eq!(assignments["shared"].tune_ref, None);
+    let backend = fake_backend_with_resolver(Vec::new(), 4 * 1024 * 1024 * 1024, None, resolver);
+    let validated = backend
+        .validate_assignment(unbound)
+        .await
+        .expect("legacy recipe resolves without a derived default");
+    assert_eq!(
+        validated.tune_ref, None,
+        "no derived tune_ref may be persisted over legacy selection"
+    );
 }
