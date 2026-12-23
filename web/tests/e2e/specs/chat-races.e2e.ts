@@ -8,17 +8,68 @@ import { expect, test } from "../fixtures/test";
 // leaking across chats, and the handoff prompt missing from
 // the selector options while the list is held.
 
+function twoChatRecords(): Array<Record<string, unknown>> {
+  return [chatRecord("chat-smoke-1", "Smoke chat"), chatRecord("chat-second", "Second chat")];
+}
+
 async function fulfillTwoChats(page: Page): Promise<void> {
   await page.route("**/api/v1/chats", async (route) => {
     if (route.request().method() === "GET") {
-      await fulfillJson(route, [
-        chatRecord("chat-smoke-1", "Smoke chat"),
-        chatRecord("chat-second", "Second chat"),
-      ]);
+      await fulfillJson(route, twoChatRecords());
       return;
     }
     await route.fallback();
   });
+}
+
+/// GET answers `chatsResponse`; POST creations are held for release.
+async function holdChatCreates(
+  page: Page,
+  heldCreates: Route[],
+  chatsResponse: unknown,
+): Promise<void> {
+  await page.route("**/api/v1/chats", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await fulfillJson(route, chatsResponse);
+      return;
+    }
+    if (method === "POST") {
+      heldCreates.push(route);
+      return;
+    }
+    await route.fallback();
+  });
+}
+
+/// Hash-switch to the second chat and wait until it is selected.
+async function switchToSecondChat(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-second";
+  });
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+}
+
+/// Navigate away to Logs (unmounting ChatView) and wait for it.
+async function navigateToLogs(page: Page): Promise<void> {
+  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
+  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+}
+
+/// Release a held creation started before navigating to Logs and
+/// assert the shell stayed on Logs.
+async function releaseCreatedChatOnLogs(
+  page: Page,
+  heldCreates: Route[],
+  created: Record<string, unknown>,
+): Promise<void> {
+  await releaseHeld(heldCreates, created);
+  await page.waitForLoadState("networkidle");
+  await expect(page).toHaveURL(/#\/logs$/);
+  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
 }
 
 // S-22 review-round regressions (PR #116): deterministic
@@ -197,16 +248,7 @@ test("manual prompt change during the handoff fetch is not overwritten", async (
 test("hash-change to another chat mid-stream never paints the old deltas into it", async ({
   page,
 }) => {
-  await page.route("**/api/v1/chats", async (route) => {
-    if (route.request().method() === "GET") {
-      await fulfillJson(route, [
-        chatRecord("chat-smoke-1", "Smoke chat"),
-        chatRecord("chat-second", "Second chat"),
-      ]);
-      return;
-    }
-    await route.fallback();
-  });
+  await fulfillTwoChats(page);
   const heldCompletions: Route[] = [];
   await holdMatching(page, "**/v1/chat/completions", heldCompletions, "POST");
 
@@ -234,13 +276,7 @@ test("hash-change to another chat mid-stream never paints the old deltas into it
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => heldCompletions.length).toBe(1);
 
-  await page.evaluate(() => {
-    window.location.hash = "#/chat/chat-second";
-  });
-  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
-    "aria-current",
-    "true",
-  );
+  await switchToSecondChat(page);
 
   await releaseHeld(heldCompletions, sseBody("streamed-for-a"), "text/event-stream");
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
@@ -277,32 +313,15 @@ test("New chat creation completing after unmount does not navigate back to Chat"
   await page.getByRole("button", { name: "New chat", exact: true }).click();
   await expect.poll(() => heldCreates.length).toBe(1);
 
-  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
-  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
-
-  await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
-  await page.waitForLoadState("networkidle");
-
-  await expect(page).toHaveURL(/#\/logs$/);
-  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+  await navigateToLogs(page);
+  await releaseCreatedChatOnLogs(page, heldCreates, chatRecord("chat-created-1", "Untitled chat"));
 });
 
 test("first-send creation completing after unmount does not navigate back to Chat", async ({
   page,
 }) => {
   const heldCreates: Route[] = [];
-  await page.route("**/api/v1/chats", async (route) => {
-    const method = route.request().method();
-    if (method === "GET") {
-      await fulfillJson(route, []);
-      return;
-    }
-    if (method === "POST") {
-      heldCreates.push(route);
-      return;
-    }
-    await route.fallback();
-  });
+  await holdChatCreates(page, heldCreates, []);
 
   await page.goto("/#/chat");
   await expect(page.getByText("No chats yet. Send a message to start one.")).toBeVisible();
@@ -313,35 +332,15 @@ test("first-send creation completing after unmount does not navigate back to Cha
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => heldCreates.length).toBe(1);
 
-  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
-  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
-
-  await releaseHeld(heldCreates, chatRecord("chat-created-1", "create on send"));
-  await page.waitForLoadState("networkidle");
-
-  await expect(page).toHaveURL(/#\/logs$/);
-  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+  await navigateToLogs(page);
+  await releaseCreatedChatOnLogs(page, heldCreates, chatRecord("chat-created-1", "create on send"));
 });
 
 test("New chat creation superseded by same-view navigation keeps the newer chat", async ({
   page,
 }) => {
   const heldCreates: Route[] = [];
-  await page.route("**/api/v1/chats", async (route) => {
-    const method = route.request().method();
-    if (method === "GET") {
-      await fulfillJson(route, [
-        chatRecord("chat-smoke-1", "Smoke chat"),
-        chatRecord("chat-second", "Second chat"),
-      ]);
-      return;
-    }
-    if (method === "POST") {
-      heldCreates.push(route);
-      return;
-    }
-    await route.fallback();
-  });
+  await holdChatCreates(page, heldCreates, twoChatRecords());
 
   await page.goto("/#/chat");
   await expect(page.getByText("Smoke chat")).toBeVisible();
@@ -350,13 +349,7 @@ test("New chat creation superseded by same-view navigation keeps the newer chat"
 
   // Same view, ChatView stays mounted: the newer navigation owns
   // the selection, so the delayed creation must not replace it.
-  await page.evaluate(() => {
-    window.location.hash = "#/chat/chat-second";
-  });
-  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
-    "aria-current",
-    "true",
-  );
+  await switchToSecondChat(page);
 
   await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
   await page.waitForLoadState("networkidle");
@@ -456,13 +449,7 @@ test("send failure after switching chats does not paint the error onto the new c
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => heldCompletions.length).toBe(1);
 
-  await page.evaluate(() => {
-    window.location.hash = "#/chat/chat-second";
-  });
-  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
-    "aria-current",
-    "true",
-  );
+  await switchToSecondChat(page);
 
   await releaseHeld(
     heldCompletions,
