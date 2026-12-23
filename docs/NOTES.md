@@ -4806,6 +4806,40 @@ Commands run locally (trimmed):
   and asserts the replacement keeps it; the rollback test asserts the
   restored slot remains pinned.
 
+## S-42 (#63) — migration safety: snapshot-before-migrate, busy-first WAL, upgrade floor
+
+- Backup gate (`strixd-store`): when migrations are pending on a
+  file-backed database that already has applied versions, a
+  `VACUUM INTO` snapshot is written to `<db_dir>/backups/` (dir
+  `0700`, file `0600` created `O_EXCL`, name
+  `<db>.pre-migration-v<from>-v<to>-<ms>.db`) BEFORE the migrator
+  runs. Failure to create/write it aborts startup with the typed
+  `StoreError::MigrationBackup` and the schema is untouched.
+  Fresh databases (nothing applied) and in-memory stores take no
+  snapshot. `run_migrations()` goes through the same gate via
+  the path now retained on `Store`.
+- Busy-before-WAL + race retry: `busy_timeout=5000` is set on
+  connect options AND as the first pragma in `init`, before the
+  WAL switch. The WAL pragma and the migrator itself retry
+  (20 attempts, 50ms doubling to 800ms) on first-open race
+  errors (`database is locked`, `_sqlx_migrations` UNIQUE) —
+  20 concurrent first-opens on one file now all succeed
+  (pre-fix they raced to UNIQUE-constraint failures).
+- Upgrade floor surfaced: `MIN_SCHEMA_VERSION` (1) beside
+  `schema_version()` (4); the S-16 channel manifest already
+  carried `min_schema_version`/`upgrade_from`, and `strixd
+  doctor` now adds a `schema_version` check (read-only probe,
+  no create/migrate): match/no-DB = pass, pending upgrade =
+  warn (snapshot+migrate on next serve), newer-than-binary =
+  fail. Downgrade consequence, documented: the schema stays
+  up; an older binary refuses to serve it (migrator validation
+  + this check), it does not downgrade in place.
+- Tests (`s42_*` in strixd-store, doctor check in strixd-sysfs):
+  subset-migrator v3 fixture → snapshot exists at v3 + migrates
+  to v4; `backups` planted as a file → typed refusal, DB stays
+  v3; fresh/current → no snapshot; 20 concurrent opens succeed.
+  All four failed pre-fix (0 snapshots / connect succeeded /
+  UNIQUE race).
 ## S-34 (#58) — route decision log line (ADR-0006 follow-up)
 
 - Semantics recorded in ADR-0006 (PR #126): a Route alias
