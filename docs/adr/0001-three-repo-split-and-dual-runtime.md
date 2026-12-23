@@ -1,5 +1,9 @@
 # Three-repo split and dual native/container runtime
 
+Status: Accepted
+Amends: —
+Supersedes: —
+
 We split `strixd` into three repositories under `Heretek-AI` (`strixd`, `strixd-runners`, and `strixd-recipes`) and support both native host execution (default) and OCI container execution (opt-in) for **Runners**. Keeping engine builds and model recipes out of the core daemon repo lets nightly upstream commits and ROCm updates ship independently without churning `strixd` releases, while native-by-default avoids container overhead on Strix Halo unified memory without losing `hal0-runner-images`-style isolation when desired.
 
 ## Considered Options

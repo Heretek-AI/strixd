@@ -1,5 +1,9 @@
 # Budgeted multi-slot LRU lifecycle and split NVMe tier store
 
+Status: Accepted
+Amends: —
+Supersedes: —
+
 `strixd` manages active **Slots** against an auto-detected Strix Halo **Memory Budget** (with pin-able slots and automatic LRU eviction of idle slots when loading a larger **Recipe**), backed by a split **Tier Store** (`model_dir` for general weights and `nvme_tier_dir` for `O_DIRECT` NVMe Engram tables and KV offload pools). Strix Halo systems combine large unified LPDDR5X RAM (64–128 GB) with high-throughput NVMe streaming (`libosmos`, `project-maya`, `crucible-strix-halo`), so neither exclusive single-slot locking nor a flat model cache handles concurrent helper + frontier MoE workloads safely without OOM kills or I/O bottlenecks.
 
 ## Considered Options

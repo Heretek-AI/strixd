@@ -4262,6 +4262,34 @@ actions, explicit abort intent). Known coverage gap, accepted:
 chat/prompt delete confirms share the e2e-proven ConfirmButton
 but have no dedicated e2e spec.
 
+## S-24 (#49) — Glossary/ADR drift control + ADR index/template
+
+`scripts/check-drift.py` (stdlib) gates three surfaces in CI
+(`drift` job, `--ci` mode): (1) `GLOSSARY.md` SHA-256 equals
+the pinned constant `4b06c5fe…b613d` (verified identical in
+all three repos at adoption; locally the checker also
+cross-compares sibling copies when present — sibling scripts
+with the same pin are the coordinated follow-up, see below);
+(2) the Engine kebab set is identical across the Rust enum
+(`as_str` impl block in strixd-core), the pinned set, and —
+when checked out — the strixd-recipes JSON schema enum and
+Python `VALID_ENGINES`; (3) every `ADR-NNNN` citation in
+tracked text resolves to a tracked `docs/adr/NNNN-*.md` and
+every ADR file is listed in the new `docs/adr/README.md`
+index. One path-scoped allowlist entry exists: the Hal0
+ADR-0029 citation in the S-07 NOTES entry (external evidence,
+not a strixd ADR; the same number cited elsewhere still
+fails). ADR-0001..0004 gained `Status`/`Amends`/`Supersedes`
+headers (additive only); numbers are never reused, gaps stay
+listed, and 0005 is the next free number (reserved for the
+S-58 Assignment+Tune spike). Seeded proofs run locally:
+glossary tweak ⇒ FAIL naming GLOSSARY.md (revert ⇒ PASS);
+appended orphan ADR citation ⇒ FAIL naming the file
+(revert ⇒ PASS). Sibling coordination follow-ups (Depth-0): add the
+same script+pins to strixd-runners/strixd-recipes CI, pointer
+`docs/adr/README.md` files there, and the AGENTS.md drift
+rule in all three repos.
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11
