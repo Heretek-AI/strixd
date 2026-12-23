@@ -107,6 +107,32 @@ async function rejectHeldCreation(heldCreates: Route[]): Promise<void> {
   });
 }
 
+/// Failed chats list + first send held at createChat: goto,
+/// fill, Send, and wait until the creation request is held.
+async function startHeldFailedListFirstSend(input: {
+  page: Page;
+  mockApi: MockApiHandle;
+  text: string;
+  holdPromptDetail: boolean;
+}): Promise<{ heldCreates: Route[]; heldDetail: Route[] }> {
+  const heldCreates: Route[] = [];
+  await routeFailedChatsList(input.page, input.mockApi, heldCreates);
+  const heldDetail: Route[] = [];
+  if (input.holdPromptDetail) {
+    await holdMatching(input.page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
+  }
+  await input.page.goto("/#/chat");
+  await expect(
+    input.page.getByRole("button", { name: "Retry", exact: true }).first(),
+  ).toBeVisible();
+  const box = input.page.getByPlaceholder("Message via the selected Route…");
+  await box.fill(input.text);
+  await expect(input.page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await input.page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+  return { heldCreates, heldDetail };
+}
+
 /// Hash-switch to the second chat and wait until it is selected.
 async function switchToSecondChat(page: Page): Promise<void> {
   await page.evaluate(() => {
@@ -616,19 +642,12 @@ test("first-send creation superseded by navigation to an unresolved route chat",
   page,
   mockApi,
 }) => {
-  const heldCreates: Route[] = [];
-  await routeFailedChatsList(page, mockApi, heldCreates);
-  const heldDetail: Route[] = [];
-  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
-
-  await page.goto("/#/chat");
-  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
-
-  const box = page.getByPlaceholder("Message via the selected Route…");
-  await box.fill("create then navigate");
-  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => heldCreates.length).toBe(1);
+  const { heldCreates, heldDetail } = await startHeldFailedListFirstSend({
+    page,
+    mockApi,
+    text: "create then navigate",
+    holdPromptDetail: true,
+  });
 
   // Newer navigation: route selection stays unresolved (the list
   // failed), so no selection callback bumps the generation.
@@ -646,20 +665,13 @@ test("epoch-rejected first send does not paint its failure onto the newer route"
   page,
   mockApi,
 }) => {
-  const heldCreates: Route[] = [];
-  await routeFailedChatsList(page, mockApi, heldCreates);
   const heldCompletions = await holdCompletionsErrorThenEmptyFallback(page);
-  const heldDetail: Route[] = [];
-  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
-
-  await page.goto("/#/chat");
-  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
-
-  const box = page.getByPlaceholder("Message via the selected Route…");
-  await box.fill("create then fail");
-  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => heldCreates.length).toBe(1);
+  const { heldCreates, heldDetail } = await startHeldFailedListFirstSend({
+    page,
+    mockApi,
+    text: "create then fail",
+    holdPromptDetail: true,
+  });
 
   await navigateToSecondWithHeldPrompt(page);
 
@@ -684,19 +696,12 @@ test("creation failure superseded before adoption does not surface on the newer 
   page,
   mockApi,
 }) => {
-  const heldCreates: Route[] = [];
-  await routeFailedChatsList(page, mockApi, heldCreates);
-  const heldDetail: Route[] = [];
-  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
-
-  await page.goto("/#/chat");
-  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
-
-  const box = page.getByPlaceholder("Message via the selected Route…");
-  await box.fill("create then reject");
-  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => heldCreates.length).toBe(1);
+  const { heldCreates, heldDetail } = await startHeldFailedListFirstSend({
+    page,
+    mockApi,
+    text: "create then reject",
+    holdPromptDetail: true,
+  });
 
   await navigateToSecondWithHeldPrompt(page);
 
@@ -713,17 +718,12 @@ test("creation failure superseded before adoption does not surface on the newer 
 });
 
 test("creation failure without supersession still surfaces", async ({ page, mockApi }) => {
-  const heldCreates: Route[] = [];
-  await routeFailedChatsList(page, mockApi, heldCreates);
-
-  await page.goto("/#/chat");
-  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
-
-  const box = page.getByPlaceholder("Message via the selected Route…");
-  await box.fill("create then reject");
-  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => heldCreates.length).toBe(1);
+  const { heldCreates } = await startHeldFailedListFirstSend({
+    page,
+    mockApi,
+    text: "create then reject",
+    holdPromptDetail: false,
+  });
 
   await rejectHeldCreation(heldCreates);
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
