@@ -1006,7 +1006,13 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     .with_effective_tier_store(file_config.tier_store.clone())
     .with_config_path(config_file_path())
     .with_runners_url(runners_url)
-    .with_origin_policy(env_config.allowed_origins);
+    .with_origin_policy(env_config.allowed_origins)
+    .with_stream_idle_timeout(std::time::Duration::from_secs(
+        file_config.stream_idle_timeout_secs,
+    ))
+    .with_stream_total_timeout(std::time::Duration::from_secs(
+        file_config.stream_total_timeout_secs,
+    ));
     info!(bind = %bind_addr, store = %db_path.display(), "starting strixd gateway");
     strixd_gateway::serve(state).await?;
     Ok(())

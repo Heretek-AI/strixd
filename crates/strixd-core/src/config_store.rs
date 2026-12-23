@@ -94,6 +94,8 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("tier_store.model_dir"),
     settings_field("tier_store.nvme_tier_dir"),
     settings_field("idle_ttl_secs"),
+    settings_field("stream_idle_timeout_secs"),
+    settings_field("stream_total_timeout_secs"),
 ];
 
 /// Leaves whose JSON `null` means "remove" (the `Option` fields).
@@ -1018,6 +1020,8 @@ mod tests {
                 nvme_tier_dir: Some(PathBuf::from("/nvme/models")),
             },
             idle_ttl_secs: 900,
+            stream_idle_timeout_secs: 240,
+            stream_total_timeout_secs: 900,
             ..StrixdConfig::default()
         }
     }

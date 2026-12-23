@@ -192,7 +192,22 @@ async fn proxy_native(
     let status = response.status();
     let content_type = upstream_content_type(&response, stream);
     if stream || !status.is_success() {
-        return verbatim_stream_response(status, content_type, Box::pin(response.bytes_stream()));
+        // S-33: same stall guard as the OpenAI proxy, on the
+        // streamed-success path only (error bodies verbatim).
+        let mapped = response.bytes_stream().map(|item| {
+            item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        });
+        let guarded: BoxedByteStream = if stream {
+            Box::pin(crate::stall_guarded_stream(
+                mapped,
+                state.stream_idle_timeout,
+                state.stream_total_timeout,
+                &target.slot_id,
+            ))
+        } else {
+            Box::pin(mapped)
+        };
+        return verbatim_stream_response(status, content_type, guarded);
     }
     match response.bytes().await {
         Ok(bytes) => {
@@ -224,17 +239,18 @@ fn upstream_content_type(response: &reqwest::Response, stream: bool) -> HeaderVa
         })
 }
 
+type BoxedByteStream =
+    Pin<Box<dyn Stream<Item = Result<Bytes, Box<dyn std::error::Error + Send + Sync>>> + Send>>;
+
 fn verbatim_stream_response(
     status: StatusCode,
     content_type: HeaderValue,
-    byte_stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    byte_stream: BoxedByteStream,
 ) -> Response {
     let is_sse = content_type
         .to_str()
         .is_ok_and(|value| value.contains("text/event-stream"));
-    let mapped = byte_stream.map(|item| {
-        item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
-    });
+    let mapped = byte_stream;
     let mut builder = Response::builder().status(status);
     if let Some(map) = builder.headers_mut() {
         map.insert(header::CONTENT_TYPE, content_type);
@@ -268,7 +284,10 @@ async fn proxy_translated(
     let content_type = upstream_content_type(&response, stream);
     // Upstream error statuses forward status/body verbatim.
     if !status.is_success() {
-        return verbatim_stream_response(status, content_type, Box::pin(response.bytes_stream()));
+        let mapped = response.bytes_stream().map(|item| {
+            item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        });
+        return verbatim_stream_response(status, content_type, Box::pin(mapped));
     }
     if stream {
         let upstream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
@@ -286,6 +305,14 @@ async fn proxy_translated(
                 initial,
                 |state| async move { pull_translated(state).await },
             );
+        // S-33: stall-guard the translated output (an upstream
+        // stall surfaces as output idle and terminates here).
+        let translated_stream = crate::stall_guarded_stream(
+            translated_stream,
+            state.stream_idle_timeout,
+            state.stream_total_timeout,
+            &target.slot_id,
+        );
         let builder = Response::builder()
             .status(status)
             .header(

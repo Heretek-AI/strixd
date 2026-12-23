@@ -55,7 +55,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
@@ -3122,6 +3122,10 @@ pub struct GatewayState {
     /// so permits/accounting are process-global per Slot.
     admission: Arc<SlotAdmission>,
     admission_timeout: Duration,
+    /// Streaming stall guard bounds (S-33): idle gap after the
+    /// first chunk, and optional total stream lifetime.
+    stream_idle_timeout: Duration,
+    stream_total_timeout: Duration,
 }
 
 impl GatewayState {
@@ -3209,6 +3213,8 @@ impl GatewayState {
             origin_policy: OriginPolicy::default(),
             admission: Arc::new(SlotAdmission::new()),
             admission_timeout: ADMISSION_WAIT_TIMEOUT,
+            stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
+            stream_total_timeout: Duration::ZERO,
         })
     }
 
@@ -3255,6 +3261,8 @@ impl GatewayState {
             origin_policy: self.origin_policy.clone(),
             admission: Arc::clone(&self.admission),
             admission_timeout: self.admission_timeout,
+            stream_idle_timeout: self.stream_idle_timeout,
+            stream_total_timeout: self.stream_total_timeout,
         }
     }
 
@@ -3264,6 +3272,24 @@ impl GatewayState {
     #[must_use]
     pub fn with_admission_timeout(mut self, timeout: Duration) -> Self {
         self.admission_timeout = timeout;
+        self
+    }
+
+    /// Sets the streaming idle timeout (S-33; default
+    /// [`strixd_core::budget::HEALTH_TIMEOUT`], 300s): max gap
+    /// between chunks after the first chunk of a streamed
+    /// response. Zero disables the idle bound.
+    #[must_use]
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the streaming total timeout (S-33; default zero =
+    /// off): hard cap on one streamed response's lifetime.
+    #[must_use]
+    pub fn with_stream_total_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_total_timeout = timeout;
         self
     }
 
@@ -3821,6 +3847,94 @@ pub(crate) async fn send_upstream_bytes(
     Ok(request.send().await?)
 }
 
+/// Streaming stall guard (S-33): terminates the body when the
+/// upstream goes silent. The idle bound applies only AFTER the
+/// first chunk (first-byte latency is the reqwest read timeout's
+/// job — S-06 budget); the optional total bounds the whole
+/// stream lifetime. Slow-drip streams (chunk gaps under the idle
+/// bound) complete unaffected however long they run. On stall
+/// the stream yields one `TimedOut` error item and ends, which
+/// drops the caller's guards (slot mark + admission permit).
+fn stall_guarded_stream<S>(
+    stream: S,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    slot_id: &str,
+) -> impl futures_util::Stream<
+    Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
+> + Send
++ 'static
+where
+    S: futures_util::Stream<
+            Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
+        > + Send
+        + 'static,
+{
+    struct StallState<S> {
+        inner: std::pin::Pin<Box<S>>,
+        started: Instant,
+        last_at: Instant,
+        first_seen: bool,
+        done: bool,
+        idle: Duration,
+        total: Duration,
+        slot_id: String,
+    }
+    let state = StallState {
+        inner: Box::pin(stream),
+        started: Instant::now(),
+        last_at: Instant::now(),
+        first_seen: false,
+        done: false,
+        idle: idle_timeout,
+        total: total_timeout,
+        slot_id: slot_id.to_string(),
+    };
+    futures_util::stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        let mut wait = Duration::MAX;
+        if st.first_seen && !st.idle.is_zero() {
+            wait = wait.min(st.idle.saturating_sub(st.last_at.elapsed()));
+        }
+        if !st.total.is_zero() {
+            wait = wait.min(st.total.saturating_sub(st.started.elapsed()));
+        }
+        match tokio::time::timeout(wait, st.inner.next()).await {
+            Ok(Some(item)) => {
+                st.first_seen = true;
+                st.last_at = Instant::now();
+                Some((item, st))
+            }
+            Ok(None) => None,
+            Err(_elapsed) => {
+                st.done = true;
+                let bound = if !st.total.is_zero() && st.started.elapsed() >= st.total {
+                    "total"
+                } else {
+                    "idle"
+                };
+                warn!(
+                    slot_id = %st.slot_id,
+                    bound,
+                    idle_ms = st.last_at.elapsed().as_millis(),
+                    total_ms = st.started.elapsed().as_millis(),
+                    "stream stall guard terminated response body"
+                );
+                Some((
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "stream stalled: no chunk within timeout",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>),
+                    st,
+                ))
+            }
+        }
+    })
+}
+
 /// Proxies raw request bytes to an upstream `path`, streaming the
 /// response back for `stream` requests (or upstream errors) and
 /// buffering it otherwise. Status/body forward verbatim. Shared by
@@ -3859,6 +3973,20 @@ async fn proxy_to_upstream(
         let byte_stream = response.bytes_stream().map(|item| {
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         });
+        // S-33: stall-guard streamed successes (request streams);
+        // error bodies forward verbatim without the guard.
+        let byte_stream: futures_util::stream::BoxStream<
+            Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
+        > = if stream {
+            Box::pin(stall_guarded_stream(
+                byte_stream,
+                state.stream_idle_timeout,
+                state.stream_total_timeout,
+                &target.slot_id,
+            ))
+        } else {
+            Box::pin(byte_stream)
+        };
         let is_sse = content_type
             .to_str()
             .is_ok_and(|value| value.contains("text/event-stream"));
@@ -4566,5 +4694,86 @@ mod tests {
                 "reason": "unresolved: unknown route alias",
             })
         );
+    }
+    #[tokio::test]
+    async fn stall_guard_slow_drip_completes() {
+        // S-33 semantics pin: reqwest's read timeout is per-read
+        // idle, and this guard mirrors it — chunk gaps under the
+        // idle bound complete however long the stream runs.
+        use futures_util::StreamExt;
+        let drip = futures_util::stream::unfold(0u32, |n| async move {
+            if n >= 4 {
+                None
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Some((
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        axum::body::Bytes::from_static(b"x"),
+                    ),
+                    n + 1,
+                ))
+            }
+        });
+        let mut guarded = Box::pin(stall_guarded_stream(
+            drip,
+            Duration::from_millis(80),
+            Duration::ZERO,
+            "slot-drip",
+        ));
+        let mut count = 0;
+        while let Some(item) = guarded.next().await {
+            item.expect("drip chunk");
+            count += 1;
+        }
+        assert_eq!(count, 4);
+    }
+
+    #[tokio::test]
+    async fn stall_guard_terminates_after_idle_gap() {
+        use futures_util::StreamExt;
+        let stalling = futures_util::stream::unfold(0u32, |n| async move {
+            match n {
+                0 => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Some((
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            axum::body::Bytes::from_static(b"first"),
+                        ),
+                        1,
+                    ))
+                }
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Some((
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            axum::body::Bytes::from_static(b"late"),
+                        ),
+                        2,
+                    ))
+                }
+                _ => None,
+            }
+        });
+        let mut guarded = Box::pin(stall_guarded_stream(
+            stalling,
+            Duration::from_millis(50),
+            Duration::ZERO,
+            "slot-stall",
+        ));
+        let first = guarded
+            .next()
+            .await
+            .expect("first chunk")
+            .expect("first ok");
+        assert_eq!(first.as_ref(), b"first");
+        let stalled = guarded.next().await.expect("stall error item");
+        let error = stalled.expect_err("idle gap must terminate the stream");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(guarded.next().await.is_none(), "stream ends after stall");
     }
 }
