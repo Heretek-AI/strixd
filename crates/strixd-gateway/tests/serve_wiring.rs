@@ -675,23 +675,30 @@ fn fixture_catalog_backend(
     let dist = dir.join("dist");
     std::fs::create_dir_all(&dist).expect("create catalog dist dir");
     std::fs::write(
-        dist.join("catalog.json"),
+        dist.join("catalog-v2.json"),
         r#"{
   "recipes": [
     {
       "artifacts": [
         {"kind": "weights", "source": "hf://example/fixture.gguf", "tier": "model_dir"}
       ],
-      "context_length": 32768,
       "engine": "llama-cpp",
       "id": "recipes/fixture-chat",
-      "launch": {"extra_args": []},
       "memory": {"estimated_ram_gib": 1.0, "min_host_ram_gib": 32},
       "name": "Fixture Chat Recipe",
-      "schema": "strixd.recipe.v1"
+      "schema": "strixd.recipe.v2"
     }
   ],
-  "schema": "strixd.catalog.v1"
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 32768,
+      "id": "test-tune",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Fixture Chat Tune",
+      "schema": "strixd.tune.v1"
+    }
+  ]
 }"#,
     )
     .expect("write fixture catalog");
@@ -741,7 +748,7 @@ fn fixture_catalog_backend(
             Some(store),
             None,
             assignments,
-            test_resolver(),
+            catalog.tune_resolver(),
         ),
     );
     (backend, recipe, route)

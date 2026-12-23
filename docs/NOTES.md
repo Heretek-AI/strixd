@@ -4664,3 +4664,36 @@ Commands run locally (trimmed):
 - `cargo test -p strixd-gateway` → `cargo test: 168 passed (12 suites, 88.05s)`
 - `cd web && bun test` → 96 pass, 0 fail; `bun run lint` → no issues; `bun run dead-code` → 0 issues
 - Not verified here: GitHub Actions CI / CodeQL / e2e Playwright.
+
+## S-26 slim break — reject retired catalog v1 / recipe v1 (ADR-0005 Q7 step 4)
+
+Follow-up to Phase 2 (stacked): the dual-publish compatibility shim is
+removed. `strixd.catalog.v1` is rejected naming the migration to
+`strixd.catalog.v2`; a v2 catalog still carrying a `strixd.recipe.v1`
+entry is rejected naming `strixd.recipe.v2` and `strixd.tune.v1`;
+unknown catalog/recipe schemas are rejected too. `LegacyRecipeV1`,
+`LegacyRecipeTune`, the in-memory legacy map, `RecipeLaunch`, and
+`TuneResolver.legacy` are gone. `TuneResolver::effective_tune` now
+requires `Assignment.tune_ref` for every recipe (no legacy
+synthesis), keeping the S-27 sparse-override sources/restart
+contract unchanged. Directory loading still prefers
+`catalog-v2.json`, falls back to `catalog.json`, and rejects a v1
+document on that fallback naming the migration; a dangling or
+non-file `catalog-v2.json` still errors instead of falling back.
+
+Tests updated to the slim fixtures: v1 catalog and legacy-recipe
+rejection naming migration, directory precedence + retired-v1
+fallback rejection, duplicate/bad catalog checks, slim effective-tune
+resolution. Gateway fixture catalog now writes slim
+`catalog-v2.json` and uses `catalog.tune_resolver()`; CLI fixture
+catalog updated likewise. Local throwaway parity check (deleted
+after): sibling `strixd-recipes/dist/catalog-v2.json` parses
+(19 recipes + 19 tunes) and resolves the derived tune for recipe 0.
+
+Commands run locally (trimmed):
+- `cargo fmt --all -- --check` → exit 0
+- `cargo clippy --workspace --all-targets -- -D warnings` → no issues
+- `cargo test -p strixd-core` → 97 passed
+- `cargo test -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → all passed (CLI 24 passed)
+- `cargo test -p strixd-gateway` → `cargo test: 168 passed (12 suites, 87.78s)`
+- Not verified here: GitHub Actions CI / CodeQL / e2e Playwright.
