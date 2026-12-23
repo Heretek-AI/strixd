@@ -31,7 +31,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    4
+    5
 }
 
 /// `failure_reason` stamped on persisted `Slot` rows that boot
@@ -97,6 +97,8 @@ pub struct AssignmentRecord {
     pub execution_mode: Option<String>,
     pub pinned: bool,
     pub priority: Option<i64>,
+    /// S-30 admission cap (migration 0005); NULL = unlimited.
+    pub max_inflight: Option<i64>,
     pub overrides_json: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -587,10 +589,10 @@ impl Store {
     ) -> Result<AssignmentRecord, StoreError> {
         sqlx::query_as::<_, AssignmentRecord>(
             "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
-             pinned, priority, overrides_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             pinned, priority, max_inflight, overrides_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              RETURNING name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at",
+             priority, max_inflight, overrides_json, created_at, updated_at",
         )
         .bind(&record.name)
         .bind(&record.recipe_id)
@@ -598,6 +600,7 @@ impl Store {
         .bind(&record.execution_mode)
         .bind(record.pinned)
         .bind(record.priority)
+        .bind(record.max_inflight)
         .bind(&record.overrides_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -610,7 +613,7 @@ impl Store {
     pub async fn get_assignment(&self, name: &str) -> Result<Option<AssignmentRecord>, StoreError> {
         let record = sqlx::query_as::<_, AssignmentRecord>(
             "SELECT name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at \
+             priority, max_inflight, overrides_json, created_at, updated_at \
              FROM assignments WHERE name = ?",
         )
         .bind(name)
@@ -623,7 +626,7 @@ impl Store {
     pub async fn list_assignments(&self) -> Result<Vec<AssignmentRecord>, StoreError> {
         let records = sqlx::query_as::<_, AssignmentRecord>(
             "SELECT name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at FROM assignments \
+             priority, max_inflight, overrides_json, created_at, updated_at FROM assignments \
              ORDER BY created_at ASC, name ASC",
         )
         .fetch_all(&self.pool)
@@ -640,18 +643,19 @@ impl Store {
     ) -> Result<AssignmentRecord, StoreError> {
         sqlx::query_as::<_, AssignmentRecord>(
             "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
-             pinned, priority, overrides_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             pinned, priority, max_inflight, overrides_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(name) DO UPDATE SET \
              recipe_id = excluded.recipe_id, \
              tune_ref = excluded.tune_ref, \
              execution_mode = excluded.execution_mode, \
              pinned = excluded.pinned, \
              priority = excluded.priority, \
+             max_inflight = excluded.max_inflight, \
              overrides_json = excluded.overrides_json, \
              updated_at = excluded.updated_at \
              RETURNING name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at",
+             priority, max_inflight, overrides_json, created_at, updated_at",
         )
         .bind(&record.name)
         .bind(&record.recipe_id)
@@ -659,6 +663,7 @@ impl Store {
         .bind(&record.execution_mode)
         .bind(record.pinned)
         .bind(record.priority)
+        .bind(record.max_inflight)
         .bind(&record.overrides_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -1418,6 +1423,7 @@ mod tests {
             execution_mode: Some("container".to_string()),
             pinned: true,
             priority: Some(-3),
+            max_inflight: Some(2),
             overrides_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
@@ -1500,9 +1506,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0004 (assignments, S-25) is the latest
-        // embedded migration.
-        assert_eq!(schema_version(), 4);
+        // Migration 0005 (assignment max_inflight, S-30) is the
+        // latest embedded migration.
+        assert_eq!(schema_version(), 5);
     }
 
     #[test]

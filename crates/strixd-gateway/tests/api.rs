@@ -878,6 +878,7 @@ async fn routes_create_assignment_paths_store_backed() {
             execution_mode: None,
             pinned: false,
             priority: None,
+            max_inflight: None,
             overrides_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,

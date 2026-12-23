@@ -192,6 +192,12 @@ pub struct UpstreamTarget {
     pub base_url: String,
     /// `Engine` serving the `Slot`.
     pub engine: Engine,
+    /// Live `Slot` id this target dispatches to (S-30 admission
+    /// key; empty for test doubles that do not model a Slot).
+    pub slot_id: String,
+    /// Per-Slot admission cap from the resolved `Assignment`
+    /// (S-30); `None` = unlimited.
+    pub max_inflight: Option<u32>,
 }
 
 type BackendFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
@@ -1013,9 +1019,10 @@ struct PendingEnsure {
     /// requesting a restart-class different tune is refused rather
     /// than handed the wrong process.
     tune: Tune,
-    /// Whether the resolved `Assignment` carries persistent pin
-    /// intent (S-25 pin mirror at finish).
-    assignment_pinned: bool,
+    /// The resolved `Assignment` this load was started for:
+    /// pin intent (S-25 mirror at finish) and the S-30 admission
+    /// cap travel to the eventual `UpstreamTarget`.
+    assignment: Assignment,
     /// Pre-load live-slot pid snapshot as
     /// `(snapshot existed, snapshot pid)` — the NEW-vs-REUSED
     /// identity for stored-pin restoration.
@@ -1128,6 +1135,7 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
         }),
         pinned: assignment.pinned,
         priority: assignment.priority,
+        max_inflight: assignment.max_inflight.map(i64::from),
         overrides_json,
         created_at: now_ms,
         updated_at: now_ms,
@@ -1166,6 +1174,9 @@ pub fn assignment_from_record(record: &AssignmentRecord) -> Assignment {
         pinned: record.pinned,
         priority: record.priority,
         overrides,
+        max_inflight: record
+            .max_inflight
+            .and_then(|value| u32::try_from(value).ok()),
     }
 }
 
@@ -1315,6 +1326,7 @@ pub async fn backfill_assignments(
             pinned,
             priority: None,
             overrides: TuneOverrides::default(),
+            max_inflight: None,
         };
         store
             .upsert_assignment(&assignment_record_from_core(&assignment, now_ms))
@@ -1966,7 +1978,7 @@ impl SchedulerWorker {
             }
             Ok(BeginLoad::Ready(slot)) => {
                 let result = self
-                    .finish_load(&slot, port, snapshot_pid, now_ms, assignment.pinned)
+                    .finish_load(&slot, port, snapshot_pid, now_ms, &assignment)
                     .await;
                 let _ = reply.send(result);
             }
@@ -1976,7 +1988,7 @@ impl SchedulerWorker {
                     PendingEnsure {
                         port,
                         tune: effective_tune.tune,
-                        assignment_pinned: assignment.pinned,
+                        assignment: assignment.clone(),
                         snapshot_pid,
                         now_ms,
                         replies: vec![reply],
@@ -2001,7 +2013,7 @@ impl SchedulerWorker {
         port: u16,
         snapshot_pid: (bool, Option<u32>),
         now_ms: i64,
-        assignment_pinned: bool,
+        assignment: &Assignment,
     ) -> Result<UpstreamTarget, GatewayError> {
         // The scheduler evicts LRU Slots BEFORE spawning, so a
         // load still evicted others (finding 6): sweep first.
@@ -2049,7 +2061,7 @@ impl SchedulerWorker {
         // restoration (never the operator pin, so the S-05 flap
         // count is untouched — the M-2 lesson). Best-effort: a
         // failure warns and the load still succeeds.
-        if assignment_pinned && !record.pinned {
+        if assignment.pinned && !record.pinned {
             match self.scheduler.pin_for_state_restore(&slot.id, true) {
                 Ok(()) => record.pinned = true,
                 Err(error) => warn!(
@@ -2069,6 +2081,8 @@ impl SchedulerWorker {
         Ok(UpstreamTarget {
             base_url: format!("http://127.0.0.1:{port}"),
             engine: slot.engine,
+            slot_id: slot.id.clone(),
+            max_inflight: assignment.max_inflight,
         })
     }
 
@@ -2088,17 +2102,17 @@ impl SchedulerWorker {
             let Some(entry) = self.waiters.get(&slot_id) else {
                 continue;
             };
-            let (port, snapshot_pid, now_ms, assignment_pinned) = (
+            let (port, snapshot_pid, now_ms, assignment) = (
                 entry.port,
                 entry.snapshot_pid,
                 entry.now_ms,
-                entry.assignment_pinned,
+                entry.assignment.clone(),
             );
             match self.scheduler.poll_pending_outcome(&slot_id, now_ms) {
                 Some(Ok(slot)) => {
                     let entry = self.waiters.remove(&slot_id).expect("waiter entry present");
                     let result = self
-                        .finish_load(&slot, port, snapshot_pid, now_ms, assignment_pinned)
+                        .finish_load(&slot, port, snapshot_pid, now_ms, &assignment)
                         .await;
                     reply_to_all(entry.replies, &result);
                 }
@@ -2125,7 +2139,7 @@ impl SchedulerWorker {
                     match self.scheduler.slot_snapshot(&slot_id) {
                         Some(slot) if SlotScheduler::is_ready_for_dispatch(&slot) => {
                             let result = self
-                                .finish_load(&slot, port, snapshot_pid, now_ms, assignment_pinned)
+                                .finish_load(&slot, port, snapshot_pid, now_ms, &assignment)
                                 .await;
                             reply_to_all(entry.replies, &result);
                         }
@@ -2244,6 +2258,164 @@ fn slot_id_for_assignment(name: &str) -> String {
 #[allow(dead_code)]
 fn slot_id_for_alias(alias: &str) -> String {
     slot_id_for_assignment(alias)
+}
+
+/// Default admission wait budget (S-30): a request that cannot
+/// get a permit within this budget sheds with 503 +
+/// `Retry-After` instead of queueing unboundedly behind a
+/// streaming generation.
+pub(crate) const ADMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Per-Slot admission queue entry state.
+#[derive(Default)]
+struct AdmissionSlot {
+    /// Permits currently held (including granted-but-not-yet-
+    /// resumed waiters, whose count the releaser transfers).
+    running: u32,
+    /// FIFO waiters by arrival id.
+    queue: std::collections::VecDeque<(u64, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// Gateway-side per-Slot request admission registry (S-30).
+///
+/// Deliberately NOT a worker command: queueing in the scheduler
+/// worker would head-of-line block loads behind a full slot
+/// (the S-29 failure mode). Permits are acquired in the HTTP
+/// handlers after `ensure_loaded` and held for the response
+/// lifetime (stream included) via [`AdmissionPermit`]'s drop.
+pub(crate) struct SlotAdmission {
+    slots: std::sync::Mutex<std::collections::HashMap<String, AdmissionSlot>>,
+    next_waiter_id: std::sync::atomic::AtomicU64,
+}
+
+/// One held admission permit. Dropping it releases the slot to
+/// the next FIFO waiter (or frees the count). Unlimited permits
+/// (`counted == false`) release as a no-op.
+pub(crate) struct AdmissionPermit {
+    registry: Arc<SlotAdmission>,
+    slot_id: String,
+    counted: bool,
+}
+
+impl Drop for AdmissionPermit {
+    fn drop(&mut self) {
+        if self.counted {
+            self.registry.release(&self.slot_id);
+        }
+    }
+}
+
+impl SlotAdmission {
+    fn new() -> Self {
+        Self {
+            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_waiter_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn lock_slots(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, AdmissionSlot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn permit(self: &Arc<Self>, slot_id: &str, counted: bool) -> AdmissionPermit {
+        AdmissionPermit {
+            registry: Arc::clone(self),
+            slot_id: slot_id.to_string(),
+            counted,
+        }
+    }
+
+    /// Acquire a permit for `slot_id` under `max_inflight`
+    /// (`None`/`0` = unlimited, permits never queue). Over-cap
+    /// acquirers wait FIFO; on `timeout` they shed (`None`) —
+    /// shed pre-engine, before any upstream call. A waiter
+    /// whose future is cancelled leaves its queue entry behind;
+    /// the releaser's failed send skips it (no count leaks: a
+    /// failed send never transfers the count).
+    async fn acquire(
+        self: &Arc<Self>,
+        slot_id: &str,
+        max_inflight: Option<u32>,
+        timeout: Duration,
+    ) -> Option<AdmissionPermit> {
+        let Some(max) = max_inflight.filter(|max| *max > 0) else {
+            return Some(self.permit(slot_id, false));
+        };
+        let waiter_id = self
+            .next_waiter_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut slots = self.lock_slots();
+            let slot = slots.entry(slot_id.to_string()).or_default();
+            if slot.queue.is_empty() && slot.running < max {
+                slot.running += 1;
+                return Some(self.permit(slot_id, true));
+            }
+            slot.queue.push_back((waiter_id, tx));
+        }
+        tokio::select! {
+            biased;
+            granted = &mut rx => {
+                if granted.is_ok() {
+                    Some(self.permit(slot_id, true))
+                } else {
+                    // Sender dropped without granting (registry
+                    // entry vanished): shed rather than count a
+                    // permit that was never transferred.
+                    None
+                }
+            }
+            () = tokio::time::sleep(timeout) => {
+                let mut slots = self.lock_slots();
+                match slots.get_mut(slot_id) {
+                    Some(slot) => {
+                        if let Some(pos) =
+                            slot.queue.iter().position(|(id, _)| *id == waiter_id)
+                        {
+                            slot.queue.remove(pos);
+                            None
+                        } else {
+                            // The releaser popped and granted this
+                            // waiter under the same lock (send is
+                            // synchronous), so the count already
+                            // transferred: the buffered grant is
+                            // ours even though the timeout fired.
+                            Some(self.permit(slot_id, true))
+                        }
+                    }
+                    None => None,
+                }
+            }
+        }
+    }
+
+    /// Release one counted permit: hand the count to the next
+    /// FIFO waiter whose receiver is still alive, else free it.
+    fn release(&self, slot_id: &str) {
+        let mut slots = self.lock_slots();
+        let Some(slot) = slots.get_mut(slot_id) else {
+            return;
+        };
+        loop {
+            let Some((_, tx)) = slot.queue.pop_front() else {
+                slot.running = slot.running.saturating_sub(1);
+                break;
+            };
+            if tx.send(()).is_ok() {
+                return;
+            }
+            // Receiver gone (cancelled waiter): the count was
+            // never transferred; try the next waiter.
+        }
+        if slot.running == 0 && slot.queue.is_empty() {
+            slots.remove(slot_id);
+        }
+    }
 }
 
 fn now_unix_ms() -> i64 {
@@ -2736,6 +2908,10 @@ pub struct GatewayState {
     telemetry_interval: Duration,
     runners_url: Option<String>,
     origin_policy: OriginPolicy,
+    /// Per-Slot admission registry (S-30), shared across clones
+    /// so permits/accounting are process-global per Slot.
+    admission: Arc<SlotAdmission>,
+    admission_timeout: Duration,
 }
 
 impl GatewayState {
@@ -2821,6 +2997,8 @@ impl GatewayState {
             telemetry_interval: crate::api::DEFAULT_TELEMETRY_INTERVAL,
             runners_url: None,
             origin_policy: OriginPolicy::default(),
+            admission: Arc::new(SlotAdmission::new()),
+            admission_timeout: ADMISSION_WAIT_TIMEOUT,
         })
     }
 
@@ -2865,7 +3043,27 @@ impl GatewayState {
             telemetry_interval: self.telemetry_interval,
             runners_url: self.runners_url.clone(),
             origin_policy: self.origin_policy.clone(),
+            admission: Arc::clone(&self.admission),
+            admission_timeout: self.admission_timeout,
         }
+    }
+
+    /// Sets the admission wait budget (S-30; default
+    /// [`ADMISSION_WAIT_TIMEOUT`]). Tests use a short budget to
+    /// exercise the shed path without waiting in real time.
+    #[must_use]
+    pub fn with_admission_timeout(mut self, timeout: Duration) -> Self {
+        self.admission_timeout = timeout;
+        self
+    }
+
+    /// Acquire an admission permit for `target`'s Slot (S-30):
+    /// `Some(permit)` grants (held for the response lifetime by
+    /// the caller), `None` sheds pre-engine on timeout.
+    async fn acquire_admission(&self, target: &UpstreamTarget) -> Option<AdmissionPermit> {
+        self.admission
+            .acquire(&target.slot_id, target.max_inflight, self.admission_timeout)
+            .await
     }
 
     /// Sets the daemon config used by the management API
@@ -3134,6 +3332,23 @@ fn backend_unavailable(error: &GatewayError) -> Response {
     )
 }
 
+/// S-30 admission shed: the Slot's `max_inflight` budget was
+/// exhausted and the wait timed out — 503 + `Retry-After: 1`,
+/// generated before any upstream call (like the S-03 breaker
+/// refusal, it cannot clobber verbatim upstream errors).
+fn admission_shed_response(slot_id: &str) -> Response {
+    let mut response = openai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!("slot {slot_id} admission timeout: max_inflight exhausted; retry shortly"),
+        "server_error",
+        "admission_timeout",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
 /// Extracts `model`/`stream` from a raw JSON request body WITHOUT
 /// re-serializing it: the bytes forwarded upstream are the client's
 /// exact bytes (key order, number precision, duplicates intact).
@@ -3251,7 +3466,11 @@ impl Drop for SlotGuard {
 
 /// Wraps a response body so `guard` lives until the body finishes
 /// (completion/error/cancel), for handlers built outside lib.rs.
-pub(crate) fn attach_guard_to_response(response: &mut Response, guard: SlotGuard) {
+pub(crate) fn attach_guard_to_response(
+    response: &mut Response,
+    guard: SlotGuard,
+    admission_permit: AdmissionPermit,
+) {
     let placeholder = Response::builder()
         .status(StatusCode::OK)
         .body(Body::empty())
@@ -3260,6 +3479,7 @@ pub(crate) fn attach_guard_to_response(response: &mut Response, guard: SlotGuard
     let data_stream = body.into_data_stream().map(
         move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
             let _held = &guard;
+            let _held_permit = &admission_permit;
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         },
     );
@@ -3283,8 +3503,27 @@ async fn proxy_with_model(
         Ok(target) => target,
         Err(error) => return backend_unavailable(&error),
     };
+    // S-30: per-Slot admission after load, before dispatch.
+    // FIFO waiters shed pre-engine on timeout (503 +
+    // Retry-After); the permit is held for the stream lifetime
+    // alongside the slot guard.
+    let Some(admission_permit) = state.acquire_admission(&target).await else {
+        return admission_shed_response(&target.slot_id);
+    };
     let guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
-    proxy_to_upstream_guarded(state, &target, path, body, stream, headers, guard).await
+    proxy_to_upstream_guarded(
+        state,
+        &target,
+        path,
+        body,
+        stream,
+        headers,
+        DispatchGuards {
+            slot_guard: guard,
+            admission_permit,
+        },
+    )
+    .await
 }
 
 /// Proxy variant that holds `guard` inside the streaming body: the
@@ -3292,6 +3531,14 @@ async fn proxy_with_model(
 /// errors, or is cancelled — never at header time. Non-streaming
 /// bodies complete inside `proxy_to_upstream` before returning, so
 /// their guard drops with the response future.
+/// Response-lifetime holds for one dispatch: the eviction-protection
+/// slot mark plus the S-30 admission permit, both released when
+/// the response body finishes/errors/cancels.
+struct DispatchGuards {
+    slot_guard: SlotGuard,
+    admission_permit: AdmissionPermit,
+}
+
 async fn proxy_to_upstream_guarded(
     state: &GatewayState,
     target: &UpstreamTarget,
@@ -3299,15 +3546,17 @@ async fn proxy_to_upstream_guarded(
     body: axum::body::Bytes,
     stream: bool,
     headers: &HeaderMap,
-    guard: SlotGuard,
+    guards: DispatchGuards,
 ) -> Response {
     let response = proxy_to_upstream(state, target, path, body, stream, headers).await;
     let (parts, body) = response.into_parts();
-    // Hold the guard in the stream map closure's capture: it drops
+    // Hold the guards in the stream map closure's capture: they
+    // drop (releasing the slot mark and the admission permit)
     // when the stream finishes, errors, or is cancelled.
     let data_stream = body.into_data_stream().map(
         move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
-            let _held = &guard;
+            let _held = &guards.slot_guard;
+            let _held_permit = &guards.admission_permit;
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         },
     );
@@ -3929,5 +4178,123 @@ mod tests {
         assert_ne!(slot_id_for_alias("a/b"), slot_id_for_alias("a-b"));
         assert_ne!(slot_id_for_alias("a/b"), slot_id_for_alias("a%2Fb"));
         assert_eq!(slot_id_for_alias("plain-name_1.5"), "plain-name_1.5");
+    }
+
+    // ---- S-30 admission registry ----
+
+    fn admission_registry() -> Arc<SlotAdmission> {
+        Arc::new(SlotAdmission::new())
+    }
+
+    #[tokio::test]
+    async fn admission_unlimited_never_queues() {
+        let registry = admission_registry();
+        let _p1 = registry
+            .acquire("slot", None, Duration::from_millis(10))
+            .await
+            .expect("unlimited permit");
+        let _p2 = registry
+            .acquire("slot", None, Duration::from_millis(10))
+            .await
+            .expect("second unlimited permit");
+        // Defensive: Some(0) is invalid at the Assignment edge
+        // and treated as unlimited here, never a deadlock.
+        let _p3 = registry
+            .acquire("slot", Some(0), Duration::from_millis(10))
+            .await
+            .expect("zero cap treated as unlimited");
+    }
+
+    #[tokio::test]
+    async fn admission_fifo_grants_in_arrival_order() {
+        let registry = admission_registry();
+        let holder = registry
+            .acquire("slot", Some(1), Duration::from_secs(1))
+            .await
+            .expect("first permit");
+        let (send1, recv1) = tokio::sync::oneshot::channel::<Option<AdmissionPermit>>();
+        let (send2, recv2) = tokio::sync::oneshot::channel::<Option<AdmissionPermit>>();
+        let reg1 = Arc::clone(&registry);
+        tokio::spawn(async move {
+            let _ = send1.send(reg1.acquire("slot", Some(1), Duration::from_secs(5)).await);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let reg2 = Arc::clone(&registry);
+        tokio::spawn(async move {
+            let _ = send2.send(reg2.acquire("slot", Some(1), Duration::from_secs(5)).await);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        drop(holder);
+        let waiter1 = tokio::time::timeout(Duration::from_secs(1), recv1)
+            .await
+            .expect("first waiter granted promptly")
+            .expect("channel live")
+            .expect("first waiter permit");
+        // Second waiter still queued while the first holds.
+        let mut recv2 = recv2;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut recv2)
+                .await
+                .is_err(),
+            "second waiter must wait for the first permit to drop"
+        );
+        drop(waiter1);
+        let waiter2 = tokio::time::timeout(Duration::from_secs(1), recv2)
+            .await
+            .expect("second waiter granted after first drops")
+            .expect("channel live")
+            .expect("second waiter permit");
+        drop(waiter2);
+    }
+
+    #[tokio::test]
+    async fn admission_timeout_sheds_and_cap_counts_holders() {
+        let registry = admission_registry();
+        let _h1 = registry
+            .acquire("slot", Some(2), Duration::from_secs(1))
+            .await
+            .expect("holder 1");
+        let _h2 = registry
+            .acquire("slot", Some(2), Duration::from_secs(1))
+            .await
+            .expect("holder 2");
+        let shed = registry
+            .acquire("slot", Some(2), Duration::from_millis(40))
+            .await;
+        assert!(shed.is_none(), "over-cap waiter sheds on timeout");
+        // A different slot is unaffected.
+        let other = registry
+            .acquire("other-slot", Some(1), Duration::from_millis(10))
+            .await;
+        assert!(other.is_some(), "other slot grants independently");
+    }
+
+    #[tokio::test]
+    async fn admission_cancelled_waiter_is_skipped() {
+        let registry = admission_registry();
+        let holder = registry
+            .acquire("slot", Some(1), Duration::from_secs(1))
+            .await
+            .expect("holder");
+        let reg1 = Arc::clone(&registry);
+        let cancelled = tokio::spawn(async move {
+            let _permit = reg1.acquire("slot", Some(1), Duration::from_secs(30)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancelled.abort();
+        let (send2, recv2) = tokio::sync::oneshot::channel::<Option<AdmissionPermit>>();
+        let reg2 = Arc::clone(&registry);
+        tokio::spawn(async move {
+            let _ = send2.send(reg2.acquire("slot", Some(1), Duration::from_secs(5)).await);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(holder);
+        let waiter2 = tokio::time::timeout(Duration::from_secs(1), recv2)
+            .await
+            .expect("live waiter granted after cancelled waiter skipped")
+            .expect("channel live")
+            .expect("live waiter permit");
+        drop(waiter2);
     }
 }

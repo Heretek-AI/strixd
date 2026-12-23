@@ -134,6 +134,23 @@ pub(crate) async fn handle_messages(
         Ok(target) => target,
         Err(error) => return anthropic_backend_unavailable(&error),
     };
+    // S-30: per-Slot admission (mirrors the OpenAI handler);
+    // shed pre-engine on timeout with 503 + `Retry-After`.
+    let Some(admission_permit) = state.acquire_admission(&target).await else {
+        let mut shed = anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &format!(
+                "slot {} admission timeout: max_inflight exhausted; retry shortly",
+                target.slot_id
+            ),
+        );
+        shed.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return shed;
+    };
     // Request-scoped eviction protection (released when the
     // response body completes/errors/cancels — see SlotGuard).
     let guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
@@ -142,7 +159,7 @@ pub(crate) async fn handle_messages(
     } else {
         proxy_translated(&state, &target, &headers, &parsed, stream).await
     };
-    crate::attach_guard_to_response(&mut response, guard);
+    crate::attach_guard_to_response(&mut response, guard, admission_permit);
     response
 }
 
