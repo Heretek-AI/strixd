@@ -123,7 +123,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/audit", get(list_audit))
         .route("/api/v1/config/preview", post(config_preview))
         .route("/api/v1/config", put(update_config))
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             super::require_auth,
@@ -273,13 +273,30 @@ fn serde_body_field_error(error: &serde_json::Error) -> FieldError {
     )
 }
 
+/// Upper bound for management JSON request bodies (`2 MiB`),
+/// shared with the router's `DefaultBodyLimit`. Checked before
+/// deserializing so no oversized body reaches `serde_json`
+/// (`CodeQL` `rust/unsafe-deserialization`).
+const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 /// Parses a management JSON request body from raw bytes (S-10).
 /// Handlers take `Bytes` instead of axum's `Json<T>` extractor
 /// so parse failures land HERE, where they become structured
 /// `details.fields` (axum's extractor rejection carries no such
-/// shape and echoes the raw `serde_json` error). The router's
-/// `DefaultBodyLimit` layer still bounds the body.
+/// shape and echoes the raw `serde_json` error). The body size is
+/// validated before deserialization (same cap as the router's
+/// `DefaultBodyLimit` layer below).
 fn parse_json_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    if body.len() > MAX_JSON_BODY_BYTES {
+        return Err(bad_request_detailed(
+            "invalid request body",
+            vec![FieldError::new(
+                Vec::new(),
+                "request body exceeds the size limit",
+                "too_large",
+            )],
+        ));
+    }
     serde_json::from_slice(body).map_err(|error| {
         bad_request_detailed("invalid request body", vec![serde_body_field_error(&error)])
     })
@@ -2976,6 +2993,20 @@ mod tests {
         let (all, captured) = tee_capture_body(small, 1024).await;
         assert_eq!(all, captured);
         assert_eq!(captured, Bytes::from_static(b"{\"ok\":true}"));
+    }
+
+    /// `CodeQL` `rust/unsafe-deserialization`: the body size is
+    /// validated before `serde_json::from_slice`; an oversized
+    /// body is refused without being parsed.
+    #[test]
+    fn parse_json_body_rejects_oversized_body_before_deserializing() {
+        let oversized = Bytes::from(vec![b' '; super::MAX_JSON_BODY_BYTES + 1]);
+        let response = super::parse_json_body::<serde_json::Value>(&oversized)
+            .expect_err("oversized body must be refused");
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let small = Bytes::from_static(b"{\"ok\":true}");
+        let parsed: serde_json::Value = super::parse_json_body(&small).expect("small body parses");
+        assert_eq!(parsed["ok"], true);
     }
 
     fn guard_state() -> GatewayState {
