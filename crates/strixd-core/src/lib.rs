@@ -1226,18 +1226,11 @@ impl RecipeCatalog {
         })?;
         let file = if metadata.is_dir() {
             let v2 = path.join("catalog-v2.json");
-            match fs::metadata(&v2) {
-                Ok(v2_metadata) if v2_metadata.is_file() => v2,
-                // Present-but-not-a-regular-file (broken symlink,
-                // directory, fifo…) must NOT silently fall back
-                // to v1 — that would downgrade the catalog
-                // invisibly. Only genuine absence falls back.
-                Ok(_v2_metadata) => {
-                    return Err(validation(format!(
-                        "catalog-v2.json is present but is not a regular file: {}",
-                        v2.display()
-                    )));
-                }
+            // Distinguish a genuinely absent entry from a dangling
+            // symlink: `fs::metadata` follows links, so a broken
+            // link would also report `NotFound`. `symlink_metadata`
+            // sees the link itself.
+            match fs::symlink_metadata(&v2) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     path.join("catalog.json")
                 }
@@ -1246,6 +1239,29 @@ impl RecipeCatalog {
                         path: v2.clone(),
                         source: error,
                     });
+                }
+                Ok(_) => {
+                    // Entry exists (file, symlink, directory, …):
+                    // follow links and require the target to be a
+                    // regular file. Present-but-not-a-regular-file
+                    // (broken symlink, directory, fifo…) must NOT
+                    // silently fall back to v1 — that would
+                    // downgrade the catalog invisibly.
+                    match fs::metadata(&v2) {
+                        Ok(v2_metadata) if v2_metadata.is_file() => v2,
+                        Ok(_v2_metadata) => {
+                            return Err(validation(format!(
+                                "catalog-v2.json is present but is not a regular file: {}",
+                                v2.display()
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(CoreError::CatalogIo {
+                                path: v2.clone(),
+                                source: error,
+                            });
+                        }
+                    }
                 }
             }
         } else if metadata.is_file() {
@@ -3528,6 +3544,32 @@ vision = true
         fs::create_dir(&v2_file).expect("mkdir v2 impostor");
         let err = RecipeCatalog::load_from_path(&dir)
             .expect_err("non-file catalog-v2.json must not fall back");
+        assert!(
+            err.to_string().contains("catalog-v2.json"),
+            "error names the v2 path: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_dir_v2_symlinks_are_followed_but_dangling_links_do_not_fall_back() {
+        use std::os::unix::fs::symlink;
+        let dir = unique_temp_dir("catalog-v2-symlink");
+        let v1_file = dir.join("catalog.json");
+        let v2_file = dir.join("catalog-v2.json");
+        fs::write(&v1_file, CATALOG_JSON).expect("write v1 catalog");
+        // A symlink to a regular file is followed and loads v2.
+        let target = dir.join("real-v2.json");
+        fs::write(&target, CATALOG_V2_JSON).expect("write v2 target");
+        symlink(&target, &v2_file).expect("symlink v2");
+        let linked = RecipeCatalog::load_from_path(&dir).expect("followed symlink loads v2");
+        assert_eq!(linked.schema, CATALOG_V2_SCHEMA);
+        // A dangling symlink is a present entry: it must error,
+        // never silently downgrade to v1.
+        fs::remove_file(&target).expect("remove target");
+        let err = RecipeCatalog::load_from_path(&dir)
+            .expect_err("dangling catalog-v2.json symlink must not fall back");
         assert!(
             err.to_string().contains("catalog-v2.json"),
             "error names the v2 path: {err}"
