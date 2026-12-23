@@ -23,58 +23,76 @@ const INJECTED_500_TEXT =
 /// does at registration — here the pattern simply never matches),
 /// `\` escapes the next char literally, and `?` is a LITERAL char
 /// (Playwright has no single-char wildcard).
+interface GlobScan {
+  chars: string[];
+  index: number;
+  inGroup: boolean;
+}
+
+/// Token for a `*`/`**` run starting at `scan.index` (Playwright: a
+/// lone `*` stays in-segment; `**` crosses segments, and `**/`
+/// also matches zero segments when preceded by `/`).
+function starToken(scan: GlobScan): string {
+  const charBefore = scan.chars[scan.index - 1];
+  let starCount = 1;
+  while (scan.chars[scan.index + 1] === "*") {
+    starCount++;
+    scan.index++;
+  }
+  if (starCount === 1) {
+    return "([^/]*)";
+  }
+  if (scan.chars[scan.index + 1] === "/") {
+    scan.index++;
+    return charBefore === "/" ? "((.+/)|)" : "(.*/)";
+  }
+  return "(.*)";
+}
+
+/// Token for one non-star char; returns null for an invalid brace
+/// (nested `{`, unmatched `}`, or — checked by the caller — an
+/// unclosed group), mirroring Playwright's registration errors.
+function charToken(scan: GlobScan, ch: string): string | null {
+  if (ch === "{") {
+    if (scan.inGroup) {
+      return null;
+    }
+    scan.inGroup = true;
+    return "(";
+  }
+  if (ch === "}") {
+    if (!scan.inGroup) {
+      return null;
+    }
+    scan.inGroup = false;
+    return ")";
+  }
+  if (ch === "," && scan.inGroup) {
+    return "|";
+  }
+  return escapeLiteral(ch);
+}
+
 function globToRegExpSource(pattern: string): string | null {
   const tokens: string[] = ["^"];
-  let inGroup = false;
-  const chars = [...pattern];
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i] ?? "";
-    if (ch === "\\" && i + 1 < chars.length) {
-      tokens.push(escapeLiteral(chars[++i] ?? ""));
-      continue;
-    }
-    if (ch === "*") {
-      const charBefore = chars[i - 1];
-      let starCount = 1;
-      while (chars[i + 1] === "*") {
-        starCount++;
-        i++;
-      }
-      if (starCount > 1) {
-        if (chars[i + 1] === "/") {
-          tokens.push(charBefore === "/" ? "((.+/)|)" : "(.*/)");
-          i++;
-        } else {
-          tokens.push("(.*)");
-        }
-      } else {
-        tokens.push("([^/]*)");
-      }
-      continue;
-    }
-    if (ch === "{") {
-      if (inGroup) {
-        return null;
-      }
-      inGroup = true;
-      tokens.push("(");
-    } else if (ch === "}") {
-      if (!inGroup) {
-        return null;
-      }
-      inGroup = false;
-      tokens.push(")");
-    } else if (ch === "," && inGroup) {
-      tokens.push("|");
+  const scan: GlobScan = { chars: [...pattern], index: 0, inGroup: false };
+  while (scan.index < scan.chars.length) {
+    const ch = scan.chars[scan.index] ?? "";
+    if (ch === "\\" && scan.index + 1 < scan.chars.length) {
+      scan.index++;
+      tokens.push(escapeLiteral(scan.chars[scan.index] ?? ""));
+    } else if (ch === "*") {
+      tokens.push(starToken(scan));
     } else {
-      tokens.push(escapeLiteral(ch));
+      const token = charToken(scan, ch);
+      if (token === null) {
+        return null;
+      }
+      tokens.push(token);
     }
+    scan.index++;
   }
-  if (inGroup) {
-    return null;
-  }
-  tokens.push("$");
-  return tokens.join("");
+  return scan.inGroup ? null : `${tokens.join("")}$`;
 }
 
 function escapeLiteral(ch: string): string {
