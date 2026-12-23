@@ -269,13 +269,16 @@ test("long failing Doctor report stays bounded to the shared region height", asy
   expect(regionLoadedBox).not.toBeNull();
   expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
 
-  // The long detail list scrolls inside the bounded banner rather
-  // than growing the region or being clipped away.
+  // The long detail list is user-scrollable inside the bounded
+  // banner: computed overflow permits scrolling (scrollHeight alone
+  // would also hold for overflow:hidden clipping), and a real
+  // wheel scroll actually moves the banner's scrollTop.
   const banner = page.getByText(/Doctor checks are failing/).locator("..");
-  const scrollable = await banner.evaluate(
-    (element) => element.scrollHeight > element.clientHeight,
-  );
-  expect(scrollable).toBe(true);
+  const overflowY = await banner.evaluate((element) => getComputedStyle(element).overflowY);
+  expect(["auto", "scroll"]).toContain(overflowY);
+  await banner.hover();
+  await page.mouse.wheel(0, 600);
+  await expect.poll(() => banner.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
 test("Doctor query error stays bounded to the shared region height with Retry reachable", async ({
@@ -293,6 +296,63 @@ test("Doctor query error stays bounded to the shared region height with Retry re
   expect(Math.abs((regionBox?.height ?? 0) - expectedHeight)).toBeLessThanOrEqual(1);
 
   const retry = page.getByRole("button", { name: "Retry" }).first();
+  await retry.scrollIntoViewIfNeeded();
+  await expect(retry).toBeVisible();
+});
+
+test("telemetry failure before the first sample shows an error, not the skeleton", async ({
+  page,
+  mockApi,
+}) => {
+  await failRoute(page, "**/api/v1/telemetry/stream", { handle: mockApi });
+  await page.goto("/");
+  await expect(page.getByText(/Telemetry unavailable:/)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("status", { name: "Waiting for telemetry…" })).toHaveCount(0);
+});
+
+test("failed Doctor refetch stacks error and cached banner inside the bounded region", async ({
+  page,
+  mockApi,
+}) => {
+  await page.goto("/");
+  await expect(page.getByText(/Doctor checks pass/)).toBeVisible();
+
+  // Fail later Doctor requests, then force a refetch by saving a
+  // token (invalidates every query; the Doctor query keeps its
+  // cached data on failure — staleTime is 30s and window-focus
+  // refetch is off in lib/queryClient.ts, so invalidation is the
+  // deterministic trigger). QueryError and the cached banner then
+  // render together and must scroll within the fixed region.
+  await failRoute(page, "**/api/v1/doctor", { handle: mockApi });
+  await openView(page, "Routes & API");
+  await page.getByRole("button", { name: "Save token", exact: true }).click();
+  await openView(page, "Dashboard");
+
+  const region = loadedDoctorRegion(page, /Doctor checks pass/);
+  const retry = page.getByRole("button", { name: "Retry" }).first();
+  await expect(retry).toBeVisible({ timeout: 10_000 });
+  const regionBox = await region.boundingBox();
+  expect(regionBox).not.toBeNull();
+  const expectedHeight = (page.viewportSize()?.width ?? 0) < 768 ? 98 : 78;
+  expect(Math.abs((regionBox?.height ?? 0) - expectedHeight)).toBeLessThanOrEqual(1);
+
+  const overflowY = await region.evaluate((element) => getComputedStyle(element).overflowY);
+  expect(["auto", "scroll"]).toContain(overflowY);
+  await region.hover();
+  await page.mouse.wheel(0, 600);
+  // The wheel may scroll the region itself or the inner error
+  // wrapper (which caps at the region height) — either proves the
+  // stacked content is user-scrollable inside the bounded box.
+  await expect
+    .poll(() =>
+      region.evaluate((element) =>
+        Math.max(
+          element.scrollTop,
+          ...[...element.querySelectorAll("*")].map((el) => el.scrollTop),
+        ),
+      ),
+    )
+    .toBeGreaterThan(0);
   await retry.scrollIntoViewIfNeeded();
   await expect(retry).toBeVisible();
 });

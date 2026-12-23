@@ -27,8 +27,9 @@ export function formatMemoryGiB(bytes: number): string {
   const gib = bytes / (1024 * 1024 * 1024);
   return `${gib.toFixed(1)} GiB`;
 }
-function useTelemetry(): TelemetrySnapshot | null {
+function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | null } {
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -36,10 +37,13 @@ function useTelemetry(): TelemetrySnapshot | null {
     streamTelemetry(controller.signal, (next) => {
       if (!cancelled) {
         setSnapshot(next);
+        setError(null);
       }
-    }).catch(() => {
+    }).catch((caught: unknown) => {
       if (!cancelled) {
-        setSnapshot(null);
+        // Keep the last-good snapshot (if any) and surface the
+        // failure so the panel does not spin in "waiting" forever.
+        setError(errorMessage(caught));
       }
     });
     return () => {
@@ -48,7 +52,7 @@ function useTelemetry(): TelemetrySnapshot | null {
     };
   }, []);
 
-  return snapshot;
+  return { snapshot, error };
 }
 function DoctorBanner({ report }: { report: DoctorReport }) {
   const severity = doctorSeverity(report);
@@ -122,77 +126,91 @@ function MetricBar({
     </div>
   );
 }
-function TelemetryPanel({ snapshot }: { snapshot: TelemetrySnapshot | null }) {
+function TelemetryPanel({
+  snapshot,
+  telemetryError,
+}: {
+  snapshot: TelemetrySnapshot | null;
+  telemetryError: string | null;
+}) {
   const gpuBusy = snapshot?.gpu_busy_percent ?? null;
   const sclk = snapshot?.sclk_mhz ?? null;
-  return (
-    <section aria-label="Telemetry" className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
-      <h3 className="font-medium">Telemetry</h3>
-      {snapshot === null ? (
-        <SkeletonRegion label="Waiting for telemetry…">
-          <div className="mt-4 grid gap-4" aria-hidden="true">
-            <div>
-              <div className="flex items-baseline justify-between gap-2">
-                <SkeletonBlock className="h-5 w-10" />
-                <SkeletonBlock className="h-5 w-32" />
-              </div>
-              <SkeletonBlock className="mt-2 h-2 rounded-full" />
+  let content: ReactNode;
+  if (snapshot === null && telemetryError !== null) {
+    content = (
+      <p className="mt-4 text-sm text-red-300" role="alert">
+        Telemetry unavailable: {telemetryError}
+      </p>
+    );
+  } else if (snapshot === null) {
+    content = (
+      <SkeletonRegion label="Waiting for telemetry…">
+        <div className="mt-4 grid gap-4" aria-hidden="true">
+          <div>
+            <div className="flex items-baseline justify-between gap-2">
+              <SkeletonBlock className="h-5 w-10" />
+              <SkeletonBlock className="h-5 w-32" />
             </div>
-            <div>
-              <div className="flex items-baseline justify-between gap-2">
-                <SkeletonBlock className="h-5 w-10" />
-                <SkeletonBlock className="h-5 w-32" />
-              </div>
-              <SkeletonBlock className="mt-2 h-2 rounded-full" />
-            </div>
-            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-4">
-              <div>
-                <SkeletonBlock className="h-4 w-16" />
-                <SkeletonBlock className="mt-1 h-5 w-12" />
-              </div>
-              <div>
-                <SkeletonBlock className="h-4 w-16" />
-                <SkeletonBlock className="mt-1 h-5 w-12" />
-              </div>
-              <div>
-                <SkeletonBlock className="h-4 w-20" />
-                <SkeletonBlock className="mt-1 h-5 w-12" />
-              </div>
-              <div>
-                <SkeletonBlock className="h-4 w-16" />
-                <SkeletonBlock className="mt-1 h-5 w-16" />
-              </div>
-            </dl>
+            <SkeletonBlock className="mt-2 h-2 rounded-full" />
           </div>
-        </SkeletonRegion>
-      ) : (
-        <div className="mt-4 grid gap-4">
-          <MetricBar
-            label="VRAM"
-            used={snapshot.vram_used_bytes}
-            total={snapshot.vram_total_bytes}
-          />
-          <MetricBar label="GTT" used={snapshot.gtt_used_bytes} total={snapshot.gtt_total_bytes} />
+          <div>
+            <div className="flex items-baseline justify-between gap-2">
+              <SkeletonBlock className="h-5 w-10" />
+              <SkeletonBlock className="h-5 w-32" />
+            </div>
+            <SkeletonBlock className="mt-2 h-2 rounded-full" />
+          </div>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-4">
             <div>
-              <dt className="text-zinc-500">GPU busy</dt>
-              <dd className="text-zinc-200">{gpuBusy === null ? "—" : `${gpuBusy}%`}</dd>
+              <SkeletonBlock className="h-4 w-16" />
+              <SkeletonBlock className="mt-1 h-5 w-12" />
             </div>
             <div>
-              <dt className="text-zinc-500">Edge temp</dt>
-              <dd className="text-zinc-200">{formatTemp(snapshot.edge_temp_millicelsius)}</dd>
+              <SkeletonBlock className="h-4 w-16" />
+              <SkeletonBlock className="mt-1 h-5 w-12" />
             </div>
             <div>
-              <dt className="text-zinc-500">Junction temp</dt>
-              <dd className="text-zinc-200">{formatTemp(snapshot.junction_temp_millicelsius)}</dd>
+              <SkeletonBlock className="h-4 w-20" />
+              <SkeletonBlock className="mt-1 h-5 w-12" />
             </div>
             <div>
-              <dt className="text-zinc-500">Core clock</dt>
-              <dd className="text-zinc-200">{sclk === null ? "—" : `${sclk} MHz`}</dd>
+              <SkeletonBlock className="h-4 w-16" />
+              <SkeletonBlock className="mt-1 h-5 w-16" />
             </div>
           </dl>
         </div>
-      )}
+      </SkeletonRegion>
+    );
+  } else {
+    content = (
+      <div className="mt-4 grid gap-4">
+        <MetricBar label="VRAM" used={snapshot.vram_used_bytes} total={snapshot.vram_total_bytes} />
+        <MetricBar label="GTT" used={snapshot.gtt_used_bytes} total={snapshot.gtt_total_bytes} />
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-4">
+          <div>
+            <dt className="text-zinc-500">GPU busy</dt>
+            <dd className="text-zinc-200">{gpuBusy === null ? "—" : `${gpuBusy}%`}</dd>
+          </div>
+          <div>
+            <dt className="text-zinc-500">Edge temp</dt>
+            <dd className="text-zinc-200">{formatTemp(snapshot.edge_temp_millicelsius)}</dd>
+          </div>
+          <div>
+            <dt className="text-zinc-500">Junction temp</dt>
+            <dd className="text-zinc-200">{formatTemp(snapshot.junction_temp_millicelsius)}</dd>
+          </div>
+          <div>
+            <dt className="text-zinc-500">Core clock</dt>
+            <dd className="text-zinc-200">{sclk === null ? "—" : `${sclk} MHz`}</dd>
+          </div>
+        </dl>
+      </div>
+    );
+  }
+  return (
+    <section aria-label="Telemetry" className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+      <h3 className="font-medium">Telemetry</h3>
+      {content}
     </section>
   );
 }
@@ -398,8 +416,9 @@ export function DashboardView() {
           pending -> loaded never shifts. Longer detail lists and
           long error messages scroll inside the region (banner and
           error carry max-h-full overflow-auto) instead of growing
-          it or being clipped. */}
-      <div className="mt-4 h-[6.125rem] md:h-[4.875rem]">
+          it or being clipped. The region itself scrolls when a
+          failed refetch stacks the error above the cached banner. */}
+      <div className="mt-4 h-[6.125rem] overflow-auto md:h-[4.875rem]">
         {doctorQuery.isPending ? (
           <SkeletonRegion label="Loading Doctor report…">
             <div
@@ -422,7 +441,7 @@ export function DashboardView() {
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
-        <TelemetryPanel snapshot={telemetry} />
+        <TelemetryPanel snapshot={telemetry.snapshot} telemetryError={telemetry.error} />
 
         <MemoryBudgetPanel
           slots={slots}
