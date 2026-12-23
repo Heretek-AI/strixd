@@ -357,22 +357,18 @@ fn migration_backup_error(detail: String) -> StoreError {
     StoreError::MigrationBackup(detail)
 }
 
-/// Snapshot the database to `<db_dir>/backups/` before pending
-/// migrations run (S-42): `VACUUM INTO` a fresh `0600` file
-/// created `O_EXCL`, so a snapshot can never clobber an earlier
-/// one. Any failure aborts typed BEFORE the migrator runs —
-/// the database stays at its old schema.
-async fn create_migration_backup(
-    pool: &SqlitePool,
-    db_path: &Path,
+/// Blocking filesystem preparation for the S-42 snapshot: ensure
+/// `<db_dir>/backups/` exists (`0700`), then create the empty
+/// `0600` target file `O_EXCL` (retrying suffixed names on
+/// collision within the same millisecond). Runs on the blocking
+/// pool via `spawn_blocking` (Sonar rust:S7493).
+fn prepare_backup_file(
+    backups: &Path,
+    file_name: &str,
     from_version: i64,
     to_version: i64,
+    now_ms: u128,
 ) -> Result<PathBuf, StoreError> {
-    let parent = db_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let dir = parent.unwrap_or_else(|| Path::new("."));
-    let backups = dir.join("backups");
     if backups.exists() {
         if !backups.is_dir() {
             return Err(migration_backup_error(format!(
@@ -386,7 +382,7 @@ async fn create_migration_backup(
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
                 .mode(0o700)
-                .create(&backups)
+                .create(backups)
                 .map_err(|error| {
                     migration_backup_error(format!(
                         "create backup dir {}: {error}",
@@ -395,19 +391,11 @@ async fn create_migration_backup(
                 })?;
         }
         #[cfg(not(unix))]
-        std::fs::create_dir(&backups).map_err(|error| {
+        std::fs::create_dir(backups).map_err(|error| {
             migration_backup_error(format!("create backup dir {}: {error}", backups.display()))
         })?;
     }
 
-    let file_name = db_path.file_name().map_or_else(
-        || "strixd.db".to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis());
-    let mut candidate = None;
     for attempt in 0..100u32 {
         let suffix = if attempt == 0 {
             String::new()
@@ -425,10 +413,7 @@ async fn create_migration_backup(
             options.mode(0o600);
         }
         match options.open(&path) {
-            Ok(_file) => {
-                candidate = Some(path);
-                break;
-            }
+            Ok(_file) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(migration_backup_error(format!(
@@ -438,12 +423,42 @@ async fn create_migration_backup(
             }
         }
     }
-    let candidate = candidate.ok_or_else(|| {
-        migration_backup_error(format!(
-            "could not allocate a unique backup file name under {}",
-            backups.display()
-        ))
-    })?;
+    Err(migration_backup_error(format!(
+        "could not allocate a unique backup file name under {}",
+        backups.display()
+    )))
+}
+
+/// Snapshot the database to `<db_dir>/backups/` before pending
+/// migrations run (S-42): `VACUUM INTO` a fresh `0600` file
+/// created `O_EXCL`, so a snapshot can never clobber an earlier
+/// one. Any failure aborts typed BEFORE the migrator runs —
+/// the database stays at its old schema.
+async fn create_migration_backup(
+    pool: &SqlitePool,
+    db_path: &Path,
+    from_version: i64,
+    to_version: i64,
+) -> Result<PathBuf, StoreError> {
+    let parent = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let backups = dir.join("backups");
+    let file_name = db_path.file_name().map_or_else(
+        || "strixd.db".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    // Filesystem preparation runs on the blocking pool: the
+    // async-context blocking file APIs would stall the runtime.
+    let candidate = tokio::task::spawn_blocking(move || {
+        prepare_backup_file(&backups, &file_name, from_version, to_version, now_ms)
+    })
+    .await
+    .map_err(|error| migration_backup_error(format!("backup preparation task: {error}")))??;
 
     // Audited dynamic SQL (S-42): `VACUUM INTO` takes only a string
     // literal (no bind parameter), and the path is the operator's
@@ -454,7 +469,11 @@ async fn create_migration_backup(
         .execute(pool)
         .await
     {
-        let _ = std::fs::remove_file(&candidate);
+        let stale = candidate.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(stale);
+        })
+        .await;
         return Err(migration_backup_error(format!(
             "vacuum into {}: {error}",
             candidate.display()
