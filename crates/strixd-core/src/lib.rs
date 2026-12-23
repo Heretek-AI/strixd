@@ -72,7 +72,6 @@ pub enum Channel {
     Verified,
 }
 
-
 /// Execution mode for a supervised `Slot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
