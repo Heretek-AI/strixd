@@ -392,33 +392,31 @@ export function DashboardView() {
     <section aria-label="Dashboard">
       <h2 className="text-xl font-semibold">Dashboard</h2>
 
-      {doctorQuery.isPending ? (
-        <SkeletonRegion label="Loading Doctor report…" className="mt-4">
-          {/* Same box as the healthy DoctorBanner (p-4 + one text-sm
-              line + borders = 54px), so pending -> loaded does not
-              shift. Warn/fail banners carry extra data-dependent
-              lines and inherently grow beyond this reservation. */}
-          <div
-            className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm"
-            aria-hidden="true"
-          >
-            <SkeletonBlock className="h-5 w-64 max-w-full" />
-          </div>
-        </SkeletonRegion>
-      ) : null}
-      {doctorQuery.isError ? (
-        <div className="mt-4">
+      {/* Shared consistent-height region for pending/error/loaded:
+          the min-height covers the warn/fail banner (title + detail
+          lines: 98px at phone width where the title wraps, 78px at
+          md+), so pending -> loaded does not shift for the healthy
+          (54px) or warn/fail banners. Longer detail lists grow the
+          region beyond the min-height instead of being clipped. */}
+      <div className="mt-4 min-h-[6.125rem] md:min-h-[4.875rem]">
+        {doctorQuery.isPending ? (
+          <SkeletonRegion label="Loading Doctor report…">
+            <div
+              className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm"
+              aria-hidden="true"
+            >
+              <SkeletonBlock className="h-5 w-64 max-w-full" />
+            </div>
+          </SkeletonRegion>
+        ) : null}
+        {doctorQuery.isError ? (
           <QueryError
             message={errorMessage(doctorQuery.error)}
             onRetry={() => doctorQuery.refetch()}
           />
-        </div>
-      ) : null}
-      {doctorQuery.data !== undefined ? (
-        <div className="mt-4">
-          <DoctorBanner report={doctorQuery.data} />
-        </div>
-      ) : null}
+        ) : null}
+        {doctorQuery.data !== undefined ? <DoctorBanner report={doctorQuery.data} /> : null}
+      </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <TelemetryPanel snapshot={telemetry} />
