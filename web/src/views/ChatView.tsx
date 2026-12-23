@@ -295,6 +295,22 @@ function isEpochUnchanged(input: { currentEpoch: number; capturedEpoch: number }
   return input.currentEpoch === input.capturedEpoch;
 }
 
+/// A first-send creation that rejects before adoption has no
+/// chat yet (`activeChatId` still empty); if the epoch moved on
+/// meanwhile, its error belongs to the superseded view and must
+/// not surface in the newer one. Post-adoption errors (chat id
+/// assigned) are governed by the generation check alone — the
+/// adoption's own route change bumps the epoch without
+/// invalidating the generation, so gating on epoch there would
+/// wrongly silence them.
+function isSupersededBeforeAdoption(input: {
+  activeChatId: string;
+  currentEpoch: number;
+  capturedEpoch: number;
+}): boolean {
+  return input.activeChatId.length === 0 && !isEpochUnchanged(input);
+}
+
 function isCurrentNewChatOperation(input: {
   mounted: boolean;
   currentEpoch: number;
@@ -915,12 +931,20 @@ export function ChatView({
       setDraft((current) => (current === submittedDraft ? "" : current));
       setStreamingText("");
     } catch (error) {
-      surfaceChatSendError({
-        generationRef,
-        generation,
-        setChatError,
-        message: chatSendError(error, controller.signal.aborted),
-      });
+      if (
+        !isSupersededBeforeAdoption({
+          activeChatId,
+          currentEpoch: selectionEpochRef.current,
+          capturedEpoch: creationEpoch,
+        })
+      ) {
+        surfaceChatSendError({
+          generationRef,
+          generation,
+          setChatError,
+          message: chatSendError(error, controller.signal.aborted),
+        });
+      }
     } finally {
       // Send lock releases ONLY after history sync completes, so a
       // retry can never race stale cache into a duplicate POST.

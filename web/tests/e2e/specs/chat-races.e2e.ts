@@ -91,6 +91,22 @@ async function holdCompletionsErrorThenEmptyFallback(page: Page): Promise<Route[
   return held;
 }
 
+/// Reject the held creation with a registered 500 envelope.
+async function rejectHeldCreation(heldCreates: Route[]): Promise<void> {
+  await expect.poll(() => heldCreates.length).toBeGreaterThan(0);
+  const held = heldCreates.shift();
+  if (held === undefined) {
+    throw new Error("held creation vanished before release");
+  }
+  await held.fulfill({
+    status: 500,
+    contentType: "application/json",
+    body: JSON.stringify({
+      error: { message: "creation exploded", type: "smoke_mock", code: "smoke_injected" },
+    }),
+  });
+}
+
 /// Hash-switch to the second chat and wait until it is selected.
 async function switchToSecondChat(page: Page): Promise<void> {
   await page.evaluate(() => {
@@ -662,4 +678,55 @@ test("epoch-rejected first send does not paint its failure onto the newer route"
   await expect(page.getByText(/Engine returned an empty response/)).toHaveCount(0);
 
   await releaseHeld(heldDetail, promptRecord("prompt-smoke-1", "Answer briefly."));
+});
+
+test("creation failure superseded before adoption does not surface on the newer route", async ({
+  page,
+  mockApi,
+}) => {
+  const heldCreates: Route[] = [];
+  await routeFailedChatsList(page, mockApi, heldCreates);
+  const heldDetail: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
+
+  await page.goto("/#/chat");
+  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("create then reject");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  await navigateToSecondWithHeldPrompt(page);
+
+  // The creation itself rejects: onChatCreated never runs, so
+  // the catch must recognize the pre-adoption supersession and
+  // stay silent on the newer route.
+  await rejectHeldCreation(heldCreates);
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+
+  await expect(page).toHaveURL(/#\/chat\/chat-second\?prompt=prompt-smoke-1$/);
+  await expect(page.getByText(/creation exploded/)).toHaveCount(0);
+
+  await releaseHeld(heldDetail, promptRecord("prompt-smoke-1", "Answer briefly."));
+});
+
+test("creation failure without supersession still surfaces", async ({ page, mockApi }) => {
+  const heldCreates: Route[] = [];
+  await routeFailedChatsList(page, mockApi, heldCreates);
+
+  await page.goto("/#/chat");
+  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("create then reject");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  await rejectHeldCreation(heldCreates);
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+
+  await expect(page.getByText(/creation exploded/)).toBeVisible();
 });
