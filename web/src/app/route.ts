@@ -62,10 +62,10 @@ export function parseHash(hash: string): Route {
   const queryIndex = fragment.indexOf("?");
   const pathPart = queryIndex >= 0 ? fragment.slice(0, queryIndex) : fragment;
   const queryPart = queryIndex >= 0 ? fragment.slice(queryIndex + 1) : "";
-  const params: Record<string, string> = {};
-  for (const [key, value] of new URLSearchParams(queryPart)) {
-    params[key] = value;
-  }
+  // Object.fromEntries defines own properties (never invokes the
+  // inherited __proto__ setter), so a `__proto__` param is stored
+  // and survives serialization; duplicate keys keep last-wins.
+  const params: Record<string, string> = Object.fromEntries(new URLSearchParams(queryPart));
   const segments = pathPart.split("/").filter((segment) => segment.length > 0);
   if (segments.length === 0) {
     return { view: "dashboard", params };
