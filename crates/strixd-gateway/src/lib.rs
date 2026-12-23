@@ -93,6 +93,7 @@ pub mod api;
 pub mod authz;
 pub mod origin;
 pub mod request_id;
+pub mod sse_bus;
 
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
@@ -237,6 +238,14 @@ pub trait SlotBackend: Send + Sync {
     /// no death history).
     fn tombstones(&self) -> BackendFuture<Vec<SlotTombstone>> {
         Box::pin(async move { Vec::new() })
+    }
+
+    /// Shared SSE event bus (S-41). Default: a stable per-backend
+    /// bus (mock/unavailable backends publish nowhere); the
+    /// scheduler backend overrides with the worker's bus.
+    fn event_bus(&self) -> Arc<sse_bus::EventBus> {
+        static FALLBACK: std::sync::OnceLock<Arc<sse_bus::EventBus>> = std::sync::OnceLock::new();
+        Arc::clone(FALLBACK.get_or_init(|| Arc::new(sse_bus::EventBus::new())))
     }
 
     /// Advisory fit assessment for one catalog `Recipe` (S-32).
@@ -393,6 +402,11 @@ pub struct SchedulerBackend {
     /// Configured `OCI` image for container-mode launches
     /// (`config.container_image`; boot-loud when missing).
     container_image: Option<String>,
+    /// Shared SSE event bus (S-41): the worker publishes
+    /// telemetry/tombstones; `GatewayState` adopts this Arc via
+    /// `SlotBackend::event_bus` so subscribers and producers
+    /// share one bus.
+    event_bus: Arc<sse_bus::EventBus>,
 }
 
 enum BackendCommand {
@@ -837,11 +851,14 @@ impl SchedulerBackend {
         } else {
             health_interval
         };
+        let event_bus = Arc::new(sse_bus::EventBus::new());
+        let worker_event_bus = Arc::clone(&event_bus);
+        let worker_sysfs_root = sysfs_root.clone();
         let (live_pool_bytes, host_ram_gib) = match &host_memory {
             Some(host) => (host.live_pool_bytes(), host.host_ram_gib()),
             None => (None, None),
         };
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
+        let (sender, receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
         let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
         recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
         let container_image = image.clone();
@@ -865,7 +882,7 @@ impl SchedulerBackend {
                     // threads `try_send` here when an outcome parks;
                     // the loop below reconciles + replies waiters
                     // promptly instead of at the next tick.
-                    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(64);
+                    let (wake_tx, wake_rx) = tokio::sync::mpsc::channel::<()>(64);
                     scheduler.set_completion_wake(wake_tx);
                     let mut worker = SchedulerWorker {
                         scheduler,
@@ -885,51 +902,10 @@ impl SchedulerBackend {
                         waiters: HashMap::new(),
                         health_timeout,
                         health_interval,
+                        event_bus: worker_event_bus,
+                        sysfs_root: worker_sysfs_root,
                     };
-                    // S-05 watchdog tick + S-29 lanes: `select!`
-                    // between commands, starter-completion wakes,
-                    // and the interval, so deaths are discovered in
-                    // the background AND ticks fire during long
-                    // loads (the health wait is detached now —
-                    // missed ticks still skip, never burst). Settled
-                    // waiter outcomes are also resolved at every
-                    // command entry, so a lost wake only costs
-                    // latency, never correctness.
-                    let mut tick = tokio::time::interval(watchdog_interval);
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    let mut ack = None;
-                    loop {
-                        tokio::select! {
-                            command = receiver.recv() => {
-                                let Some(command) = command else { break };
-                                if let BackendCommand::Shutdown { ack: reply } = command {
-                                    ack = Some(reply);
-                                    break;
-                                }
-                                worker.resolve_settled_ensures().await;
-                                worker.handle(command).await;
-                            }
-                            _ = wake_rx.recv() => {
-                                worker.resolve_settled_ensures().await;
-                            }
-                            _ = tick.tick() => {
-                                worker.watchdog_tick().await;
-                            }
-                        }
-                    }
-                    // Shutdown drain (S-29): settle in-flight
-                    // starters within the lifecycle budget, then
-                    // stop every loaded Slot so no Engine child
-                    // outlives the backend. Starters still pending
-                    // at the deadline are abandoned (waiters get a
-                    // shutting-down error; starter threads keep
-                    // their children — the same detach semantics
-                    // as a Drop-side timeout).
-                    worker.drain_pending_for_shutdown().await;
-                    worker.shutdown_all().await;
-                    if let Some(ack) = ack {
-                        let _ = ack.send(());
-                    }
+                    worker.run(receiver, wake_rx, watchdog_interval).await;
                 });
             })
             .expect("spawn scheduler worker thread");
@@ -940,6 +916,7 @@ impl SchedulerBackend {
             mode,
             default_channel,
             container_image,
+            event_bus,
         }
     }
 
@@ -1123,6 +1100,11 @@ struct SchedulerWorker {
     health_timeout: Duration,
     /// Per-load health poll cadence handed to the scheduler.
     health_interval: Duration,
+    /// Shared SSE event bus (S-41): the tick publishes telemetry
+    /// snapshots and slot tombstones onto it.
+    event_bus: Arc<sse_bus::EventBus>,
+    /// sysfs root for tick telemetry reads (S-41).
+    sysfs_root: PathBuf,
 }
 
 /// Converts a live `Slot` into its persisted shape. `created_at`
@@ -1615,13 +1597,62 @@ impl SchedulerWorker {
     /// and at shutdown, unchanged. Tombstones themselves stay
     /// in-memory only, the S-01 persistence seam noted in
     /// `docs/NOTES.md` S-05.)
+    /// Worker run loop (extracted from the backend constructor):
+    /// S-05 watchdog tick + S-29 lanes — `select!` between
+    /// commands, starter-completion wakes, and the interval, so
+    /// deaths are discovered in the background AND ticks fire
+    /// during long loads. Settled waiter outcomes are also
+    /// resolved at every command entry, so a lost wake only
+    /// costs latency, never correctness.
+    async fn run(
+        &mut self,
+        mut receiver: tokio::sync::mpsc::Receiver<BackendCommand>,
+        mut wake_rx: tokio::sync::mpsc::Receiver<()>,
+        watchdog_interval: Duration,
+    ) {
+        let mut tick = tokio::time::interval(watchdog_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ack = None;
+        loop {
+            tokio::select! {
+                command = receiver.recv() => {
+                    let Some(command) = command else { break };
+                    if let BackendCommand::Shutdown { ack: reply } = command {
+                        ack = Some(reply);
+                        break;
+                    }
+                    self.resolve_settled_ensures().await;
+                    self.handle(command).await;
+                }
+                _ = wake_rx.recv() => {
+                    self.resolve_settled_ensures().await;
+                }
+                _ = tick.tick() => {
+                    self.watchdog_tick().await;
+                }
+            }
+        }
+        // Shutdown drain (S-29): settle in-flight starters
+        // within the lifecycle budget, then stop every loaded
+        // Slot so no Engine child outlives the backend. Starters
+        // still pending at the deadline are abandoned (waiters
+        // get a shutting-down error; starter threads keep their
+        // children — the same detach semantics as a Drop-side
+        // timeout).
+        self.drain_pending_for_shutdown().await;
+        self.shutdown_all().await;
+        if let Some(ack) = ack {
+            let _ = ack.send(());
+        }
+    }
+
     async fn watchdog_tick(&mut self) {
         // S-29: settled loads resolve (and persist) before the
         // scheduler tick's own reconcile/prune runs, so a starter
         // outcome parked since the last wake is applied through
         // the waiter path (preserving its starter error).
         self.resolve_settled_ensures().await;
-        let _ = self.scheduler.watchdog_tick(now_unix_ms()).await;
+        let recorded = self.scheduler.watchdog_tick(now_unix_ms()).await;
         let unacked = self.scheduler.unacked_tombstone_count();
         if unacked > 0 {
             self.delete_evicted_slot_rows().await;
@@ -1634,6 +1665,28 @@ impl SchedulerWorker {
             self.delete_evicted_slot_rows().await;
             self.scheduler.ack_evictions(unacked_evictions);
         }
+        // S-41 bus: tombstones recorded this tick ride the bus as
+        // slot lifecycle events (severity error).
+        for tombstone in &recorded {
+            let mut payload = serde_json::to_value(tombstone).unwrap_or(serde_json::Value::Null);
+            if let Some(object) = payload.as_object_mut() {
+                let _ = object.remove("last_error");
+                object.insert(
+                    "error".to_string(),
+                    serde_json::Value::String(strixd_core::redaction::redact_log_line(
+                        &tombstone.last_error,
+                    )),
+                );
+            }
+            self.event_bus.publish("slot", "error", payload);
+        }
+        // S-41 bus: one telemetry snapshot per tick.
+        let snapshot = strixd_sysfs::read_telemetry(&self.sysfs_root);
+        self.event_bus.publish(
+            "telemetry",
+            "info",
+            serde_json::to_value(&snapshot).unwrap_or(serde_json::Value::Null),
+        );
     }
 
     fn mark_for_model(&mut self, model: &str) -> bool {
@@ -2782,6 +2835,10 @@ impl SlotBackend for SchedulerBackend {
         })
     }
 
+    fn event_bus(&self) -> Arc<sse_bus::EventBus> {
+        Arc::clone(&self.event_bus)
+    }
+
     fn pin_slot(&self, slot_id: &str, pinned: bool) -> BackendFuture<Result<bool, GatewayError>> {
         let sender = self.sender.clone();
         let slot_id = slot_id.to_string();
@@ -3178,6 +3235,8 @@ pub struct GatewayState {
     admission_timeout: Duration,
     /// Live-stream revocation registry (S-40), shared across clones.
     stream_registry: Arc<StreamRevocationRegistry>,
+    /// Single-bus SSE event bus (S-41), shared across clones.
+    event_bus: Arc<sse_bus::EventBus>,
     /// Streaming stall guard bounds (S-33): idle gap after the
     /// first chunk, and optional total stream lifetime.
     stream_idle_timeout: Duration,
@@ -3252,6 +3311,7 @@ impl GatewayState {
         // Fail closed at construction: non-loopback binds must carry
         // credentials in the SAME state the middleware enforces.
         validate_bind_auth(bind, &valid_keys, ui_token.as_deref())?;
+        let event_bus = backend.event_bus();
         Ok(Self {
             routes: Arc::new(std::sync::Mutex::new(routes)),
             api_keys: valid_keys,
@@ -3273,6 +3333,7 @@ impl GatewayState {
             admission: Arc::new(SlotAdmission::new()),
             admission_timeout: ADMISSION_WAIT_TIMEOUT,
             stream_registry: Arc::new(StreamRevocationRegistry::new()),
+            event_bus,
             stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
             stream_total_timeout: Duration::ZERO,
         })
@@ -3322,6 +3383,7 @@ impl GatewayState {
             admission: Arc::clone(&self.admission),
             admission_timeout: self.admission_timeout,
             stream_registry: Arc::clone(&self.stream_registry),
+            event_bus: Arc::clone(&self.event_bus),
             stream_idle_timeout: self.stream_idle_timeout,
             stream_total_timeout: self.stream_total_timeout,
         }
@@ -3334,6 +3396,12 @@ impl GatewayState {
     pub fn with_admission_timeout(mut self, timeout: Duration) -> Self {
         self.admission_timeout = timeout;
         self
+    }
+
+    /// The shared SSE event bus (S-41) adopted from the backend.
+    #[must_use]
+    pub fn event_bus(&self) -> Arc<sse_bus::EventBus> {
+        Arc::clone(&self.event_bus)
     }
 
     /// Sets the streaming idle timeout (S-33; default

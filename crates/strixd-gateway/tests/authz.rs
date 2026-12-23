@@ -455,3 +455,82 @@ async fn telemetry_stream_receives_revoked_frame_on_rotate() {
     assert!(revoked, "stream must yield event: revoked after rotate");
     handle.abort();
 }
+
+#[tokio::test]
+async fn events_stream_epoch_replay_and_live_delivery() {
+    // S-41: epoch first, ?since= replays exactly id>since, live
+    // publishes follow; mismatched epoch resets.
+    use futures_util::StreamExt;
+    let store = strixd_store::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let state = GatewayState::with_store(
+        vec![test_route("test-model")],
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+        Some(store),
+    )
+    .expect("valid state");
+    let bus = state.event_bus();
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    macro_rules! read_until {
+        ($stream:expr, $needle:expr) => {{
+            let mut text = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !text.contains($needle) {
+                    let chunk = $stream.next().await.expect("sse chunk")?;
+                    text.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                Ok::<(), reqwest::Error>(())
+            })
+            .await
+            .expect("sse needle within timeout")
+            .expect("sse bytes");
+            text
+        }};
+    }
+
+    bus.publish("telemetry", "info", json!({"seq": 1}));
+    let anchor = bus.publish("audit", "info", json!({"action": "x"}));
+    bus.publish("telemetry", "info", json!({"seq": 3}));
+
+    let mut stream = Box::pin(
+        client
+            .get(format!("{base}/api/v1/events?since={anchor}"))
+            .send()
+            .await
+            .expect("events request")
+            .bytes_stream(),
+    );
+    let head = read_until!(stream, "\"seq\":3");
+    assert!(head.contains("event: epoch"), "epoch first: {head}");
+    assert!(
+        !head.contains("\"seq\":1"),
+        "replay is exactly id>since: {head}"
+    );
+
+    bus.publish("telemetry", "info", json!({"seq": 4}));
+    let live = read_until!(stream, "\"seq\":4");
+    assert!(
+        live.contains("\"type\":\"telemetry\""),
+        "typed live frame: {live}"
+    );
+    drop(stream);
+
+    let mut stream = Box::pin(
+        client
+            .get(format!(
+                "{base}/api/v1/events?since=1&epoch=deadbeef-not-the-boot-epoch"
+            ))
+            .send()
+            .await
+            .expect("events mismatch request")
+            .bytes_stream(),
+    );
+    let reset = read_until!(stream, "event: reset");
+    assert!(reset.contains("epoch_mismatch"), "{reset}");
+    handle.abort();
+}
