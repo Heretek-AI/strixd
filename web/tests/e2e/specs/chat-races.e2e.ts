@@ -1,0 +1,304 @@
+import type { Page, Route } from "@playwright/test";
+import { expect, test } from "../fixtures/test";
+
+// S-22 review-round regressions (PR #116): deterministic
+// deferred-route races for ChatView — route selection, prompt
+// handoff, generation invalidation, and unmount ownership. Each
+// test holds a gateway response at the network layer (recorded
+// in `held`, released explicitly by the test) instead of relying
+// on timing sleeps; last-registered handlers win over the
+// fixture mock (see fixtures/mockApi.ts failRoute).
+
+const FIXED_TS = 1_767_225_600_000;
+
+function chatRecord(id: string, title: string): Record<string, unknown> {
+  return {
+    id,
+    title,
+    route_alias: "smoke-route",
+    recipe_id: null,
+    created_at: FIXED_TS,
+    updated_at: FIXED_TS,
+  };
+}
+
+function promptRecord(id: string, body: string): Record<string, unknown> {
+  return {
+    id,
+    title: `Prompt ${id}`,
+    body,
+    system_prompt: null,
+    created_at: FIXED_TS,
+    updated_at: FIXED_TS,
+  };
+}
+
+function sseBody(text: string): string {
+  const frame = `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`;
+  return `${frame}data: [DONE]\n\n`;
+}
+
+/// Records every request matching `method` on `pattern` without
+/// fulfilling it; other methods fall through to the fixture mock.
+async function holdMatching(
+  page: Page,
+  pattern: string,
+  held: Route[],
+  method: string,
+): Promise<void> {
+  await page.route(pattern, async (route) => {
+    if (route.request().method() === method) {
+      held.push(route);
+      return;
+    }
+    await route.fallback();
+  });
+}
+
+async function releaseHeld(
+  held: Route[],
+  body: unknown,
+  contentType = "application/json",
+): Promise<void> {
+  await expect.poll(() => held.length).toBeGreaterThan(0);
+  const route = held.shift();
+  if (route === undefined) {
+    throw new Error("held route vanished before release");
+  }
+  await route.fulfill({
+    status: 200,
+    contentType,
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+async function fulfillJson(route: Route, body: unknown): Promise<void> {
+  await route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(body),
+  });
+}
+
+test("slow chats list holds Send, then the route chat selects when it lands", async ({ page }) => {
+  const held: Route[] = [];
+  await holdMatching(page, "**/api/v1/chats", held, "GET");
+
+  await page.goto("/#/chat/chat-second");
+  await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("Hold send text");
+  // Route selection unresolved: history looks "ready" (nothing
+  // selected) but Send must stay held so it cannot create the
+  // wrong chat and replace this URL.
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+
+  await releaseHeld(held, [
+    chatRecord("chat-smoke-1", "Smoke chat"),
+    chatRecord("chat-second", "Second chat"),
+  ]);
+
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+  await expect(page.getByText("No messages in this chat yet.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+});
+
+test("handoff sends the fetched prompt record while the prompts list is still held", async ({
+  page,
+}) => {
+  const heldPrompts: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts", heldPrompts, "GET");
+
+  interface CompletionBody {
+    messages?: Array<{ role: string; content: string }>;
+  }
+  const captured: CompletionBody[] = [];
+  await page.route("**/v1/chat/completions", async (route) => {
+    captured.push(route.request().postDataJSON() as CompletionBody);
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: sseBody("Handoff reply."),
+    });
+  });
+
+  await page.goto("/#/chat?prompt=prompt-smoke-1");
+  await expect(page.getByText("Smoke chat")).toBeVisible();
+  await expect(page.getByText("No messages in this chat yet.")).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("Use the handoff");
+  // Send enables once the detail fetch applies, even though the
+  // prompts list has not answered yet.
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+
+  await expect.poll(() => captured.length).toBe(1);
+  const system = captured[0]?.messages?.find((message) => message.role === "system");
+  expect(system).toEqual({ role: "system", content: "Answer briefly." });
+  await expect(page.getByText("Handoff reply.")).toBeVisible();
+
+  await releaseHeld(heldPrompts, [promptRecord("prompt-smoke-1", "Answer briefly.")]);
+  await expect(page.getByLabel("System prompt")).toHaveValue("prompt-smoke-1");
+});
+
+test("manual prompt change during the handoff fetch is not overwritten", async ({ page }) => {
+  const promptA = promptRecord("prompt-smoke-1", "Handoff body.");
+  const promptB = promptRecord("prompt-other", "Manual body.");
+  await page.route("**/api/v1/prompts", async (route) => {
+    if (route.request().method() === "GET") {
+      await fulfillJson(route, [promptA, promptB]);
+      return;
+    }
+    await route.fallback();
+  });
+  const heldDetail: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
+
+  await page.goto("/#/chat?prompt=prompt-smoke-1");
+  await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+  await expect(page.getByLabel("System prompt").locator("option")).toHaveCount(3);
+  // The handoff fetch is genuinely in flight before the manual change.
+  await expect.poll(() => heldDetail.length).toBe(1);
+
+  await page.getByLabel("System prompt").selectOption("prompt-other");
+  await releaseHeld(heldDetail, promptA);
+  // Settle window: the fetch response is processed (and would
+  // overwrite the selection under the old behavior) in this tick.
+  await page.waitForLoadState("networkidle");
+
+  await expect(page.getByLabel("System prompt")).toHaveValue("prompt-other");
+});
+
+test("hash-change to another chat mid-stream never paints the old deltas into it", async ({
+  page,
+}) => {
+  await page.route("**/api/v1/chats", async (route) => {
+    if (route.request().method() === "GET") {
+      await fulfillJson(route, [
+        chatRecord("chat-smoke-1", "Smoke chat"),
+        chatRecord("chat-second", "Second chat"),
+      ]);
+      return;
+    }
+    await route.fallback();
+  });
+  const heldCompletions: Route[] = [];
+  await holdMatching(page, "**/v1/chat/completions", heldCompletions, "POST");
+
+  await page.goto("/#/chat/chat-smoke-1");
+  await expect(page.getByRole("button", { name: /Second chat/ })).toBeVisible();
+
+  // Record every transient paint of the streaming bubble: the
+  // post-completion end state is identical either way, so only a
+  // mutation observer can catch deltas leaking across the switch.
+  await page.evaluate(() => {
+    const target = window as unknown as { __streamSeen: string[] };
+    target.__streamSeen = [];
+    const observer = new MutationObserver(() => {
+      const text =
+        document.querySelector('[aria-label="Assistant reply streaming"]')?.textContent ?? "";
+      if (text.length > 0 && !target.__streamSeen.includes(text)) {
+        target.__streamSeen.push(text);
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("stream for a");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCompletions.length).toBe(1);
+
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-second";
+  });
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await releaseHeld(heldCompletions, sseBody("streamed-for-a"), "text/event-stream");
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+
+  const seen = await page.evaluate(
+    () => (window as unknown as { __streamSeen: string[] }).__streamSeen,
+  );
+  expect(seen.some((text) => text.includes("streamed-for-a"))).toBe(false);
+  await expect(page.getByText("streamed-for-a")).toHaveCount(0);
+});
+
+test("New chat is held while the linked prompt is applying", async ({ page }) => {
+  const heldDetail: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts/prompt-smoke-1", heldDetail, "GET");
+
+  await page.goto("/#/chat?prompt=prompt-smoke-1");
+  await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+  await expect.poll(() => heldDetail.length).toBe(1);
+
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toBeDisabled();
+
+  await releaseHeld(heldDetail, promptRecord("prompt-smoke-1", "Answer briefly."));
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toBeEnabled();
+});
+
+test("New chat creation completing after unmount does not navigate back to Chat", async ({
+  page,
+}) => {
+  const heldCreates: Route[] = [];
+  await holdMatching(page, "**/api/v1/chats", heldCreates, "POST");
+
+  await page.goto("/#/chat");
+  await expect(page.getByText("Smoke chat")).toBeVisible();
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
+  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/logs$/);
+  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+});
+
+test("first-send creation completing after unmount does not navigate back to Chat", async ({
+  page,
+}) => {
+  const heldCreates: Route[] = [];
+  await page.route("**/api/v1/chats", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await fulfillJson(route, []);
+      return;
+    }
+    if (method === "POST") {
+      heldCreates.push(route);
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/#/chat");
+  await expect(page.getByText("No chats yet. Send a message to start one.")).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("create on send");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
+  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "create on send"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/logs$/);
+  await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+});
