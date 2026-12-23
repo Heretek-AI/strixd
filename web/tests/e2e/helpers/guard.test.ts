@@ -85,6 +85,42 @@ describe("isInjectedFailureConsoleError", () => {
     expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/slots`, pattern)).toBe(false);
   });
 
+  // CodeRabbit PR #115 (round 3): Playwright's globToRegexPattern
+  // (playwright-core 1.66.1, `literalToRegexPattern`) emits
+  // `(?:char|encodeURIComponent(char))` for chars matching
+  // /[ "<>\u0080-\u{10ffff}]/u, so a pattern holding é/space/"/</> must
+  // match the percent-encoded pathname a real request carries.
+  test("patterns with non-ASCII/reserved chars match encoded URLs", () => {
+    const cafe = ["**/api/v1/prompts/café"];
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts/caf%C3%A9`, cafe)).toBe(
+      true,
+    );
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts/café`, cafe)).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts/cafe`, cafe)).toBe(
+      false,
+    );
+    const spaced = ["**/api/v1/my prompts"];
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/my%20prompts`, spaced)).toBe(
+      true,
+    );
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/my prompts`, spaced)).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/myprompts`, spaced)).toBe(false);
+    for (const [raw, encoded] of [
+      ['"', "%22"],
+      ["<", "%3C"],
+      [">", "%3E"],
+    ] as const) {
+      const pattern = [`**/api/v1/a${raw}b`];
+      expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/a${encoded}b`, pattern)).toBe(
+        true,
+      );
+      expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/a${raw}b`, pattern)).toBe(
+        true,
+      );
+      expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/aXb`, pattern)).toBe(false);
+    }
+  });
+
   test("invalid brace patterns never match (Playwright rejects them)", () => {
     expect(
       isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, [

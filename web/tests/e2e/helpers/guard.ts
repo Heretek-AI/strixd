@@ -99,7 +99,24 @@ function escapeLiteral(ch: string): string {
   // `?`/`*` must be escaped too: they reach here as literals (the
   // caller handles real wildcards first), and an unescaped `?` would
   // become a regex quantifier instead of matching a literal `?`.
-  return /[.+^${}()|[\]\\?*]/.test(ch) ? `\\${ch}` : ch;
+  if (/[.+^${}()|[\]\\?*]/.test(ch)) {
+    return `\\${ch}`;
+  }
+  // Playwright parity (`literalToRegexPattern`): chars matching
+  // /[ "<>\u0080-\u{10ffff}]/u also match their percent-encoded form,
+  // since a request URL's pathname holds e.g. `caf%C3%A9`, never raw
+  // `é`. Playwright guards this with `char.isWellFormed()` (ES2024,
+  // absent from this repo's ES2022 lib); `encodeURIComponent` throws
+  // URIError on exactly the ill-formed (lone-surrogate) inputs that
+  // guard rejects, so try/catch is the equivalent guard here.
+  if (/[ "<>\u0080-\u{10ffff}]/u.test(ch)) {
+    try {
+      return `(?:${ch}|${encodeURIComponent(ch)})`;
+    } catch {
+      return ch;
+    }
+  }
+  return ch;
 }
 
 function globMatches(pattern: string, value: string): boolean {
