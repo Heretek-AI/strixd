@@ -232,11 +232,22 @@ pub struct MockBackend {
 
 #[allow(dead_code)]
 impl MockBackend {
+    /// Overrides the target's S-30 admission cap for handler tests.
+    #[allow(dead_code)]
+    pub fn with_max_inflight(mut self, max_inflight: Option<u32>) -> Self {
+        if let Some(target) = &mut self.target {
+            target.max_inflight = max_inflight;
+        }
+        self
+    }
+
     pub fn new(mock: &MockUpstream, engine: Engine) -> Self {
         Self {
             target: Some(UpstreamTarget {
                 base_url: format!("http://127.0.0.1:{}", mock.addr.port()),
                 engine,
+                slot_id: "mock-slot".to_string(),
+                max_inflight: None,
             }),
             error: None,
             crash_looping: None,
@@ -255,7 +266,12 @@ impl MockBackend {
 
     pub fn with_target(base_url: String, engine: Engine) -> Self {
         Self {
-            target: Some(UpstreamTarget { base_url, engine }),
+            target: Some(UpstreamTarget {
+                base_url,
+                engine,
+                slot_id: "mock-slot".to_string(),
+                max_inflight: None,
+            }),
             error: None,
             crash_looping: None,
             not_ready: None,
@@ -587,6 +603,15 @@ pub fn test_route(alias: &str) -> Route {
 #[allow(dead_code)]
 pub fn backend_for(mock: &MockUpstream, engine: Engine) -> Arc<dyn SlotBackend> {
     Arc::new(MockBackend::new(mock, engine))
+}
+
+#[allow(dead_code)]
+pub fn backend_with_max_inflight(
+    mock: &MockUpstream,
+    engine: Engine,
+    max_inflight: Option<u32>,
+) -> Arc<dyn SlotBackend> {
+    Arc::new(MockBackend::new(mock, engine).with_max_inflight(max_inflight))
 }
 
 #[allow(dead_code)]

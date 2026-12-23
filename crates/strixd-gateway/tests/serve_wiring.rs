@@ -393,6 +393,7 @@ fn test_assignment(name: &str, recipe_id: &str) -> Assignment {
         pinned: false,
         priority: None,
         overrides: TuneOverrides::default(),
+        max_inflight: None,
     }
 }
 

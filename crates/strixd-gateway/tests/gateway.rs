@@ -14,8 +14,8 @@ use strixd_core::Engine;
 use strixd_gateway::{GatewayState, UnavailableBackend, api_keys_from_plaintext, sha256_hex};
 
 use common::{
-    Captured, FnResponder, MockBackend, backend_for, loopback_state, spawn_gateway, spawn_mock,
-    test_route,
+    Captured, FnResponder, MockBackend, backend_for, backend_with_max_inflight, loopback_state,
+    spawn_gateway, spawn_mock, test_route,
 };
 
 struct GatewayMockConfig {
@@ -260,6 +260,84 @@ async fn chat_completion_streams_sse() {
     }
     assert!(text.contains("\"lo\""), "second chunk missing: {text}");
     assert!(text.contains("[DONE]"), "terminator missing: {text}");
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn chat_completion_admission_sheds_over_cap_while_stream_holds_permit() {
+    // S-30 acceptance at the handler level: max_inflight=1, the
+    // first streaming request holds the permit for its whole
+    // stream lifetime; a concurrent request sheds with
+    // 503 + Retry-After pre-engine; after the first stream ends
+    // the cap frees and a third request succeeds.
+    let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
+    let backend = backend_with_max_inflight(&mock, Engine::LlamaCpp, Some(1));
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new())
+        .with_admission_timeout(std::time::Duration::from_millis(200));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "test-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // First request: stream held open by the mock's release gate,
+    // so its admission permit is held too.
+    let first = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("first stream request");
+    assert_eq!(first.status().as_u16(), 200);
+    let mut first_stream = first.bytes_stream();
+    let mut text = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !text.contains("\n\n") {
+            let chunk = first_stream.next().await.expect("stream chunk")?;
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        Ok::<(), reqwest::Error>(())
+    })
+    .await
+    .expect("first frame arrives while permit held")
+    .expect("first frame bytes");
+
+    // Second concurrent request sheds on admission timeout.
+    let shed = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("second request");
+    assert_eq!(shed.status().as_u16(), 503, "over-cap request must shed");
+    assert_eq!(
+        shed.headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("1"),
+        "shed response carries Retry-After"
+    );
+    let shed_body = shed.text().await.expect("shed body");
+    assert!(
+        shed_body.contains("admission_timeout"),
+        "shed body names admission_timeout: {shed_body}"
+    );
+
+    // End the first stream: permit frees, third request succeeds.
+    mock.release_stream();
+    while let Some(item) = first_stream.next().await {
+        let _chunk = item.expect("first stream tail");
+    }
+    let third = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("third request");
+    assert_eq!(third.status().as_u16(), 200, "cap freed after stream end");
     handle.abort();
     mock.stop();
 }

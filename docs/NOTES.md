@@ -4806,6 +4806,32 @@ Commands run locally (trimmed):
   and asserts the replacement keeps it; the rollback test asserts the
   restored slot remains pinned.
 
+## S-30 (#54) — per-Slot request admission (gateway FIFO, never worker-queued)
+
+- Cap home: `Assignment.max_inflight` (Option<u32>, absent =
+  unlimited; `Some(0)` rejected at core validate + Route-create
+  400 + DB CHECK migration 0005). Post-Tune-split this is a
+  per-binding serving limit, like `pinned`/`priority`, not a
+  Recipe file fact or Tune launch field. Settable only on the
+  implicit-assignment Route creation path today (explicit
+  `assignment_name` reuses the stored Assignment's cap).
+- Registry: gateway-side `SlotAdmission` in `GatewayState`
+  (shared across clones), keyed by Slot id carried on
+  `UpstreamTarget` from the worker (slot_id + max_inflight ride
+  `finish_load`/PendingEnsure assignment). Acquire after
+  `ensure_loaded`, before proxy; permit held for the whole
+  response including stream tail (same closure-capture pattern
+  as `SlotGuard`, both handlers). Over-cap waiters queue FIFO
+  (no priority inputs exist yet, so aging is a no-op until a
+  named priority caller — S-31 owns tiers); timeout (default
+  45s, `with_admission_timeout` builder) sheds pre-engine with
+  503 + `Retry-After: 1` (`admission_timeout` OpenAI code /
+  Anthropic `overloaded_error`). Cancelled waiters are skipped
+  by the releaser's failed-send loop without leaking count.
+- Tests: registry unit tests (unlimited, FIFO order, cap count
+  + timeout shed, cancelled waiter) and a handler test
+  (stream holds permit → concurrent request sheds 503 →
+  release frees cap → third succeeds).
 ## S-42 (#63) — migration safety: snapshot-before-migrate, busy-first WAL, upgrade floor
 
 - Backup gate (`strixd-store`): when migrations are pending on a

@@ -42,7 +42,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    4
+    5
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -116,6 +116,8 @@ pub struct AssignmentRecord {
     pub execution_mode: Option<String>,
     pub pinned: bool,
     pub priority: Option<i64>,
+    /// S-30 admission cap (migration 0005); NULL = unlimited.
+    pub max_inflight: Option<i64>,
     pub overrides_json: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1034,10 +1036,10 @@ impl Store {
     ) -> Result<AssignmentRecord, StoreError> {
         sqlx::query_as::<_, AssignmentRecord>(
             "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
-             pinned, priority, overrides_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             pinned, priority, max_inflight, overrides_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              RETURNING name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at",
+             priority, max_inflight, overrides_json, created_at, updated_at",
         )
         .bind(&record.name)
         .bind(&record.recipe_id)
@@ -1045,6 +1047,7 @@ impl Store {
         .bind(&record.execution_mode)
         .bind(record.pinned)
         .bind(record.priority)
+        .bind(record.max_inflight)
         .bind(&record.overrides_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -1057,7 +1060,7 @@ impl Store {
     pub async fn get_assignment(&self, name: &str) -> Result<Option<AssignmentRecord>, StoreError> {
         let record = sqlx::query_as::<_, AssignmentRecord>(
             "SELECT name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at \
+             priority, max_inflight, overrides_json, created_at, updated_at \
              FROM assignments WHERE name = ?",
         )
         .bind(name)
@@ -1070,7 +1073,7 @@ impl Store {
     pub async fn list_assignments(&self) -> Result<Vec<AssignmentRecord>, StoreError> {
         let records = sqlx::query_as::<_, AssignmentRecord>(
             "SELECT name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at FROM assignments \
+             priority, max_inflight, overrides_json, created_at, updated_at FROM assignments \
              ORDER BY created_at ASC, name ASC",
         )
         .fetch_all(&self.pool)
@@ -1087,18 +1090,19 @@ impl Store {
     ) -> Result<AssignmentRecord, StoreError> {
         sqlx::query_as::<_, AssignmentRecord>(
             "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
-             pinned, priority, overrides_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             pinned, priority, max_inflight, overrides_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(name) DO UPDATE SET \
              recipe_id = excluded.recipe_id, \
              tune_ref = excluded.tune_ref, \
              execution_mode = excluded.execution_mode, \
              pinned = excluded.pinned, \
              priority = excluded.priority, \
+             max_inflight = excluded.max_inflight, \
              overrides_json = excluded.overrides_json, \
              updated_at = excluded.updated_at \
              RETURNING name, recipe_id, tune_ref, execution_mode, pinned, \
-             priority, overrides_json, created_at, updated_at",
+             priority, max_inflight, overrides_json, created_at, updated_at",
         )
         .bind(&record.name)
         .bind(&record.recipe_id)
@@ -1106,6 +1110,7 @@ impl Store {
         .bind(&record.execution_mode)
         .bind(record.pinned)
         .bind(record.priority)
+        .bind(record.max_inflight)
         .bind(&record.overrides_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -1865,6 +1870,7 @@ mod tests {
             execution_mode: Some("container".to_string()),
             pinned: true,
             priority: Some(-3),
+            max_inflight: Some(2),
             overrides_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
@@ -1947,9 +1953,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0004 (assignments, S-25) is the latest
-        // embedded migration.
-        assert_eq!(schema_version(), 4);
+        // Migration 0005 (assignment max_inflight, S-30) is the
+        // latest embedded migration.
+        assert_eq!(schema_version(), 5);
     }
 
     #[test]
@@ -2947,6 +2953,13 @@ mod tests {
         dir
     }
 
+    fn latest_schema_version() -> i64 {
+        MIGRATOR
+            .iter()
+            .last()
+            .map_or(0, |migration| migration.version)
+    }
+
     /// Build a database at schema v3 (all migrations but the last)
     /// by running a subset `Migrator` over the embedded set.
     async fn make_v3_database(path: &Path) {
@@ -3018,7 +3031,10 @@ mod tests {
         make_v3_database(&path).await;
 
         let store = Store::connect(&path).await.expect("connect migrates");
-        assert_eq!(schema_version(), 4);
+        assert_eq!(
+            schema_version(),
+            u32::try_from(latest_schema_version()).expect("latest fits u32")
+        );
         // v4 object now exists.
         let assignments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM assignments")
             .fetch_one(store.pool())
@@ -3034,7 +3050,10 @@ mod tests {
             bytes.starts_with(b"SQLite format 3\0"),
             "snapshot is a sqlite database"
         );
-        assert_eq!(applied_max_version(&backups[0]).await, 3);
+        assert_eq!(
+            applied_max_version(&backups[0]).await,
+            latest_schema_version() - 1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3057,8 +3076,8 @@ mod tests {
         );
         assert_eq!(
             applied_max_version(&path).await,
-            3,
-            "database must be unchanged (still v3)"
+            latest_schema_version() - 1,
+            "database must be unchanged (still at fixture version)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3097,14 +3116,14 @@ mod tests {
                 .expect("concurrent first-open must succeed");
             store.pool().close().await;
         }
-        assert_eq!(applied_max_version(&path).await, 4);
+        assert_eq!(applied_max_version(&path).await, latest_schema_version());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn s42_probe_reads_version_without_creating() {
         // Doctor probe: missing file => None and still missing
-        // afterwards; existing current DB => Some(4) read-only.
+        // afterwards; existing current DB => Some(schema_version()) read-only.
         let dir = s42_temp_dir("probe");
         let missing = dir.join("strixd.db");
         assert_eq!(
@@ -3122,7 +3141,7 @@ mod tests {
             applied_schema_version_at(&path)
                 .await
                 .expect("probe existing"),
-            Some(4)
+            Some(schema_version())
         );
         // Clean-close WAL is absent/empty, so the immutable probe
         // path must not recreate a non-empty -wal sidecar.
@@ -3153,7 +3172,10 @@ mod tests {
             error.to_string().contains("group/world accessible"),
             "typed permissions refusal, got: {error}"
         );
-        assert_eq!(applied_max_version(&path).await, 3);
+        assert_eq!(
+            applied_max_version(&path).await,
+            latest_schema_version() - 1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

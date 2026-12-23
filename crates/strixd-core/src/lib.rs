@@ -2038,6 +2038,14 @@ pub struct Assignment {
     /// `launch.extra_args`. Empty = inherit the bound `Tune`.
     #[serde(default, skip_serializing_if = "TuneOverrides::is_empty")]
     pub overrides: TuneOverrides,
+    /// Per-Slot request admission cap (S-30): maximum concurrent
+    /// in-flight inference requests for this Assignment's Slot;
+    /// `None` (absent) = unlimited. Requests beyond the cap wait
+    /// FIFO in the gateway (never in the worker command lane) and
+    /// shed with 503 + `Retry-After` on timeout. `Some(0)` is
+    /// invalid (see `validate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inflight: Option<u32>,
 }
 
 impl Assignment {
@@ -2067,6 +2075,12 @@ impl Assignment {
         {
             return Err(validation(format!(
                 "assignment {} tune_ref must match ^[a-z0-9][a-z0-9._-]*$",
+                self.name
+            )));
+        }
+        if self.max_inflight == Some(0) {
+            return Err(validation(format!(
+                "assignment {} max_inflight must be positive when set (absent = unlimited)",
                 self.name
             )));
         }
@@ -3570,6 +3584,7 @@ sha256 = "{sha}"
             pinned: true,
             priority: Some(-7),
             overrides: TuneOverrides::default(),
+            max_inflight: None,
         };
         assert!(assignment.validate().is_ok());
         let mut bad = assignment.clone();
@@ -3689,6 +3704,7 @@ sha256 = "{sha}"
             pinned: false,
             priority: None,
             overrides: TuneOverrides::default(),
+            max_inflight: None,
         }
     }
 

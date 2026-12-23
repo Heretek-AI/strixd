@@ -1448,6 +1448,13 @@ struct RouteRequest {
     /// with no resolvable binding is refused before registration.
     #[serde(default)]
     tune_ref: Option<String>,
+    /// Optional per-Slot admission cap for the implicit
+    /// Assignment (S-30): max concurrent in-flight requests,
+    /// absent = unlimited. Ignored when `assignment_name` names
+    /// an existing Assignment (its stored cap applies). `0` is
+    /// rejected.
+    #[serde(default)]
+    max_inflight: Option<u32>,
 }
 
 /// Cancellation-safe rollback for the PRE-REGISTRATION phase of
@@ -1656,6 +1663,12 @@ async fn normalize_route_request(
                 } else {
                     None
                 };
+                if request.max_inflight == Some(0) {
+                    return Err(bad_request_field(
+                        "max_inflight",
+                        "max_inflight must be positive when set (absent = unlimited)",
+                    ));
+                }
                 let candidate = Assignment {
                     name: alias.clone(),
                     recipe_id: ids[0].clone(),
@@ -1664,6 +1677,7 @@ async fn normalize_route_request(
                     pinned: false,
                     priority: None,
                     overrides: strixd_core::TuneOverrides::default(),
+                    max_inflight: request.max_inflight,
                 };
                 // S-26/S-27: validate the Tune binding against the
                 // backend's catalog before accepting the route. A
