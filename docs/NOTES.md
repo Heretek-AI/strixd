@@ -4324,6 +4324,82 @@ override granularity, `/v1/models` identity, catalog embedding,
 toggle names). Gate: `check-drift --all`, scripts unittest,
 cargo test — see commit report.
 
+## S-28 (#52) — changeset seam + atomic locked config writes
+
+SCOPE DECISION: S-28 is conditional on a settings-write
+decision and S-25 (Assignments) is BLOCKED by the ADR-0005 gate
+(gate lifted by the 2026-12-22 acceptance recorded below). This slice builds
+only the write SEAM for the existing config surface, designed
+store-agnostic so S-25 can reuse it for assignment files: no
+new settings UI, no Assignment code. The two endpoints below
+exist as the proof vehicle for preview≡PUT (the acceptance
+invariant), kept narrow (`POST /api/v1/config/preview`,
+`PUT /api/v1/config`, classified `Management` /
+`ManagementWrite` in the S-08 table).
+
+Core (`crates/strixd-core/src/config_store.rs`):
+`SETTINGS_FIELDS` classifies all 9 `StrixdConfig` leaves
+(`bind_addr`, `default_channel`, `execution_mode`,
+`catalog_path`, `container_image`, `memory_budget.{max,reserve}_bytes`,
+`tier_store.{model_dir,nvme_tier_dir}`) — every one
+`RestartRequired`, `Settings`-owned (each verified read only
+at boot/serve construction). A ratchet test flattens a
+fully-populated config and asserts leaf-set equality with
+the table. `compute_changeset(current, patch)` (plus
+`compute_changeset_with_table` for the `Owner::Other` refusal
+mechanism, proven by a test-only table — no fake production
+rows) deep-merges the JSON patch (objects recurse, arrays
+replace wholesale, `null` removes `Option` leaves only),
+validates via the canonical TOML value + `deny_unknown_fields`
++ `validate()`, drops no-ops, and classifies
+added/removed/changed sorted by path; errors are typed
+`CoreError::SettingsInvalid{path,message,hint}` with
+value-free messages. `ConfigStore::write_if_unchanged(
+expected_before, after)`: process mutex (per-path registry,
+the `DestinationGuard` precedent) + cross-process sidecar
+lockfile (`O_EXCL`, 5s spin → `LockBusy`, >30s stale mtime
+stolen via rename-aside — documented risk), fresh disk read
+inside the locks, leaf-level conflict check vs
+expected-before (external edit → `Conflict{paths}`, no blind
+overwrite), then same-dir temp → write → fsync → rename →
+dir fsync, temp removed on any pre-rename failure. Rendering
+uses `toml_edit` 0.22 (already transitive via `toml` 0.8;
+promoted to a direct workspace dep), mutating existing items
+in place and touching only diverging leaves, so operator
+comments and untouched key order survive a rewrite
+(test-proven).
+
+Gateway: preview computes against the boot-loaded
+`state.config` and is deliberately NOT audited (compute-only);
+PUT (audited `config.update` via `with_audit`, `after`
+reduced to the applied config) passes that same boot config
+as expected-before, so disk divergence since boot answers
+`409 config_conflict` with diverging paths; lock busy answers
+`503 config.lock_busy` + `Retry-After: 1`; missing
+`config_path` answers `503 config_not_configured` (preview
+still works in-memory). `state.config` is NOT mutated by PUT
+(every leaf is restart-required; the response carries
+`requires_restart`). CLI `serve` hands the gateway the same
+resolved path `load_config` reads, plus the S-17-remapped
+tier store via a new `with_effective_tier_store` builder so
+the changeset base stays the config as loaded from disk
+while downloads keep the remapped paths. No `strixd-store`
+schema change: the SQLite transaction boundary for config
+writes is none — lock + atomic rename is the boundary.
+
+Errors: unknown/owned-elsewhere/invalid leaves → S-10 `400`
+`details.fields` with `loc` = dotted path segments (no
+submitted values). Acceptance tests: preview deep-equals PUT
+changeset; external-edit conflict (core + HTTP 409); fresh
+sidecar → lock-busy (core short-timeout + HTTP 503); stale
+sidecar stolen; read-only-dir fault injection leaves the
+original byte-identical; leftover temp (structural kill-9
+half — a literal kill of the test process is not asserted)
+ignored by load; comment preservation; audit row for PUT
+only. Known semantics: external edits after boot conflict
+until restart (optimistic concurrency against the boot base —
+coherent with the restart-required world).
+
 **Acceptance (2026-12-22, user decision via Depth-0):**
 ADR-0005 flipped Proposed → Accepted with all six open
 questions resolved to the ADR recommendations (sentinel home

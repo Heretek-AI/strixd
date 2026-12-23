@@ -41,8 +41,11 @@ struct Cli {
 enum Command {
     /// Start the strixd HTTP gateway and embedded `WebUI`.
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        bind: String,
+        /// Bind address. When omitted, the `bind_addr` from the
+        /// config file wins (default `127.0.0.1:8080`); an
+        /// explicit `--bind` always wins over the config file.
+        #[arg(long)]
+        bind: Option<String>,
     },
     /// Inspect Strix Halo host readiness (`TTM`, `ROCm`, GPU groups, `NVMe`).
     Doctor {
@@ -201,12 +204,20 @@ fn config_path_from(
 /// existing but unreadable/invalid file is returned as an error
 /// string so doctor can report it (as a `config` check) instead
 /// of silently losing the configured `nvme_tier_dir`.
-fn load_config() -> Result<StrixdConfig, String> {
-    let path = config_path_from(
+/// The resolved config file path (same precedence as
+/// [`load_config`]); `serve` also hands it to the gateway so
+/// `PUT /api/v1/config` writes the very file that was loaded
+/// (S-28). `None` when no home directory is determinable.
+fn config_file_path() -> Option<PathBuf> {
+    config_path_from(
         std::env::var_os("CONFIGURATION_DIRECTORY").as_ref(),
         std::env::var_os("XDG_CONFIG_HOME").as_ref(),
         std::env::var_os("HOME").as_ref(),
-    );
+    )
+}
+
+fn load_config() -> Result<StrixdConfig, String> {
+    let path = config_file_path();
     let Some(path) = path else {
         return Ok(StrixdConfig::default());
     };
@@ -830,7 +841,16 @@ async fn prune_audit_at_boot(store: &Store) {
     }
 }
 
-async fn run_serve(bind: &str) -> Result<()> {
+/// Resolves the effective serve bind (S-28 review): an explicit
+/// `--bind` flag wins; otherwise the config file's `bind_addr`
+/// (itself defaulting to `127.0.0.1:8080`) is the bind that
+/// actually takes effect — previously the clap default silently
+/// overrode the config value on every run.
+fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) -> &'a str {
+    cli_bind.unwrap_or(config_bind_addr)
+}
+
+async fn run_serve(bind: Option<&str>) -> Result<()> {
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
     // store under the data dir, boot reconciliation of stale
@@ -849,11 +869,16 @@ async fn run_serve(bind: &str) -> Result<()> {
     // from it: the remap can collide the tier roots (see
     // `effective_serve_config`).
     let state_directory = std::env::var_os("STATE_DIRECTORY");
+    // The gateway's changeset base stays the config as loaded
+    // from disk (S-28); the validated effective config (S-17
+    // Tier Store remap, re-validated) rides along separately.
+    let gateway_base_config = loaded_config.clone();
     let file_config = effective_serve_config(loaded_config, state_directory.as_ref())
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
-    let bind_addr: std::net::SocketAddr = bind
+    let effective_bind = resolve_serve_bind(bind, &file_config.bind_addr);
+    let bind_addr: std::net::SocketAddr = effective_bind
         .parse()
-        .map_err(|error| anyhow::anyhow!("invalid bind address {bind}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("invalid bind address {effective_bind}: {error}"))?;
     let db_path = data_db_path().ok_or_else(|| {
         anyhow::anyhow!(
             "cannot determine data directory: set STATE_DIRECTORY (system service), XDG_DATA_HOME or HOME"
@@ -909,7 +934,9 @@ async fn run_serve(bind: &str) -> Result<()> {
         Some(store),
     )
     .map_err(|error| anyhow::anyhow!("gateway config: {error}"))?
-    .with_config(file_config)
+    .with_config(gateway_base_config)
+    .with_effective_tier_store(file_config.tier_store.clone())
+    .with_config_path(config_file_path())
     .with_runners_url(runners_url)
     .with_origin_policy(env_config.allowed_origins);
     info!(bind = %bind_addr, store = %db_path.display(), "starting strixd gateway");
@@ -1410,7 +1437,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { bind } => run_serve(&bind).await?,
+        Command::Serve { bind } => run_serve(bind.as_deref()).await?,
         Command::Doctor { json } => run_doctor(json)?,
         Command::VerifyChannel {
             manifest,
@@ -1617,6 +1644,18 @@ mod tests {
             ),
             "héllo"
         );
+    }
+
+    #[test]
+    fn serve_bind_flag_wins_else_config_wins() {
+        // S-28 review regression: the clap default used to
+        // silently override config `bind_addr` on every run.
+        assert_eq!(
+            resolve_serve_bind(Some("127.0.0.1:9999"), "127.0.0.1:9090"),
+            "127.0.0.1:9999"
+        );
+        assert_eq!(resolve_serve_bind(None, "127.0.0.1:9090"), "127.0.0.1:9090");
+        assert_eq!(resolve_serve_bind(None, "127.0.0.1:8080"), "127.0.0.1:8080");
     }
 
     #[test]

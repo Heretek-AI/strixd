@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod budget;
+pub mod config_store;
 pub mod redaction;
 
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
@@ -227,6 +228,16 @@ pub enum CoreError {
     InvalidPath(PathBuf),
     #[error("validation failed: {0}")]
     Validation(String),
+    /// A settings patch leaf failed classification/validation
+    /// (S-28): `path` is the dotted leaf (empty for body-level),
+    /// `hint` names the owning route when the leaf belongs
+    /// elsewhere. Messages never embed submitted values.
+    #[error("invalid settings change at {path}: {message}")]
+    SettingsInvalid {
+        path: String,
+        message: String,
+        hint: Option<String>,
+    },
 }
 
 fn validation(message: String) -> CoreError {
