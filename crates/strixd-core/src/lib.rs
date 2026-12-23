@@ -15,8 +15,16 @@ pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, reda
 /// Schema identifier stamped on every `runners.json` manifest.
 pub const RUNNERS_SCHEMA: &str = "strixd.runners.v1";
 
-/// Schema identifier stamped on every `Recipe` (`TOML`) file.
-pub const RECIPE_SCHEMA: &str = "strixd.recipe.v1";
+/// Schema identifier stamped on every current (`strixd.recipe.v2`)
+/// slim `Recipe` (`TOML`) file: file facts only, no tune fields.
+pub const RECIPE_SCHEMA: &str = "strixd.recipe.v2";
+
+/// Legacy schema identifier for pre-slim `strixd.recipe.v1`
+/// recipes (dual-publish catalogs still carrying
+/// `context_length`/`launch`/`tune_ref`). Accepted by the catalog
+/// reader during the transition and normalized into a slim
+/// [`Recipe`] plus an in-memory legacy tune; never emitted.
+pub const RECIPE_SCHEMA_V1: &str = "strixd.recipe.v1";
 
 /// Schema identifier stamped on a compiled recipe catalog
 /// (`dist/catalog.json` in the sibling `strixd-recipes` repo).
@@ -964,15 +972,14 @@ pub struct TuneLaunch {
 }
 
 /// A named, reusable launch configuration (`context_length` plus
-/// launch flags) bound to a `Recipe` by an `Assignment` or,
-/// interim, by `Recipe.tune_ref` (`strixd.tune.v1`, ADR-0005;
-/// S-26 Phase 1: parsed and cross-checked only — adapters still
-/// consume the `Recipe` fields).
+/// launch flags) bound to a `Recipe` by an `Assignment`
+/// (`strixd.tune.v1`, ADR-0005).
 ///
 /// `engine: None` means any `Engine`: in `TOML` the field is
 /// omitted (TOML has no null); in `JSON` it may be `null` or
 /// absent. `vision`/`speculation`/`enable_thinking` are reserved
-/// toggle names carrying no behavior in this phase.
+/// toggle names carrying no behavior yet (S-26/S-27 own their
+/// semantics).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tune {
@@ -1029,15 +1036,62 @@ impl Tune {
                 "tune context_length must be greater than 0".to_string(),
             ));
         }
-        // S-07 save-time screen, identical to `Recipe::validate`
-        // (shared helper; tokens after `--` pass).
+        // S-07 save-time screen (shared with Tune overrides): tokens
+        // after `--` pass.
         validate_launch_extra_args(&format!("tune {}", self.id), &self.launch.extra_args)?;
         Ok(())
     }
+
+    /// Whether moving from `other` (what a live `Slot` was launched
+    /// with) to `self` requires restarting that `Slot` (S-27,
+    /// ADR-0005 Q4).
+    ///
+    /// Restart-required: `context_length`, `launch` (`extra_args`,
+    /// `sentinel`), `vision`, `speculation`, and `engine`.
+    /// `enable_thinking` is the sole live-apply candidate: a change
+    /// limited to it reuses the running `Slot`.
+    #[must_use]
+    pub fn requires_restart_from(&self, other: &Tune) -> bool {
+        self.engine != other.engine
+            || self.context_length != other.context_length
+            || self.launch != other.launch
+            || self.vision != other.vision
+            || self.speculation != other.speculation
+    }
+}
+
+/// Top-level keys that belong to a `Tune` and are rejected on a
+/// slim `strixd.recipe.v2` `Recipe` (naming the replacement).
+/// `vision` is deliberately absent: a `Recipe` still owns the
+/// optional vision-encoder component at top level (only a boolean
+/// toggle belongs to a `Tune`).
+const TUNE_ONLY_RECIPE_KEYS: &[&str] = &[
+    "context_length",
+    "launch",
+    "tune_ref",
+    "speculation",
+    "enable_thinking",
+];
+
+fn reject_tune_keys_at_recipe_top_level(context: &str, keys: &[&str]) -> Result<(), CoreError> {
+    for key in keys {
+        if TUNE_ONLY_RECIPE_KEYS.contains(key) {
+            return Err(validation(format!(
+                "{context} carries tune key `{key}`: strixd.recipe.v2 Recipes carry file facts only; move context_length/launch/toggles to a strixd.tune.v1 Tune bound via Assignment.tune_ref"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Declarative model definition binding weights to an `Engine`
-/// (`strixd.recipe.v1`).
+/// (`strixd.recipe.v2`, S-26 slim break).
+///
+/// A slim `Recipe` carries file facts only: identity, `engine`,
+/// which bytes (`revision`/`sha256`/`artifacts`/components), and
+/// `memory` footprint provenance. How it runs (`context_length`,
+/// launch flags, toggles) lives on a `Tune` bound by an
+/// `Assignment` (ADR-0005 Q2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
@@ -1045,22 +1099,11 @@ pub struct Recipe {
     pub id: String,
     pub name: String,
     pub engine: Engine,
-    pub context_length: u64,
-    /// Interim binding to a `strixd.tune.v1` `Tune` id (dual-publish
-    /// phase; removed at the slim break). Shape-validated here;
-    /// resolution against the catalog's `tunes` is
-    /// `RecipeCatalog::validate`'s job. `context_length`/`launch`
-    /// stay on the `Recipe` and remain what adapters consume in
-    /// Phase 1 (S-26).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tune_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub memory: RecipeMemory,
-    #[serde(default)]
-    pub launch: RecipeLaunch,
     pub artifacts: Vec<RecipeArtifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<RecipeComponent>,
@@ -1071,14 +1114,23 @@ pub struct Recipe {
 }
 
 impl Recipe {
-    /// Parses `strixd.recipe.v1` `TOML` text and validates every field.
+    /// Parses a slim `strixd.recipe.v2` `TOML` text and validates
+    /// every field.
+    ///
+    /// Tune keys at the top level (`context_length`, `launch`,
+    /// `tune_ref`, `speculation`, `enable_thinking`) are rejected
+    /// with an error naming `strixd.tune.v1` as their owner.
     pub fn from_toml(raw: &str) -> Result<Self, CoreError> {
+        let table: toml::Table = toml::from_str(raw).map_err(CoreError::RecipeParse)?;
+        let keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        reject_tune_keys_at_recipe_top_level("recipe", &keys)?;
         let recipe: Self = toml::from_str(raw).map_err(CoreError::RecipeParse)?;
         recipe.validate()?;
         Ok(recipe)
     }
 
-    /// Checks the invariants a `Recipe` must satisfy before it can load.
+    /// Checks the invariants a slim `Recipe` must satisfy before it
+    /// can load.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema != RECIPE_SCHEMA {
             return Err(validation(format!(
@@ -1095,25 +1147,7 @@ impl Recipe {
         if self.name.is_empty() {
             return Err(validation("recipe name must not be empty".to_string()));
         }
-        if self.context_length == 0 {
-            return Err(validation(
-                "recipe context_length must be greater than 0".to_string(),
-            ));
-        }
-        if let Some(tune_ref) = &self.tune_ref
-            && !is_valid_tune_id(tune_ref)
-        {
-            return Err(validation(format!(
-                "recipe {} tune_ref must match ^[a-z0-9][a-z0-9._-]*$: {tune_ref}",
-                self.id
-            )));
-        }
         self.memory.validate()?;
-        // S-07 save-time screen (shared with `Tune::validate`):
-        // `extra_args` may not set any flag in the universal
-        // managed set; the launching `Engine`'s adapter
-        // re-screens per-`Engine` at launch.
-        validate_launch_extra_args(&format!("recipe {}", self.id), &self.launch.extra_args)?;
         if let Some(sha256) = &self.sha256
             && !is_sha256_hex_ci(sha256)
         {
@@ -1173,6 +1207,395 @@ impl Recipe {
     }
 }
 
+/// Legacy `strixd.recipe.v1` wire shape (dual-publish phase only):
+/// carries the tune fields (`context_length`, `launch`, interim
+/// `tune_ref`) that the slim `Recipe` no longer has. Parsed by the
+/// catalog reader and normalized into a slim [`Recipe`] plus an
+/// in-memory legacy tune (ADR-0005 Q7 step 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRecipeV1 {
+    schema: String,
+    id: String,
+    name: String,
+    engine: Engine,
+    context_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tune_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    memory: RecipeMemory,
+    #[serde(default)]
+    launch: RecipeLaunch,
+    artifacts: Vec<RecipeArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    overlays: Vec<RecipeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drafter: Option<RecipeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision: Option<RecipeComponent>,
+}
+
+/// Legacy v1 tune fields retained in memory for a normalized
+/// catalog (never serialized back out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LegacyRecipeTune {
+    context_length: u64,
+    launch: TuneLaunch,
+    tune_ref: Option<String>,
+}
+
+impl LegacyRecipeV1 {
+    fn normalize(self) -> Result<(Recipe, LegacyRecipeTune), CoreError> {
+        if self.schema != RECIPE_SCHEMA_V1 {
+            return Err(validation(format!(
+                "legacy recipe schema must be `{RECIPE_SCHEMA_V1}`: {}",
+                self.schema
+            )));
+        }
+        if self.context_length == 0 {
+            return Err(validation(
+                "recipe context_length must be greater than 0".to_string(),
+            ));
+        }
+        if let Some(tune_ref) = &self.tune_ref
+            && !is_valid_tune_id(tune_ref)
+        {
+            return Err(validation(format!(
+                "recipe {} tune_ref must match ^[a-z0-9][a-z0-9._-]*$: {tune_ref}",
+                self.id
+            )));
+        }
+        validate_launch_extra_args(&format!("recipe {}", self.id), &self.launch.extra_args)?;
+        let recipe = Recipe {
+            schema: RECIPE_SCHEMA.to_string(),
+            id: self.id,
+            name: self.name,
+            engine: self.engine,
+            revision: self.revision,
+            sha256: self.sha256,
+            memory: self.memory,
+            artifacts: self.artifacts,
+            overlays: self.overlays,
+            drafter: self.drafter,
+            vision: self.vision,
+        };
+        recipe.validate()?;
+        let legacy = LegacyRecipeTune {
+            context_length: self.context_length,
+            launch: TuneLaunch {
+                extra_args: self.launch.extra_args,
+                sentinel: self.launch.sentinel.unwrap_or(false),
+            },
+            tune_ref: self.tune_ref,
+        };
+        Ok((recipe, legacy))
+    }
+}
+
+/// Provenance of one effective-tune key (ADR-0005 Q4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TuneSource {
+    /// The bound catalog `Tune` (explicit `Assignment.tune_ref`).
+    Tune,
+    /// A sparse per-`Assignment` override.
+    Assignment,
+    /// A normalized legacy `strixd.recipe.v1` field (dual-publish).
+    LegacyRecipe,
+    /// A schema default not supplied by a `Tune` or legacy field.
+    Default,
+}
+
+/// Per-key provenance of an [`EffectiveTune`], one entry per
+/// closed override key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuneSources {
+    pub context_length: TuneSource,
+    pub extra_args: TuneSource,
+    pub sentinel: TuneSource,
+    pub vision: TuneSource,
+    pub speculation: TuneSource,
+    pub enable_thinking: TuneSource,
+}
+
+impl TuneSources {
+    #[must_use]
+    pub const fn all(source: TuneSource) -> Self {
+        Self {
+            context_length: source,
+            extra_args: source,
+            sentinel: source,
+            vision: source,
+            speculation: source,
+            enable_thinking: source,
+        }
+    }
+}
+
+/// Closed override key set for an `Assignment` (S-27, ADR-0005 Q4):
+/// `Tune` fields only. Every field is optional (sparse); absent
+/// means "inherit from the bound `Tune`". `launch.extra_args` is
+/// replace-whole-vector, never token-merge. Unknown keys are
+/// refused naming `strixd.tune.v1` as the owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuneOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<TuneLaunchOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+}
+
+/// Sparse override of `Tune.launch` fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuneLaunchOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentinel: Option<bool>,
+}
+
+impl TuneOverrides {
+    /// Whether no override key is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.context_length.is_none()
+            && self
+                .launch
+                .as_ref()
+                .is_none_or(|launch| launch.extra_args.is_none() && launch.sentinel.is_none())
+            && self.vision.is_none()
+            && self.speculation.is_none()
+            && self.enable_thinking.is_none()
+    }
+
+    /// Parses an `overrides_json` payload (or any JSON object) as
+    /// the closed override set. Unknown keys (including non-Tune
+    /// fields such as `schema`/`id`/`name`/`engine`) are refused
+    /// naming `strixd.tune.v1` as the owner.
+    pub fn from_json(raw: &str) -> Result<Self, CoreError> {
+        let overrides: Self = serde_json::from_str(raw).map_err(|error| {
+            validation(format!(
+                "assignment tune overrides may only set strixd.tune.v1 Tune fields (context_length, launch.extra_args, launch.sentinel, vision, speculation, enable_thinking): {error}"
+            ))
+        })?;
+        overrides.validate("assignment tune overrides")?;
+        Ok(overrides)
+    }
+
+    /// Checks override values: a present `context_length` must be
+    /// positive, and present `extra_args` pass the S-07 save-time
+    /// screen.
+    pub fn validate(&self, context: &str) -> Result<(), CoreError> {
+        if self.context_length == Some(0) {
+            return Err(validation(format!(
+                "{context} context_length must be greater than 0"
+            )));
+        }
+        if let Some(launch) = &self.launch
+            && let Some(extra_args) = &launch.extra_args
+        {
+            validate_launch_extra_args(context, extra_args)?;
+        }
+        Ok(())
+    }
+}
+
+/// The resolved tune for one `Assignment`: the bound (or legacy)
+/// `Tune` with sparse `Assignment` overrides applied, plus per-key
+/// `sources` provenance and the S-27 restart marker
+/// (`tune_effective{…,sources}`, ADR-0005 Q4).
+///
+/// Serializes flat (the `Tune` fields alongside `sources`,
+/// `restart_required`, and `restart_required_keys`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EffectiveTune {
+    #[serde(flatten)]
+    pub tune: Tune,
+    pub sources: TuneSources,
+    /// Whether an override changed a restart-class key relative to
+    /// the bound tune (S-27).
+    pub restart_required: bool,
+    /// The overridden restart-class keys (`context_length`,
+    /// `extra_args`, `sentinel`, `vision`, `speculation`); empty
+    /// when only `enable_thinking` was overridden (live-apply).
+    pub restart_required_keys: Vec<&'static str>,
+}
+
+/// Resolves `Assignment`s to [`EffectiveTune`]s against a catalog's
+/// tunes and legacy v1 recipe fields (S-26/S-27). Cheap to clone;
+/// the gateway worker carries one alongside its assignment/recipe
+/// maps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuneResolver {
+    tunes: std::collections::HashMap<String, Tune>,
+    legacy: std::collections::HashMap<String, LegacyRecipeTune>,
+}
+
+impl TuneResolver {
+    /// Builds a resolver from explicit `Tune`s (no legacy recipe
+    /// fields).
+    #[must_use]
+    pub fn from_tunes(tunes: impl IntoIterator<Item = Tune>) -> Self {
+        Self {
+            tunes: tunes
+                .into_iter()
+                .map(|tune| (tune.id.clone(), tune))
+                .collect(),
+            legacy: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Resolves the effective tune for `recipe` under `assignment`
+    /// (S-27 read contract).
+    ///
+    /// Base tune selection:
+    /// - `assignment.tune_ref` names a catalog `Tune` (source
+    ///   `tune`); a dangling ref or `engine` mismatch errors;
+    /// - else a normalized legacy v1 recipe's `tune_ref`, when it
+    ///   carried one (source `tune`);
+    /// - else the legacy v1 recipe's own fields synthesize the
+    ///   legacy tune (`context_length`/`extra_args`/`sentinel`
+    ///   source `legacy-recipe`, reserved toggles `default`);
+    /// - else (a slim v2 recipe with no `Assignment.tune_ref`) is
+    ///   an error naming the required `strixd.tune.v1` binding.
+    ///
+    /// Sparse overrides then replace individual keys (source
+    /// `assignment`; `extra_args` replaces the whole vector).
+    pub fn effective_tune(
+        &self,
+        recipe: &Recipe,
+        assignment: &Assignment,
+    ) -> Result<EffectiveTune, CoreError> {
+        assignment.validate()?;
+        if assignment.recipe_id != recipe.id {
+            return Err(validation(format!(
+                "assignment {} targets recipe {} but resolution was asked for recipe {}",
+                assignment.name, assignment.recipe_id, recipe.id
+            )));
+        }
+        let (mut tune, mut sources) = if let Some(tune_ref) = assignment.tune_ref.as_deref() {
+            let tune = self.resolve_bound_tune(recipe, tune_ref, &assignment.name)?;
+            (tune, TuneSources::all(TuneSource::Tune))
+        } else if let Some(legacy) = self.legacy.get(&recipe.id) {
+            if let Some(tune_ref) = legacy.tune_ref.as_deref() {
+                let tune = self.resolve_bound_tune(recipe, tune_ref, &assignment.name)?;
+                (tune, TuneSources::all(TuneSource::Tune))
+            } else {
+                let tune = Tune {
+                    schema: TUNE_SCHEMA.to_string(),
+                    id: recipe.id.replace('/', "-"),
+                    name: recipe.name.clone(),
+                    engine: None,
+                    context_length: legacy.context_length,
+                    launch: legacy.launch.clone(),
+                    vision: false,
+                    speculation: false,
+                    enable_thinking: false,
+                };
+                tune.validate()?;
+                (
+                    tune,
+                    TuneSources {
+                        context_length: TuneSource::LegacyRecipe,
+                        extra_args: TuneSource::LegacyRecipe,
+                        sentinel: TuneSource::LegacyRecipe,
+                        vision: TuneSource::Default,
+                        speculation: TuneSource::Default,
+                        enable_thinking: TuneSource::Default,
+                    },
+                )
+            }
+        } else {
+            return Err(validation(format!(
+                "assignment {} has no tune_ref and recipe {} is a slim strixd.recipe.v2 Recipe with no legacy tune fields: bind a strixd.tune.v1 Tune via Assignment.tune_ref",
+                assignment.name, recipe.id
+            )));
+        };
+        let overrides = &assignment.overrides;
+        if let Some(context_length) = overrides.context_length {
+            tune.context_length = context_length;
+            sources.context_length = TuneSource::Assignment;
+        }
+        if let Some(launch) = &overrides.launch {
+            if let Some(extra_args) = &launch.extra_args {
+                tune.launch.extra_args.clone_from(extra_args);
+                sources.extra_args = TuneSource::Assignment;
+            }
+            if let Some(sentinel) = launch.sentinel {
+                tune.launch.sentinel = sentinel;
+                sources.sentinel = TuneSource::Assignment;
+            }
+        }
+        if let Some(vision) = overrides.vision {
+            tune.vision = vision;
+            sources.vision = TuneSource::Assignment;
+        }
+        if let Some(speculation) = overrides.speculation {
+            tune.speculation = speculation;
+            sources.speculation = TuneSource::Assignment;
+        }
+        if let Some(enable_thinking) = overrides.enable_thinking {
+            tune.enable_thinking = enable_thinking;
+            sources.enable_thinking = TuneSource::Assignment;
+        }
+        tune.validate()?;
+        let mut restart_required_keys = Vec::new();
+        for (key, source) in [
+            ("context_length", sources.context_length),
+            ("extra_args", sources.extra_args),
+            ("sentinel", sources.sentinel),
+            ("vision", sources.vision),
+            ("speculation", sources.speculation),
+        ] {
+            if source == TuneSource::Assignment {
+                restart_required_keys.push(key);
+            }
+        }
+        Ok(EffectiveTune {
+            tune,
+            sources,
+            restart_required: !restart_required_keys.is_empty(),
+            restart_required_keys,
+        })
+    }
+
+    fn resolve_bound_tune(
+        &self,
+        recipe: &Recipe,
+        tune_ref: &str,
+        assignment_name: &str,
+    ) -> Result<Tune, CoreError> {
+        let tune = self.tunes.get(tune_ref).ok_or_else(|| {
+            validation(format!(
+                "assignment {assignment_name} tune_ref {tune_ref:?} does not resolve to a tune id in catalog"
+            ))
+        })?;
+        if let Some(engine) = tune.engine
+            && engine != recipe.engine
+        {
+            return Err(validation(format!(
+                "recipe {} engine {} does not match bound tune {} engine {}",
+                recipe.id,
+                recipe.engine.as_str(),
+                tune.id,
+                engine.as_str()
+            )));
+        }
+        Ok(tune.clone())
+    }
+}
+
 /// Compiled recipe catalog (`strixd.catalog.v1`, or v2
 /// `strixd.catalog.v2`): the `JSON` document the sibling
 /// `strixd-recipes` repo builds from its `TOML` recipes
@@ -1182,25 +1605,100 @@ impl Recipe {
 /// from each `Recipe`'s primary artifact inside the configured
 /// `Tier Store` at boot. The v2 document additionally carries the
 /// `Tune` forever-library; v1 documents parse with `tunes` empty.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// `strixd.recipe.v1` entries (dual-publish) are normalized on
+/// read into a slim `Recipe` plus an in-memory legacy tune;
+/// `strixd.recipe.v2` entries are already slim.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecipeCatalog {
     pub schema: String,
     #[serde(default)]
     pub recipes: Vec<Recipe>,
     #[serde(default)]
     pub tunes: Vec<Tune>,
+    /// Legacy v1 tune fields by recipe id (in-memory only, never
+    /// serialized).
+    #[serde(skip)]
+    legacy: std::collections::HashMap<String, LegacyRecipeTune>,
 }
 
 impl RecipeCatalog {
     /// Parses `strixd.catalog.v1` or `strixd.catalog.v2` `JSON`
     /// text and validates every entry (schema, duplicate ids,
-    /// per-`Recipe`/`Tune` invariants, `tune_ref` resolution).
+    /// per-`Recipe`/`Tune` invariants, legacy `tune_ref`
+    /// resolution).
     pub fn from_json(raw: &str) -> Result<Self, CoreError> {
-        let catalog: Self = serde_json::from_str(raw)
+        let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|error| CoreError::CatalogParse(error.to_string()))?;
+        let catalog = Self::from_value(&value)?;
         catalog.validate()?;
         Ok(catalog)
+    }
+
+    fn from_value(value: &serde_json::Value) -> Result<Self, CoreError> {
+        let parse_error = |detail: String| CoreError::CatalogParse(detail);
+        let object = value
+            .as_object()
+            .ok_or_else(|| parse_error("catalog must be a JSON object".to_string()))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "schema" | "recipes" | "tunes") {
+                return Err(parse_error(format!(
+                    "unknown field `{key}`, expected one of `schema`, `recipes`, `tunes`"
+                )));
+            }
+        }
+        let schema = object
+            .get("schema")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| parse_error("catalog missing string field `schema`".to_string()))?
+            .to_string();
+        let mut recipes = Vec::new();
+        let mut legacy = std::collections::HashMap::new();
+        if let Some(raw_recipes) = object.get("recipes") {
+            let raw_recipes = raw_recipes
+                .as_array()
+                .ok_or_else(|| parse_error("catalog `recipes` must be an array".to_string()))?;
+            for raw_recipe in raw_recipes {
+                let recipe_schema = raw_recipe
+                    .get("schema")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if recipe_schema == RECIPE_SCHEMA_V1 {
+                    let legacy_recipe: LegacyRecipeV1 = serde_json::from_value(raw_recipe.clone())
+                        .map_err(|error| parse_error(error.to_string()))?;
+                    let (recipe, legacy_tune) = legacy_recipe.normalize()?;
+                    legacy.insert(recipe.id.clone(), legacy_tune);
+                    recipes.push(recipe);
+                } else {
+                    if let Some(map) = raw_recipe.as_object() {
+                        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                        reject_tune_keys_at_recipe_top_level(
+                            &format!(
+                                "recipe {}",
+                                map.get("id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("<unknown>")
+                            ),
+                            &keys,
+                        )?;
+                    }
+                    let recipe: Recipe = serde_json::from_value(raw_recipe.clone())
+                        .map_err(|error| parse_error(error.to_string()))?;
+                    recipes.push(recipe);
+                }
+            }
+        }
+        let tunes: Vec<Tune> = match object.get("tunes") {
+            None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| parse_error(error.to_string()))?,
+        };
+        Ok(Self {
+            schema,
+            recipes,
+            tunes,
+            legacy,
+        })
     }
 
     /// Loads a catalog from `path`.
@@ -1279,58 +1777,44 @@ impl RecipeCatalog {
         Self::from_json(&raw)
     }
 
-    /// Resolves `recipe.tune_ref` to its catalog `Tune`, when the
-    /// `Recipe` carries one and it exists in this catalog.
+    /// Resolves a catalog `Tune` by id.
     #[must_use]
-    pub fn tune_for(&self, recipe: &Recipe) -> Option<&Tune> {
-        let tune_ref = recipe.tune_ref.as_deref()?;
-        self.tunes.iter().find(|tune| tune.id == tune_ref)
+    pub fn tune_by_id(&self, id: &str) -> Option<&Tune> {
+        self.tunes.iter().find(|tune| tune.id == id)
     }
 
-    /// The `Tune` a launch under `recipe` runs with (S-26 Phase 1
-    /// reader API; adapters still consume the `Recipe` fields).
-    ///
-    /// When `recipe.tune_ref` is set, returns a clone of the bound
-    /// catalog `Tune` (erroring defensively if it does not resolve,
-    /// though `validate` already guarantees resolution). Otherwise
-    /// synthesizes the legacy tune from the `Recipe` fields
-    /// verbatim: `id` is the recipe id with `/` replaced by `-`
-    /// (the sibling slug rule — dots and underscores are kept, so
-    /// `crucible-strix-halo/deepseek-v4.1-flash-exl3` becomes
-    /// `crucible-strix-halo-deepseek-v4.1-flash-exl3`), `name` and
-    /// `context_length` copied, `engine: None`, `launch` copied
-    /// (`sentinel` defaulting `false`), toggles `false`.
-    /// Synthesized ids are not catalog `Tune`s, so two recipe ids
-    /// differing only in `/` vs `-` colliding after slugging is
-    /// harmless here.
-    pub fn effective_tune(&self, recipe: &Recipe) -> Result<Tune, CoreError> {
-        if let Some(tune_ref) = &recipe.tune_ref {
-            return self.tune_for(recipe).cloned().ok_or_else(|| {
-                validation(format!(
-                    "recipe {} tune_ref {tune_ref:?} does not resolve to a tune id in catalog",
-                    recipe.id
-                ))
-            });
+    /// Builds a resolver over this catalog's tunes and legacy v1
+    /// recipe fields (cheap clone for the gateway worker).
+    #[must_use]
+    pub fn tune_resolver(&self) -> TuneResolver {
+        TuneResolver {
+            tunes: self
+                .tunes
+                .iter()
+                .map(|tune| (tune.id.clone(), tune.clone()))
+                .collect(),
+            legacy: self.legacy.clone(),
         }
-        let tune = Tune {
-            schema: TUNE_SCHEMA.to_string(),
-            id: recipe.id.replace('/', "-"),
-            name: recipe.name.clone(),
-            engine: None,
-            context_length: recipe.context_length,
-            launch: TuneLaunch {
-                extra_args: recipe.launch.extra_args.clone(),
-                sentinel: recipe.launch.sentinel.unwrap_or(false),
-            },
-            vision: false,
-            speculation: false,
-            enable_thinking: false,
-        };
-        // `Recipe::validate` accepts ids that the Tune id grammar
-        // rejects (e.g. uppercase letters); never hand back a
-        // synthesized tune that `Tune::validate` would refuse.
-        tune.validate()?;
-        Ok(tune)
+    }
+
+    /// Resolves the effective tune for `assignment` against this
+    /// catalog (S-27 read contract): looks up its recipe and
+    /// delegates to [`TuneResolver::effective_tune`].
+    pub fn effective_tune_for_assignment(
+        &self,
+        assignment: &Assignment,
+    ) -> Result<EffectiveTune, CoreError> {
+        let recipe = self
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == assignment.recipe_id)
+            .ok_or_else(|| {
+                validation(format!(
+                    "assignment {} recipe {} not found in catalog",
+                    assignment.name, assignment.recipe_id
+                ))
+            })?;
+        self.tune_resolver().effective_tune(recipe, assignment)
     }
 
     /// Checks the invariants a recipe catalog must satisfy.
@@ -1339,7 +1823,7 @@ impl RecipeCatalog {
     /// non-empty `tunes` list (an empty one is a broken v2
     /// artifact); `strixd.catalog.v1` must carry no tunes (a v1
     /// file with tune entries is a schema mismatch). Cross-checks:
-    /// duplicate tune ids are refused, every `Recipe.tune_ref`
+    /// duplicate tune ids are refused, every legacy `tune_ref`
     /// must resolve, and a bound tune declaring `engine: Some(e)`
     /// must agree with its recipe's engine — a core-only stricter
     /// rule (the sibling validator does not check this): `None`
@@ -1389,7 +1873,15 @@ impl RecipeCatalog {
                     recipe.id
                 )));
             }
-            if let Some(tune_ref) = &recipe.tune_ref {
+            if self.schema == CATALOG_SCHEMA && !self.legacy.contains_key(&recipe.id) {
+                return Err(validation(format!(
+                    "catalog schema `{CATALOG_SCHEMA}` recipes must be `{RECIPE_SCHEMA_V1}`; slim `{RECIPE_SCHEMA}` recipes require `{CATALOG_V2_SCHEMA}` (recipe {})",
+                    recipe.id
+                )));
+            }
+            if let Some(legacy) = self.legacy.get(&recipe.id)
+                && let Some(tune_ref) = &legacy.tune_ref
+            {
                 let tune = self.tunes.iter().find(|tune| &tune.id == tune_ref);
                 match tune {
                     None => {
@@ -1414,7 +1906,24 @@ impl RecipeCatalog {
                 }
             }
         }
+        for recipe_id in self.legacy.keys() {
+            if !seen_ids.contains(recipe_id.as_str()) {
+                return Err(validation(format!(
+                    "legacy recipe fields for unknown recipe id: {recipe_id}"
+                )));
+            }
+        }
         Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for RecipeCatalog {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_value(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1639,10 +2148,12 @@ impl Slot {
 pub struct Assignment {
     pub name: String,
     pub recipe_id: String,
-    /// `Tune` id bound at this site (S-26 contract, ADR-0005 Q3):
+    /// `Tune` id bound at this site (S-26/S-27, ADR-0005 Q3):
     /// shape-only here (`^[a-z0-9][a-z0-9._-]*$`); resolution and
-    /// existence are the file catalog's job, applied by S-26. `None`
-    /// during migration means the legacy tune.
+    /// existence are the file catalog's job (S-26). `None` is only
+    /// valid for a normalized legacy v1 recipe (its own fields
+    /// synthesize the legacy tune); a slim v2 recipe requires a
+    /// bound `strixd.tune.v1` Tune.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tune_ref: Option<String>,
     /// Per-`Assignment` launch mode override; `None` = the
@@ -1658,6 +2169,11 @@ pub struct Assignment {
     /// carries no semantics yet (ADR-0005 Q3 assigns none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
+    /// Sparse per-`Assignment` `Tune` overrides (S-27, ADR-0005
+    /// Q4): closed `Tune`-field key set, replace-whole-vector for
+    /// `launch.extra_args`. Empty = inherit the bound `Tune`.
+    #[serde(default, skip_serializing_if = "TuneOverrides::is_empty")]
+    pub overrides: TuneOverrides,
 }
 
 impl Assignment {
@@ -1690,15 +2206,16 @@ impl Assignment {
                 self.name
             )));
         }
+        self.overrides
+            .validate(&format!("assignment {}", self.name))?;
         Ok(())
     }
 }
 
 /// Hand-checked `^[a-z0-9][a-z0-9._-]*$` tune-id shape (S-26
 /// contract; no regex dependency in core). Shared by
-/// `Assignment.tune_ref`, `Recipe.tune_ref`, and `Tune.id`. Shape
-/// only: whether the named `Tune` exists is the file catalog's
-/// resolution job.
+/// `Assignment.tune_ref` and `Tune.id`. Shape only: whether the
+/// named `Tune` exists is the file catalog's resolution job.
 pub(crate) fn is_valid_tune_id(value: &str) -> bool {
     let mut bytes = value.bytes();
     match bytes.next() {
@@ -1882,18 +2399,14 @@ nvme_tier_dir = "/opt/strixd/nvme-tier"
 "#;
 
     const LIBOSMOS_RECIPE_TOML: &str = r#"
-schema = "strixd.recipe.v1"
+schema = "strixd.recipe.v2"
 id = "libosmos/muse-glimmer-1.5"
 name = "Meta Muse-Glimmer-1.5-30B (libosmos)"
 engine = "libosmos"
-context_length = 1048576
 
 [memory]
 estimated_ram_gib = 23.1
 min_host_ram_gib = 32
-
-[launch]
-extra_args = ["--dflash2"]
 
 [[artifacts]]
 kind = "weights"
@@ -1902,18 +2415,14 @@ source = "hf://mrsirg97-rgb/osmos-packs/muse-glimmer-1.5"
 "#;
 
     const CRUCIBLE_RECIPE_TOML: &str = r#"
-schema = "strixd.recipe.v1"
+schema = "strixd.recipe.v2"
 id = "crucible-strix-halo/qwen4-exl3"
 name = "Qwen4 EXL3 (crucible-strix-halo)"
 engine = "crucible-strix-halo"
-context_length = 262144
 
 [memory]
 estimated_ram_gib = 28.0
 min_host_ram_gib = 64
-
-[launch]
-extra_args = ["--speculative"]
 
 [[artifacts]]
 kind = "weights"
@@ -1959,11 +2468,10 @@ source = "local://crucible-kv/qwen4-exl3"
 
     fn recipe_toml_with_all_revisions() -> String {
         r#"
-schema = "strixd.recipe.v1"
+schema = "strixd.recipe.v2"
 id = "libosmos/muse-glimmer-1.5"
 name = "Meta Muse-Glimmer-1.5-30B (libosmos)"
 engine = "libosmos"
-context_length = 1048576
 revision = "4.05bpw_h6_ng6"
 
 [memory]
@@ -2253,25 +2761,29 @@ revision = "art/1.0"
     #[test]
     fn recipe_parses_libosmos_fixture() {
         let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        assert_eq!(recipe.schema, RECIPE_SCHEMA);
         assert_eq!(recipe.engine, Engine::Libosmos);
         assert_eq!(recipe.engine.as_str(), "libosmos");
-        assert_eq!(recipe.context_length, 1_048_576);
         assert_eq!(recipe.artifacts.len(), 1);
         assert_eq!(recipe.artifacts[0].tier, ArtifactTier::ModelDir);
-        assert_eq!(recipe.launch.extra_args, ["--dflash2"]);
-        // S-04: absent sentinel is off (`None`) and omitted when
-        // serialized.
-        assert_eq!(recipe.launch.sentinel, None);
-        let serialized = serde_json::to_string(&recipe.launch).expect("serialize launch");
-        assert!(!serialized.contains("sentinel"), "got {serialized}");
+        // S-26 slim break: a Recipe serializes file facts only, no
+        // tune fields.
+        let serialized = serde_json::to_string(&recipe).expect("serialize recipe");
+        for forbidden in ["context_length", "launch", "tune_ref"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "slim Recipe must not serialize {forbidden}: {serialized}"
+            );
+        }
     }
 
     #[test]
-    fn recipe_validate_rejects_universal_managed_flags_in_extra_args() {
+    fn tune_validate_rejects_universal_managed_flags_in_extra_args() {
         // S-07 save-time screen: every universal managed flag, in
         // every spelling, is rejected naming the declared flag and
-        // the universal owner.
-        let base = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        // the universal owner. The screen moved with the field from
+        // Recipe to Tune (S-26).
+        let base = sample_tune();
         for (extra_args, declared) in [
             (vec!["--host"], "--host"),
             (vec!["--port=9999"], "--port"),
@@ -2285,11 +2797,9 @@ revision = "art/1.0"
             (vec!["-m=/tmp/m.gguf"], "-m"),
             (vec!["-c4096"], "-c"),
         ] {
-            let mut recipe = base.clone();
-            recipe.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
-            let err = recipe
-                .validate()
-                .expect_err("managed flag must be rejected");
+            let mut tune = base.clone();
+            tune.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
+            let err = tune.validate().expect_err("managed flag must be rejected");
             let message = err.to_string();
             assert!(
                 message.contains(declared) && message.contains("universal managed set"),
@@ -2303,11 +2813,11 @@ revision = "art/1.0"
     }
 
     #[test]
-    fn recipe_validate_passes_non_managed_and_post_terminator_extra_args() {
+    fn tune_validate_passes_non_managed_and_post_terminator_extra_args() {
         // S-07: non-owned flags (the sibling catalog's are among
         // them), near-miss names, case variants, malformed tokens,
         // and anything after a bare `--` pass the save-time screen.
-        let base = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("valid recipe");
+        let base = sample_tune();
         for extra_args in [
             vec!["--speculative"],
             vec!["--dflash2"],
@@ -2317,10 +2827,9 @@ revision = "art/1.0"
             vec!["=x", "-", "--=x"],
             vec!["--", "--port", "-p8080"],
         ] {
-            let mut recipe = base.clone();
-            recipe.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
-            recipe
-                .validate()
+            let mut tune = base.clone();
+            tune.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
+            tune.validate()
                 .unwrap_or_else(|err| panic!("extra_args {extra_args:?} must pass, got {err}"));
         }
     }
@@ -2368,16 +2877,23 @@ revision = "art/1.0"
     }
 
     #[test]
-    fn recipe_launch_sentinel_parses_when_present() {
-        // S-04: `launch.sentinel` is additive in core; the sibling
-        // recipes validator mirror is tracked in docs/NOTES.md.
-        let raw = LIBOSMOS_RECIPE_TOML.replace(
-            "extra_args = [\"--dflash2\"]",
-            "extra_args = [\"--dflash2\"]\nsentinel = true",
-        );
-        let recipe = Recipe::from_toml(&raw).expect("valid recipe");
-        assert_eq!(recipe.launch.sentinel, Some(true));
-        recipe.validate().expect("sentinel recipe validates");
+    fn tune_launch_sentinel_parses_when_present() {
+        // S-04/S-26: `launch.sentinel` moved to the Tune.
+        let raw = r#"
+schema = "strixd.tune.v1"
+id = "gufo-sentinel"
+name = "Sentinel Tune"
+context_length = 32768
+
+[launch]
+extra_args = ["--dflash2"]
+sentinel = true
+"#;
+        let tune = Tune::from_toml(raw).expect("valid tune");
+        assert!(tune.launch.sentinel);
+        tune.validate().expect("sentinel tune validates");
+        let json = serde_json::to_string(&tune).expect("serialize tune");
+        assert!(json.contains("\"sentinel\":true"), "got {json}");
     }
 
     #[test]
@@ -2390,9 +2906,66 @@ revision = "art/1.0"
     }
 
     #[test]
-    fn recipe_rejects_wrong_schema() {
-        let raw = LIBOSMOS_RECIPE_TOML.replace("strixd.recipe.v1", "strixd.recipe.v2");
-        assert!(Recipe::from_toml(&raw).is_err());
+    fn recipe_rejects_legacy_v1_schema() {
+        // S-26 slim break: the TOML reader accepts the slim v2 shape
+        // only; a v1 Recipe is normalized by the catalog reader only.
+        let raw = LIBOSMOS_RECIPE_TOML.replace("strixd.recipe.v2", "strixd.recipe.v1");
+        let err = Recipe::from_toml(&raw).expect_err("v1 TOML must be rejected");
+        assert!(
+            err.to_string().contains("strixd.recipe.v2"),
+            "error names the current schema: {err}"
+        );
+    }
+
+    #[test]
+    fn recipe_v2_rejects_tune_keys_at_top_level_naming_replacement() {
+        let inject = |key: &str, value: &str| {
+            LIBOSMOS_RECIPE_TOML.replace(
+                "engine = \"libosmos\"",
+                &format!("engine = \"libosmos\"\n{key} = {value}"),
+            )
+        };
+        for (key, value) in [
+            ("context_length", "4096"),
+            ("launch", "{ extra_args = [] }"),
+            ("tune_ref", "\"gufo-default-chat\""),
+            ("speculation", "true"),
+            ("enable_thinking", "true"),
+        ] {
+            let raw = inject(key, value);
+            let err = Recipe::from_toml(&raw)
+                .expect_err(&format!("tune key {key} at recipe top level must fail"));
+            let message = err.to_string();
+            assert!(
+                message.contains(key) && message.contains("strixd.tune.v1"),
+                "error for {key} must name the key and strixd.tune.v1 replacement: {message}"
+            );
+        }
+        // Same rejection through the catalog JSON reader.
+        let catalog = r#"{
+  "recipes": [{
+    "schema": "strixd.recipe.v2",
+    "id": "libosmos/muse-glimmer-1.5",
+    "name": "Meta Muse-Glimmer-1.5-30B (libosmos)",
+    "engine": "libosmos",
+    "context_length": 4096,
+    "memory": {"estimated_ram_gib": 23.1, "min_host_ram_gib": 32},
+    "artifacts": [{"kind": "weights", "tier": "model_dir", "source": "hf://example/model"}]
+  }],
+  "schema": "strixd.catalog.v2",
+  "tunes": [{
+    "schema": "strixd.tune.v1",
+    "id": "gufo-default-chat",
+    "name": "Default",
+    "context_length": 4096
+  }]
+}"#;
+        let err = RecipeCatalog::from_json(catalog).expect_err("tune key in v2 recipe must fail");
+        assert!(
+            err.to_string().contains("context_length")
+                && err.to_string().contains("strixd.tune.v1"),
+            "catalog error must name the key and replacement: {err}"
+        );
     }
 
     #[test]
@@ -2402,12 +2975,9 @@ revision = "art/1.0"
     }
 
     #[test]
-    fn recipe_rejects_empty_artifacts_and_zero_context() {
+    fn recipe_rejects_empty_artifacts() {
         let no_artifacts = LIBOSMOS_RECIPE_TOML
-            .replace(
-                "[memory]\n",
-                "artifacts = []\n\n[memory]\n",
-            )
+            .replace("[memory]\n", "artifacts = []\n\n[memory]\n")
             .replace(
                 "\n[[artifacts]]\nkind = \"weights\"\ntier = \"model_dir\"\nsource = \"hf://mrsirg97-rgb/osmos-packs/muse-glimmer-1.5\"\n",
                 "\n",
@@ -2418,8 +2988,6 @@ revision = "art/1.0"
                 .contains("recipe artifacts must not be empty"),
             "unexpected error: {err}"
         );
-        let zero_context = LIBOSMOS_RECIPE_TOML.replace("1048576", "0");
-        assert!(Recipe::from_toml(&zero_context).is_err());
     }
 
     #[test]
@@ -2457,11 +3025,10 @@ revision = "art/1.0"
         let sha = sample_sha256();
         let raw = format!(
             r#"
-schema = "strixd.recipe.v1"
+schema = "strixd.recipe.v2"
 id = "libosmos/muse-glimmer-1.5"
 name = "Meta Muse-Glimmer-1.5-30B (libosmos)"
 engine = "libosmos"
-context_length = 1048576
 sha256 = "{sha}"
 
 [memory]
@@ -2774,8 +3341,8 @@ sha256 = "{sha}"
         ];
         for value in invalid {
             let raw = LIBOSMOS_RECIPE_TOML.replace(
-                "context_length = 1048576",
-                &format!("context_length = 1048576\nrevision = \"{value}\""),
+                "engine = \"libosmos\"",
+                &format!("engine = \"libosmos\"\nrevision = \"{value}\""),
             );
             let err =
                 Recipe::from_toml(&raw).expect_err(&format!("revision {value:?} should fail"));
@@ -3130,6 +3697,7 @@ sha256 = "{sha}"
             execution_mode: Some(ExecutionMode::Container),
             pinned: true,
             priority: Some(-7),
+            overrides: TuneOverrides::default(),
         };
         assert!(assignment.validate().is_ok());
         let mut bad = assignment.clone();
@@ -3218,6 +3786,7 @@ sha256 = "{sha}"
             schema: CATALOG_SCHEMA.to_string(),
             recipes: vec![one.recipes[0].clone(), one.recipes[0].clone()],
             tunes: Vec::new(),
+            legacy: std::collections::HashMap::new(),
         };
         assert!(duplicated.validate().is_err(), "duplicate ids must fail");
 
@@ -3401,18 +3970,44 @@ vision = true
         assert!(tune.speculation);
     }
 
-    #[test]
-    fn recipe_tune_ref_pattern() {
-        let catalog = RecipeCatalog::from_json(CATALOG_JSON).expect("valid catalog");
-        let recipe = &catalog.recipes[0];
-        assert_eq!(recipe.tune_ref, None);
-        let mut ok = recipe.clone();
-        ok.tune_ref = Some("ok.tune-1_x".to_string());
-        assert!(ok.validate().is_ok());
-        for bad_ref in ["", "Bad Tune", "-leading-dash", ".dot", "a/b", "UPPER"] {
-            let mut bad = recipe.clone();
-            bad.tune_ref = Some(bad_ref.to_string());
-            assert!(bad.validate().is_err(), "tune_ref {bad_ref:?} must fail");
+    /// Fixture modeled on the slim-break sibling
+    /// `dist/catalog-v2.json`: slim `strixd.recipe.v2` Recipe plus
+    /// its `strixd.tune.v1` Tune.
+    const CATALOG_V2_SLIM_JSON: &str = r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "revision": "4.05bpw_h6_ng6", "source": "hf://turboderp/Qwen3.8-Flash-Next-exl3", "tier": "model_dir"}
+      ],
+      "engine": "crucible-strix-halo",
+      "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
+      "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "revision": "4.05bpw_h6_ng6",
+      "schema": "strixd.recipe.v2"
+    }
+  ],
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 524288,
+      "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
+      "launch": {"extra_args": ["--speculative"], "sentinel": false},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "schema": "strixd.tune.v1"
+    }
+  ]
+}"#;
+
+    fn assignment_for(recipe_id: &str, tune_ref: Option<&str>) -> Assignment {
+        Assignment {
+            name: "chat".to_string(),
+            recipe_id: recipe_id.to_string(),
+            tune_ref: tune_ref.map(ToString::to_string),
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
         }
     }
 
@@ -3424,6 +4019,22 @@ vision = true
         assert_eq!(
             v2.tunes[0].id,
             "crucible-strix-halo-flash-next-exl3-4.05bpw"
+        );
+
+        // Slim v2 recipe in a v2 catalog parses with no legacy fields.
+        let slim = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("valid slim v2 catalog");
+        assert_eq!(slim.schema, CATALOG_V2_SCHEMA);
+        assert_eq!(slim.recipes.len(), 1);
+        assert_eq!(slim.recipes[0].schema, RECIPE_SCHEMA);
+        assert_eq!(slim.tunes.len(), 1);
+        assert!(
+            RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON)
+                .expect("valid slim v2")
+                .effective_tune_for_assignment(&assignment_for(
+                    "crucible-strix-halo/flash-next-exl3-4.05bpw",
+                    Some("crucible-strix-halo-flash-next-exl3-4.05bpw"),
+                ))
+                .is_ok()
         );
 
         let v1 = RecipeCatalog::from_json(CATALOG_JSON).expect("valid v1 catalog");
@@ -3444,24 +4055,32 @@ vision = true
             dup_tunes.validate().is_err(),
             "duplicate tune ids must fail"
         );
+        // A v1 catalog cannot carry a slim v2 recipe.
+        let slim_as_v1 = CATALOG_V2_SLIM_JSON.replace("strixd.catalog.v2", "strixd.catalog.v1");
+        assert!(
+            RecipeCatalog::from_json(&slim_as_v1).is_err(),
+            "v1 catalog with a slim recipe must fail"
+        );
     }
 
     #[test]
-    fn catalog_tune_ref_resolution_and_engine_coherence() {
+    fn catalog_legacy_tune_ref_resolution_and_engine_coherence() {
         let mut catalog = RecipeCatalog::from_json(CATALOG_V2_JSON).expect("valid v2 catalog");
         // Bound-but-matching engine is fine; dangling refs are not.
-        catalog.recipes[0].tune_ref = Some(catalog.tunes[0].id.clone());
+        catalog
+            .legacy
+            .get_mut("crucible-strix-halo/flash-next-exl3-4.05bpw")
+            .expect("legacy entry")
+            .tune_ref = Some(catalog.tunes[0].id.clone());
         catalog.tunes[0].engine = Some(Engine::CrucibleStrixHalo);
         assert!(catalog.validate().is_ok(), "matching binding validates");
-        assert_eq!(
-            catalog
-                .tune_for(&catalog.recipes[0])
-                .map(|tune| tune.id.as_str()),
-            Some("crucible-strix-halo-flash-next-exl3-4.05bpw")
-        );
 
         let mut dangling = catalog.clone();
-        dangling.recipes[0].tune_ref = Some("missing-tune".to_string());
+        dangling
+            .legacy
+            .get_mut("crucible-strix-halo/flash-next-exl3-4.05bpw")
+            .expect("legacy entry")
+            .tune_ref = Some("missing-tune".to_string());
         assert!(dangling.validate().is_err(), "dangling tune_ref must fail");
 
         // Core-only stricter rule: `Some(engine)` constrains the
@@ -3478,11 +4097,30 @@ vision = true
     }
 
     #[test]
+    fn catalog_rejects_malformed_legacy_v1_recipe() {
+        let bad_context = CATALOG_JSON.replace("524288", "0");
+        assert!(RecipeCatalog::from_json(&bad_context).is_err());
+        let bad_args = CATALOG_JSON.replace("\"--speculative\"", "\"--port=9999\"");
+        assert!(
+            RecipeCatalog::from_json(&bad_args).is_err(),
+            "legacy launch.extra_args keeps the S-07 save-time screen"
+        );
+        let bad_tune_ref = CATALOG_JSON.replace(
+            "\"schema\": \"strixd.recipe.v1\"",
+            "\"schema\": \"strixd.recipe.v1\", \"tune_ref\": \"Bad Tune\"",
+        );
+        assert!(RecipeCatalog::from_json(&bad_tune_ref).is_err());
+    }
+
+    #[test]
     fn effective_tune_synthesizes_legacy_fields_and_slug() {
         let catalog = RecipeCatalog::from_json(CATALOG_JSON).expect("valid v1 catalog");
         let recipe = &catalog.recipes[0];
-        assert_eq!(catalog.tune_for(recipe), None);
-        let synthesized = catalog.effective_tune(recipe).expect("synthesized tune");
+        let assignment = assignment_for(&recipe.id, None);
+        let effective = catalog
+            .effective_tune_for_assignment(&assignment)
+            .expect("synthesized tune");
+        let synthesized = &effective.tune;
         // Slug rule: `/` -> `-` only; dots kept (sibling filenames).
         assert_eq!(
             synthesized.id,
@@ -3491,42 +4129,250 @@ vision = true
         assert_eq!(synthesized.schema, TUNE_SCHEMA);
         assert_eq!(synthesized.name, recipe.name);
         assert_eq!(synthesized.engine, None);
-        assert_eq!(synthesized.context_length, recipe.context_length);
-        assert_eq!(synthesized.launch.extra_args, recipe.launch.extra_args);
+        assert_eq!(synthesized.context_length, 524_288);
+        assert_eq!(synthesized.launch.extra_args, ["--speculative"]);
         assert!(!synthesized.launch.sentinel);
         assert!(!synthesized.vision && !synthesized.speculation && !synthesized.enable_thinking);
+        assert_eq!(effective.sources.context_length, TuneSource::LegacyRecipe);
+        assert_eq!(effective.sources.extra_args, TuneSource::LegacyRecipe);
+        assert_eq!(effective.sources.sentinel, TuneSource::LegacyRecipe);
+        assert_eq!(effective.sources.vision, TuneSource::Default);
+        assert_eq!(effective.sources.speculation, TuneSource::Default);
+        assert_eq!(effective.sources.enable_thinking, TuneSource::Default);
+        assert!(!effective.restart_required);
 
-        // Underscores and later slashes slug the same way.
-        let mut other = recipe.clone();
-        other.id = "libosmos/osmos15b-q8_0".to_string();
-        other.launch.sentinel = Some(true);
-        let synthesized = catalog.effective_tune(&other).expect("synthesized tune");
-        assert_eq!(synthesized.id, "libosmos-osmos15b-q8_0");
-        assert!(synthesized.launch.sentinel);
-
-        // Bound tune_ref resolves to a clone of the catalog tune;
+        // Bound tune_ref resolves to the catalog tune (source tune);
         // an unresolvable ref errors defensively.
-        let mut v2 = RecipeCatalog::from_json(CATALOG_V2_JSON).expect("valid v2 catalog");
-        v2.recipes[0].tune_ref = Some(v2.tunes[0].id.clone());
-        let bound = v2.effective_tune(&v2.recipes[0]).expect("bound tune");
-        assert_eq!(bound, v2.tunes[0]);
-        let mut dangling = recipe.clone();
-        dangling.tune_ref = Some("missing-tune".to_string());
-        assert!(catalog.effective_tune(&dangling).is_err());
+        let v2 = RecipeCatalog::from_json(CATALOG_V2_JSON).expect("valid v2 catalog");
+        let bound_assignment = assignment_for(&v2.recipes[0].id, Some(&v2.tunes[0].id));
+        let bound = v2
+            .effective_tune_for_assignment(&bound_assignment)
+            .expect("bound tune");
+        assert_eq!(bound.tune, v2.tunes[0]);
+        assert_eq!(bound.sources.context_length, TuneSource::Tune);
+        assert_eq!(bound.sources.enable_thinking, TuneSource::Tune);
+        let dangling_assignment = assignment_for(&v2.recipes[0].id, Some("missing-tune"));
+        assert!(
+            v2.effective_tune_for_assignment(&dangling_assignment)
+                .is_err()
+        );
 
         // A recipe id that `Recipe::validate` accepts but whose
         // slugged Tune id is invalid (uppercase) must error rather
         // than return a Tune that `Tune::validate` refuses.
-        let mut upper = recipe.clone();
-        upper.id = "Libosmos/Muse".to_string();
-        assert!(upper.validate().is_ok(), "recipe id itself is accepted");
-        let err = catalog
-            .effective_tune(&upper)
+        let mut catalog_upper = catalog.clone();
+        catalog_upper.recipes[0].id = "Libosmos/Muse".to_string();
+        let legacy_entry = catalog_upper
+            .legacy
+            .remove("crucible-strix-halo/flash-next-exl3-4.05bpw")
+            .expect("legacy entry");
+        catalog_upper
+            .legacy
+            .insert("Libosmos/Muse".to_string(), legacy_entry);
+        let upper_assignment = assignment_for("Libosmos/Muse", None);
+        let err = catalog_upper
+            .effective_tune_for_assignment(&upper_assignment)
             .expect_err("synthesized tune must validate");
         assert!(
             err.to_string().contains("tune id"),
             "names the tune id rule: {err}"
         );
+    }
+
+    #[test]
+    fn effective_tune_slim_recipe_requires_tune_ref() {
+        let catalog = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("slim catalog");
+        let recipe_id = &catalog.recipes[0].id;
+        let unbound = assignment_for(recipe_id, None);
+        let err = catalog
+            .effective_tune_for_assignment(&unbound)
+            .expect_err("slim recipe without tune_ref must fail");
+        assert!(
+            err.to_string().contains("tune_ref") && err.to_string().contains("strixd.tune.v1"),
+            "error names the required tune binding: {err}"
+        );
+        // Engine-constrained tune must agree with the recipe.
+        let mut constrained = catalog.clone();
+        constrained.tunes[0].engine = Some(Engine::LlamaCpp);
+        let bound = assignment_for(recipe_id, Some(&constrained.tunes[0].id));
+        assert!(
+            constrained.effective_tune_for_assignment(&bound).is_err(),
+            "engine mismatch must fail resolution"
+        );
+    }
+
+    #[test]
+    fn effective_tune_sparse_overrides_sources_and_restart_marker() {
+        let catalog = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("slim catalog");
+        let recipe_id = catalog.recipes[0].id.clone();
+        let tune_id = catalog.tunes[0].id.clone();
+        let base_assignment = assignment_for(&recipe_id, Some(&tune_id));
+        let base = catalog
+            .effective_tune_for_assignment(&base_assignment)
+            .expect("base effective tune");
+        assert_eq!(base.tune.context_length, 524_288);
+        assert_eq!(base.tune.launch.extra_args, ["--speculative"]);
+
+        // Thinking-only override: differs only there, live-apply (no
+        // restart marker), provenance assignment on that key only.
+        let mut thinking = base_assignment.clone();
+        thinking.overrides.enable_thinking = Some(true);
+        let effective = catalog
+            .effective_tune_for_assignment(&thinking)
+            .expect("thinking override");
+        assert!(effective.tune.enable_thinking);
+        assert_eq!(effective.tune.context_length, base.tune.context_length);
+        assert_eq!(effective.tune.launch, base.tune.launch);
+        assert_eq!(effective.tune.vision, base.tune.vision);
+        assert_eq!(effective.tune.speculation, base.tune.speculation);
+        assert_eq!(effective.sources.enable_thinking, TuneSource::Assignment);
+        assert_eq!(effective.sources.context_length, TuneSource::Tune);
+        assert_eq!(effective.sources.extra_args, TuneSource::Tune);
+        assert_eq!(effective.sources.sentinel, TuneSource::Tune);
+        assert_eq!(effective.sources.vision, TuneSource::Tune);
+        assert_eq!(effective.sources.speculation, TuneSource::Tune);
+        assert!(!effective.restart_required);
+        assert_eq!(effective.restart_required_keys, Vec::<&str>::new());
+
+        // Context override: restart-required marker names the key.
+        let mut ctx = base_assignment.clone();
+        ctx.overrides.context_length = Some(131_072);
+        let effective = catalog
+            .effective_tune_for_assignment(&ctx)
+            .expect("ctx override");
+        assert_eq!(effective.tune.context_length, 131_072);
+        assert_eq!(effective.tune.launch, base.tune.launch);
+        assert_eq!(effective.sources.context_length, TuneSource::Assignment);
+        assert!(effective.restart_required);
+        assert_eq!(effective.restart_required_keys, vec!["context_length"]);
+
+        // extra_args override replaces the whole vector (never a
+        // token merge), sentinel stays from the tune.
+        let mut args = base_assignment.clone();
+        args.overrides.launch = Some(TuneLaunchOverrides {
+            extra_args: Some(vec!["--flash-attn".to_string()]),
+            sentinel: None,
+        });
+        let effective = catalog
+            .effective_tune_for_assignment(&args)
+            .expect("extra_args override");
+        assert_eq!(effective.tune.launch.extra_args, ["--flash-attn"]);
+        assert!(!effective.tune.launch.sentinel);
+        assert_eq!(effective.sources.extra_args, TuneSource::Assignment);
+        assert_eq!(effective.sources.sentinel, TuneSource::Tune);
+        assert_eq!(effective.restart_required_keys, vec!["extra_args"]);
+
+        // Serialized read contract is flat Tune fields + sources +
+        // restart marker.
+        let json = serde_json::to_value(&effective).expect("effective tune serializes");
+        assert_eq!(json["context_length"], 524_288);
+        assert_eq!(json["sources"]["extra_args"], "assignment");
+        assert_eq!(json["sources"]["sentinel"], "tune");
+        assert_eq!(json["restart_required"], true);
+        assert_eq!(
+            json["restart_required_keys"],
+            serde_json::json!(["extra_args"])
+        );
+    }
+
+    #[test]
+    fn tune_overrides_closed_set_and_validation() {
+        // Unknown override keys are refused naming the Tune owner.
+        for raw in [
+            r#"{"bogus":1}"#,
+            r#"{"id":"x"}"#,
+            r#"{"schema":"strixd.tune.v1"}"#,
+            r#"{"engine":"gufo"}"#,
+            r#"{"name":"x"}"#,
+        ] {
+            let err = TuneOverrides::from_json(raw).expect_err("unknown override key must fail");
+            assert!(
+                err.to_string().contains("strixd.tune.v1"),
+                "unknown key must name the Tune owner: {err}"
+            );
+        }
+        let ok = TuneOverrides::from_json(
+            r#"{"context_length":4096,"launch":{"extra_args":["--flash-attn"],"sentinel":true},"vision":false,"speculation":true,"enable_thinking":true}"#,
+        )
+        .expect("closed set parses");
+        assert_eq!(ok.context_length, Some(4096));
+        assert_eq!(
+            ok.launch
+                .as_ref()
+                .and_then(|launch| launch.extra_args.as_deref()),
+            Some(&["--flash-attn".to_string()][..])
+        );
+        assert_eq!(
+            ok.launch.as_ref().and_then(|launch| launch.sentinel),
+            Some(true)
+        );
+        assert_eq!(ok.speculation, Some(true));
+        assert_eq!(ok.enable_thinking, Some(true));
+        assert!(!ok.is_empty());
+        assert!(TuneOverrides::default().is_empty());
+
+        // Value validation: zero context and managed flags rejected.
+        assert!(TuneOverrides::from_json(r#"{"context_length":0}"#).is_err());
+        assert!(
+            TuneOverrides::from_json(r#"{"launch":{"extra_args":["--port=9999"]}}"#).is_err(),
+            "override extra_args keep the S-07 screen"
+        );
+        assert!(
+            TuneOverrides::from_json(r#"{"launch":{"extra_args":[""]}}"#).is_err(),
+            "empty extra_arg rejected"
+        );
+
+        // Assignment wire shape omits empty overrides and round-trips
+        // a sparse override object.
+        let empty = assignment_for("libosmos/muse-glimmer-1.5", Some("gufo-default-chat"));
+        let json = serde_json::to_value(&empty).expect("assignment serializes");
+        assert!(json.get("overrides").is_none(), "empty overrides omitted");
+        let mut sparse = empty.clone();
+        sparse.overrides.context_length = Some(4096);
+        let wire = serde_json::to_string(&sparse).expect("serialize sparse");
+        assert!(
+            wire.contains("\"overrides\":{\"context_length\":4096}"),
+            "got {wire}"
+        );
+        let parsed: Assignment = serde_json::from_str(&wire).expect("parse sparse");
+        assert_eq!(parsed, sparse);
+        // Assignment::validate checks override values too.
+        let mut bad = sparse.clone();
+        bad.overrides.launch = Some(TuneLaunchOverrides {
+            extra_args: Some(vec!["--port=9999".to_string()]),
+            sentinel: None,
+        });
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn tune_requires_restart_from_only_ignores_thinking_toggle() {
+        let base = sample_tune();
+        assert!(!base.requires_restart_from(&base));
+        let mut thinking = base.clone();
+        thinking.enable_thinking = true;
+        assert!(
+            !base.requires_restart_from(&thinking),
+            "thinking-only change live-applies"
+        );
+        let mut ctx = base.clone();
+        ctx.context_length += 1;
+        assert!(base.requires_restart_from(&ctx));
+        let mut args = base.clone();
+        args.launch.extra_args.push("--dflash2".to_string());
+        assert!(base.requires_restart_from(&args));
+        let mut sentinel = base.clone();
+        sentinel.launch.sentinel = true;
+        assert!(base.requires_restart_from(&sentinel));
+        let mut vision = base.clone();
+        vision.vision = true;
+        assert!(base.requires_restart_from(&vision));
+        let mut speculation = base.clone();
+        speculation.speculation = true;
+        assert!(base.requires_restart_from(&speculation));
+        let mut engine = base.clone();
+        engine.engine = Some(Engine::Gufo);
+        assert!(base.requires_restart_from(&engine));
     }
 
     #[test]

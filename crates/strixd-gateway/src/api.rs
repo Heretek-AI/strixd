@@ -94,6 +94,10 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/routes", get(list_routes).post(create_route))
         .route("/api/v1/routes/{alias}", get(get_route))
         .route(
+            "/api/v1/assignments/{name}/effective-tune",
+            get(get_effective_tune),
+        )
+        .route(
             "/api/v1/downloads",
             get(list_downloads).post(create_download),
         )
@@ -1378,6 +1382,28 @@ async fn get_route(State(state): State<GatewayState>, Path(alias): Path<String>)
     }
 }
 
+/// `GET /api/v1/assignments/{name}/effective-tune` (S-27 read
+/// contract): the resolved effective tune for one `Assignment` —
+/// flat `Tune` fields plus per-key `sources` provenance and the
+/// `restart_required` / `restart_required_keys` marker. `404` when
+/// the assignment is unknown.
+async fn get_effective_tune(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+) -> Response {
+    match state.backend.effective_tune(&name).await {
+        Ok(Some(effective)) => {
+            let mut value = serde_json::to_value(&effective).unwrap_or(Value::Null);
+            redact_text_tree(&mut value);
+            redact_config(&mut value);
+            redact_secret_argv(&mut value);
+            Json(value).into_response()
+        }
+        Ok(None) => not_found(&format!("assignment {name} not found")),
+        Err(error) => backend_error(&error),
+    }
+}
+
 /// `POST /api/v1/routes` body (S-25): either
 /// `{alias, assignment_name}` (the assignment must already exist
 /// in the store) or the one-release legacy `{alias, recipe_ids}`
@@ -1607,6 +1633,7 @@ async fn normalize_route_request(
                     execution_mode: None,
                     pinned: false,
                     priority: None,
+                    overrides: strixd_core::TuneOverrides::default(),
                 });
                 legacy_full_ids = Some(ids);
                 (alias.clone(), tail)

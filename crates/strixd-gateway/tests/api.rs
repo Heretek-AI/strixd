@@ -15,8 +15,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeLaunch, RecipeMemory,
-    Slot, SlotState, SlotTombstone, StrixdConfig, TierStore,
+    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeMemory, Slot, SlotState,
+    SlotTombstone, StrixdConfig, TierStore,
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
 use strixd_store::Store;
@@ -41,12 +41,10 @@ fn sample_slot(id: &str, pinned: bool) -> Slot {
 
 fn sample_recipe() -> Recipe {
     Recipe {
-        schema: "strixd.recipe.v1".to_string(),
+        schema: "strixd.recipe.v2".to_string(),
         id: "recipes/test".to_string(),
         name: "Test Recipe".to_string(),
         engine: Engine::LlamaCpp,
-        context_length: 32_768,
-        tune_ref: None,
         revision: None,
         sha256: None,
         memory: RecipeMemory {
@@ -56,7 +54,6 @@ fn sample_recipe() -> Recipe {
             source: FootprintSource::default(),
             measured_on: None,
         },
-        launch: RecipeLaunch::default(),
         artifacts: vec![RecipeArtifact {
             kind: "weights".to_string(),
             tier: ArtifactTier::ModelDir,
@@ -452,6 +449,23 @@ async fn slots_pin_unload_logs_and_recipes_via_mock_backend() {
     assert_eq!(recipes.len(), 1);
     assert_eq!(recipes[0]["id"], "recipes/test");
     handle.abort();
+}
+
+#[tokio::test]
+async fn effective_tune_unknown_assignment_returns_404() {
+    // S-27 effective-tune read contract: unknown assignment is 404.
+    let backend = Arc::new(MockBackend::empty());
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/assignments/nope/effective-tune"),
+    )
+    .await;
+    handle.abort();
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]

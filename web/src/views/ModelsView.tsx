@@ -107,10 +107,6 @@ export function ModelsView() {
                 <dd className="text-zinc-200">{recipe.engine}</dd>
               </div>
               <div>
-                <dt className="text-zinc-500">Context length</dt>
-                <dd className="text-zinc-200">{recipe.context_length}</dd>
-              </div>
-              <div>
                 <dt className="text-zinc-500">Memory</dt>
                 <dd className="text-zinc-200">
                   {formatBytes(recipe.memory.estimated_ram_gib * 1024 ** 3)}

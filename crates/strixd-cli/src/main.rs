@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use strixd_core::{Recipe, RecipeCatalog, Route, StrixdConfig, TierStore};
+use strixd_core::{Recipe, RecipeCatalog, Route, StrixdConfig, TierStore, TuneResolver};
 use strixd_gateway::{GatewayState, SchedulerBackend};
 use strixd_runtime::TierStoreManager;
 use strixd_store::Store;
@@ -668,6 +668,7 @@ fn build_scheduler_backend(
     recipes: HashMap<String, Recipe>,
     model_paths: HashMap<String, PathBuf>,
     assignments: HashMap<String, strixd_core::Assignment>,
+    resolver: TuneResolver,
     store: Option<Store>,
 ) -> SchedulerBackend {
     let host_memory = strixd_sysfs::HostMemoryReader::live().read();
@@ -696,7 +697,7 @@ fn build_scheduler_backend(
             );
         }
     }
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments(
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
@@ -708,6 +709,7 @@ fn build_scheduler_backend(
         store,
         Some(host_memory),
         assignments,
+        resolver,
     )
 }
 
@@ -948,12 +950,16 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     );
     let routes = persisted_routes(&store).await;
     let assignments = persisted_assignments(&store).await;
+    let resolver = catalog
+        .as_ref()
+        .map_or_else(TuneResolver::default, RecipeCatalog::tune_resolver);
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
         recipes,
         model_paths,
         assignments,
+        resolver,
         Some(store.clone()),
     ));
     // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
@@ -1908,6 +1914,7 @@ mod tests {
             recipes,
             model_paths,
             HashMap::new(),
+            TuneResolver::default(),
             None,
         );
         assert_eq!(

@@ -116,22 +116,14 @@ interface RecipeMemory {
   measured_on?: string;
 }
 
-interface RecipeLaunch {
-  extra_args: string[];
-  // S-04 opt-in sentinel completion; omitted when off.
-  sentinel?: boolean;
-}
-
 export interface Recipe {
   schema: string;
   id: string;
   name: string;
   engine: string;
-  context_length: number;
   revision?: string;
   sha256?: string;
   memory: RecipeMemory;
-  launch: RecipeLaunch;
   artifacts: RecipeArtifact[];
 }
 

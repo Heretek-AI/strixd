@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use strixd_core::{
-    Engine, ExecutionMode, Recipe, first_managed_flag_offense, managed_flag_for_token,
+    Engine, ExecutionMode, Recipe, Tune, first_managed_flag_offense, managed_flag_for_token,
 };
 
 use crate::error::RuntimeError;
@@ -47,9 +47,12 @@ impl ContainerRuntime {
 /// Everything an `EngineAdapter` needs to build a launch command.
 #[derive(Debug, Clone)]
 pub struct LaunchRequest {
-    /// The `Recipe` being served (carries `context_length` and
-    /// `launch.extra_args`). Its `engine` must match the adapter.
+    /// The `Recipe` being served (file facts only, S-26 slim
+    /// break). Its `engine` must match the adapter.
     pub recipe: Recipe,
+    /// The effective `Tune` for this launch (S-26/S-27): supplies
+    /// `context_length` and `launch.extra_args`/`sentinel`.
+    pub tune: Tune,
     /// Host path of the model. For `libosmos` this is the pack
     /// directory (or its `osmos.json`), matching the upstream
     /// `--config` flag; for `project-maya` the parent directory is
@@ -77,10 +80,11 @@ impl LaunchRequest {
     /// A request with native defaults (`podman` if switched to
     /// container mode later, slot name derived from the `Recipe` id).
     #[must_use]
-    pub fn new(recipe: Recipe, model_path: PathBuf, host: String, port: u16) -> Self {
+    pub fn new(recipe: Recipe, tune: Tune, model_path: PathBuf, host: String, port: u16) -> Self {
         let slot_name = sanitize_slot_name(&recipe.id);
         Self {
             recipe,
+            tune,
             model_path,
             host,
             port,
@@ -99,7 +103,7 @@ impl LaunchRequest {
 pub struct LaunchCommand {
     /// Program to exec (server binary, or `podman`/`docker`).
     pub program: String,
-    /// Arguments, in order. `Recipe` `extra_args` are always last.
+    /// Arguments, in order. Effective `Tune` `extra_args` are always last.
     pub args: Vec<String>,
     /// Environment variables to set on the child.
     pub env: Vec<(String, String)>,
@@ -249,20 +253,20 @@ fn validate_request(engine: Engine, req: &LaunchRequest) -> Result<String, Runti
     if req.model_path.as_os_str().is_empty() {
         return Err(invalid("model path must not be empty".to_string()));
     }
-    if req.recipe.context_length == 0 {
+    if req.tune.context_length == 0 {
         return Err(invalid(format!(
-            "recipe {} has context_length 0",
-            req.recipe.id
+            "tune {} has context_length 0",
+            req.tune.id
         )));
     }
-    Ok(req.recipe.context_length.to_string())
+    Ok(req.tune.context_length.to_string())
 }
 
-/// Launch-time owned-flag screen for `Recipe` `extra_args`
-/// (S-07): rejects the first token that sets a flag the launching
-/// `Engine`'s adapter injects itself, in any spelling (see
-/// `strixd_core::managed_flag_for_token` for the matching rules).
-/// This per-`Engine` screen is authoritative at launch; the
+/// Launch-time owned-flag screen for effective-`Tune` `extra_args`
+/// (S-07, S-26): rejects the first token that sets a flag the
+/// launching `Engine`'s adapter injects itself, in any spelling
+/// (see `strixd_core::managed_flag_for_token` for the matching
+/// rules). This per-`Engine` screen is authoritative at launch; the
 /// save-time screen in `strixd-core` uses the broader universal
 /// union. Container mode screens identically — `extra_args` land
 /// after the image/`--entrypoint`, so the same `Engine` flags are
@@ -275,7 +279,7 @@ fn screen_extra_args(
 ) -> Result<(), RuntimeError> {
     if let Some((flag, token)) = first_managed_flag_offense(extra_args, managed_flags) {
         return Err(RuntimeError::InvalidLaunch(format!(
-            "recipe launch.extra_args may not set managed flag {flag} (from {token:?}) owned by Engine {}: the {} adapter injects {flag} itself and it cannot be overridden via extra_args",
+            "tune launch.extra_args may not set managed flag {flag} (from {token:?}) owned by Engine {}: the {} adapter injects {flag} itself and it cannot be overridden via extra_args",
             engine.as_str(),
             engine.as_str()
         )));
@@ -406,7 +410,7 @@ fn finish(
     mut engine_args: Vec<String>,
     req: &LaunchRequest,
 ) -> Result<LaunchCommand, RuntimeError> {
-    engine_args.extend(req.recipe.launch.extra_args.iter().cloned());
+    engine_args.extend(req.tune.launch.extra_args.iter().cloned());
     match req.mode {
         ExecutionMode::Native => Ok(LaunchCommand {
             program: binary.to_string(),
@@ -598,7 +602,7 @@ impl EngineAdapter for EngineSpec {
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
         let ctx = validate_request(self.engine, req)?;
         let managed = self.managed_flags(req.mode);
-        screen_extra_args(self.engine, managed, &req.recipe.launch.extra_args)?;
+        screen_extra_args(self.engine, managed, &req.tune.launch.extra_args)?;
         let args = (self.build_args)(req, &ctx)?;
         let args = dedupe_owned_flags_last_wins(&args, managed);
         finish(self.binary, args, req)
@@ -854,16 +858,14 @@ pub fn adapter_for(engine: Engine) -> Box<dyn EngineAdapter> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strixd_core::{FootprintSource, RecipeLaunch, RecipeMemory};
+    use strixd_core::{FootprintSource, RecipeMemory, Tune, TuneLaunch};
 
     fn recipe(engine: Engine) -> Recipe {
         Recipe {
-            schema: "strixd.recipe.v1".to_string(),
+            schema: strixd_core::RECIPE_SCHEMA.to_string(),
             id: "test/model".to_string(),
             name: "Test Model".to_string(),
             engine,
-            context_length: 32_768,
-            tune_ref: None,
             revision: None,
             sha256: None,
             memory: RecipeMemory {
@@ -873,10 +875,6 @@ mod tests {
                 source: FootprintSource::default(),
                 measured_on: None,
             },
-            launch: RecipeLaunch {
-                extra_args: vec!["--extra-test".to_string()],
-                sentinel: None,
-            },
             artifacts: Vec::new(),
             overlays: Vec::new(),
             drafter: None,
@@ -884,9 +882,27 @@ mod tests {
         }
     }
 
+    fn tune(extra_args: Vec<String>) -> Tune {
+        Tune {
+            schema: strixd_core::TUNE_SCHEMA.to_string(),
+            id: "test-model-tune".to_string(),
+            name: "Test Tune".to_string(),
+            engine: None,
+            context_length: 32_768,
+            launch: TuneLaunch {
+                extra_args,
+                sentinel: false,
+            },
+            vision: false,
+            speculation: false,
+            enable_thinking: false,
+        }
+    }
+
     fn request(engine: Engine, mode: ExecutionMode) -> LaunchRequest {
         let mut req = LaunchRequest::new(
             recipe(engine),
+            tune(vec!["--extra-test".to_string()]),
             PathBuf::from("/host/tier/test-model.gguf"),
             "127.0.0.1".to_string(),
             8811,
@@ -916,7 +932,7 @@ mod tests {
         extra_args: &[&str],
     ) -> LaunchRequest {
         let mut req = request(engine, mode);
-        req.recipe.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
+        req.tune.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
         req
     }
 
@@ -1533,6 +1549,70 @@ mod tests {
         assert_eq!(
             llama_cpp_adapter().parse_metrics("llamacpp:predicted_tokens_seconds NaN\n"),
             None
+        );
+    }
+
+    #[test]
+    fn same_recipe_under_two_tunes_builds_different_argv() {
+        // S-26 acceptance: one Recipe + two Tunes -> different
+        // adapter argv (context + extra_args come from the Tune,
+        // never the Recipe).
+        let recipe = recipe(Engine::LlamaCpp);
+        let tune_a = Tune {
+            context_length: 8192,
+            launch: TuneLaunch {
+                extra_args: vec!["--flash-attn".to_string()],
+                sentinel: false,
+            },
+            ..tune(Vec::new())
+        };
+        let tune_b = Tune {
+            context_length: 131_072,
+            launch: TuneLaunch {
+                extra_args: vec!["--speculative".to_string()],
+                sentinel: false,
+            },
+            ..tune(Vec::new())
+        };
+        let build = |tune: Tune| {
+            let mut req = LaunchRequest::new(
+                recipe.clone(),
+                tune,
+                PathBuf::from("/host/tier/test-model.gguf"),
+                "127.0.0.1".to_string(),
+                8811,
+            );
+            req.slot_name = "strixd-slot-test".to_string();
+            llama_cpp_adapter()
+                .build_command(&req)
+                .expect("valid launch")
+        };
+        let command_a = build(tune_a);
+        let command_b = build(tune_b);
+        assert_ne!(command_a.args, command_b.args);
+        assert!(
+            command_a
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--ctx-size", "8192"]),
+            "tune A context in argv: {:?}",
+            command_a.args
+        );
+        assert!(
+            command_b
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--ctx-size", "131072"]),
+            "tune B context in argv: {:?}",
+            command_b.args
+        );
+        assert_eq!(
+            command_a.args.last().map(String::as_str),
+            Some("--flash-attn")
+        );
+        assert_eq!(
+            command_b.args.last().map(String::as_str),
+            Some("--speculative")
         );
     }
 }

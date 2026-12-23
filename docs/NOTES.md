@@ -4591,3 +4591,76 @@ input), and the final-round packed-`client_id` idempotency +
 escaped-quote name fixes. The upstream corpus is NOT claimed
 to pass; the waiver is terminal for this criterion (not a
 deferral). Recorded on PR #106 and issue #37.
+
+## S-26 Phase 2 + S-27 — slim Recipe wiring, effective tune, sparse overrides
+
+Slim break core (ADR-0005 Q2/Q4/Q7): `Recipe` is now the slim
+`strixd.recipe.v2` shape (identity, engine, revision/sha256,
+memory, artifacts/components) — `context_length`, `launch`, and
+interim `tune_ref` are gone from the struct and its serialized
+form. `Recipe::from_toml` rejects tune keys at Recipe top level
+(`context_length`, `launch`, `tune_ref`, `speculation`,
+`enable_thinking`) with a `strixd.tune.v1` replacement error; the
+catalog JSON reader does the same for v2 entries. Dual-publish
+compatibility stays in the reader: `strixd.recipe.v1` catalog
+entries normalize in memory into a slim `Recipe` plus private
+legacy tune fields (`LegacyRecipeTune`), including legacy
+`tune_ref` resolution/engine coherence and the S-07 extra_args
+screen; v1 catalogs with slim v2 recipes are refused.
+
+`RecipeCatalog` gained `tune_resolver()` / `tune_by_id()` /
+`effective_tune_for_assignment(&Assignment)`. `TuneResolver`
+resolves the effective tune (S-27 read contract): explicit
+`Assignment.tune_ref` → source `tune`; legacy v1 recipe
+`tune_ref` → source `tune`; legacy v1 recipe fields → synthesized
+legacy tune with `legacy-recipe` / `default` sources; slim v2
+recipe with no `tune_ref` → error naming the required
+`strixd.tune.v1` binding. `EffectiveTune` serializes flat Tune
+fields plus per-key `sources` (`context_length`, `extra_args`,
+`sentinel`, `vision`, `speculation`, `enable_thinking`),
+`restart_required`, and `restart_required_keys`.
+
+S-27 sparse overrides: `Assignment.overrides: TuneOverrides`
+(closed Tune-field set only; `launch.extra_args` is
+replace-whole-vector; unknown keys refused via
+`TuneOverrides::from_json` naming `strixd.tune.v1` as owner).
+`overrides_json` persistence is wired through
+`assignment_record_from_core` / `assignment_from_record` (empty
+overrides persist NULL). `enable_thinking` is the sole
+live-apply key; `context_length`, `launch`, `vision`,
+`speculation`, and `engine` changes are restart-class
+(`Tune::requires_restart_from`). The scheduler records each live
+Slot's launched tune; a restart-class change stops/respawns with
+the new argv, a thinking-only change reuses the same slot/pid.
+
+Adapter wiring: `LaunchRequest` carries `tune: Tune` alongside the
+slim `Recipe`; `validate_request`/`finish`/`screen_extra_args`
+read `context_length` and `launch.extra_args` from the effective
+tune; scheduler `ensure_loaded`/`begin_load` take `&Tune` and pass
+`tune.launch.sentinel` to the supervisor. The gateway worker
+carries a `TuneResolver`, resolves each Assignment's effective
+tune in `ensure_inputs` (before `begin_load`), and exposes
+`GET /api/v1/assignments/{name}/effective-tune` (authz class
+`Management`, redacted echo; unknown assignment → 404). The CLI
+passes `catalog.tune_resolver()` into the backend. Web Recipe
+type/fixture updated to the slim shape (Context length row
+removed; Tune owns it).
+
+Tests added: same Recipe + two Tunes → different adapter argv
+(adapters unit); tune-key rejection naming `strixd.tune.v1`
+(TOML + catalog JSON); legacy normalization / malformed legacy
+rejection; effective-tune sources for legacy/tune/bound/error
+paths; sparse overrides (thinking-only live-apply, ctx/args
+restart marker, replace-whole extra_args, closed-set unknown key
+naming Tune); scheduler fake-adapter restart semantics (thinking
+reuses pid with zero extra builds; ctx/extra_args respawn with new
+argv); gateway effective-tune echo redaction + 404 + assignment
+record overrides round-trip.
+
+Commands run locally (trimmed):
+- `cargo fmt --all -- --check` → exit 0
+- `cargo clippy --workspace --all-targets -- -D warnings` → no issues
+- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 291 passed (9 suites, 1.55s)`
+- `cargo test -p strixd-gateway` → `cargo test: 168 passed (12 suites, 88.05s)`
+- `cd web && bun test` → 96 pass, 0 fail; `bun run lint` → no issues; `bun run dead-code` → 0 issues
+- Not verified here: GitHub Actions CI / CodeQL / e2e Playwright.
