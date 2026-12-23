@@ -58,6 +58,11 @@ export function RoutesView() {
 
   function onCreateRoute(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // Block pending submissions even when implicit submission
+    // (Enter) reaches the handler without clicking the button.
+    if (createRouteMutation.isPending) {
+      return;
+    }
     const trimmedAlias = alias.trim();
     const recipeIds = parseRecipeIds(recipeIdsInput);
     if (trimmedAlias.length === 0) {

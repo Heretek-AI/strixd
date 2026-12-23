@@ -203,6 +203,11 @@ function DownloadCreateForm({
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // Block pending submissions even when implicit submission
+    // (Enter) reaches the handler without clicking the button.
+    if (mutation.isPending) {
+      return;
+    }
     if (source.trim().length === 0) {
       setFormError("Source URL must not be empty.");
       return;
