@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { ChatRecord, PromptRecord } from "../api";
-import { chatSendGuard, pickSystemPromptRecord, routeChatSelectionDecision } from "./ChatView";
+import {
+  chatSendGuard,
+  pickSystemPromptRecord,
+  promptOptionsWithHandoff,
+  routeChatSelectionDecision,
+} from "./ChatView";
 
 // S-22 review-round regressions (PR #116): the route-selection
 // decision must not finalize an id from a cached list that merely
@@ -177,5 +182,21 @@ describe("pickSystemPromptRecord", () => {
     expect(
       pickSystemPromptRecord({ selectedPromptId: "", handoffPrompt: handoff, prompts: staleList }),
     ).toBeNull();
+  });
+});
+
+describe("promptOptionsWithHandoff", () => {
+  const handoff = prompt("prompt-a", "Fetched handoff body.");
+  const list = [prompt("prompt-b", "List B body.")];
+
+  test("handoff absent from the list is appended so the selector can show it", () => {
+    expect(promptOptionsWithHandoff(list, handoff)).toEqual([...list, handoff]);
+    expect(promptOptionsWithHandoff([], handoff)).toEqual([handoff]);
+  });
+
+  test("present handoff or none returns the list unchanged", () => {
+    const withA = [handoff, ...list];
+    expect(promptOptionsWithHandoff(withA, handoff)).toBe(withA);
+    expect(promptOptionsWithHandoff(list, null)).toBe(list);
   });
 });

@@ -1,6 +1,26 @@
 import type { Page, Route } from "@playwright/test";
 import { expect, test } from "../fixtures/test";
 
+// Round-2 races (CodeRabbit re-review of the round-1 fix):
+// same-view navigation superseding a New chat creation, a
+// created chat adopted while the chats list has failed, the
+// applied route id going stale across `#/chat`, send errors
+// leaking across chats, and the handoff prompt missing from
+// the selector options while the list is held.
+
+async function fulfillTwoChats(page: Page): Promise<void> {
+  await page.route("**/api/v1/chats", async (route) => {
+    if (route.request().method() === "GET") {
+      await fulfillJson(route, [
+        chatRecord("chat-smoke-1", "Smoke chat"),
+        chatRecord("chat-second", "Second chat"),
+      ]);
+      return;
+    }
+    await route.fallback();
+  });
+}
+
 // S-22 review-round regressions (PR #116): deterministic
 // deferred-route races for ChatView — route selection, prompt
 // handoff, generation invalidation, and unmount ownership. Each
@@ -301,4 +321,173 @@ test("first-send creation completing after unmount does not navigate back to Cha
 
   await expect(page).toHaveURL(/#\/logs$/);
   await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
+});
+
+test("New chat creation superseded by same-view navigation keeps the newer chat", async ({
+  page,
+}) => {
+  const heldCreates: Route[] = [];
+  await page.route("**/api/v1/chats", async (route) => {
+    const method = route.request().method();
+    if (method === "GET") {
+      await fulfillJson(route, [
+        chatRecord("chat-smoke-1", "Smoke chat"),
+        chatRecord("chat-second", "Second chat"),
+      ]);
+      return;
+    }
+    if (method === "POST") {
+      heldCreates.push(route);
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/#/chat");
+  await expect(page.getByText("Smoke chat")).toBeVisible();
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect.poll(() => heldCreates.length).toBe(1);
+
+  // Same view, ChatView stays mounted: the newer navigation owns
+  // the selection, so the delayed creation must not replace it.
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-second";
+  });
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await releaseHeld(heldCreates, chatRecord("chat-created-1", "Untitled chat"));
+  await page.waitForLoadState("networkidle");
+
+  await expect(page).toHaveURL(/#\/chat\/chat-second$/);
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+});
+
+test("New chat adopted while the chats list failed still allows Send", async ({
+  page,
+  mockApi,
+}) => {
+  mockApi.injectedFailurePatterns.push("**/api/v1/chats");
+  await page.route("**/api/v1/chats", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { message: "chats list unavailable", type: "smoke_mock", code: "smoke_injected" },
+        }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/#/chat");
+  await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry", exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect(page).toHaveURL(/#\/chat\/chat-created-1$/);
+  await expect(page.getByText("No messages in this chat yet.")).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("after failed list");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+});
+
+test("leaving the chat id route clears it so Back re-selects it", async ({ page }) => {
+  await fulfillTwoChats(page);
+
+  await page.goto("/#/chat/chat-smoke-1");
+  await expect(page.getByRole("button", { name: /Smoke chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await page.getByRole("link", { name: "Chat", exact: true }).filter({ visible: true }).click();
+  await expect(page).toHaveURL(/#\/chat$/);
+
+  await page.getByRole("button", { name: /Second chat/ }).click();
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/chat\/chat-smoke-1$/);
+  await expect(page.getByRole("button", { name: /Smoke chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+});
+
+test("send failure after switching chats does not paint the error onto the new chat", async ({
+  page,
+}) => {
+  await fulfillTwoChats(page);
+  const heldCompletions: Route[] = [];
+  // First completions POST is held; the client's pre-content
+  // fallback (stream:false) answers immediately with an empty
+  // completion, which surfaces through the finish-error branch.
+  let completionsSeen = 0;
+  await page.route("**/v1/chat/completions", async (route) => {
+    completionsSeen += 1;
+    if (completionsSeen === 1) {
+      heldCompletions.push(route);
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ choices: [{ message: { content: "" } }] }),
+    });
+  });
+
+  await page.goto("/#/chat/chat-smoke-1");
+  await expect(page.getByRole("button", { name: /Second chat/ })).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("fail for a");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => heldCompletions.length).toBe(1);
+
+  await page.evaluate(() => {
+    window.location.hash = "#/chat/chat-second";
+  });
+  await expect(page.getByRole("button", { name: /Second chat/ })).toHaveAttribute(
+    "aria-current",
+    "true",
+  );
+
+  await releaseHeld(
+    heldCompletions,
+    'data: {"error":{"message":"route exploded"}}\n\n',
+    "text/event-stream",
+  );
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+
+  await expect(page.getByText(/Engine returned an empty response/)).toHaveCount(0);
+});
+
+test("handoff prompt appears in the selector while the prompts list is held", async ({ page }) => {
+  const heldPrompts: Route[] = [];
+  await holdMatching(page, "**/api/v1/prompts", heldPrompts, "GET");
+
+  await page.goto("/#/chat?prompt=prompt-smoke-1");
+  await expect(page.getByText("Smoke chat")).toBeVisible();
+
+  const box = page.getByPlaceholder("Message via the selected Route…");
+  await box.fill("show the handoff");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+  // Applied, but no list option exists yet: the selector must
+  // still show the handoff instead of "No system prompt".
+  await expect(page.getByLabel("System prompt")).toHaveValue("prompt-smoke-1");
+
+  await releaseHeld(heldPrompts, [promptRecord("prompt-smoke-1", "Answer briefly.")]);
+  await expect(page.getByLabel("System prompt")).toHaveValue("prompt-smoke-1");
 });

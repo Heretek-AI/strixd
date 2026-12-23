@@ -285,16 +285,29 @@ async function finishChatSend(params: {
   return null;
 }
 
+/// Ownership predicate for a New chat creation: the view must
+/// still be mounted AND no newer route navigation may have
+/// intervened (same-view navigation keeps ChatView mounted, so
+/// mounted alone does not settle ownership).
+function isCurrentNewChatOperation(input: {
+  mounted: boolean;
+  currentRouteChatId?: string;
+  capturedRouteChatId?: string;
+}): boolean {
+  return input.mounted && input.currentRouteChatId === input.capturedRouteChatId;
+}
+
 /// New-chat creation (S-22 guards): held while a `?prompt=`
 /// handoff is applying (consuming the route first would strip
 /// the param before it is observed), and a creation completing
-/// after unmount must not invoke the navigation callback.
-/// Returns the error to surface, or null. Extracted from
-/// `onNewChat` so the handler stays within the lint budget.
+/// after unmount or after a newer navigation must not invoke
+/// the navigation callback. Returns the error to surface, or
+/// null. Extracted from `onNewChat` so the handler stays within
+/// the lint budget.
 async function performNewChat(params: {
   routeAlias: string;
   promptApplyPending: boolean;
-  isMounted: () => boolean;
+  isCurrent: () => boolean;
   onCreated: (chatId: string) => void;
 }): Promise<string | null> {
   if (params.promptApplyPending) {
@@ -307,13 +320,28 @@ async function performNewChat(params: {
       ...(params.routeAlias.length > 0 ? { route_alias: params.routeAlias } : {}),
     });
   } catch (error) {
-    return params.isMounted() ? errorMessage(error) : null;
+    return params.isCurrent() ? errorMessage(error) : null;
   }
-  if (!params.isMounted()) {
+  if (!params.isCurrent()) {
     return null;
   }
   params.onCreated(created.id);
   return null;
+}
+
+/// Surfaces a send failure only while its generation is still
+/// current — a failure from chat A must not paint onto chat B
+/// after navigation superseded the generation. Cleanup in the
+/// caller's finally stays unconditional.
+function surfaceChatSendError(input: {
+  generationRef: RefObject<number>;
+  generation: number;
+  setChatError: Dispatch<SetStateAction<string | null>>;
+  message: string;
+}): void {
+  if (input.generationRef.current === input.generation) {
+    input.setChatError(input.message);
+  }
 }
 
 /// Existing chats may only send/export once BOTH detail and history
@@ -386,14 +414,19 @@ export function routeChatSelectionDecision(input: {
 /// first-chat fallback selection untouched). Other views parse
 /// the id segment but ignore it. Returns whether selection from
 /// the route is still unresolved, so Send can be held meanwhile
-/// (a send inside that window would create the wrong chat).
+/// (a send inside that window would create the wrong chat), plus
+/// a way to mark a just-created chat applied directly (its
+/// adoption must not wait on the chats list, which may have
+/// failed to load at all). Leaving the id route (`#/chat`)
+/// clears the applied id, so navigating back to it re-selects it
+/// instead of leaving a manual sidebar selection in place.
 function useRouteChatSelection(input: {
   routeChatId?: string;
   chats: ChatRecord[];
   chatsLoaded: boolean;
   chatsSettled: boolean;
   onSelect: (chatId: string) => void;
-}): boolean {
+}): { pending: boolean; markApplied: (chatId: string) => void } {
   const { routeChatId, chats, chatsLoaded, chatsSettled, onSelect } = input;
   const [appliedId, setAppliedId] = useState<string | null>(null);
   const decision = routeChatSelectionDecision({
@@ -405,6 +438,9 @@ function useRouteChatSelection(input: {
   });
   useEffect(() => {
     if (routeChatId === undefined || routeChatId.length === 0) {
+      if (appliedId !== null) {
+        setAppliedId(null);
+      }
       return;
     }
     if (decision === "select") {
@@ -413,8 +449,14 @@ function useRouteChatSelection(input: {
     } else if (decision === "terminal") {
       setAppliedId(routeChatId);
     }
-  }, [decision, routeChatId, onSelect]);
-  return routeChatId !== undefined && routeChatId.length > 0 && appliedId !== routeChatId;
+  }, [decision, routeChatId, appliedId, onSelect]);
+  const markApplied = useCallback((chatId: string) => {
+    setAppliedId(chatId);
+  }, []);
+  return {
+    pending: routeChatId !== undefined && routeChatId.length > 0 && appliedId !== routeChatId,
+    markApplied,
+  };
 }
 
 /// Route adoption of the chat the current generation just
@@ -422,6 +464,20 @@ function useRouteChatSelection(input: {
 /// selecting any other chat invalidates it.
 function routeSelectInvalidatesGeneration(currentChatId: string, nextChatId: string): boolean {
   return currentChatId !== nextChatId;
+}
+
+/// Options for the System prompt select: the prompts list, plus
+/// the retained handoff record when the list does not contain it
+/// yet — otherwise the select displays "No system prompt" while
+/// a send uses the retained record, disagreeing with itself.
+export function promptOptionsWithHandoff(
+  prompts: PromptRecord[],
+  handoffPrompt: PromptRecord | null,
+): PromptRecord[] {
+  if (handoffPrompt === null || prompts.some((prompt) => prompt.id === handoffPrompt.id)) {
+    return prompts;
+  }
+  return [...prompts, handoffPrompt];
 }
 
 /// Manual prompt selection: keep the retained handoff record in
@@ -566,6 +622,7 @@ export function ChatView({
   const generationRef = useRef(0);
   const appliedPromptRef = useRef<string | null>(null);
   const mountedRef = useRef(false);
+  const routeChatIdRef = useRef(routeChatId);
   const selectedChatIdRef = useRef("");
   // Navigating away mid-generation aborts the stream and
   // invalidates the generation, so no further saves/setState or
@@ -579,6 +636,14 @@ export function ChatView({
       abortRef.current?.abort();
     };
   }, []);
+
+  // Same-view navigation (#/chat/A -> #/chat/B) keeps this view
+  // mounted, so in-flight New chat creations key their ownership
+  // on the route id captured at click time (routeChatIdRef): any
+  // route-id change supersedes them.
+  useEffect(() => {
+    routeChatIdRef.current = routeChatId;
+  }, [routeChatId]);
 
   // Route navigation to a DIFFERENT chat gets the same generation
   // invalidation + display cleanup as sidebar selection; adopting
@@ -627,7 +692,7 @@ export function ChatView({
     selectedChatIdRef.current = selectedChatId;
   }, [selectedChatId]);
 
-  const routeChatPending = useRouteChatSelection({
+  const { pending: routeChatPending, markApplied: markRouteChatApplied } = useRouteChatSelection({
     routeChatId,
     chats,
     chatsLoaded: chatsQuery.data !== undefined,
@@ -701,13 +766,23 @@ export function ChatView({
 
   async function onNewChat() {
     setChatError(null);
+    const capturedRouteChatId = routeChatIdRef.current;
     const error = await performNewChat({
       routeAlias,
       promptApplyPending,
-      isMounted: () => mountedRef.current,
+      isCurrent: () =>
+        isCurrentNewChatOperation({
+          mounted: mountedRef.current,
+          currentRouteChatId: routeChatIdRef.current,
+          capturedRouteChatId,
+        }),
       onCreated: (chatId) => {
         selectedChatIdRef.current = chatId;
         setSelectedChatId(chatId);
+        // The adopted chat is already selected here: mark it
+        // applied so Send does not wait on the chats list (which
+        // may have failed to load), then consume the route.
+        markRouteChatApplied(chatId);
         // S-22: deep-link the new chat (`#/chat/<id>`, replace),
         // which also strips any `?prompt=` handoff now consumed.
         onConsumePrompt(chatId);
@@ -777,6 +852,7 @@ export function ChatView({
           if (generationRef.current === generation) {
             selectedChatIdRef.current = chatId;
             setSelectedChatId(chatId);
+            markRouteChatApplied(chatId);
             // S-22: the chat now exists server-side, so consume the
             // `?prompt=` handoff by replacing the route with
             // `#/chat/<chatId>` (no extra history entry; refresh
@@ -799,7 +875,7 @@ export function ChatView({
         signal: controller.signal,
       });
       if (finishError !== null) {
-        setChatError(finishError);
+        surfaceChatSendError({ generationRef, generation, setChatError, message: finishError });
         return;
       }
       // Clear only the submitted revision: text typed during the
@@ -807,7 +883,12 @@ export function ChatView({
       setDraft((current) => (current === submittedDraft ? "" : current));
       setStreamingText("");
     } catch (error) {
-      setChatError(chatSendError(error, controller.signal.aborted));
+      surfaceChatSendError({
+        generationRef,
+        generation,
+        setChatError,
+        message: chatSendError(error, controller.signal.aborted),
+      });
     } finally {
       // Send lock releases ONLY after history sync completes, so a
       // retry can never race stale cache into a duplicate POST.
@@ -896,7 +977,7 @@ export function ChatView({
                 className="mt-1 block rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
               >
                 <option value="">No system prompt</option>
-                {prompts.map((prompt) => (
+                {promptOptionsWithHandoff(prompts, handoffPrompt).map((prompt) => (
                   <option key={prompt.id} value={prompt.id}>
                     {prompt.title}
                   </option>
