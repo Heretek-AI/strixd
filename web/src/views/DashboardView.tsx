@@ -287,7 +287,12 @@ function SlotCard({ slot }: { slot: Slot }) {
   return (
     <article className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="min-w-0 flex-1 truncate font-medium text-zinc-100" title={slot.id}>
+        <h4
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
+          tabIndex={0}
+          className="min-w-0 flex-1 truncate font-medium text-zinc-100 focus:overflow-visible focus:whitespace-normal"
+          title={slot.id}
+        >
           {slot.id}
         </h4>
         <span className={`rounded-full px-2 py-0.5 text-xs ${stateBadgeClass(slot.state)}`}>
@@ -297,13 +302,23 @@ function SlotCard({ slot }: { slot: Slot }) {
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
         <div className="min-w-0">
           <dt className="text-zinc-500">Engine</dt>
-          <dd className="truncate text-zinc-200" title={slot.engine}>
+          <dd
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
+            tabIndex={0}
+            className="truncate text-zinc-200 focus:overflow-visible focus:whitespace-normal"
+            title={slot.engine}
+          >
             {slot.engine}
           </dd>
         </div>
         <div className="min-w-0">
           <dt className="text-zinc-500">Recipe</dt>
-          <dd className="truncate text-zinc-200" title={slot.recipe_id}>
+          <dd
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
+            tabIndex={0}
+            className="truncate text-zinc-200 focus:overflow-visible focus:whitespace-normal"
+            title={slot.recipe_id}
+          >
             {slot.recipe_id}
           </dd>
         </div>

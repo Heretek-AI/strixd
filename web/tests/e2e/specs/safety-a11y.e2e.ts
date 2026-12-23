@@ -246,6 +246,15 @@ mockTest({
     expect(skeletonBox).not.toBeNull();
     expect(cardBox).not.toBeNull();
     expect(Math.abs((skeletonBox?.height ?? 0) - (cardBox?.height ?? 0))).toBeLessThanOrEqual(1);
+
+    // Truncated values are keyboard-revealable: focusable, and
+    // focusing expands the text instead of relying on title tooltips.
+    const heading = card.locator("h4");
+    expect(await heading.evaluate((element) => element.tabIndex)).toBe(0);
+    await heading.focus();
+    await expect
+      .poll(() => heading.evaluate((element) => getComputedStyle(element).whiteSpace))
+      .toBe("normal");
   },
 );
 
