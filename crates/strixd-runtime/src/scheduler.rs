@@ -149,6 +149,23 @@ struct CrashLoopState {
     last_failure_ms: i64,
 }
 
+/// Everything needed to (re)launch one `Slot` (S-27 rollback):
+/// captured at registration so a failed replacement can respawn the
+/// previous working configuration.
+#[derive(Debug, Clone)]
+struct LaunchSpec {
+    slot_id: String,
+    recipe: Recipe,
+    tune: Tune,
+    model_path: PathBuf,
+    host: String,
+    port: u16,
+    mode: ExecutionMode,
+    image: Option<String>,
+    health_timeout: Duration,
+    health_interval: Duration,
+}
+
 /// One loaded `Slot` plus the supervisor running its child process.
 struct ManagedSlot {
     slot: Slot,
@@ -202,6 +219,16 @@ struct ManagedSlot {
     /// [`STALL_PROBE_FAILURE_THRESHOLD`] the `Slot` reports
     /// `stalled`. Reset by any successful probe.
     probe_failures: u32,
+    /// Launch arguments of this record, used as the rollback source
+    /// when a replacement fails startup (S-27).
+    launch: LaunchSpec,
+    /// For a replacement pending record: the previous working launch
+    /// to respawn if this replacement fails startup.
+    rollback: Option<LaunchSpec>,
+    /// For a rolled-back record: the failing replacement tune. A
+    /// repeat request for this same restart-class tune reuses the
+    /// restored working slot instead of reapplying the failure.
+    rejected_tune: Option<Tune>,
 }
 
 /// Commands understood by a starter-owned Slot thread.
@@ -815,7 +842,12 @@ impl SlotScheduler {
                 )))
             }
             Some(index) if self.slots[index].pending => {
-                if tune.requires_restart_from(&self.slots[index].tune) {
+                let compatible = !tune.requires_restart_from(&self.slots[index].tune)
+                    || self.slots[index]
+                        .rejected_tune
+                        .as_ref()
+                        .is_some_and(|rejected| !tune.requires_restart_from(rejected));
+                if !compatible {
                     return Err(RuntimeError::InvalidLaunch(format!(
                         "slot {slot_id} is starting under a different tune; retry after startup completes"
                     )));
@@ -829,7 +861,12 @@ impl SlotScheduler {
                         "slot {slot_id} startup failed"
                     )));
                 }
-                if tune.requires_restart_from(&self.slots[index].tune) {
+                let compatible = !tune.requires_restart_from(&self.slots[index].tune)
+                    || self.slots[index]
+                        .rejected_tune
+                        .as_ref()
+                        .is_some_and(|rejected| !tune.requires_restart_from(rejected));
+                if !compatible {
                     return Err(RuntimeError::InvalidLaunch(format!(
                         "slot {slot_id} startup completed under a different tune; retry to restart it"
                     )));
@@ -902,6 +939,7 @@ impl SlotScheduler {
             .iter()
             .position(|managed| managed.slot.id == slot_id);
         let mut replacing = false;
+        let mut rollback_spec = None;
         if let Some(index) = existing {
             if self.slots[index].pending {
                 return self.resolve_pending_existing(slot_id, tune, now_ms);
@@ -914,8 +952,13 @@ impl SlotScheduler {
             // limited to the reserved `enable_thinking` toggle reuses
             // it and records the new effective tune without restarting
             // (not yet consumed by engine argv).
-            if tune.requires_restart_from(&self.slots[index].tune) {
+            let rejected_compatible = self.slots[index]
+                .rejected_tune
+                .as_ref()
+                .is_some_and(|rejected| !tune.requires_restart_from(rejected));
+            if tune.requires_restart_from(&self.slots[index].tune) && !rejected_compatible {
                 replacing = true;
+                rollback_spec = Some(self.slots[index].launch.clone());
             } else {
                 // Retained-child `Failed` reservation (S-03 review
                 // defect 2): never hand it out as `Ok` while the
@@ -928,7 +971,10 @@ impl SlotScheduler {
                 if self.slots[index].slot.state == SlotState::Failed {
                     self.crash_loop_gate(slot_id, now_ms)?;
                 }
-                self.slots[index].tune = tune.clone();
+                if !rejected_compatible {
+                    self.slots[index].tune = tune.clone();
+                    self.slots[index].launch.tune = tune.clone();
+                }
                 self.slots[index].slot.last_used_at_unix_ms = now_ms;
                 return Ok(BeginLoad::Ready(self.slots[index].slot.clone()));
             }
@@ -952,6 +998,18 @@ impl SlotScheduler {
         // zero spawns.
         self.crash_loop_gate(slot_id, now_ms)?;
         let need = evaluation.need_bytes;
+        let launch_spec = LaunchSpec {
+            slot_id: slot_id.to_string(),
+            recipe: recipe.clone(),
+            tune: tune.clone(),
+            model_path: model_path.clone(),
+            host: host.clone(),
+            port,
+            mode,
+            image: image.clone(),
+            health_timeout,
+            health_interval,
+        };
 
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
@@ -991,6 +1049,9 @@ impl SlotScheduler {
             health_timeout,
             health_interval,
             recipe.engine,
+            launch_spec,
+            rollback_spec,
+            None,
         );
         Ok(BeginLoad::Pending)
     }
@@ -1267,6 +1328,9 @@ impl SlotScheduler {
         health_timeout: Duration,
         health_interval: Duration,
         engine: Engine,
+        launch_spec: LaunchSpec,
+        rollback: Option<LaunchSpec>,
+        rejected_tune: Option<Tune>,
     ) -> usize {
         let fallback = provisional.clone();
         // Retained for watchdog re-probes (S-05) after the launch
@@ -1306,6 +1370,9 @@ impl SlotScheduler {
             state_rx: Some(state_rx),
             health_url: Some(probe_health_url),
             probe_failures: 0,
+            launch: launch_spec,
+            rollback,
+            rejected_tune,
         });
         // Detached starter owns the real supervisor on a dedicated
         // current-thread runtime thread (the supervisor is `!Send`:
@@ -1447,6 +1514,8 @@ impl SlotScheduler {
     ) -> Result<Slot, RuntimeError> {
         self.slots[index].completion = None;
         self.slots[index].pending = false;
+        let failed_tune = self.slots[index].tune.clone();
+        let rollback = self.slots[index].rollback.take();
         match outcome.result {
             Ok(()) => {
                 // Success clears the breaker (S-03).
@@ -1497,9 +1566,16 @@ impl SlotScheduler {
                     }
                     self.slots[index].slot = failed;
                     self.slots[index].supervisor = None;
+                    // Keep the rollback spec for a later manual unload;
+                    // a retained child still holds the port, so an
+                    // immediate rollback respawn is not safe.
+                    self.slots[index].rollback = rollback;
                 } else {
                     self.slots[index].control = None;
                     self.slots.remove(index);
+                    if let Some(old_launch) = rollback {
+                        self.spawn_rollback(old_launch, failed_tune);
+                    }
                 }
                 Err(error)
             }
@@ -1512,13 +1588,77 @@ impl SlotScheduler {
     /// Returns the error to surface.
     fn apply_starter_gone(&mut self, index: usize) -> RuntimeError {
         let failed_slot_id = self.slots[index].slot.id.clone();
+        let failed_tune = self.slots[index].tune.clone();
+        let rollback = self.slots[index].rollback.take();
         let failure_ms = crash_loop_completion_ms(
             self.slots[index].started_at_ms,
             self.slots[index].started_instant,
         );
         self.record_crash_loop_failure(&failed_slot_id, failure_ms);
         self.slots.remove(index);
+        if let Some(old_launch) = rollback {
+            self.spawn_rollback(old_launch, failed_tune);
+        }
         RuntimeError::InvalidLaunch("slot start task terminated without outcome".to_string())
+    }
+
+    /// Respawns the previous working launch after a replacement
+    /// startup failure and marks the restored record with the failed
+    /// replacement tune so repeat requests reuse it instead of
+    /// immediately reapplying the failing tune (S-27 rollback).
+    fn spawn_rollback(&mut self, old: LaunchSpec, failed_tune: Tune) {
+        let slot_id = old.slot_id.clone();
+        let need = match Self::estimated_bytes(old.recipe.memory.estimated_ram_gib) {
+            Ok(need) => need,
+            Err(error) => {
+                warn!(
+                    slot_id = %slot_id,
+                    error = %error,
+                    "rollback launch estimate failed; slot remains stopped"
+                );
+                return;
+            }
+        };
+        let now_ms = now_unix_ms();
+        match self.build_validated_launch(
+            &slot_id,
+            &old.recipe,
+            &old.tune,
+            old.model_path.clone(),
+            old.host.clone(),
+            old.port,
+            old.mode,
+            old.image.clone(),
+            need,
+            now_ms,
+        ) {
+            Ok((health_url, readiness_url, command, provisional)) => {
+                let tune = old.tune.clone();
+                let sentinel = tune.launch.sentinel;
+                let engine = old.recipe.engine;
+                let health_timeout = old.health_timeout;
+                let health_interval = old.health_interval;
+                self.register_and_spawn_pending(
+                    provisional,
+                    tune,
+                    command,
+                    health_url,
+                    readiness_url,
+                    sentinel,
+                    health_timeout,
+                    health_interval,
+                    engine,
+                    old,
+                    None,
+                    Some(failed_tune),
+                );
+            }
+            Err(error) => warn!(
+                slot_id = %slot_id,
+                error = %error,
+                "rollback launch build failed; slot remains stopped"
+            ),
+        }
     }
 
     /// Polls one pending load for a parked starter outcome
@@ -2638,6 +2778,7 @@ mod tests {
     struct RecordingAdapter {
         engine: Engine,
         builds: RecordedBuilds,
+        fail_context_length: Option<u64>,
     }
 
     impl EngineAdapter for RecordingAdapter {
@@ -2658,6 +2799,16 @@ mod tests {
                 return Err(RuntimeError::InvalidLaunch(
                     "container mode requires a container image".to_string(),
                 ));
+            }
+            if self.fail_context_length == Some(req.tune.context_length) {
+                return Ok(crate::LaunchCommand {
+                    program: "/nonexistent/strixd-no-such-engine".to_string(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                    mode: req.mode,
+                    container_image: req.container_image.clone(),
+                    container_name: None,
+                });
             }
             self.builds
                 .lock()
@@ -2681,6 +2832,20 @@ mod tests {
             Box::new(RecordingAdapter {
                 engine,
                 builds: Arc::clone(&recorded),
+                fail_context_length: None,
+            }) as Box<dyn EngineAdapter>
+        });
+        (factory, builds)
+    }
+
+    fn flaky_recording_factory(fail_context_length: u64) -> (AdapterFactory, RecordedBuilds) {
+        let builds = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&builds);
+        let factory: AdapterFactory = Arc::new(move |engine| {
+            Box::new(RecordingAdapter {
+                engine,
+                builds: Arc::clone(&recorded),
+                fail_context_length: Some(fail_context_length),
             }) as Box<dyn EngineAdapter>
         });
         (factory, builds)
@@ -3858,6 +4023,20 @@ mod tests {
             state_rx: None,
             health_url: None,
             probe_failures: 0,
+            launch: LaunchSpec {
+                slot_id: "p".to_string(),
+                recipe: recipe("p", 10.0),
+                tune: tune(),
+                model_path: PathBuf::new(),
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                mode: ExecutionMode::Native,
+                image: None,
+                health_timeout: Duration::from_secs(1),
+                health_interval: Duration::from_millis(10),
+            },
+            rollback: None,
+            rejected_tune: None,
         });
         let before = retained_snapshot(&scheduler);
 
@@ -6320,6 +6499,109 @@ mod tests {
             "victim record retained for retry"
         );
         scheduler.slots[victim_index].control = Some(kept_control);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn replacement_start_failure_rolls_back_and_reuses_working_slot() {
+        // S-27 review fix: a replacement that passes preflight but
+        // fails startup (spawn/health) must restore the previous
+        // working configuration; a repeat request for the same
+        // failing tune reuses the restored slot instead of retrying.
+        let (port, server) = spawn_health_server().await;
+        let (factory, recorded) = flaky_recording_factory(65_536);
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), factory);
+        let recipe = recipe("tuned", 10.0);
+        let base = tune();
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &recipe,
+            &base,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("base load");
+        let bad = Tune {
+            context_length: 65_536,
+            ..base
+        };
+        let error = scheduler
+            .ensure_loaded(
+                "tuned",
+                &recipe,
+                &bad,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                t0 + 1_000,
+                Duration::from_secs(2),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("failing replacement must surface an error");
+        assert_ne!(error.to_string(), "");
+
+        // Rollback respawns the previous working configuration and
+        // reaches Running.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let rolled_back = loop {
+            if let Some(slot) = scheduler
+                .list_slots()
+                .into_iter()
+                .find(|slot| slot.id == "tuned" && slot.state == SlotState::Running)
+            {
+                break slot;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "rollback did not reach Running"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(rolled_back.recipe_id, "test/tuned");
+        {
+            let builds = recorded.lock().expect("builds");
+            // Recorded adapter builds: base + rollback (the failing
+            // replacement returns its bad command before recording).
+            assert_eq!(
+                builds.len(),
+                2,
+                "expected base + rollback builds: {builds:?}"
+            );
+            assert_eq!(builds[0].0, 32_768);
+            assert_eq!(
+                builds[1].0, 32_768,
+                "rollback must relaunch the previous context"
+            );
+        }
+
+        // Repeat request for the same failing tune is served by the
+        // restored slot with zero new builds.
+        let before = recorded.lock().expect("builds").len();
+        let reused_slot = load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &recipe,
+            &bad,
+            t0 + 2_000,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("repeat failing tune reuses working slot");
+        assert_eq!(reused_slot.state, SlotState::Running);
+        assert_eq!(
+            recorded.lock().expect("builds").len(),
+            before,
+            "failing tune must not be reapplied"
+        );
         unload_all(&mut scheduler).await;
         server.abort();
     }
