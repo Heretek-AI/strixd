@@ -4666,6 +4666,31 @@ Commands run locally (trimmed):
 - `cd web && bun test` → 96 pass, 0 fail; `bun run lint` → no issues; `bun run dead-code` → 0 issues
 - Not verified here: GitHub Actions CI / CodeQL / e2e Playwright.
 
+## S-26 slim break — reject retired catalog v1 / recipe v1 (ADR-0005 Q7 step 4)
+
+Follow-up to Phase 2 (stacked): the dual-publish compatibility shim is
+removed. `strixd.catalog.v1` is rejected naming the migration to
+`strixd.catalog.v2`; a v2 catalog still carrying a `strixd.recipe.v1`
+entry is rejected naming `strixd.recipe.v2` and `strixd.tune.v1`;
+unknown catalog/recipe schemas are rejected too. `LegacyRecipeV1`,
+`LegacyRecipeTune`, the in-memory legacy map, `RecipeLaunch`, and
+`TuneResolver.legacy` are gone. `TuneResolver::effective_tune` now
+requires `Assignment.tune_ref` for every recipe (no legacy
+synthesis), keeping the S-27 sparse-override sources/restart
+contract unchanged. Directory loading still prefers
+`catalog-v2.json`, falls back to `catalog.json`, and rejects a v1
+document on that fallback naming the migration; a dangling or
+non-file `catalog-v2.json` still errors instead of falling back.
+
+Tests updated to the slim fixtures: v1 catalog and legacy-recipe
+rejection naming migration, directory precedence + retired-v1
+fallback rejection, duplicate/bad catalog checks, slim effective-tune
+resolution. Gateway fixture catalog now writes slim
+`catalog-v2.json` and uses `catalog.tune_resolver()`; CLI fixture
+catalog updated likewise. Local throwaway parity check (deleted
+after): sibling `strixd-recipes/dist/catalog-v2.json` parses
+(19 recipes + 19 tunes) and resolves the derived tune for recipe 0.
+
 ## S-26/S-27 review fixes (PR #125)
 
 - Restart marker: `restart_required_keys` now lists only restart-class
@@ -4693,15 +4718,14 @@ Commands run locally (trimmed):
   excludes the old slot's bytes. Covered by new scheduler tests.
 - Comments/docs describe `enable_thinking` as recorded without restart
   (reserved toggle, not yet consumed by engine argv), not live-applied.
-- Duplicate-ID fixture keeps valid legacy metadata (`one.legacy.clone()`)
-  on the phase-2 branch so duplicate rejection is what fails.
 
 Commands run locally (trimmed):
 - `cargo fmt --all -- --check` → exit 0
 - `cargo clippy --workspace --all-targets -- -D warnings` → no issues
-- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 294 passed (9 suites, 1.58s)`
-- `cargo test -p strixd-gateway` → `cargo test: 172 passed (12 suites, 87.25s)`
+- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 291 passed (9 suites, 1.54s)`
+- `cargo test -p strixd-gateway` → `cargo test: 172 passed (12 suites, 87.76s)`
 - `cd web && bun test` → 96 pass, 0 fail; `bun run lint` / `bun run dead-code` clean
+- Not verified here: GitHub Actions CI / CodeQL / e2e Playwright.
 
 ## S-26/S-27 second review pass (PR #125)
 
@@ -4711,11 +4735,10 @@ Commands run locally (trimmed):
   with `_`/`-` normalization shared with separated-value flags.
   Regression coverage added in `redaction.rs` (`--api-key`,
   `--api_key`, `--password=alpha beta`).
-- Legacy tune selection is preserved: `validate_assignment_binding`
-  and `bind_unbound_assignments` try the unbound assignment first and
-  only apply the derived-tune default when that resolution fails (a
-  normalized legacy v1 recipe's own tune selection wins). New gateway
-  test `legacy_tune_selection_is_not_overridden_by_derived_default`.
+- Legacy tune selection preservation: on the phase-2 branch
+  `validate_assignment_binding`/`bind_unbound_assignments` try the
+  unbound assignment first; the slim-break branch has no legacy
+  synthesis so only genuinely unbound slim recipes remain.
 - Boot migration preserves operator overrides: new store method
   `update_assignment_tune_ref` updates only `tune_ref` + `updated_at`
   (never rewrites `overrides_json`). `bind_unbound_assignments` uses
@@ -4729,8 +4752,8 @@ Commands run locally (trimmed):
 Commands run locally (trimmed):
 - `cargo fmt --all -- --check` → exit 0
 - `cargo clippy --workspace --all-targets -- -D warnings` → no issues
-- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 296 passed (9 suites, 1.54s)`
-- `cargo test -p strixd-gateway` → `cargo test: 173 passed (12 suites, 87.01s)`
+- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 293 passed (9 suites, 1.56s)`
+- `cargo test -p strixd-gateway` → `cargo test: 172 passed (12 suites, 87.32s)`
 - `cd web && bun test` → 96 pass, 0 fail; `bun run lint` clean
 
 ## S-26/S-27 third review pass (PR #125)

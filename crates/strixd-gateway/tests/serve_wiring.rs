@@ -684,23 +684,30 @@ fn fixture_catalog_backend(
     let dist = dir.join("dist");
     std::fs::create_dir_all(&dist).expect("create catalog dist dir");
     std::fs::write(
-        dist.join("catalog.json"),
+        dist.join("catalog-v2.json"),
         r#"{
   "recipes": [
     {
       "artifacts": [
         {"kind": "weights", "source": "hf://example/fixture.gguf", "tier": "model_dir"}
       ],
-      "context_length": 32768,
       "engine": "llama-cpp",
       "id": "recipes/fixture-chat",
-      "launch": {"extra_args": []},
       "memory": {"estimated_ram_gib": 1.0, "min_host_ram_gib": 32},
       "name": "Fixture Chat Recipe",
-      "schema": "strixd.recipe.v1"
+      "schema": "strixd.recipe.v2"
     }
   ],
-  "schema": "strixd.catalog.v1"
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 32768,
+      "id": "test-tune",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Fixture Chat Tune",
+      "schema": "strixd.tune.v1"
+    }
+  ]
 }"#,
     )
     .expect("write fixture catalog");
@@ -750,7 +757,7 @@ fn fixture_catalog_backend(
             Some(store),
             None,
             assignments,
-            test_resolver(),
+            catalog.tune_resolver(),
         ),
     );
     (backend, recipe, route)
@@ -3497,66 +3504,4 @@ async fn gateway_pending_join_with_different_tune_is_refused() {
         .expect("first load still succeeds");
     kill_live_child(&backend, "lane-a").await;
     drop(backend);
-}
-
-#[tokio::test]
-async fn legacy_tune_selection_is_not_overridden_by_derived_default() {
-    // S-26 review fix: a normalized legacy v1 recipe that selects a
-    // custom tune must keep that selection; the derived-tune default
-    // applies only to genuinely unbound slim recipes.
-    let catalog = RecipeCatalog::from_json(
-        r#"{
-  "recipes": [
-    {
-      "artifacts": [
-        {"kind": "weights", "source": "hf://example/test/model.gguf", "tier": "model_dir"}
-      ],
-      "context_length": 32768,
-      "engine": "llama-cpp",
-      "id": "recipes/test",
-      "launch": {"extra_args": []},
-      "memory": {"estimated_ram_gib": 1.0, "min_host_ram_gib": 32},
-      "name": "Legacy Test Recipe",
-      "schema": "strixd.recipe.v1",
-      "tune_ref": "custom"
-    }
-  ],
-  "schema": "strixd.catalog.v2",
-  "tunes": [
-    {
-      "context_length": 262144,
-      "id": "custom",
-      "launch": {"extra_args": [], "sentinel": false},
-      "name": "Custom Tune",
-      "schema": "strixd.tune.v1"
-    },
-    {
-      "context_length": 32768,
-      "id": "recipes-test",
-      "launch": {"extra_args": [], "sentinel": false},
-      "name": "Derived Tune",
-      "schema": "strixd.tune.v1"
-    }
-  ]
-}"#,
-    )
-    .expect("legacy catalog");
-    let resolver = catalog.tune_resolver();
-    let mut unbound = test_assignment("shared", "recipes/test");
-    unbound.tune_ref = None;
-    let mut assignments = HashMap::from([(unbound.name.clone(), unbound.clone())]);
-    let recipes = HashMap::from([("recipes/test".to_string(), fake_recipe())]);
-    let bound =
-        strixd_gateway::bind_unbound_assignments(&mut assignments, &recipes, &resolver, None).await;
-    assert_eq!(bound, 0, "legacy selection must not be rebound");
-    assert_eq!(assignments["shared"].tune_ref, None);
-    let backend = fake_backend_with_resolver(Vec::new(), 4 * 1024 * 1024 * 1024, None, resolver);
-    let validated = backend
-        .validate_assignment(unbound)
-        .await
-        .expect("legacy recipe resolves without a derived default");
-    assert_eq!(
-        validated.tune_ref, None,
-        "no derived tune_ref may be persisted over legacy selection"
-    );
 }

@@ -943,25 +943,10 @@ fn validate_launch_extra_args(context: &str, extra_args: &[String]) -> Result<()
     Ok(())
 }
 
-/// Launch flags handed to the `Engine` serving a `Recipe`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecipeLaunch {
-    #[serde(default)]
-    pub extra_args: Vec<String>,
-    /// Opt-in sentinel completion after layered readiness passes
-    /// (S-04): `Some(true)` requires one coherent minimal chat
-    /// completion from the freshly spawned `Engine` before the
-    /// `Slot` may enter `Running`; `None`/`Some(false)` is off
-    /// (the default everywhere until per-`Engine` verified).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sentinel: Option<bool>,
-}
-
 /// Launch flags handed to the `Engine` serving a launch under a
-/// `Tune` (`strixd.tune.v1`). Mirrors `RecipeLaunch` except
-/// `sentinel` is a plain `bool` on the wire (default `false`),
-/// matching the sibling tune schema.
+/// `Tune` (`strixd.tune.v1`): `extra_args` plus a plain `bool`
+/// `sentinel` on the wire (default `false`), matching the sibling
+/// tune schema.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TuneLaunch {
@@ -1208,94 +1193,6 @@ impl Recipe {
     }
 }
 
-/// Legacy `strixd.recipe.v1` wire shape (dual-publish phase only):
-/// carries the tune fields (`context_length`, `launch`, interim
-/// `tune_ref`) that the slim `Recipe` no longer has. Parsed by the
-/// catalog reader and normalized into a slim [`Recipe`] plus an
-/// in-memory legacy tune (ADR-0005 Q7 step 1).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyRecipeV1 {
-    schema: String,
-    id: String,
-    name: String,
-    engine: Engine,
-    context_length: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tune_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sha256: Option<String>,
-    memory: RecipeMemory,
-    #[serde(default)]
-    launch: RecipeLaunch,
-    artifacts: Vec<RecipeArtifact>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    overlays: Vec<RecipeComponent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    drafter: Option<RecipeComponent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    vision: Option<RecipeComponent>,
-}
-
-/// Legacy v1 tune fields retained in memory for a normalized
-/// catalog (never serialized back out).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LegacyRecipeTune {
-    context_length: u64,
-    launch: TuneLaunch,
-    tune_ref: Option<String>,
-}
-
-impl LegacyRecipeV1 {
-    fn normalize(self) -> Result<(Recipe, LegacyRecipeTune), CoreError> {
-        if self.schema != RECIPE_SCHEMA_V1 {
-            return Err(validation(format!(
-                "legacy recipe schema must be `{RECIPE_SCHEMA_V1}`: {}",
-                self.schema
-            )));
-        }
-        if self.context_length == 0 {
-            return Err(validation(
-                "recipe context_length must be greater than 0".to_string(),
-            ));
-        }
-        if let Some(tune_ref) = &self.tune_ref
-            && !is_valid_tune_id(tune_ref)
-        {
-            return Err(validation(format!(
-                "recipe {} tune_ref must match ^[a-z0-9][a-z0-9._-]*$: {tune_ref}",
-                self.id
-            )));
-        }
-        validate_launch_extra_args(&format!("recipe {}", self.id), &self.launch.extra_args)?;
-        let recipe = Recipe {
-            schema: RECIPE_SCHEMA.to_string(),
-            id: self.id,
-            name: self.name,
-            engine: self.engine,
-            revision: self.revision,
-            sha256: self.sha256,
-            memory: self.memory,
-            artifacts: self.artifacts,
-            overlays: self.overlays,
-            drafter: self.drafter,
-            vision: self.vision,
-        };
-        recipe.validate()?;
-        let legacy = LegacyRecipeTune {
-            context_length: self.context_length,
-            launch: TuneLaunch {
-                extra_args: self.launch.extra_args,
-                sentinel: self.launch.sentinel.unwrap_or(false),
-            },
-            tune_ref: self.tune_ref,
-        };
-        Ok((recipe, legacy))
-    }
-}
-
 /// Provenance of one effective-tune key (ADR-0005 Q4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1525,18 +1422,15 @@ fn restart_required_keys(
 }
 
 /// Resolves `Assignment`s to [`EffectiveTune`]s against a catalog's
-/// tunes and legacy v1 recipe fields (S-26/S-27). Cheap to clone;
-/// the gateway worker carries one alongside its assignment/recipe
-/// maps.
+/// tunes (S-26/S-27). Cheap to clone; the gateway worker carries
+/// one alongside its assignment/recipe maps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TuneResolver {
     tunes: std::collections::HashMap<String, Tune>,
-    legacy: std::collections::HashMap<String, LegacyRecipeTune>,
 }
 
 impl TuneResolver {
-    /// Builds a resolver from explicit `Tune`s (no legacy recipe
-    /// fields).
+    /// Builds a resolver from explicit `Tune`s.
     #[must_use]
     pub fn from_tunes(tunes: impl IntoIterator<Item = Tune>) -> Self {
         Self {
@@ -1544,7 +1438,6 @@ impl TuneResolver {
                 .into_iter()
                 .map(|tune| (tune.id.clone(), tune))
                 .collect(),
-            legacy: std::collections::HashMap::new(),
         }
     }
 
@@ -1557,19 +1450,11 @@ impl TuneResolver {
     /// Resolves the effective tune for `recipe` under `assignment`
     /// (S-27 read contract).
     ///
-    /// Base tune selection:
-    /// - `assignment.tune_ref` names a catalog `Tune` (source
-    ///   `tune`); a dangling ref or `engine` mismatch errors;
-    /// - else a normalized legacy v1 recipe's `tune_ref`, when it
-    ///   carried one (source `tune`);
-    /// - else the legacy v1 recipe's own fields synthesize the
-    ///   legacy tune (`context_length`/`extra_args`/`sentinel`
-    ///   source `legacy-recipe`, reserved toggles `default`);
-    /// - else (a slim v2 recipe with no `Assignment.tune_ref`) is
-    ///   an error naming the required `strixd.tune.v1` binding.
-    ///
-    /// Sparse overrides then replace individual keys (source
-    /// `assignment`; `extra_args` replaces the whole vector).
+    /// `assignment.tune_ref` names a catalog `Tune` (source `tune`);
+    /// a missing `tune_ref`, dangling ref, or `engine` mismatch
+    /// errors. Sparse overrides then replace individual keys
+    /// (source `assignment`; `extra_args` replaces the whole
+    /// vector).
     pub fn effective_tune(
         &self,
         recipe: &Recipe,
@@ -1582,44 +1467,14 @@ impl TuneResolver {
                 assignment.name, assignment.recipe_id, recipe.id
             )));
         }
-        let (mut tune, mut sources) = if let Some(tune_ref) = assignment.tune_ref.as_deref() {
-            let tune = self.resolve_bound_tune(recipe, tune_ref, &assignment.name)?;
-            (tune, TuneSources::all(TuneSource::Tune))
-        } else if let Some(legacy) = self.legacy.get(&recipe.id) {
-            if let Some(tune_ref) = legacy.tune_ref.as_deref() {
-                let tune = self.resolve_bound_tune(recipe, tune_ref, &assignment.name)?;
-                (tune, TuneSources::all(TuneSource::Tune))
-            } else {
-                let tune = Tune {
-                    schema: TUNE_SCHEMA.to_string(),
-                    id: recipe.id.replace('/', "-"),
-                    name: recipe.name.clone(),
-                    engine: None,
-                    context_length: legacy.context_length,
-                    launch: legacy.launch.clone(),
-                    vision: false,
-                    speculation: false,
-                    enable_thinking: false,
-                };
-                tune.validate()?;
-                (
-                    tune,
-                    TuneSources {
-                        context_length: TuneSource::LegacyRecipe,
-                        extra_args: TuneSource::LegacyRecipe,
-                        sentinel: TuneSource::LegacyRecipe,
-                        vision: TuneSource::Default,
-                        speculation: TuneSource::Default,
-                        enable_thinking: TuneSource::Default,
-                    },
-                )
-            }
-        } else {
+        let Some(tune_ref) = assignment.tune_ref.as_deref() else {
             return Err(validation(format!(
-                "assignment {} has no tune_ref and recipe {} is a slim strixd.recipe.v2 Recipe with no legacy tune fields: bind a strixd.tune.v1 Tune via Assignment.tune_ref",
+                "assignment {} has no tune_ref: bind a strixd.tune.v1 Tune via Assignment.tune_ref (recipe {})",
                 assignment.name, recipe.id
             )));
         };
+        let mut tune = self.resolve_bound_tune(recipe, tune_ref, &assignment.name)?;
+        let mut sources = TuneSources::all(TuneSource::Tune);
         let base = BaseTuneValues::from_tune(&tune);
         apply_tune_overrides(&mut tune, &mut sources, &assignment.overrides);
         tune.validate()?;
@@ -1658,19 +1513,18 @@ impl TuneResolver {
     }
 }
 
-/// Compiled recipe catalog (`strixd.catalog.v1`, or v2
-/// `strixd.catalog.v2`): the `JSON` document the sibling
-/// `strixd-recipes` repo builds from its `TOML` recipes
-/// (`scripts/build-catalog.py`). It carries `Recipe`s only — no
-/// `Route`s and no model paths; `Route`s are persisted in the
+/// Compiled recipe catalog (`strixd.catalog.v2`): the `JSON`
+/// document the sibling `strixd-recipes` repo builds from its
+/// `TOML` recipes (`scripts/build-catalog.py`). It carries slim
+/// `strixd.recipe.v2` `Recipe`s plus the `Tune` forever-library —
+/// no `Route`s and no model paths; `Route`s are persisted in the
 /// `SQLite` store (migration `0002`) and model paths are derived
 /// from each `Recipe`'s primary artifact inside the configured
-/// `Tier Store` at boot. The v2 document additionally carries the
-/// `Tune` forever-library; v1 documents parse with `tunes` empty.
+/// `Tier Store` at boot.
 ///
-/// `strixd.recipe.v1` entries (dual-publish) are normalized on
-/// read into a slim `Recipe` plus an in-memory legacy tune;
-/// `strixd.recipe.v2` entries are already slim.
+/// The S-26 slim break retired `strixd.catalog.v1` and
+/// `strixd.recipe.v1`: both are rejected naming the migration
+/// (ADR-0005 Q7 step 4).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecipeCatalog {
     pub schema: String,
@@ -1678,17 +1532,13 @@ pub struct RecipeCatalog {
     pub recipes: Vec<Recipe>,
     #[serde(default)]
     pub tunes: Vec<Tune>,
-    /// Legacy v1 tune fields by recipe id (in-memory only, never
-    /// serialized).
-    #[serde(skip)]
-    legacy: std::collections::HashMap<String, LegacyRecipeTune>,
 }
 
 impl RecipeCatalog {
-    /// Parses `strixd.catalog.v1` or `strixd.catalog.v2` `JSON`
-    /// text and validates every entry (schema, duplicate ids,
-    /// per-`Recipe`/`Tune` invariants, legacy `tune_ref`
-    /// resolution).
+    /// Parses `strixd.catalog.v2` `JSON` text and validates every
+    /// entry (schema, duplicate ids, per-`Recipe`/`Tune`
+    /// invariants). Legacy v1 catalogs/recipes are rejected naming
+    /// the migration.
     pub fn from_json(raw: &str) -> Result<Self, CoreError> {
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|error| CoreError::CatalogParse(error.to_string()))?;
@@ -1714,8 +1564,17 @@ impl RecipeCatalog {
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| parse_error("catalog missing string field `schema`".to_string()))?
             .to_string();
+        if schema == CATALOG_SCHEMA {
+            return Err(validation(format!(
+                "catalog schema `{CATALOG_SCHEMA}` is retired by the S-26 slim break: migrate to `{CATALOG_V2_SCHEMA}` (slim `{RECIPE_SCHEMA}` recipes plus `tunes`); v1 catalogs are no longer accepted"
+            )));
+        }
+        if schema != CATALOG_V2_SCHEMA {
+            return Err(validation(format!(
+                "catalog schema must be `{CATALOG_V2_SCHEMA}`: {schema}"
+            )));
+        }
         let mut recipes = Vec::new();
-        let mut legacy = std::collections::HashMap::new();
         if let Some(raw_recipes) = object.get("recipes") {
             let raw_recipes = raw_recipes
                 .as_array()
@@ -1725,29 +1584,27 @@ impl RecipeCatalog {
                     .get("schema")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
+                let recipe_id = raw_recipe
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("<unknown>");
                 if recipe_schema == RECIPE_SCHEMA_V1 {
-                    let legacy_recipe: LegacyRecipeV1 = serde_json::from_value(raw_recipe.clone())
-                        .map_err(|error| parse_error(error.to_string()))?;
-                    let (recipe, legacy_tune) = legacy_recipe.normalize()?;
-                    legacy.insert(recipe.id.clone(), legacy_tune);
-                    recipes.push(recipe);
-                } else {
-                    if let Some(map) = raw_recipe.as_object() {
-                        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-                        reject_tune_keys_at_recipe_top_level(
-                            &format!(
-                                "recipe {}",
-                                map.get("id")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("<unknown>")
-                            ),
-                            &keys,
-                        )?;
-                    }
-                    let recipe: Recipe = serde_json::from_value(raw_recipe.clone())
-                        .map_err(|error| parse_error(error.to_string()))?;
-                    recipes.push(recipe);
+                    return Err(validation(format!(
+                        "recipe {recipe_id} uses legacy schema `{RECIPE_SCHEMA_V1}`: the S-26 slim break requires `{RECIPE_SCHEMA}` (context_length/launch/toggles moved to strixd.tune.v1; update the catalog)"
+                    )));
                 }
+                if recipe_schema != RECIPE_SCHEMA {
+                    return Err(validation(format!(
+                        "recipe {recipe_id} schema must be `{RECIPE_SCHEMA}`: {recipe_schema}"
+                    )));
+                }
+                if let Some(map) = raw_recipe.as_object() {
+                    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                    reject_tune_keys_at_recipe_top_level(&format!("recipe {recipe_id}"), &keys)?;
+                }
+                let recipe: Recipe = serde_json::from_value(raw_recipe.clone())
+                    .map_err(|error| parse_error(error.to_string()))?;
+                recipes.push(recipe);
             }
         }
         let tunes: Vec<Tune> = match object.get("tunes") {
@@ -1759,20 +1616,17 @@ impl RecipeCatalog {
             schema,
             recipes,
             tunes,
-            legacy,
         })
     }
 
     /// Loads a catalog from `path`.
     ///
-    /// An explicit file path is honored as-is (v1 or v2, detected
-    /// by the `schema` field). A directory is searched
-    /// `catalog-v2.json` first, then `catalog.json` (the sibling
-    /// recipes repo `dist/` layout): pointing `catalog_path` at a
-    /// `dist/` carrying both files (dual-publish) silently
-    /// upgrades to v2 — intended, as the natural completion of
-    /// dual-publish. A present-but-unreadable `catalog-v2.json`
-    /// is an error, never a silent fallback to v1.
+    /// A directory is searched `catalog-v2.json` first, then
+    /// `catalog.json` (the sibling recipes repo `dist/` layout): a
+    /// `dist/` carrying both upgrades to v2. A present-but-unreadable
+    /// `catalog-v2.json` is an error, never a silent fallback to v1.
+    /// A `catalog.json` fallback carrying the retired
+    /// `strixd.catalog.v1` schema is rejected naming the migration.
     ///
     /// A missing or unreadable path is an error — a configured
     /// catalog must never degrade silently to an empty one.
@@ -1805,8 +1659,8 @@ impl RecipeCatalog {
                     // follow links and require the target to be a
                     // regular file. Present-but-not-a-regular-file
                     // (broken symlink, directory, fifo…) must NOT
-                    // silently fall back to v1 — that would
-                    // downgrade the catalog invisibly.
+                    // silently fall back — that would downgrade the
+                    // catalog invisibly.
                     match fs::metadata(&v2) {
                         Ok(v2_metadata) if v2_metadata.is_file() => v2,
                         Ok(_v2_metadata) => {
@@ -1845,8 +1699,8 @@ impl RecipeCatalog {
         self.tunes.iter().find(|tune| tune.id == id)
     }
 
-    /// Builds a resolver over this catalog's tunes and legacy v1
-    /// recipe fields (cheap clone for the gateway worker).
+    /// Builds a resolver over this catalog's tunes (cheap clone for
+    /// the gateway worker).
     #[must_use]
     pub fn tune_resolver(&self) -> TuneResolver {
         TuneResolver {
@@ -1855,7 +1709,6 @@ impl RecipeCatalog {
                 .iter()
                 .map(|tune| (tune.id.clone(), tune.clone()))
                 .collect(),
-            legacy: self.legacy.clone(),
         }
     }
 
@@ -1881,40 +1734,28 @@ impl RecipeCatalog {
 
     /// Checks the invariants a recipe catalog must satisfy.
     ///
-    /// Schema/tunes coherence: `strixd.catalog.v2` requires a
-    /// non-empty `tunes` list (an empty one is a broken v2
-    /// artifact); `strixd.catalog.v1` must carry no tunes (a v1
-    /// file with tune entries is a schema mismatch). Cross-checks:
-    /// duplicate tune ids are refused, every legacy `tune_ref`
-    /// must resolve, and a bound tune declaring `engine: Some(e)`
-    /// must agree with its recipe's engine — a core-only stricter
-    /// rule (the sibling validator does not check this): `None`
-    /// means any Engine, so `Some(e)` constrains the binding.
-    fn validate_schema_tunes(&self) -> Result<(), CoreError> {
-        if self.schema != CATALOG_SCHEMA && self.schema != CATALOG_V2_SCHEMA {
+    /// `strixd.catalog.v2` requires a non-empty `tunes` list and
+    /// duplicate tune/recipe ids are refused. Retired v1 catalogs
+    /// are rejected naming the migration.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.schema == CATALOG_SCHEMA {
             return Err(validation(format!(
-                "catalog schema must be `{CATALOG_SCHEMA}` or `{CATALOG_V2_SCHEMA}`: {}",
+                "catalog schema `{CATALOG_SCHEMA}` is retired by the S-26 slim break: migrate to `{CATALOG_V2_SCHEMA}` (slim `{RECIPE_SCHEMA}` recipes plus `tunes`); v1 catalogs are no longer accepted"
+            )));
+        }
+        if self.schema != CATALOG_V2_SCHEMA {
+            return Err(validation(format!(
+                "catalog schema must be `{CATALOG_V2_SCHEMA}`: {}",
                 self.schema
             )));
         }
-        if self.schema == CATALOG_V2_SCHEMA && self.tunes.is_empty() {
+        if self.recipes.is_empty() {
+            return Err(validation("catalog recipes must not be empty".to_string()));
+        }
+        if self.tunes.is_empty() {
             return Err(validation(format!(
                 "catalog schema `{CATALOG_V2_SCHEMA}` requires a non-empty tunes list"
             )));
-        }
-        if self.schema == CATALOG_SCHEMA && !self.tunes.is_empty() {
-            return Err(validation(format!(
-                "catalog schema `{CATALOG_SCHEMA}` must not carry tunes (found {} tune(s); use `{CATALOG_V2_SCHEMA}`)",
-                self.tunes.len()
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn validate(&self) -> Result<(), CoreError> {
-        self.validate_schema_tunes()?;
-        if self.recipes.is_empty() {
-            return Err(validation("catalog recipes must not be empty".to_string()));
         }
         let mut seen_tune_ids: HashSet<&str> = HashSet::new();
         for tune in &self.tunes {
@@ -1933,45 +1774,6 @@ impl RecipeCatalog {
                 return Err(validation(format!(
                     "duplicate recipe id in catalog: {}",
                     recipe.id
-                )));
-            }
-            if self.schema == CATALOG_SCHEMA && !self.legacy.contains_key(&recipe.id) {
-                return Err(validation(format!(
-                    "catalog schema `{CATALOG_SCHEMA}` recipes must be `{RECIPE_SCHEMA_V1}`; slim `{RECIPE_SCHEMA}` recipes require `{CATALOG_V2_SCHEMA}` (recipe {})",
-                    recipe.id
-                )));
-            }
-            if let Some(legacy) = self.legacy.get(&recipe.id)
-                && let Some(tune_ref) = &legacy.tune_ref
-            {
-                let tune = self.tunes.iter().find(|tune| &tune.id == tune_ref);
-                match tune {
-                    None => {
-                        return Err(validation(format!(
-                            "recipe {} tune_ref {tune_ref:?} does not resolve to a tune id in catalog",
-                            recipe.id
-                        )));
-                    }
-                    Some(tune) => {
-                        if let Some(engine) = tune.engine
-                            && engine != recipe.engine
-                        {
-                            return Err(validation(format!(
-                                "recipe {} engine {} does not match bound tune {} engine {}",
-                                recipe.id,
-                                recipe.engine.as_str(),
-                                tune.id,
-                                engine.as_str()
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        for recipe_id in self.legacy.keys() {
-            if !seen_ids.contains(recipe_id.as_str()) {
-                return Err(validation(format!(
-                    "legacy recipe fields for unknown recipe id: {recipe_id}"
                 )));
             }
         }
@@ -3798,10 +3600,9 @@ sha256 = "{sha}"
         assert!(api_key.validate().is_err());
     }
 
-    /// Fixture modeled byte-shape on the sibling recipes repo
-    /// `dist/catalog.json` (`strixd.catalog.v1`): sorted keys,
-    /// `Recipe` fields only, optional `revision`/`sha256`.
-    const CATALOG_JSON: &str = r#"{
+    /// Retired `strixd.catalog.v1` fixture (legacy v1 recipe with
+    /// tune fields): rejected naming the migration.
+    const CATALOG_V1_JSON: &str = r#"{
   "recipes": [
     {
       "artifacts": [
@@ -3820,20 +3621,98 @@ sha256 = "{sha}"
   "schema": "strixd.catalog.v1"
 }"#;
 
+    /// `strixd.catalog.v2` still carrying a legacy `strixd.recipe.v1`
+    /// recipe (pre-slim dual-publish shape): rejected at the slim break.
+    const CATALOG_V2_LEGACY_RECIPE_JSON: &str = r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "revision": "4.05bpw_h6_ng6", "source": "hf://turboderp/Qwen3.8-Flash-Next-exl3", "tier": "model_dir"}
+      ],
+      "context_length": 524288,
+      "engine": "crucible-strix-halo",
+      "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
+      "launch": {"extra_args": ["--speculative"]},
+      "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "revision": "4.05bpw_h6_ng6",
+      "schema": "strixd.recipe.v1"
+    }
+  ],
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 524288,
+      "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
+      "launch": {"extra_args": ["--speculative"], "sentinel": false},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "schema": "strixd.tune.v1"
+    }
+  ]
+}"#;
+
+    /// Fixture modeled on the slim-break sibling
+    /// `dist/catalog-v2.json`: slim `strixd.recipe.v2` Recipe plus
+    /// its `strixd.tune.v1` Tune.
+    const CATALOG_V2_SLIM_JSON: &str = r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "revision": "4.05bpw_h6_ng6", "source": "hf://turboderp/Qwen3.8-Flash-Next-exl3", "tier": "model_dir"}
+      ],
+      "engine": "crucible-strix-halo",
+      "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
+      "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "revision": "4.05bpw_h6_ng6",
+      "schema": "strixd.recipe.v2"
+    }
+  ],
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 524288,
+      "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
+      "launch": {"extra_args": ["--speculative"], "sentinel": false},
+      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
+      "schema": "strixd.tune.v1"
+    }
+  ]
+}"#;
+
+    fn assignment_for(recipe_id: &str, tune_ref: Option<&str>) -> Assignment {
+        Assignment {
+            name: "chat".to_string(),
+            recipe_id: recipe_id.to_string(),
+            tune_ref: tune_ref.map(ToString::to_string),
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+        }
+    }
+
     #[test]
     fn catalog_parses_fixture_and_loads_from_file_and_dir() {
-        let catalog = RecipeCatalog::from_json(CATALOG_JSON).expect("valid catalog");
-        assert_eq!(catalog.schema, CATALOG_SCHEMA);
+        let catalog = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("valid catalog");
+        assert_eq!(catalog.schema, CATALOG_V2_SCHEMA);
         assert_eq!(catalog.recipes.len(), 1);
         let recipe = &catalog.recipes[0];
         assert_eq!(recipe.id, "crucible-strix-halo/flash-next-exl3-4.05bpw");
         assert_eq!(recipe.engine, Engine::CrucibleStrixHalo);
         assert_eq!(recipe.revision.as_deref(), Some("4.05bpw_h6_ng6"));
         assert_eq!(recipe.memory.min_host_ram_gib, 128);
+        assert_eq!(catalog.tunes.len(), 1);
+        assert_eq!(
+            catalog
+                .tune_by_id("crucible-strix-halo-flash-next-exl3-4.05bpw")
+                .map(|tune| tune.context_length),
+            Some(524_288)
+        );
 
         let dir = unique_temp_dir("catalog");
-        let file = dir.join("catalog.json");
-        fs::write(&file, CATALOG_JSON).expect("write catalog");
+        let file = dir.join("catalog-v2.json");
+        fs::write(&file, CATALOG_V2_SLIM_JSON).expect("write catalog");
         // Both the file path and its containing directory load.
         assert_eq!(
             RecipeCatalog::load_from_path(&file).expect("load by file"),
@@ -3847,23 +3726,52 @@ sha256 = "{sha}"
     }
 
     #[test]
-    fn catalog_rejects_wrong_schema_duplicates_and_bad_recipe() {
-        let wrong = CATALOG_JSON.replace("strixd.catalog.v1", "strixd.catalog.v2");
-        assert!(RecipeCatalog::from_json(&wrong).is_err());
+    fn catalog_rejects_v1_catalog_and_legacy_recipe_naming_migration() {
+        // S-26 slim break (ADR-0005 Q7 step 4): retired v1 catalog
+        // and legacy v1 recipes are rejected naming the migration.
+        let err = RecipeCatalog::from_json(CATALOG_V1_JSON).expect_err("v1 catalog retired");
+        let message = err.to_string();
+        assert!(
+            message.contains("strixd.catalog.v1") && message.contains("strixd.catalog.v2"),
+            "v1 catalog error names migration: {message}"
+        );
+        let err = RecipeCatalog::from_json(CATALOG_V2_LEGACY_RECIPE_JSON)
+            .expect_err("legacy v1 recipe retired");
+        let message = err.to_string();
+        assert!(
+            message.contains("strixd.recipe.v1")
+                && message.contains("strixd.recipe.v2")
+                && message.contains("strixd.tune.v1"),
+            "legacy recipe error names migration: {message}"
+        );
+        let unknown = CATALOG_V2_SLIM_JSON.replace("strixd.catalog.v2", "strixd.catalog.v9");
+        assert!(RecipeCatalog::from_json(&unknown).is_err());
+        let unknown_recipe = CATALOG_V2_SLIM_JSON.replace("strixd.recipe.v2", "strixd.recipe.v9");
+        assert!(RecipeCatalog::from_json(&unknown_recipe).is_err());
+    }
 
-        let one = RecipeCatalog::from_json(CATALOG_JSON).expect("valid catalog");
+    #[test]
+    fn catalog_rejects_wrong_schema_duplicates_and_bad_recipe() {
+        let one = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("valid catalog");
         let duplicated = RecipeCatalog {
-            schema: CATALOG_SCHEMA.to_string(),
+            schema: CATALOG_V2_SCHEMA.to_string(),
             recipes: vec![one.recipes[0].clone(), one.recipes[0].clone()],
-            tunes: Vec::new(),
-            legacy: one.legacy.clone(),
+            tunes: one.tunes.clone(),
         };
         assert!(duplicated.validate().is_err(), "duplicate ids must fail");
 
-        let bad_recipe = CATALOG_JSON.replace("524288", "0");
+        let bad_recipe = CATALOG_V2_SLIM_JSON.replace("108.0", "0");
         assert!(RecipeCatalog::from_json(&bad_recipe).is_err());
-        let empty = r#"{"recipes": [], "schema": "strixd.catalog.v1"}"#;
+        let empty = r#"{"recipes": [], "schema": "strixd.catalog.v2", "tunes": [{"schema":"strixd.tune.v1","id":"t","name":"T","context_length":1}]}"#;
         assert!(RecipeCatalog::from_json(empty).is_err());
+        let no_tunes = CATALOG_V2_SLIM_JSON.replace(
+            "\"tunes\": [\n    {\n      \"context_length\": 524288,\n      \"id\": \"crucible-strix-halo-flash-next-exl3-4.05bpw\",\n      \"launch\": {\"extra_args\": [\"--speculative\"], \"sentinel\": false},\n      \"name\": \"Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)\",\n      \"schema\": \"strixd.tune.v1\"\n    }\n  ]",
+            "\"tunes\": []",
+        );
+        assert!(
+            RecipeCatalog::from_json(&no_tunes).is_err(),
+            "v2 without tunes must fail"
+        );
     }
 
     #[test]
@@ -3896,37 +3804,6 @@ sha256 = "{sha}"
             Some(PathBuf::from("catalogs/dist/catalog.json"))
         );
     }
-
-    /// Fixture modeled on the sibling `dist/catalog-v2.json`:
-    /// the v1 `Recipe` plus its `Tune` (engine omitted = null,
-    /// `sentinel` explicit, toggles absent).
-    const CATALOG_V2_JSON: &str = r#"{
-  "recipes": [
-    {
-      "artifacts": [
-        {"kind": "weights", "revision": "4.05bpw_h6_ng6", "source": "hf://turboderp/Qwen3.8-Flash-Next-exl3", "tier": "model_dir"}
-      ],
-      "context_length": 524288,
-      "engine": "crucible-strix-halo",
-      "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"]},
-      "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
-      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
-      "revision": "4.05bpw_h6_ng6",
-      "schema": "strixd.recipe.v1"
-    }
-  ],
-  "schema": "strixd.catalog.v2",
-  "tunes": [
-    {
-      "context_length": 524288,
-      "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"], "sentinel": false},
-      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
-      "schema": "strixd.tune.v1"
-    }
-  ]
-}"#;
 
     fn sample_tune() -> Tune {
         Tune::from_toml(
@@ -4040,215 +3917,6 @@ vision = true
         assert!(tune.speculation);
     }
 
-    /// Fixture modeled on the slim-break sibling
-    /// `dist/catalog-v2.json`: slim `strixd.recipe.v2` Recipe plus
-    /// its `strixd.tune.v1` Tune.
-    const CATALOG_V2_SLIM_JSON: &str = r#"{
-  "recipes": [
-    {
-      "artifacts": [
-        {"kind": "weights", "revision": "4.05bpw_h6_ng6", "source": "hf://turboderp/Qwen3.8-Flash-Next-exl3", "tier": "model_dir"}
-      ],
-      "engine": "crucible-strix-halo",
-      "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
-      "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
-      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
-      "revision": "4.05bpw_h6_ng6",
-      "schema": "strixd.recipe.v2"
-    }
-  ],
-  "schema": "strixd.catalog.v2",
-  "tunes": [
-    {
-      "context_length": 524288,
-      "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"], "sentinel": false},
-      "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
-      "schema": "strixd.tune.v1"
-    }
-  ]
-}"#;
-
-    fn assignment_for(recipe_id: &str, tune_ref: Option<&str>) -> Assignment {
-        Assignment {
-            name: "chat".to_string(),
-            recipe_id: recipe_id.to_string(),
-            tune_ref: tune_ref.map(ToString::to_string),
-            execution_mode: None,
-            pinned: false,
-            priority: None,
-            overrides: TuneOverrides::default(),
-        }
-    }
-
-    #[test]
-    fn catalog_v2_parse_and_schema_tunes_coherence() {
-        let v2 = RecipeCatalog::from_json(CATALOG_V2_JSON).expect("valid v2 catalog");
-        assert_eq!(v2.schema, CATALOG_V2_SCHEMA);
-        assert_eq!(v2.tunes.len(), 1);
-        assert_eq!(
-            v2.tunes[0].id,
-            "crucible-strix-halo-flash-next-exl3-4.05bpw"
-        );
-
-        // Slim v2 recipe in a v2 catalog parses with no legacy fields.
-        let slim = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("valid slim v2 catalog");
-        assert_eq!(slim.schema, CATALOG_V2_SCHEMA);
-        assert_eq!(slim.recipes.len(), 1);
-        assert_eq!(slim.recipes[0].schema, RECIPE_SCHEMA);
-        assert_eq!(slim.tunes.len(), 1);
-        assert!(
-            RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON)
-                .expect("valid slim v2")
-                .effective_tune_for_assignment(&assignment_for(
-                    "crucible-strix-halo/flash-next-exl3-4.05bpw",
-                    Some("crucible-strix-halo-flash-next-exl3-4.05bpw"),
-                ))
-                .is_ok()
-        );
-
-        let v1 = RecipeCatalog::from_json(CATALOG_JSON).expect("valid v1 catalog");
-        assert!(v1.tunes.is_empty(), "v1 parses with empty tunes");
-
-        let mut no_tunes = v2.clone();
-        no_tunes.tunes = Vec::new();
-        assert!(no_tunes.validate().is_err(), "v2 without tunes must fail");
-        let mut v1_with_tunes = v2.clone();
-        v1_with_tunes.schema = CATALOG_SCHEMA.to_string();
-        assert!(
-            v1_with_tunes.validate().is_err(),
-            "v1 carrying tunes must fail"
-        );
-        let mut dup_tunes = v2.clone();
-        dup_tunes.tunes.push(v2.tunes[0].clone());
-        assert!(
-            dup_tunes.validate().is_err(),
-            "duplicate tune ids must fail"
-        );
-        // A v1 catalog cannot carry a slim v2 recipe.
-        let slim_as_v1 = CATALOG_V2_SLIM_JSON.replace("strixd.catalog.v2", "strixd.catalog.v1");
-        assert!(
-            RecipeCatalog::from_json(&slim_as_v1).is_err(),
-            "v1 catalog with a slim recipe must fail"
-        );
-    }
-
-    #[test]
-    fn catalog_legacy_tune_ref_resolution_and_engine_coherence() {
-        let mut catalog = RecipeCatalog::from_json(CATALOG_V2_JSON).expect("valid v2 catalog");
-        // Bound-but-matching engine is fine; dangling refs are not.
-        catalog
-            .legacy
-            .get_mut("crucible-strix-halo/flash-next-exl3-4.05bpw")
-            .expect("legacy entry")
-            .tune_ref = Some(catalog.tunes[0].id.clone());
-        catalog.tunes[0].engine = Some(Engine::CrucibleStrixHalo);
-        assert!(catalog.validate().is_ok(), "matching binding validates");
-
-        let mut dangling = catalog.clone();
-        dangling
-            .legacy
-            .get_mut("crucible-strix-halo/flash-next-exl3-4.05bpw")
-            .expect("legacy entry")
-            .tune_ref = Some("missing-tune".to_string());
-        assert!(dangling.validate().is_err(), "dangling tune_ref must fail");
-
-        // Core-only stricter rule: `Some(engine)` constrains the
-        // binding (sibling validator does not check this).
-        let mut mismatch = catalog.clone();
-        mismatch.tunes[0].engine = Some(Engine::LlamaCpp);
-        assert!(mismatch.validate().is_err(), "engine mismatch must fail");
-        let mut any_engine = catalog.clone();
-        any_engine.tunes[0].engine = None;
-        assert!(
-            any_engine.validate().is_ok(),
-            "null engine binds any Engine"
-        );
-    }
-
-    #[test]
-    fn catalog_rejects_malformed_legacy_v1_recipe() {
-        let bad_context = CATALOG_JSON.replace("524288", "0");
-        assert!(RecipeCatalog::from_json(&bad_context).is_err());
-        let bad_args = CATALOG_JSON.replace("\"--speculative\"", "\"--port=9999\"");
-        assert!(
-            RecipeCatalog::from_json(&bad_args).is_err(),
-            "legacy launch.extra_args keeps the S-07 save-time screen"
-        );
-        let bad_tune_ref = CATALOG_JSON.replace(
-            "\"schema\": \"strixd.recipe.v1\"",
-            "\"schema\": \"strixd.recipe.v1\", \"tune_ref\": \"Bad Tune\"",
-        );
-        assert!(RecipeCatalog::from_json(&bad_tune_ref).is_err());
-    }
-
-    #[test]
-    fn effective_tune_synthesizes_legacy_fields_and_slug() {
-        let catalog = RecipeCatalog::from_json(CATALOG_JSON).expect("valid v1 catalog");
-        let recipe = &catalog.recipes[0];
-        let assignment = assignment_for(&recipe.id, None);
-        let effective = catalog
-            .effective_tune_for_assignment(&assignment)
-            .expect("synthesized tune");
-        let synthesized = &effective.tune;
-        // Slug rule: `/` -> `-` only; dots kept (sibling filenames).
-        assert_eq!(
-            synthesized.id,
-            "crucible-strix-halo-flash-next-exl3-4.05bpw"
-        );
-        assert_eq!(synthesized.schema, TUNE_SCHEMA);
-        assert_eq!(synthesized.name, recipe.name);
-        assert_eq!(synthesized.engine, None);
-        assert_eq!(synthesized.context_length, 524_288);
-        assert_eq!(synthesized.launch.extra_args, ["--speculative"]);
-        assert!(!synthesized.launch.sentinel);
-        assert!(!synthesized.vision && !synthesized.speculation && !synthesized.enable_thinking);
-        assert_eq!(effective.sources.context_length, TuneSource::LegacyRecipe);
-        assert_eq!(effective.sources.extra_args, TuneSource::LegacyRecipe);
-        assert_eq!(effective.sources.sentinel, TuneSource::LegacyRecipe);
-        assert_eq!(effective.sources.vision, TuneSource::Default);
-        assert_eq!(effective.sources.speculation, TuneSource::Default);
-        assert_eq!(effective.sources.enable_thinking, TuneSource::Default);
-        assert!(!effective.restart_required);
-
-        // Bound tune_ref resolves to the catalog tune (source tune);
-        // an unresolvable ref errors defensively.
-        let v2 = RecipeCatalog::from_json(CATALOG_V2_JSON).expect("valid v2 catalog");
-        let bound_assignment = assignment_for(&v2.recipes[0].id, Some(&v2.tunes[0].id));
-        let bound = v2
-            .effective_tune_for_assignment(&bound_assignment)
-            .expect("bound tune");
-        assert_eq!(bound.tune, v2.tunes[0]);
-        assert_eq!(bound.sources.context_length, TuneSource::Tune);
-        assert_eq!(bound.sources.enable_thinking, TuneSource::Tune);
-        let dangling_assignment = assignment_for(&v2.recipes[0].id, Some("missing-tune"));
-        assert!(
-            v2.effective_tune_for_assignment(&dangling_assignment)
-                .is_err()
-        );
-
-        // A recipe id that `Recipe::validate` accepts but whose
-        // slugged Tune id is invalid (uppercase) must error rather
-        // than return a Tune that `Tune::validate` refuses.
-        let mut catalog_upper = catalog.clone();
-        catalog_upper.recipes[0].id = "Libosmos/Muse".to_string();
-        let legacy_entry = catalog_upper
-            .legacy
-            .remove("crucible-strix-halo/flash-next-exl3-4.05bpw")
-            .expect("legacy entry");
-        catalog_upper
-            .legacy
-            .insert("Libosmos/Muse".to_string(), legacy_entry);
-        let upper_assignment = assignment_for("Libosmos/Muse", None);
-        let err = catalog_upper
-            .effective_tune_for_assignment(&upper_assignment)
-            .expect_err("synthesized tune must validate");
-        assert!(
-            err.to_string().contains("tune id"),
-            "names the tune id rule: {err}"
-        );
-    }
-
     #[test]
     fn effective_tune_slim_recipe_requires_tune_ref() {
         let catalog = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("slim catalog");
@@ -4260,6 +3928,22 @@ vision = true
         assert!(
             err.to_string().contains("tune_ref") && err.to_string().contains("strixd.tune.v1"),
             "error names the required tune binding: {err}"
+        );
+        // Bound tune resolves to the catalog tune (source tune).
+        let bound_assignment = assignment_for(recipe_id, Some(&catalog.tunes[0].id));
+        let bound = catalog
+            .effective_tune_for_assignment(&bound_assignment)
+            .expect("bound tune");
+        assert_eq!(bound.tune, catalog.tunes[0]);
+        assert_eq!(bound.sources.context_length, TuneSource::Tune);
+        assert_eq!(bound.sources.enable_thinking, TuneSource::Tune);
+        assert!(!bound.restart_required);
+        // Dangling ref errors defensively.
+        let dangling_assignment = assignment_for(recipe_id, Some("missing-tune"));
+        assert!(
+            catalog
+                .effective_tune_for_assignment(&dangling_assignment)
+                .is_err()
         );
         // Engine-constrained tune must agree with the recipe.
         let mut constrained = catalog.clone();
@@ -4472,22 +4156,22 @@ vision = true
     }
 
     #[test]
-    fn catalog_dir_prefers_v2_then_falls_back_to_v1() {
+    fn catalog_dir_prefers_v2_and_rejects_retired_v1_fallback() {
         let dir = unique_temp_dir("catalog-v2-precedence");
-        let v1_file = dir.join("catalog.json");
+        let fallback_file = dir.join("catalog.json");
         let v2_file = dir.join("catalog-v2.json");
-        fs::write(&v1_file, CATALOG_JSON).expect("write v1 catalog");
-        fs::write(&v2_file, CATALOG_V2_JSON).expect("write v2 catalog");
-        // Both present (dual-publish dist/): the directory load
-        // upgrades to v2; explicit file paths are honored as-is.
+        fs::write(&fallback_file, CATALOG_V1_JSON).expect("write v1 catalog");
+        fs::write(&v2_file, CATALOG_V2_SLIM_JSON).expect("write v2 catalog");
+        // Both present: the directory load upgrades to v2; explicit
+        // file paths are honored as-is (the v1 file is rejected).
         let by_dir = RecipeCatalog::load_from_path(&dir).expect("load by dir");
         assert_eq!(by_dir.schema, CATALOG_V2_SCHEMA);
         assert_eq!(by_dir.tunes.len(), 1);
-        assert_eq!(
-            RecipeCatalog::load_from_path(&v1_file)
-                .expect("load v1 file")
-                .schema,
-            CATALOG_SCHEMA
+        let err = RecipeCatalog::load_from_path(&fallback_file)
+            .expect_err("explicit v1 catalog file must be rejected");
+        assert!(
+            err.to_string().contains("strixd.catalog.v2"),
+            "v1 rejection names the migration: {err}"
         );
         assert_eq!(
             RecipeCatalog::load_from_path(&v2_file)
@@ -4495,13 +4179,22 @@ vision = true
                 .schema,
             CATALOG_V2_SCHEMA
         );
-        // Only v1 remaining: the directory load falls back to it.
+        // Only catalog.json remaining: the directory falls back to
+        // it, but a retired v1 document still fails naming migration.
         fs::remove_file(&v2_file).expect("remove v2 catalog");
+        let err =
+            RecipeCatalog::load_from_path(&dir).expect_err("retired v1 fallback must be rejected");
+        assert!(
+            err.to_string().contains("strixd.catalog.v1")
+                && err.to_string().contains("strixd.catalog.v2"),
+            "fallback v1 rejection names migration: {err}"
+        );
+        // A slim catalog placed at catalog.json loads via fallback.
+        fs::write(&fallback_file, CATALOG_V2_SLIM_JSON).expect("write slim fallback");
         let fallback = RecipeCatalog::load_from_path(&dir).expect("load by dir");
-        assert_eq!(fallback.schema, CATALOG_SCHEMA);
-        assert_eq!(fallback.tunes.len(), 0);
+        assert_eq!(fallback.schema, CATALOG_V2_SCHEMA);
         // Present-but-not-a-file v2 (a directory squatting the
-        // name) must error, never silently downgrade to v1.
+        // name) must error, never silently downgrade.
         fs::create_dir(&v2_file).expect("mkdir v2 impostor");
         let err = RecipeCatalog::load_from_path(&dir)
             .expect_err("non-file catalog-v2.json must not fall back");
@@ -4517,17 +4210,17 @@ vision = true
     fn catalog_dir_v2_symlinks_are_followed_but_dangling_links_do_not_fall_back() {
         use std::os::unix::fs::symlink;
         let dir = unique_temp_dir("catalog-v2-symlink");
-        let v1_file = dir.join("catalog.json");
+        let fallback_file = dir.join("catalog.json");
         let v2_file = dir.join("catalog-v2.json");
-        fs::write(&v1_file, CATALOG_JSON).expect("write v1 catalog");
+        fs::write(&fallback_file, CATALOG_V1_JSON).expect("write v1 catalog");
         // A symlink to a regular file is followed and loads v2.
         let target = dir.join("real-v2.json");
-        fs::write(&target, CATALOG_V2_JSON).expect("write v2 target");
+        fs::write(&target, CATALOG_V2_SLIM_JSON).expect("write v2 target");
         symlink(&target, &v2_file).expect("symlink v2");
         let linked = RecipeCatalog::load_from_path(&dir).expect("followed symlink loads v2");
         assert_eq!(linked.schema, CATALOG_V2_SCHEMA);
         // A dangling symlink is a present entry: it must error,
-        // never silently downgrade to v1.
+        // never silently downgrade to the v1 fallback.
         fs::remove_file(&target).expect("remove target");
         let err = RecipeCatalog::load_from_path(&dir)
             .expect_err("dangling catalog-v2.json symlink must not fall back");

@@ -1885,23 +1885,30 @@ mod tests {
       "artifacts": [
         {"kind": "weights", "source": "hf://example/Test-Model/model.gguf", "tier": "model_dir"}
       ],
-      "context_length": 32768,
       "engine": "llama-cpp",
       "id": "recipes/test",
-      "launch": {"extra_args": []},
       "memory": {"estimated_ram_gib": 1.0, "min_host_ram_gib": 32},
       "name": "Test Recipe",
-      "schema": "strixd.recipe.v1"
+      "schema": "strixd.recipe.v2"
     }
   ],
-  "schema": "strixd.catalog.v1"
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 32768,
+      "id": "recipes-test",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Test Recipe",
+      "schema": "strixd.tune.v1"
+    }
+  ]
 }"#;
 
     #[test]
     fn catalog_maps_and_backend_honor_config() {
         let dir = unique_temp_dir("catalog-maps");
         let model_dir = dir.join("models");
-        std::fs::write(dir.join("catalog.json"), FIXTURE_CATALOG_JSON).expect("write catalog");
+        std::fs::write(dir.join("catalog-v2.json"), FIXTURE_CATALOG_JSON).expect("write catalog");
         // Directory form: catalog_path points at the catalog dir.
         let catalog = RecipeCatalog::load_from_path(&dir).expect("load catalog from directory");
         let tier_store = TierStore {
@@ -1970,16 +1977,23 @@ mod tests {
       "artifacts": [
         {"kind": "weights", "source": "local://pack", "tier": "model_dir"}
       ],
-      "context_length": 1048576,
       "engine": "libosmos",
       "id": "libosmos/pack-fixture",
-      "launch": {"extra_args": ["--dflash2"]},
       "memory": {"estimated_ram_gib": 23.1, "min_host_ram_gib": 32},
       "name": "Pack Fixture",
-      "schema": "strixd.recipe.v1"
+      "schema": "strixd.recipe.v2"
     }
   ],
-  "schema": "strixd.catalog.v1"
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 1048576,
+      "id": "libosmos-pack-fixture",
+      "launch": {"extra_args": ["--dflash2"], "sentinel": false},
+      "name": "Pack Fixture",
+      "schema": "strixd.tune.v1"
+    }
+  ]
 }"#,
         )
         .expect("pack catalog");
