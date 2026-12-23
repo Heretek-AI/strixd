@@ -1455,6 +1455,13 @@ struct RouteRequest {
     /// rejected.
     #[serde(default)]
     max_inflight: Option<u32>,
+    /// Optional eviction priority tier for the implicit
+    /// Assignment (S-31): valid range 0..=255, clamped at this
+    /// API edge (core validation stays strict). Lower evicts
+    /// first; absent = default tier 50. Ignored when
+    /// `assignment_name` names an existing Assignment.
+    #[serde(default)]
+    priority: Option<i64>,
 }
 
 /// Cancellation-safe rollback for the PRE-REGISTRATION phase of
@@ -1675,7 +1682,7 @@ async fn normalize_route_request(
                     tune_ref: requested_tune_ref,
                     execution_mode: None,
                     pinned: false,
-                    priority: None,
+                    priority: request.priority.map(|priority| priority.clamp(0, 255)),
                     overrides: strixd_core::TuneOverrides::default(),
                     max_inflight: request.max_inflight,
                 };

@@ -473,6 +473,7 @@ fn fake_backend_with_resolver(
         None,
         assignments,
         resolver,
+        std::time::Duration::ZERO,
     )
 }
 
@@ -510,6 +511,7 @@ fn fake_backend_with_watchdog_interval(
         strixd_core::budget::HEALTH_INTERVAL,
         assignments,
         test_resolver(),
+        std::time::Duration::ZERO,
     )
 }
 
@@ -759,6 +761,7 @@ fn fixture_catalog_backend(
             None,
             assignments,
             catalog.tune_resolver(),
+            std::time::Duration::ZERO,
         ),
     );
     (backend, recipe, route)
@@ -1006,6 +1009,7 @@ async fn container_mode_launch_carries_configured_image() {
             None,
             assignments,
             test_resolver(),
+            std::time::Duration::ZERO,
         );
     assert_eq!(
         backend.container_image(),
@@ -1425,6 +1429,7 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
             }),
             assignments,
             test_resolver(),
+            std::time::Duration::ZERO,
         );
     let error = backend
         .ensure_loaded("big-model")
@@ -1615,6 +1620,7 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
             None,
             assignments,
             test_resolver(),
+            std::time::Duration::ZERO,
         );
 
     backend.ensure_loaded("model-a").await.expect("load a");
@@ -2181,6 +2187,7 @@ fn gated_backend(
         health_interval,
         assignments,
         test_resolver(),
+        std::time::Duration::ZERO,
     ))
 }
 
@@ -2753,6 +2760,7 @@ fn two_recipe_backend(
         None,
         assignments,
         test_resolver(),
+        std::time::Duration::ZERO,
     )
 }
 
@@ -3134,6 +3142,7 @@ async fn two_aliases_one_assignment_share_one_slot() {
                 assignments
             },
             test_resolver(),
+            std::time::Duration::ZERO,
         );
     backend
         .ensure_loaded("alias-one")
@@ -3351,6 +3360,22 @@ async fn kill_live_child(backend: &SchedulerBackend, slot_id: &str) {
     }
 }
 
+fn assert_single_launch(
+    recorded: &Arc<std::sync::Mutex<Vec<LaunchCommand>>>,
+    mode: strixd_core::ExecutionMode,
+    image: Option<&str>,
+) {
+    let recorded = recorded.lock().expect("recorded launches");
+    assert_eq!(recorded.len(), 1, "one launch: {recorded:?}");
+    assert_eq!(
+        recorded[0].mode, mode,
+        "assignment mode overrides backend default"
+    );
+    if let Some(image) = image {
+        assert_eq!(recorded[0].container_image.as_deref(), Some(image));
+    }
+}
+
 #[tokio::test]
 async fn assignment_execution_mode_overrides_backend_default() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
@@ -3389,24 +3414,17 @@ async fn assignment_execution_mode_overrides_backend_default() {
             assignments
         },
         test_resolver(),
+        std::time::Duration::ZERO,
     );
     backend
         .ensure_loaded("mode-model")
         .await
         .expect("container load");
-    {
-        let recorded = recorded.lock().expect("recorded launches");
-        assert_eq!(recorded.len(), 1, "one launch: {recorded:?}");
-        assert_eq!(
-            recorded[0].mode,
-            strixd_core::ExecutionMode::Container,
-            "assignment mode overrides backend Native"
-        );
-        assert_eq!(
-            recorded[0].container_image.as_deref(),
-            Some("example.test/runner:1")
-        );
-    }
+    assert_single_launch(
+        &recorded,
+        strixd_core::ExecutionMode::Container,
+        Some("example.test/runner:1"),
+    );
     kill_live_child(&backend, "mode-model").await;
     drop(backend);
 
@@ -3443,20 +3461,13 @@ async fn assignment_execution_mode_overrides_backend_default() {
             assignments
         },
         test_resolver(),
+        std::time::Duration::ZERO,
     );
     backend
         .ensure_loaded("mode-model")
         .await
         .expect("native load");
-    {
-        let recorded = recorded.lock().expect("recorded launches");
-        assert_eq!(recorded.len(), 1, "one launch: {recorded:?}");
-        assert_eq!(
-            recorded[0].mode,
-            strixd_core::ExecutionMode::Native,
-            "assignment mode overrides backend Container"
-        );
-    }
+    assert_single_launch(&recorded, strixd_core::ExecutionMode::Native, None);
     kill_live_child(&backend, "mode-model").await;
     drop(backend);
 }

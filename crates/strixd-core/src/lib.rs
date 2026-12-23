@@ -203,6 +203,19 @@ pub struct StrixdConfig {
     pub memory_budget: MemoryBudget,
     #[serde(default = "default_tier_store")]
     pub tier_store: TierStore,
+    /// Idle-slot TTL in seconds (S-31): unpinned, unused Slots
+    /// idle longer than this are evicted on the watchdog tick.
+    /// `0` (default) disables idle eviction.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub idle_ttl_secs: u64,
+}
+
+// Serde `skip_serializing_if` predicate: signature must take
+// `&u64`; the trivially-copy lint is inapplicable here (same
+// pattern as `is_false` for `Slot.stalled`).
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Default for StrixdConfig {
@@ -215,6 +228,7 @@ impl Default for StrixdConfig {
             container_image: None,
             memory_budget: default_memory_budget(),
             tier_store: default_tier_store(),
+            idle_ttl_secs: 0,
         }
     }
 }
@@ -2029,8 +2043,9 @@ pub struct Assignment {
     /// from LRU eviction.
     #[serde(default)]
     pub pinned: bool,
-    /// Reserved for S-31 priority tiers: any `i64` is accepted and
-    /// carries no semantics yet (ADR-0005 Q3 assigns none).
+    /// Eviction priority tier (S-31): valid range 0..=255
+    /// (strict in `validate`; the API clamps into range);
+    /// lower evicts first. `None` = default tier 50 at load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
     /// Sparse per-`Assignment` `Tune` overrides (S-27, ADR-0005
@@ -2075,6 +2090,14 @@ impl Assignment {
         {
             return Err(validation(format!(
                 "assignment {} tune_ref must match ^[a-z0-9][a-z0-9._-]*$",
+                self.name
+            )));
+        }
+        if let Some(priority) = self.priority
+            && !(0..=255).contains(&priority)
+        {
+            return Err(validation(format!(
+                "assignment {} priority must be within 0..=255 (got {priority})",
                 self.name
             )));
         }
@@ -3582,20 +3605,25 @@ sha256 = "{sha}"
             tune_ref: Some("tune.default-1".to_string()),
             execution_mode: Some(ExecutionMode::Container),
             pinned: true,
-            priority: Some(-7),
+            priority: Some(7),
             overrides: TuneOverrides::default(),
             max_inflight: None,
         };
         assert!(assignment.validate().is_ok());
         let mut bad = assignment.clone();
-        bad.name = "has space".to_string();
-        assert!(bad.validate().is_err());
-        bad = assignment.clone();
-        bad.name = "x".repeat(129);
-        assert!(bad.validate().is_err());
+        for name in ["has space".to_string(), "x".repeat(129)] {
+            bad.name = name;
+            assert!(bad.validate().is_err());
+            bad = assignment.clone();
+        }
         bad = assignment.clone();
         bad.recipe_id = " ".to_string();
         assert!(bad.validate().is_err());
+        for priority in [256, -1] {
+            bad = assignment.clone();
+            bad.priority = Some(priority);
+            assert!(bad.validate().is_err(), "priority {priority} rejected");
+        }
         bad = assignment.clone();
         bad.tune_ref = Some("Bad Tune".to_string());
         assert!(bad.validate().is_err());
