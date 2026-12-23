@@ -139,24 +139,32 @@ pub(crate) async fn handle_messages(
     };
     // S-30: per-Slot admission (mirrors the OpenAI handler);
     // shed pre-engine on timeout with 503 + `Retry-After`.
-    let Some(admission_permit) = state.acquire_admission(&target).await else {
+    // Eviction protection is marked BEFORE the FIFO wait so the
+    // Slot cannot be evicted mid-wait (released on shed return).
+    let admission_shed = |slot_id: &str| {
         let mut shed = anthropic_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
-            &format!(
-                "slot {} admission timeout: max_inflight exhausted; retry shortly",
-                target.slot_id
-            ),
+            &format!("slot {slot_id} admission timeout: max_inflight exhausted; retry shortly"),
         );
         shed.headers_mut().insert(
             axum::http::header::RETRY_AFTER,
             axum::http::HeaderValue::from_static("1"),
         );
-        return shed;
+        shed
     };
     // Request-scoped eviction protection (released when the
     // response body completes/errors/cancels — see SlotGuard).
-    let guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
+    let mut guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
+    let Some(admission_permit) = state.acquire_admission(&target).await else {
+        return admission_shed(&target.slot_id);
+    };
+    if !guard.marked {
+        guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
+        if !guard.marked {
+            return admission_shed(&target.slot_id);
+        }
+    }
     let mut response = if strixd_runtime::supports_native_anthropic(target.engine) {
         proxy_native(&state, &target, body, stream, &headers).await
     } else {

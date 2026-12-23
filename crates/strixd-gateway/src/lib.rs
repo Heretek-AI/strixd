@@ -2411,9 +2411,16 @@ impl SlotAdmission {
             }
             slot.queue.push_back((waiter_id, tx));
         }
+        let mut cleanup = WaiterCleanup {
+            admission: self.as_ref(),
+            slot_id: slot_id.to_string(),
+            waiter_id,
+            armed: true,
+        };
         tokio::select! {
             biased;
             granted = &mut rx => {
+                cleanup.armed = false;
                 if granted.is_ok() {
                     Some(self.permit(slot_id, true))
                 } else {
@@ -2424,6 +2431,7 @@ impl SlotAdmission {
                 }
             }
             () = tokio::time::sleep(timeout) => {
+                cleanup.armed = false;
                 let mut slots = self.lock_slots();
                 match slots.get_mut(slot_id) {
                     Some(slot) => {
@@ -2451,22 +2459,61 @@ impl SlotAdmission {
     /// FIFO waiter whose receiver is still alive, else free it.
     fn release(&self, slot_id: &str) {
         let mut slots = self.lock_slots();
-        let Some(slot) = slots.get_mut(slot_id) else {
+        release_locked(&mut slots, slot_id);
+    }
+}
+
+/// Release logic under an already-held registry lock, shared by
+/// [`SlotAdmission::release`] and the waiter drop guard.
+fn release_locked(slots: &mut std::collections::HashMap<String, AdmissionSlot>, slot_id: &str) {
+    let Some(slot) = slots.get_mut(slot_id) else {
+        return;
+    };
+    loop {
+        let Some((_, tx)) = slot.queue.pop_front() else {
+            slot.running = slot.running.saturating_sub(1);
+            break;
+        };
+        if tx.send(()).is_ok() {
+            return;
+        }
+        // Receiver gone (cancelled waiter): the count was
+        // never transferred; try the next waiter.
+    }
+    if slot.running == 0 && slot.queue.is_empty() {
+        slots.remove(slot_id);
+    }
+}
+
+/// Cancellation cleanup for one queued waiter (S-30 review):
+/// if the acquire future is dropped while queued, remove the
+/// entry immediately; if it was already granted (count
+/// transferred) but no permit was constructed yet, hand the
+/// count onward exactly like a permit drop, so capacity never
+/// leaks. Disarmed synchronously at permit construction.
+struct WaiterCleanup<'a> {
+    admission: &'a SlotAdmission,
+    slot_id: String,
+    waiter_id: u64,
+    armed: bool,
+}
+
+impl Drop for WaiterCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut slots = self.admission.lock_slots();
+        let Some(slot) = slots.get_mut(&self.slot_id) else {
             return;
         };
-        loop {
-            let Some((_, tx)) = slot.queue.pop_front() else {
-                slot.running = slot.running.saturating_sub(1);
-                break;
-            };
-            if tx.send(()).is_ok() {
-                return;
+        if let Some(pos) = slot.queue.iter().position(|(id, _)| *id == self.waiter_id) {
+            slot.queue.remove(pos);
+            if slot.running == 0 && slot.queue.is_empty() {
+                slots.remove(&self.slot_id);
             }
-            // Receiver gone (cancelled waiter): the count was
-            // never transferred; try the next waiter.
-        }
-        if slot.running == 0 && slot.queue.is_empty() {
-            slots.remove(slot_id);
+        } else {
+            release_locked(&mut slots, &self.slot_id);
         }
     }
 }
@@ -3592,13 +3639,26 @@ async fn proxy_with_model(
         Err(error) => return backend_unavailable(&error),
     };
     // S-30: per-Slot admission after load, before dispatch.
+    // The eviction-protection mark is taken BEFORE the FIFO
+    // wait so a queued request's Slot cannot be evicted
+    // mid-wait (S-30 review); the guard drops on shed return.
     // FIFO waiters shed pre-engine on timeout (503 +
     // Retry-After); the permit is held for the stream lifetime
     // alongside the slot guard.
+    let mut guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
     let Some(admission_permit) = state.acquire_admission(&target).await else {
         return admission_shed_response(&target.slot_id);
     };
-    let guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
+    if !guard.marked {
+        // The pre-wait mark failed (slot raced away): retry
+        // once now that admission is held; still unmarked means
+        // the target is stale — shed instead of dispatching to
+        // an unprotected, possibly stopped endpoint.
+        guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
+        if !guard.marked {
+            return admission_shed_response(&target.slot_id);
+        }
+    }
     proxy_to_upstream_guarded(
         state,
         &target,
@@ -4371,6 +4431,14 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         cancelled.abort();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Drop-guard cleanup removes the cancelled waiter
+        // immediately, not at the next release.
+        {
+            let slots = registry.lock_slots();
+            let queued = slots.get("slot").map_or(0, |slot| slot.queue.len());
+            assert_eq!(queued, 0, "cancelled waiter must leave the queue");
+        }
         let (send2, recv2) = tokio::sync::oneshot::channel::<Option<AdmissionPermit>>();
         let reg2 = Arc::clone(&registry);
         tokio::spawn(async move {
