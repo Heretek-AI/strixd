@@ -1312,7 +1312,7 @@ impl RecipeCatalog {
                 ))
             });
         }
-        Ok(Tune {
+        let tune = Tune {
             schema: TUNE_SCHEMA.to_string(),
             id: recipe.id.replace('/', "-"),
             name: recipe.name.clone(),
@@ -1325,7 +1325,12 @@ impl RecipeCatalog {
             vision: false,
             speculation: false,
             enable_thinking: false,
-        })
+        };
+        // `Recipe::validate` accepts ids that the Tune id grammar
+        // rejects (e.g. uppercase letters); never hand back a
+        // synthesized tune that `Tune::validate` would refuse.
+        tune.validate()?;
+        Ok(tune)
     }
 
     /// Checks the invariants a recipe catalog must satisfy.
@@ -3508,6 +3513,20 @@ vision = true
         let mut dangling = recipe.clone();
         dangling.tune_ref = Some("missing-tune".to_string());
         assert!(catalog.effective_tune(&dangling).is_err());
+
+        // A recipe id that `Recipe::validate` accepts but whose
+        // slugged Tune id is invalid (uppercase) must error rather
+        // than return a Tune that `Tune::validate` refuses.
+        let mut upper = recipe.clone();
+        upper.id = "Libosmos/Muse".to_string();
+        assert!(upper.validate().is_ok(), "recipe id itself is accepted");
+        let err = catalog
+            .effective_tune(&upper)
+            .expect_err("synthesized tune must validate");
+        assert!(
+            err.to_string().contains("tune id"),
+            "names the tune id rule: {err}"
+        );
     }
 
     #[test]
