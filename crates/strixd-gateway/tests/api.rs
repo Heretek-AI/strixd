@@ -1364,13 +1364,16 @@ async fn api_auth_non_loopback_requires_bearer_loopback_open() {
         .expect("wrong-key slots request");
     assert_eq!(response.status().as_u16(), 401);
 
+    // S-40: env-minted keys are inference-scoped by default —
+    // valid credential, insufficient tier for management (403,
+    // distinct from the 401s above for missing/invalid keys).
     let response = client
         .get(format!("{base}/api/v1/slots"))
         .bearer_auth("secret")
         .send()
         .await
         .expect("right-key slots request");
-    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.status().as_u16(), 403);
 
     // `/healthz` stays public even on a non-loopback bind.
     let (status, _) = get_json(&client, &format!("{base}/healthz")).await;

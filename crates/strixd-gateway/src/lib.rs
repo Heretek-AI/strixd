@@ -2349,6 +2349,47 @@ fn slot_id_for_assignment(name: &str) -> String {
     out
 }
 
+/// Live-stream credential revocation registry (S-40): SSE
+/// streams register their API-key fingerprint at connect;
+/// rotating or deleting that key revokes every live stream
+/// immediately (the stream yields `event: revoked` and ends).
+pub(crate) struct StreamRevocationRegistry {
+    subs: std::sync::Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl StreamRevocationRegistry {
+    fn new() -> Self {
+        Self {
+            subs: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self, fingerprint: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut subs = self
+            .subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = subs.entry(fingerprint.to_string()).or_default();
+        entry.retain(|sender| !sender.is_closed());
+        entry.push(tx);
+        rx
+    }
+
+    fn revoke(&self, fingerprint: &str) {
+        let senders = self
+            .subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(fingerprint);
+        if let Some(senders) = senders {
+            for sender in senders {
+                let _ = sender.send(());
+            }
+        }
+    }
+}
+
 /// Back-compat wrapper: alias-era tests naming
 /// `slot_id_for_alias` now derive from the assignment name
 /// (identical encoding; production code calls
@@ -2993,46 +3034,45 @@ fn key_fingerprint(stored_hash: &str) -> String {
     stored_hash.chars().take(8).collect()
 }
 
-fn api_key_hashes(api_keys: &[ApiKeyConfig]) -> Vec<String> {
-    api_keys
-        .iter()
-        .filter(|key| !key.disabled)
-        .map(|key| key.key_hash.clone())
-        .collect()
+/// One matched API key credential (S-40): its scope tier plus
+/// the audit/store identifiers, never key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthenticatedKey {
+    scope: strixd_core::KeyScope,
+    fingerprint: String,
+    id: String,
+    /// Store-backed keys revalidate by id on streams (S-40);
+    /// env keys have no store row to revalidate against.
+    from_store: bool,
 }
 
-/// Whether `presented` matches any in-memory API key hash.
-/// Every key is compared (no early exit) so the position of a
-/// match does not leak through timing.
-fn api_key_match(presented: &str, api_keys: &[ApiKeyConfig]) -> bool {
+/// Matches `presented` against in-memory API keys, returning
+/// the authenticated key if any. Every key is compared (no
+/// early exit) so the position of a match does not leak
+/// through timing.
+fn api_key_auth(presented: &str, api_keys: &[ApiKeyConfig]) -> Option<AuthenticatedKey> {
     let candidate_hash = sha256_hex(presented);
-    let mut valid = false;
-    for stored in api_key_hashes(api_keys) {
-        valid |= constant_time_eq(candidate_hash.as_bytes(), stored.as_bytes());
-    }
-    valid
-}
-
-/// Fingerprint prefix of the in-memory API key `presented`
-/// matches, if any (S-12 audit actor). Every key is compared
-/// (no early exit) so the position of a match does not leak
-/// through timing, exactly like [`api_key_match`].
-fn api_key_fingerprint(presented: &str, api_keys: &[ApiKeyConfig]) -> Option<String> {
-    let candidate_hash = sha256_hex(presented);
-    let mut matched: Option<String> = None;
-    for stored in api_key_hashes(api_keys) {
-        if constant_time_eq(candidate_hash.as_bytes(), stored.as_bytes()) {
-            matched = Some(key_fingerprint(&stored));
+    let mut matched: Option<AuthenticatedKey> = None;
+    for key in api_keys.iter().filter(|key| !key.disabled) {
+        if constant_time_eq(candidate_hash.as_bytes(), key.key_hash.as_bytes()) {
+            matched = Some(AuthenticatedKey {
+                scope: key.scopes,
+                fingerprint: key_fingerprint(&key.key_hash),
+                id: key.id.clone(),
+                from_store: false,
+            });
         }
     }
     matched
 }
 
-/// Whether `presented` matches the configured UI token.
-fn ui_token_match(presented: &str, ui_token: Option<&str>) -> bool {
-    match ui_token {
-        Some(token) if !token.is_empty() => {
-            constant_time_eq(presented.as_bytes(), token.as_bytes())
+/// Whether `presented` matches the configured UI token. The
+/// stored value is the token's SHA-256 hash (S-40: plaintext
+/// is hashed at ingestion in `with_store` and never retained).
+fn ui_token_match(presented: &str, ui_token_hash: Option<&str>) -> bool {
+    match ui_token_hash {
+        Some(hash) if !hash.is_empty() => {
+            constant_time_eq(sha256_hex(presented).as_bytes(), hash.as_bytes())
         }
         _ => false,
     }
@@ -3041,7 +3081,7 @@ fn ui_token_match(presented: &str, ui_token: Option<&str>) -> bool {
 /// Credential tier presented to `state` (S-08 auth-status):
 /// loopback bypass first, then in-memory/store API key, then
 /// UI token. Store lookup failures fail closed to
-/// `Unauthenticated` (see `store_key_valid`). Tier semantics
+/// `Unauthenticated` (see `store_key_auth`). Tier semantics
 /// and precedence live in [`authz`].
 pub(crate) async fn presented_tier_for_state(
     state: &GatewayState,
@@ -3053,10 +3093,14 @@ pub(crate) async fn presented_tier_for_state(
     let Some(presented) = presented else {
         return PresentedTier::Unauthenticated;
     };
-    let in_memory = api_key_match(presented, &state.api_keys);
-    let stored = store_key_valid(state, Some(presented)).await;
-    let ui = ui_token_match(presented, state.ui_token.as_deref());
-    authz::presented_tier_for(false, in_memory || stored, ui)
+    let in_memory = api_key_auth(presented, &state.api_keys);
+    let stored = match &in_memory {
+        None => store_key_auth(state, Some(presented)).await,
+        Some(_) => None,
+    };
+    let ui = ui_token_match(presented, state.ui_token_hash.as_deref());
+    let scope = in_memory.as_ref().or(stored.as_ref()).map(|key| key.scope);
+    authz::presented_tier_for(false, scope, ui)
 }
 
 /// Builds [`ApiKeyConfig`]s from plaintext bearer keys.
@@ -3073,6 +3117,7 @@ pub fn api_keys_from_plaintext(keys: &[String]) -> Vec<ApiKeyConfig> {
             key_hash: sha256_hex(key),
             created_at_unix_ms: None,
             disabled: false,
+            scopes: strixd_core::KeyScope::Inference,
         })
         .collect()
 }
@@ -3102,7 +3147,9 @@ pub fn parse_env_api_keys(value: Option<&str>) -> Vec<String> {
 pub struct GatewayState {
     routes: Arc<std::sync::Mutex<Vec<Route>>>,
     api_keys: Vec<ApiKeyConfig>,
-    ui_token: Option<String>,
+    /// SHA-256 hash of the UI token (S-40: plaintext hashed at
+    /// ingestion in `with_store`, never retained).
+    ui_token_hash: Option<String>,
     bind: SocketAddr,
     backend: Arc<dyn SlotBackend>,
     client: reqwest::Client,
@@ -3122,6 +3169,8 @@ pub struct GatewayState {
     /// so permits/accounting are process-global per Slot.
     admission: Arc<SlotAdmission>,
     admission_timeout: Duration,
+    /// Live-stream revocation registry (S-40), shared across clones.
+    stream_registry: Arc<StreamRevocationRegistry>,
     /// Streaming stall guard bounds (S-33): idle gap after the
     /// first chunk, and optional total stream lifetime.
     stream_idle_timeout: Duration,
@@ -3155,7 +3204,7 @@ impl GatewayState {
     /// Returns [`GatewayError::AuthNotConfigured`] for a
     /// non-loopback bind without credentials.
     pub fn validate(&self) -> Result<(), GatewayError> {
-        validate_bind_auth(self.bind, &self.api_keys, self.ui_token.as_deref())
+        validate_bind_auth(self.bind, &self.api_keys, self.ui_token_hash.as_deref())
     }
 
     /// Builds state with an optional store for API-key lookups.
@@ -3199,7 +3248,10 @@ impl GatewayState {
         Ok(Self {
             routes: Arc::new(std::sync::Mutex::new(routes)),
             api_keys: valid_keys,
-            ui_token,
+            ui_token_hash: ui_token
+                .as_deref()
+                .filter(|token| !token.is_empty())
+                .map(sha256_hex),
             bind,
             backend,
             client: upstream_client()?,
@@ -3213,6 +3265,7 @@ impl GatewayState {
             origin_policy: OriginPolicy::default(),
             admission: Arc::new(SlotAdmission::new()),
             admission_timeout: ADMISSION_WAIT_TIMEOUT,
+            stream_registry: Arc::new(StreamRevocationRegistry::new()),
             stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
             stream_total_timeout: Duration::ZERO,
         })
@@ -3247,7 +3300,7 @@ impl GatewayState {
         Self {
             routes: Arc::clone(&self.routes),
             api_keys: self.api_keys.clone(),
-            ui_token: self.ui_token.clone(),
+            ui_token_hash: self.ui_token_hash.clone(),
             bind: self.bind,
             backend: Arc::clone(&self.backend),
             client: self.client.clone(),
@@ -3261,6 +3314,7 @@ impl GatewayState {
             origin_policy: self.origin_policy.clone(),
             admission: Arc::clone(&self.admission),
             admission_timeout: self.admission_timeout,
+            stream_registry: Arc::clone(&self.stream_registry),
             stream_idle_timeout: self.stream_idle_timeout,
             stream_total_timeout: self.stream_total_timeout,
         }
@@ -3498,6 +3552,18 @@ fn openai_error(status: StatusCode, message: &str, kind: &str, code: &str) -> Re
         }
     });
     (status, Json(body)).into_response()
+}
+
+/// Authenticated-but-insufficient-scope rejection (S-40): the
+/// credential is valid, its tier does not admit this route
+/// class. Distinct from `401` (no/invalid credential).
+fn forbidden_scope() -> Response {
+    openai_error(
+        StatusCode::FORBIDDEN,
+        "credential scope does not admit this route class",
+        "invalid_request_error",
+        "insufficient_scope",
+    )
 }
 
 fn unauthorized() -> Response {
@@ -4021,15 +4087,7 @@ async fn proxy_to_upstream(
     }
 }
 
-async fn store_key_valid(state: &GatewayState, presented: Option<&str>) -> bool {
-    store_key_fingerprint(state, presented).await.is_some()
-}
-
-/// Fingerprint prefix of the store-backed API key `presented`
-/// matches, if any (S-12 audit actor; also the validity check
-/// behind [`store_key_valid`]). Store lookup failures fail
-/// closed to `None` (same posture as the auth-status tier).
-async fn store_key_fingerprint(state: &GatewayState, presented: Option<&str>) -> Option<String> {
+async fn store_key_auth(state: &GatewayState, presented: Option<&str>) -> Option<AuthenticatedKey> {
     let store = state.store.as_ref()?;
     let presented = presented?;
     let hash = sha256_hex(presented);
@@ -4038,7 +4096,15 @@ async fn store_key_fingerprint(state: &GatewayState, presented: Option<&str>) ->
             if !record.disabled
                 && constant_time_eq(record.key_hash.as_bytes(), hash.as_bytes()) =>
         {
-            Some(key_fingerprint(&record.key_hash))
+            Some(AuthenticatedKey {
+                // Fail-closed scope parse (S-40): unrecognized
+                // stored text degrades to least-privilege
+                // inference, never admin.
+                scope: strixd_core::KeyScope::parse(&record.scopes).unwrap_or_default(),
+                fingerprint: key_fingerprint(&record.key_hash),
+                id: record.id,
+                from_store: true,
+            })
         }
         Ok(_) => None,
         Err(error) => {
@@ -4162,30 +4228,53 @@ async fn require_auth(
         .and_then(|value| value.to_str().ok())
         .and_then(bearer_token)
         .filter(|token| !token.is_empty());
-    let in_memory_fingerprint =
-        presented.and_then(|token| api_key_fingerprint(token, &state.api_keys));
+    let in_memory_key = presented.and_then(|token| api_key_auth(token, &state.api_keys));
     let ui_token_valid =
-        presented.is_some_and(|token| ui_token_match(token, state.ui_token.as_deref()));
+        presented.is_some_and(|token| ui_token_match(token, state.ui_token_hash.as_deref()));
     // The store lookup runs whenever no in-memory key matched —
     // including when the UI token also matches — so the actor
     // tier/fingerprint follows the same api-key-over-ui-token
     // precedence as the auth-status surface (`presented_tier_for`)
-    // on every credential path. Pass/fail is unchanged: any of
-    // in-memory key / store key / UI token admits the request;
-    // only the planted ActorInfo label differs from the pre-S-12
-    // short-circuit (which recorded ui_token when a store key
-    // and the UI token both matched the presented string).
-    let store_fingerprint = if in_memory_fingerprint.is_none() {
-        store_key_fingerprint(&state, presented).await
+    // on every credential path.
+    let store_key = if in_memory_key.is_none() {
+        store_key_auth(&state, presented).await
     } else {
         None
     };
-    let api_key_fingerprint = in_memory_fingerprint.or(store_fingerprint);
-    if api_key_fingerprint.is_some() || ui_token_valid {
-        let tier = authz::presented_tier_for(false, api_key_fingerprint.is_some(), ui_token_valid);
+    let authenticated = in_memory_key.or(store_key);
+    if authenticated.is_some() || ui_token_valid {
+        let tier = authz::presented_tier_for(
+            false,
+            authenticated.as_ref().map(|key| key.scope),
+            ui_token_valid,
+        );
+        // S-40 tier admission: inference-scoped keys stop at the
+        // Inference class (403 beyond it); admin keys and the UI
+        // token admit every credential-required class.
+        let admitted = match class {
+            authz::RouteClass::Inference => true,
+            _ => matches!(tier, PresentedTier::ApiKeyAdmin | PresentedTier::UiToken),
+        };
+        if !admitted {
+            if request.uri().path() == "/v1/messages" {
+                return anthropic::anthropic_error(
+                    StatusCode::FORBIDDEN,
+                    "authentication_error",
+                    "credential scope does not admit this route class",
+                );
+            }
+            return forbidden_scope();
+        }
+        let (fingerprint, key_id) = match &authenticated {
+            Some(key) => (
+                Some(key.fingerprint.clone()),
+                key.from_store.then(|| key.id.clone()),
+            ),
+            None => (None, None),
+        };
         request
             .extensions_mut()
-            .insert(ActorInfo::new(tier, api_key_fingerprint));
+            .insert(ActorInfo::new(tier, fingerprint).with_key_id(key_id));
         return next.run(request).await;
     }
     // `/v1/messages` clients get the `Anthropic` error envelope
@@ -4251,7 +4340,7 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
 /// Validates bind/auth, then binds and serves the gateway.
 ///
 /// `state` is the SINGLE source of truth: validation reads
-/// `state.bind`/`state.api_keys`/`state.ui_token` (exactly what the
+/// `state.bind`/`state.api_keys`/`state.ui_token_hash` (exactly what the
 /// middleware enforces), and the bind is taken from `state.bind`.
 /// There is deliberately no separate config parameter — a
 /// config/state mismatch previously let a loopback-`state` pass
@@ -4262,7 +4351,7 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
 /// Returns [`GatewayError::AuthNotConfigured`] for a non-loopback
 /// bind without credentials, or an IO error on bind/serve failure.
 pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
-    validate_bind_auth(state.bind, &state.api_keys, state.ui_token.as_deref())?;
+    validate_bind_auth(state.bind, &state.api_keys, state.ui_token_hash.as_deref())?;
     let listener = TcpListener::bind(state.bind).await?;
     let router = build_router_with_state(&state);
     axum::serve(listener, router).await?;
@@ -4274,7 +4363,7 @@ pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
 /// `STRIXD_API_KEYS` (comma-separated plaintext, hashed at load)
 /// and `STRIXD_UI_TOKEN` seed the in-memory key set. Store-backed
 /// keys are consulted additionally when the state carries a
-/// `Store` (see `store_key_valid`). `STRIXD_ALLOWED_ORIGINS`
+/// `Store` (see `store_key_auth`). `STRIXD_ALLOWED_ORIGINS`
 /// (comma-separated `scheme://host[:port]` entries, S-09) seeds
 /// the `Origin` allowlist.
 ///
@@ -4408,6 +4497,7 @@ mod tests {
             key_hash: "not-a-hash".to_string(),
             created_at_unix_ms: None,
             disabled: false,
+            scopes: strixd_core::KeyScope::Inference,
         };
         let invalid = GatewayState::new(
             Vec::new(),
@@ -4775,5 +4865,22 @@ mod tests {
             Some(std::io::ErrorKind::TimedOut)
         );
         assert!(guarded.next().await.is_none(), "stream ends after stall");
+    }
+
+    #[tokio::test]
+    async fn stream_registry_revokes_registered_fingerprints() {
+        // S-40: rotate/delete revokes live streams by fingerprint;
+        // registrations after a revoke stay pending.
+        let registry = StreamRevocationRegistry::new();
+        let rx = registry.register("fp12345678");
+        registry.revoke("fp12345678");
+        assert!(rx.await.is_ok(), "revoked stream receiver fires");
+
+        registry.revoke("unknown-fp");
+        let mut rx2 = registry.register("fp12345678");
+        assert!(
+            rx2.try_recv().is_err(),
+            "registration after revoke must stay pending"
+        );
     }
 }
