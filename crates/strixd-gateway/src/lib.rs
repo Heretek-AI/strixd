@@ -1189,22 +1189,41 @@ pub async fn bind_unbound_assignments<S: std::hash::BuildHasher>(
         let Some(recipe) = recipes.get(&assignment.recipe_id) else {
             continue;
         };
+        // Preserve a normalized legacy v1 recipe's own tune
+        // selection (its legacy `tune_ref` or synthesized fields)
+        // when the unbound assignment already resolves; only a
+        // genuinely unbound slim recipe gets the derived default.
+        if resolver.effective_tune(recipe, assignment).is_ok() {
+            continue;
+        }
         let derived = strixd_core::derived_tune_id(&recipe.id);
         if !resolver.has_tune(&derived) {
             continue;
         }
-        assignment.tune_ref = Some(derived);
+        let mut candidate = assignment.clone();
+        candidate.tune_ref = Some(derived.clone());
+        if resolver.effective_tune(recipe, &candidate).is_err() {
+            continue;
+        }
+        assignment.tune_ref = Some(derived.clone());
+        let name = assignment.name.clone();
         bound += 1;
-        if let Some(store) = store
-            && let Err(error) = store
-                .upsert_assignment(&assignment_record_from_core(assignment, now_ms))
+        if let Some(store) = store {
+            match store
+                .update_assignment_tune_ref(&name, &derived, now_ms)
                 .await
-        {
-            warn!(
-                assignment = %assignment.name,
-                error = %error,
-                "failed to persist derived tune binding for unbound assignment (continuing in memory)"
-            );
+            {
+                Ok(true) => {}
+                Ok(false) => warn!(
+                    assignment = %name,
+                    "unbound assignment row not found; keeping derived tune binding in memory only"
+                ),
+                Err(error) => warn!(
+                    assignment = %name,
+                    error = %error,
+                    "failed to persist derived tune binding for unbound assignment (continuing in memory)"
+                ),
+            }
         }
     }
     bound
@@ -1753,7 +1772,14 @@ impl SchedulerWorker {
         let recipe = self.recipes.get(&assignment.recipe_id).ok_or_else(|| {
             GatewayError::Backend(format!("recipe {} not found", assignment.recipe_id))
         })?;
-        if assignment.tune_ref.is_none() {
+        // Try the binding as-is first: a normalized legacy v1
+        // recipe resolves through its own legacy tune selection
+        // even with no Assignment.tune_ref. Only when that fails
+        // and the caller supplied no tune_ref does the slim-recipe
+        // derived-tune default apply.
+        if self.resolver.effective_tune(recipe, &assignment).is_err()
+            && assignment.tune_ref.is_none()
+        {
             let derived = strixd_core::derived_tune_id(&recipe.id);
             if self.resolver.has_tune(&derived) {
                 assignment.tune_ref = Some(derived);

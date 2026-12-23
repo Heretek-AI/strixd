@@ -960,9 +960,12 @@ impl SlotScheduler {
         )?;
 
         if replacing {
-            // Only now that the replacement passed budget + launch
-            // validation, stop and remove the old slot; a failed
-            // preflight above leaves it running untouched.
+            // Victim evictions run first (with the old slot excluded
+            // from accounting): a victim TerminationUnconfirmed then
+            // leaves the old process running. Only after eviction
+            // succeeds is the old slot stopped and removed.
+            self.evict_until_fits_excluding(&evaluation, Some(slot_id))
+                .await?;
             let index = self
                 .slots
                 .iter()
@@ -974,9 +977,9 @@ impl SlotScheduler {
                 })?;
             self.stop_managed(index).await?;
             self.slots.remove(index);
+        } else {
+            self.evict_until_fits(&evaluation).await?;
         }
-
-        self.evict_until_fits(&evaluation).await?;
 
         self.register_and_spawn_pending(
             provisional,
@@ -1064,24 +1067,16 @@ impl SlotScheduler {
         Ok(self.admission_snapshot_excluding(need, self.allocatable(), exclude_slot_id))
     }
 
-    /// Retained-map accounting for one admission (S-19): used and
-    /// protected bytes and the full LRU-ordered evictable
-    /// candidate list over the current map, WITHOUT pruning (the
-    /// pure core `plan_load` needs; `ensure_loaded` prunes at its
-    /// entry point before evaluating, so a dead-but-unpruned
-    /// `Slot` still counts here until then). Fits iff the
+    /// Retained-map accounting for one admission (S-19), optionally
+    /// excluding one slot id (S-27 replacement preflight). Used and
+    /// protected bytes and the full LRU-ordered evictable candidate
+    /// list over the current map, WITHOUT pruning. Fits iff the
     /// effective need (`need + headroom`, saturating) is at most
     /// `allocatable - protected` (saturating) — i.e. evicting
     /// every evictable `Slot` would make room; shortfall is the
     /// saturating remainder. Used also to re-evidence the
     /// defensive `evict_until_fits` exhaustion refusal over the
     /// post-eviction map.
-    fn admission_snapshot(&self, need_bytes: u64, allocatable_bytes: u64) -> AdmissionEvaluation {
-        self.admission_snapshot_excluding(need_bytes, allocatable_bytes, None)
-    }
-
-    /// [`Self::admission_snapshot`] optionally excluding one slot id
-    /// (S-27 replacement preflight).
     fn admission_snapshot_excluding(
         &self,
         need_bytes: u64,
@@ -1213,19 +1208,35 @@ impl SlotScheduler {
         &mut self,
         evaluation: &AdmissionEvaluation,
     ) -> Result<(), RuntimeError> {
+        self.evict_until_fits_excluding(evaluation, None).await
+    }
+
+    /// [`Self::evict_until_fits`] excluding one slot id from the
+    /// accounting and victim candidates (S-27 replacement: evict
+    /// victims before stopping the old slot; a victim failure leaves
+    /// the old process running).
+    async fn evict_until_fits_excluding(
+        &mut self,
+        evaluation: &AdmissionEvaluation,
+        exclude_slot_id: Option<&str>,
+    ) -> Result<(), RuntimeError> {
         while evaluation.effective_need_bytes
             > evaluation
                 .allocatable_bytes
-                .saturating_sub(self.used_bytes_unpruned())
+                .saturating_sub(self.used_bytes_unpruned_excluding(exclude_slot_id))
         {
-            let Some(index) = self.lru_victim_index() else {
+            let Some(index) = self.lru_victim_index_excluding(exclude_slot_id) else {
                 // Defensive exhaustion (unreachable when the
                 // preflight evaluation passed over the same map):
                 // re-evidence the refusal over the current map
                 // through the shared snapshot instead of a stale
                 // pre-eviction one.
                 return Err(self
-                    .admission_snapshot(evaluation.need_bytes, evaluation.allocatable_bytes)
+                    .admission_snapshot_excluding(
+                        evaluation.need_bytes,
+                        evaluation.allocatable_bytes,
+                        exclude_slot_id,
+                    )
                     .budget_exceeded());
             };
             // Confirm exit BEFORE removal: stop() errors with
@@ -2321,11 +2332,8 @@ impl SlotScheduler {
     /// non-pending) in LRU eviction order — oldest
     /// `last_used_at_unix_ms` first, ties broken by slot id
     /// (S-19: the single ordering both the admission evaluation
-    /// and the eviction loop consume).
-    fn evictable_candidates(&self) -> Vec<EvictionCandidate> {
-        self.evictable_candidates_excluding(None)
-    }
-
+    /// and the eviction loop consume), optionally excluding one
+    /// slot id (S-27 replacement preflight).
     fn evictable_candidates_excluding(
         &self,
         exclude_slot_id: Option<&str>,
@@ -2349,8 +2357,11 @@ impl SlotScheduler {
         candidates
     }
 
-    fn lru_victim_index(&self) -> Option<usize> {
-        let first = self.evictable_candidates().into_iter().next()?;
+    fn lru_victim_index_excluding(&self, exclude_slot_id: Option<&str>) -> Option<usize> {
+        let first = self
+            .evictable_candidates_excluding(exclude_slot_id)
+            .into_iter()
+            .next()?;
         self.slots
             .iter()
             .position(|managed| managed.slot.id == first.slot_id)
@@ -6218,6 +6229,97 @@ mod tests {
             .await
             .expect("same-tune join succeeds");
         assert_eq!(slot.state, SlotState::Running);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn replacement_victim_eviction_failure_keeps_live_slot_running() {
+        // S-27 review fix: victim eviction runs before the old slot is
+        // stopped, so a victim TerminationUnconfirmed leaves the old
+        // process running.
+        let (port, server) = spawn_health_server().await;
+        let (factory, _recorded) = recording_factory();
+        let mut scheduler = SlotScheduler::new(budget(20 * GIB), factory);
+        let base = tune();
+        let t0 = 1_700_000_000_000_i64;
+        let first = load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &recipe("tuned", 10.0),
+            &base,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("old slot load");
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "victim",
+            &recipe("victim", 10.0),
+            &base,
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("victim load");
+        let victim_index = scheduler
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == "victim")
+            .expect("victim listed");
+        // Keep the real control sender alive (so the victim child
+        // stays running) but give stop_managed a closed channel so
+        // victim eviction fails deterministically. Marking the
+        // victim `Failed` keeps prune_dead from treating the closed
+        // channel as a dead slot while it stays an eviction candidate.
+        let kept_control = scheduler.slots[victim_index]
+            .control
+            .take()
+            .expect("victim control channel");
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        drop(closed_rx);
+        scheduler.slots[victim_index].control = Some(closed_tx);
+        scheduler.slots[victim_index].slot.state = SlotState::Failed;
+
+        let changed = Tune {
+            context_length: 65_536,
+            ..base
+        };
+        let err = scheduler
+            .ensure_loaded(
+                "tuned",
+                &recipe("tuned", 15.0),
+                &changed,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                t0 + 2,
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("victim eviction failure must fail the replacement");
+        assert!(
+            matches!(err, RuntimeError::TerminationUnconfirmed { .. }),
+            "got {err:?}"
+        );
+        let live = scheduler.list_slots();
+        let old = live
+            .iter()
+            .find(|slot| slot.id == "tuned")
+            .expect("old slot must remain live");
+        assert_eq!(old.state, SlotState::Running);
+        assert_eq!(old.pid, first.pid, "old slot pid must be unchanged");
+        assert!(
+            live.iter().any(|slot| slot.id == "victim"),
+            "victim record retained for retry"
+        );
+        scheduler.slots[victim_index].control = Some(kept_control);
         unload_all(&mut scheduler).await;
         server.abort();
     }

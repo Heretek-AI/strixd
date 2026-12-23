@@ -1198,17 +1198,22 @@ fn redact_secret_argv(value: &mut Value) {
                     && let Value::Array(args) = entry
                 {
                     let mut index = 0;
-                    while index + 1 < args.len() {
-                        let is_secret_flag = matches!(
-                            &args[index],
-                            Value::String(flag)
-                            if flag.starts_with("--")
-                                && !flag.contains('=')
-                                && ["secret", "token", "password", "pass", "api-key", "apikey", "private-key"]
-                                    .iter()
-                                    .any(|word| flag.to_ascii_lowercase().replace('_', "-").contains(word))
-                        );
-                        if is_secret_flag {
+                    while index < args.len() {
+                        let flag = match &args[index] {
+                            Value::String(flag) if is_secret_argv_flag(flag) => flag.clone(),
+                            _ => {
+                                index += 1;
+                                continue;
+                            }
+                        };
+                        if let Some((name, _)) = flag.split_once('=') {
+                            // Inline `--flag=value` masks everything
+                            // after `=` (including spaces/punctuation);
+                            // the per-string text scan alone stops at
+                            // whitespace.
+                            args[index] = Value::String(format!("{name}={MASK}"));
+                            index += 1;
+                        } else if index + 1 < args.len() {
                             args[index + 1] = Value::String(MASK.to_string());
                             index += 2;
                         } else {
@@ -1227,6 +1232,24 @@ fn redact_secret_argv(value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Whether a `--flag` (or `--flag=value`) argv token names a
+/// sensitive option; `_` and `-` spellings normalize together.
+fn is_secret_argv_flag(flag: &str) -> bool {
+    let name = flag.split('=').next().unwrap_or(flag);
+    name.starts_with("--")
+        && [
+            "secret",
+            "token",
+            "password",
+            "pass",
+            "api-key",
+            "apikey",
+            "private-key",
+        ]
+        .iter()
+        .any(|word| name.to_ascii_lowercase().replace('_', "-").contains(word))
 }
 
 #[derive(Debug, Deserialize)]

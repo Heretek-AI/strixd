@@ -4702,3 +4702,33 @@ Commands run locally (trimmed):
 - `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 294 passed (9 suites, 1.58s)`
 - `cargo test -p strixd-gateway` → `cargo test: 172 passed (12 suites, 87.25s)`
 - `cd web && bun test` → 96 pass, 0 fail; `bun run lint` / `bun run dead-code` clean
+
+## S-26/S-27 second review pass (PR #125)
+
+- `redact_secret_argv` now handles inline `--flag=value` secret
+  arguments by masking everything after `=`, including spaces and
+  punctuation (`--password=alpha beta` -> `--password=***REDACTED***`),
+  with `_`/`-` normalization shared with separated-value flags.
+  Regression coverage added in `redaction.rs` (`--api-key`,
+  `--api_key`, `--password=alpha beta`).
+- Legacy tune selection is preserved: `validate_assignment_binding`
+  and `bind_unbound_assignments` try the unbound assignment first and
+  only apply the derived-tune default when that resolution fails (a
+  normalized legacy v1 recipe's own tune selection wins). New gateway
+  test `legacy_tune_selection_is_not_overridden_by_derived_default`.
+- Boot migration preserves operator overrides: new store method
+  `update_assignment_tune_ref` updates only `tune_ref` + `updated_at`
+  (never rewrites `overrides_json`). `bind_unbound_assignments` uses
+  it; tests cover an unparseable stored override surviving migration
+  and a store-level round-trip.
+- Replacement ordering: victim evictions run with the old slot excluded
+  from accounting BEFORE stopping the old slot, so a victim
+  `TerminationUnconfirmed` leaves the old process running. New test
+  `replacement_victim_eviction_failure_keeps_live_slot_running`.
+
+Commands run locally (trimmed):
+- `cargo fmt --all -- --check` → exit 0
+- `cargo clippy --workspace --all-targets -- -D warnings` → no issues
+- `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 296 passed (9 suites, 1.54s)`
+- `cargo test -p strixd-gateway` → `cargo test: 173 passed (12 suites, 87.01s)`
+- `cd web && bun test` → 96 pass, 0 fail; `bun run lint` clean
