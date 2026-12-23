@@ -4215,6 +4215,30 @@ are named `*.e2e.ts` because `bun test` discovers `*.spec.*`.
 binary is installed machine-locally / in CI
 (`playwright install --with-deps chromium`) and never committed.
 
+## S-22 (#47) — Hash routing + nav registry
+
+Grammar `#/<view>[/<id>]?params` in `web/src/app/route.ts`
+(pure `parseHash`/`toHash` + `useRoute`): unknown view or
+>2 segments fall back to dashboard with params dropped (App
+replaces the hash, no history spam); empty hash is dashboard
+with no rewrite; malformed `%` escapes stay raw. One `AREAS`
+registry (`app/areas.tsx`) renders both navs via a single
+generator (landmarks `Primary` / `Primary mobile`,
+`aria-current="page"` on the active link); `ViewName` is
+defined once in `route.ts` and pinned against the registry by
+test. Prompts→Chat handoff rides `?prompt=<id>`: Chat fetches
+the prompt by id and applies it once per mount (guarded by an
+applied ref, so manual changes are never fought); the param
+stays in the URL until a new chat is created (first send or
+New chat), when App replaces the route with `#/chat/<id>` —
+refresh before sending re-applies, refresh after lands on the
+chat. `#/chat/<id>` cold-links select that chat once the list
+loads. Send is held while a handoff fetch is pending so an
+instant send cannot silently omit the system prompt. The
+error boundary keys by view and resets on `view/id` change
+(`getDerivedStateFromProps`), so the mid-send consume-replace
+does not remount ChatView.
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11

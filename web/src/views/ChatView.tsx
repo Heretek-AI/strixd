@@ -1,5 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import {
+  type Dispatch,
+  type FormEvent,
+  type RefObject,
+  type SetStateAction,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   buildSystemMessage,
   type ChatMessageRecord,
@@ -9,6 +18,7 @@ import {
   exportChatJson,
   exportChatMarkdown,
   getChat,
+  getPrompt,
   getRoutes,
   listChats,
   listMessages,
@@ -42,6 +52,7 @@ function ChatSidebar({
   chatsLoaded,
   selectedChatId,
   confirmDeleteId,
+  newChatDisabled,
   onNewChat,
   onSelectChat,
   onDeleteChat,
@@ -54,6 +65,7 @@ function ChatSidebar({
   chatsLoaded: boolean;
   selectedChatId: string;
   confirmDeleteId: string | null;
+  newChatDisabled: boolean;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
   onDeleteChat: (id: string) => void;
@@ -66,8 +78,9 @@ function ChatSidebar({
         <h3 className="font-medium">Chats</h3>
         <button
           type="button"
+          disabled={newChatDisabled}
           onClick={onNewChat}
-          className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
+          className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
         >
           New chat
         </button>
@@ -228,6 +241,31 @@ async function performChatSend(params: {
   );
 }
 
+/// Pre-send guards (S-22 handoff included): returns the error
+/// to surface, or `null` when the send may proceed. Extracted
+/// from `onSend` so the handler body stays within the lint
+/// complexity budget.
+export function chatSendGuard(input: {
+  historyReady: boolean;
+  promptApplyPending: boolean;
+  routeChatPending: boolean;
+  routeAlias: string;
+}): string | null {
+  if (!input.historyReady) {
+    return "Chat history is still loading — wait for it to finish before sending.";
+  }
+  if (input.routeChatPending) {
+    return "Still selecting the chat from the link — wait for it to finish before sending.";
+  }
+  if (input.promptApplyPending) {
+    return "Applying the linked Prompt — wait for it to finish before sending.";
+  }
+  if (input.routeAlias.trim().length === 0) {
+    return "Select a Route before sending.";
+  }
+  return null;
+}
+
 function chatSendError(error: unknown, aborted: boolean): string {
   return aborted ? "Generation stopped. The partial reply was not saved." : errorMessage(error);
 }
@@ -245,6 +283,87 @@ async function finishChatSend(params: {
   }
   await postMessage(params.chatId, "assistant", params.reply);
   return null;
+}
+
+/// Ownership predicate for a creation operation: the view must
+/// still be mounted AND the selection epoch must be unchanged.
+/// The epoch is monotonic (sidebar selections and any route-id
+/// or prompt-param change bump it), so returning to a previously
+/// captured route id cannot revive a superseded operation —
+/// unlike comparing route ids, which A -> B -> A defeats.
+function isEpochUnchanged(input: { currentEpoch: number; capturedEpoch: number }): boolean {
+  return input.currentEpoch === input.capturedEpoch;
+}
+
+/// A first-send creation that rejects before adoption has no
+/// chat yet (`activeChatId` still empty); if the epoch moved on
+/// meanwhile, its error belongs to the superseded view and must
+/// not surface in the newer one. Post-adoption errors (chat id
+/// assigned) are governed by the generation check alone — the
+/// adoption's own route change bumps the epoch without
+/// invalidating the generation, so gating on epoch there would
+/// wrongly silence them.
+function isSupersededBeforeAdoption(input: {
+  activeChatId: string;
+  currentEpoch: number;
+  capturedEpoch: number;
+}): boolean {
+  return input.activeChatId.length === 0 && !isEpochUnchanged(input);
+}
+
+function isCurrentNewChatOperation(input: {
+  mounted: boolean;
+  currentEpoch: number;
+  capturedEpoch: number;
+}): boolean {
+  return input.mounted && isEpochUnchanged(input);
+}
+
+/// New-chat creation (S-22 guards): held while a `?prompt=`
+/// handoff is applying (consuming the route first would strip
+/// the param before it is observed), and a creation completing
+/// after unmount or after a newer navigation must not invoke
+/// the navigation callback. Returns the error to surface, or
+/// null. Extracted from `onNewChat` so the handler stays within
+/// the lint budget.
+async function performNewChat(params: {
+  routeAlias: string;
+  promptApplyPending: boolean;
+  isCurrent: () => boolean;
+  onCreated: (chatId: string) => void;
+}): Promise<string | null> {
+  if (params.promptApplyPending) {
+    return null;
+  }
+  let created: ChatRecord;
+  try {
+    created = await createChat({
+      title: "Untitled chat",
+      ...(params.routeAlias.length > 0 ? { route_alias: params.routeAlias } : {}),
+    });
+  } catch (error) {
+    return params.isCurrent() ? errorMessage(error) : null;
+  }
+  if (!params.isCurrent()) {
+    return null;
+  }
+  params.onCreated(created.id);
+  return null;
+}
+
+/// Surfaces a send failure only while its generation is still
+/// current — a failure from chat A must not paint onto chat B
+/// after navigation superseded the generation. Cleanup in the
+/// caller's finally stays unconditional.
+function surfaceChatSendError(input: {
+  generationRef: RefObject<number>;
+  generation: number;
+  setChatError: Dispatch<SetStateAction<string | null>>;
+  message: string;
+}): void {
+  if (input.generationRef.current === input.generation) {
+    input.setChatError(input.message);
+  }
 }
 
 /// Existing chats may only send/export once BOTH detail and history
@@ -269,6 +388,10 @@ function chatHistoryReady(input: {
   );
 }
 
+function isChatsQuerySettled(query: { data: unknown; isFetching: boolean }): boolean {
+  return query.data !== undefined && !query.isFetching;
+}
+
 function pickFirstChatId(chats: ChatRecord[]): string {
   return chats[0]?.id ?? "";
 }
@@ -277,12 +400,232 @@ function pickFirstRouteAlias(routes: Array<{ alias: string }>): string {
   return routes[0]?.alias ?? "";
 }
 
+type RouteChatSelectionDecision = "none" | "wait" | "select" | "terminal";
+
+/// Pure route-selection decision (S-22 review round): a cached
+/// list that omits the requested chat is NOT terminal while a
+/// refresh is still in flight (`wait`) — only a settled list may
+/// declare the id unknown (`terminal`, first-chat fallback stands).
+/// `select` is taken only from membership in the current list, so
+/// the id is marked applied only after a successful selection.
+export function routeChatSelectionDecision(input: {
+  routeChatId?: string;
+  appliedId: string | null;
+  chats: ChatRecord[];
+  chatsLoaded: boolean;
+  chatsSettled: boolean;
+}): RouteChatSelectionDecision {
+  if (
+    input.routeChatId === undefined ||
+    input.routeChatId.length === 0 ||
+    input.appliedId === input.routeChatId
+  ) {
+    return "none";
+  }
+  if (!input.chatsLoaded) {
+    return "wait";
+  }
+  if (input.chats.some((chat) => chat.id === input.routeChatId)) {
+    return "select";
+  }
+  return input.chatsSettled ? "terminal" : "wait";
+}
+
+/// S-22 deep-link: `#/chat/<id>` selects that chat once the list
+/// has loaded (once per id value; an unknown id leaves the
+/// first-chat fallback selection untouched). Other views parse
+/// the id segment but ignore it. Returns whether selection from
+/// the route is still unresolved, so Send can be held meanwhile
+/// (a send inside that window would create the wrong chat), plus
+/// a way to mark a just-created chat applied directly (its
+/// adoption must not wait on the chats list, which may have
+/// failed to load at all). Leaving the id route (`#/chat`)
+/// clears the applied id, so navigating back to it re-selects it
+/// instead of leaving a manual sidebar selection in place.
+function useRouteChatSelection(input: {
+  routeChatId?: string;
+  chats: ChatRecord[];
+  chatsLoaded: boolean;
+  chatsSettled: boolean;
+  onSelect: (chatId: string) => void;
+}): { pending: boolean; markApplied: (chatId: string) => void } {
+  const { routeChatId, chats, chatsLoaded, chatsSettled, onSelect } = input;
+  const [appliedId, setAppliedId] = useState<string | null>(null);
+  const decision = routeChatSelectionDecision({
+    routeChatId,
+    appliedId,
+    chats,
+    chatsLoaded,
+    chatsSettled,
+  });
+  useEffect(() => {
+    if (routeChatId === undefined || routeChatId.length === 0) {
+      if (appliedId !== null) {
+        setAppliedId(null);
+      }
+      return;
+    }
+    if (decision === "select") {
+      onSelect(routeChatId);
+      setAppliedId(routeChatId);
+    } else if (decision === "terminal") {
+      setAppliedId(routeChatId);
+    }
+  }, [decision, routeChatId, appliedId, onSelect]);
+  const markApplied = useCallback((chatId: string) => {
+    setAppliedId(chatId);
+  }, []);
+  return {
+    pending: routeChatId !== undefined && routeChatId.length > 0 && appliedId !== routeChatId,
+    markApplied,
+  };
+}
+
+/// Route adoption of the chat the current generation just
+/// created (already selected) keeps that generation alive;
+/// selecting any other chat invalidates it.
+function routeSelectInvalidatesGeneration(currentChatId: string, nextChatId: string): boolean {
+  return currentChatId !== nextChatId;
+}
+
+/// Options for the System prompt select: the prompts list, plus
+/// the retained handoff record when the list does not contain it
+/// yet — otherwise the select displays "No system prompt" while
+/// a send uses the retained record, disagreeing with itself.
+export function promptOptionsWithHandoff(
+  prompts: PromptRecord[],
+  handoffPrompt: PromptRecord | null,
+): PromptRecord[] {
+  if (handoffPrompt === null || prompts.some((prompt) => prompt.id === handoffPrompt.id)) {
+    return prompts;
+  }
+  return [...prompts, handoffPrompt];
+}
+
+/// Manual prompt selection: keep the retained handoff record in
+/// sync with the selection, and mark the `?prompt=` param applied
+/// so an in-flight handoff fetch cannot overwrite this choice.
+function applyManualPromptChange(params: {
+  nextId: string;
+  promptParamId?: string;
+  appliedRef: RefObject<string | null>;
+  setPromptId: Dispatch<SetStateAction<string>>;
+  setHandoffPrompt: Dispatch<SetStateAction<PromptRecord | null>>;
+}): void {
+  params.setPromptId(params.nextId);
+  params.setHandoffPrompt((previous) =>
+    previous !== null && previous.id === params.nextId ? previous : null,
+  );
+  if (params.promptParamId !== undefined && params.promptParamId.length > 0) {
+    params.appliedRef.current = params.promptParamId;
+  }
+}
+
+/// System-prompt record for a send: the fetched handoff record
+/// wins over the independently loaded prompts list while it is
+/// the selected prompt (the list may be pending, failed, or
+/// stale); a manual selection falls back to the list. The caller
+/// clears the retained record when the selection changes away
+/// from it, so the two never disagree.
+export function pickSystemPromptRecord(input: {
+  selectedPromptId: string;
+  handoffPrompt: PromptRecord | null;
+  prompts: PromptRecord[];
+}): PromptRecord | null {
+  if (input.handoffPrompt !== null && input.handoffPrompt.id === input.selectedPromptId) {
+    return input.handoffPrompt;
+  }
+  return input.prompts.find((prompt) => prompt.id === input.selectedPromptId) ?? null;
+}
+
+/// S-22 handoff: fetch the `?prompt=` Prompt Library entry by id
+/// and apply it as the selected prompt exactly once per param
+/// value per mount. The param stays in the URL (a refresh
+/// pre-send remounts and re-applies; returning to the same URL
+/// while still mounted does NOT re-apply — the applied ref
+/// guards it, so a manual prompt change is never fought) and
+/// is consumed only when a new chat is created — see
+/// onConsumePrompt call sites. A failed fetch surfaces inline
+/// and is marked applied so it cannot loop.
+///
+/// The fetched record itself is handed to `onApply` (the caller
+/// retains it for the send, independent of the prompts list),
+/// and a manual selection change during the fetch marks the
+/// param applied at the caller, invalidating auto-apply.
+///
+/// Returns whether a handoff fetch is currently pending, so the
+/// caller can hold Send until the prompt has been applied (an
+/// instant send inside the fetch window would silently omit
+/// the system prompt from the request).
+function usePromptParamApply(input: {
+  promptParamId?: string;
+  appliedRef: RefObject<string | null>;
+  onApply: (record: PromptRecord) => void;
+  onError: (message: string) => void;
+}): boolean {
+  const { promptParamId, appliedRef, onApply, onError } = input;
+  const promptParamQuery = useQuery({
+    queryKey: ["prompt", promptParamId ?? ""],
+    queryFn: () => getPrompt(promptParamId ?? ""),
+    enabled:
+      promptParamId !== undefined &&
+      promptParamId.length > 0 &&
+      appliedRef.current !== promptParamId,
+  });
+  const pending =
+    promptParamId !== undefined &&
+    promptParamId.length > 0 &&
+    appliedRef.current !== promptParamId &&
+    promptParamQuery.data === undefined &&
+    !promptParamQuery.isError;
+  useEffect(() => {
+    // The second condition is the manual-override guard: the
+    // caller marks the param applied on a manual prompt change,
+    // so a late fetch completion never overwrites that choice.
+    if (
+      promptParamQuery.data !== undefined &&
+      appliedRef.current !== promptParamQuery.data.id &&
+      appliedRef.current !== promptParamId
+    ) {
+      appliedRef.current = promptParamQuery.data.id;
+      onApply(promptParamQuery.data);
+    } else if (
+      promptParamQuery.isError &&
+      promptParamId !== undefined &&
+      promptParamId.length > 0 &&
+      appliedRef.current !== promptParamId
+    ) {
+      appliedRef.current = promptParamId;
+      onError(errorMessage(promptParamQuery.error));
+    }
+  }, [
+    promptParamQuery.data,
+    promptParamQuery.error,
+    promptParamQuery.isError,
+    promptParamId,
+    appliedRef,
+    onApply,
+    onError,
+  ]);
+  return pending;
+}
+
+/// S-22 route props (issue #47): the Prompts -> Chat handoff rides
+/// in the URL, not lifted state. `promptId` is the `?prompt=` param
+/// value (Prompt Library entry id); `routeChatId` is the
+/// `#/chat/<id>` segment. `onConsumePrompt(chatId)` is called when
+/// a NEW chat is created (first send or New chat): App replaces the
+/// route with `#/chat/<chatId>`, stripping `?prompt=` and deep-
+/// linking the created chat. The param is deliberately NOT stripped
+/// on apply, so a refresh before sending re-applies the prompt.
 export function ChatView({
-  pendingPrompt,
-  onConsumePendingPrompt,
+  promptId: promptParamId,
+  routeChatId,
+  onConsumePrompt,
 }: {
-  pendingPrompt: PromptRecord | null;
-  onConsumePendingPrompt: () => void;
+  promptId?: string;
+  routeChatId?: string;
+  onConsumePrompt: (chatId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const chatsQuery = useQuery({ queryKey: ["chats"], queryFn: listChats });
@@ -296,13 +639,58 @@ export function ChatView({
   const [streamingText, setStreamingText] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [handoffPrompt, setHandoffPrompt] = useState<PromptRecord | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const appliedPromptRef = useRef<string | null>(null);
-  // Navigating away mid-generation aborts the stream so no further
-  // saves/setState land on this unmounted view.
+  const mountedRef = useRef(false);
+  const selectionEpochRef = useRef(0);
+  const selectedChatIdRef = useRef("");
+  // Navigating away mid-generation aborts the stream and
+  // invalidates the generation, so no further saves/setState or
+  // route callbacks land from this unmounted view (a createChat
+  // started before unmount must not consume the prompt route).
   useEffect(() => {
-    return () => abortRef.current?.abort();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  // Selection epoch: bumped by any route-id or prompt-param
+  // change (including prompt-only navigation, where the route
+  // chat id is unchanged). Sidebar selections bump it in their
+  // handler. In-flight creations capture it at start and are
+  // superseded by any later bump, even if the route id later
+  // returns to the captured value.
+  const seenRouteRef = useRef({ routeChatId, promptParamId });
+  useEffect(() => {
+    const seen = seenRouteRef.current;
+    if (seen.routeChatId !== routeChatId || seen.promptParamId !== promptParamId) {
+      seenRouteRef.current = { routeChatId, promptParamId };
+      selectionEpochRef.current += 1;
+    }
+  }, [routeChatId, promptParamId]);
+
+  // Route navigation to a DIFFERENT chat gets the same generation
+  // invalidation + display cleanup as sidebar selection; adopting
+  // the chat this generation just created (selectedChatIdRef
+  // already equals it) must not invalidate the live generation.
+  const selectChatFromRoute = useCallback((chatId: string) => {
+    if (routeSelectInvalidatesGeneration(selectedChatIdRef.current, chatId)) {
+      generationRef.current += 1;
+      setStreamingText("");
+      setChatError(null);
+    }
+    selectedChatIdRef.current = chatId;
+    setSelectedChatId(chatId);
+  }, []);
+
+  const applyHandoffPrompt = useCallback((record: PromptRecord) => {
+    setHandoffPrompt(record);
+    setPromptId(record.id);
   }, []);
 
   const chats = chatsQuery.data ?? [];
@@ -326,6 +714,20 @@ export function ChatView({
       setSelectedChatId(firstChatId);
     }
   }, [selectedChatId, firstChatId]);
+
+  // Ref mirror for the route-selection callback; declared before
+  // useRouteChatSelection so its effects see the current chat.
+  useEffect(() => {
+    selectedChatIdRef.current = selectedChatId;
+  }, [selectedChatId]);
+
+  const { pending: routeChatPending, markApplied: markRouteChatApplied } = useRouteChatSelection({
+    routeChatId,
+    chats,
+    chatsLoaded: chatsQuery.data !== undefined,
+    chatsSettled: isChatsQuerySettled(chatsQuery),
+    onSelect: selectChatFromRoute,
+  });
 
   useEffect(() => {
     if (routeAlias.length === 0 && firstRouteAlias.length > 0) {
@@ -354,13 +756,22 @@ export function ChatView({
     }
   }
 
-  useEffect(() => {
-    if (pendingPrompt !== null && appliedPromptRef.current !== pendingPrompt.id) {
-      appliedPromptRef.current = pendingPrompt.id;
-      setPromptId(pendingPrompt.id);
-      onConsumePendingPrompt();
-    }
-  }, [pendingPrompt, onConsumePendingPrompt]);
+  const promptApplyPending = usePromptParamApply({
+    promptParamId,
+    appliedRef: appliedPromptRef,
+    onApply: applyHandoffPrompt,
+    onError: setChatError,
+  });
+
+  function onPromptSelectChange(nextId: string) {
+    applyManualPromptChange({
+      nextId,
+      promptParamId,
+      appliedRef: appliedPromptRef,
+      setPromptId,
+      setHandoffPrompt,
+    });
+  }
 
   const currentChat: ChatRecord | null =
     chatDetailQuery.data ?? chats.find((chat) => chat.id === selectedChatId) ?? null;
@@ -384,16 +795,33 @@ export function ChatView({
 
   async function onNewChat() {
     setChatError(null);
-    try {
-      const created = await createChat({
-        title: "Untitled chat",
-        ...(routeAlias.length > 0 ? { route_alias: routeAlias } : {}),
-      });
-      setSelectedChatId(created.id);
-      await queryClient.invalidateQueries({ queryKey: ["chats"] });
-    } catch (error) {
-      setChatError(errorMessage(error));
+    const capturedEpoch = selectionEpochRef.current;
+    const error = await performNewChat({
+      routeAlias,
+      promptApplyPending,
+      isCurrent: () =>
+        isCurrentNewChatOperation({
+          mounted: mountedRef.current,
+          currentEpoch: selectionEpochRef.current,
+          capturedEpoch,
+        }),
+      onCreated: (chatId) => {
+        selectedChatIdRef.current = chatId;
+        setSelectedChatId(chatId);
+        // The adopted chat is already selected here: mark it
+        // applied so Send does not wait on the chats list (which
+        // may have failed to load), then consume the route.
+        markRouteChatApplied(chatId);
+        // S-22: deep-link the new chat (`#/chat/<id>`, replace),
+        // which also strips any `?prompt=` handoff now consumed.
+        onConsumePrompt(chatId);
+      },
+    });
+    if (error !== null) {
+      setChatError(error);
+      return;
     }
+    await queryClient.invalidateQueries({ queryKey: ["chats"] });
   }
 
   async function onDeleteChat(id: string) {
@@ -416,15 +844,18 @@ export function ChatView({
     if (content.length === 0 || sending) {
       return;
     }
-    if (!historyReady) {
-      setChatError("Chat history is still loading — wait for it to finish before sending.");
-      return;
-    }
-    if (routeAlias.trim().length === 0) {
-      setChatError("Select a Route before sending.");
+    const guardError = chatSendGuard({
+      historyReady,
+      promptApplyPending,
+      routeChatPending,
+      routeAlias,
+    });
+    if (guardError !== null) {
+      setChatError(guardError);
       return;
     }
     const generation = ++generationRef.current;
+    const creationEpoch = selectionEpochRef.current;
     const submittedDraft = draft;
     setChatError(null);
     setSending(true);
@@ -437,15 +868,45 @@ export function ChatView({
         chatId: activeChatId,
         routeAlias,
         content,
-        system: buildSystemMessage(prompts.find((prompt) => prompt.id === promptId) ?? null),
+        system: buildSystemMessage(
+          pickSystemPromptRecord({ selectedPromptId: promptId, handoffPrompt, prompts }),
+        ),
         historyMessages: messages,
         signal: controller.signal,
         onChatCreated: (chatId) => {
           activeChatId = chatId;
           // Scoped: only adopt the new chat if this generation is
-          // still the selected one (no stale switch mid-send).
-          if (generationRef.current === generation) {
+          // still the selected one (no stale switch mid-send) and
+          // no newer selection/navigation intervened (the epoch
+          // is bumped by route changes even while list selection
+          // is still waiting, unlike the generation). Unmount
+          // bumps the generation, so a late createChat completion
+          // after unmount is rejected by the same check. Our own
+          // adoption below changes the route afterwards, which
+          // preserves the live generation via selectedChatIdRef.
+          if (
+            generationRef.current === generation &&
+            isEpochUnchanged({
+              currentEpoch: selectionEpochRef.current,
+              capturedEpoch: creationEpoch,
+            })
+          ) {
+            selectedChatIdRef.current = chatId;
             setSelectedChatId(chatId);
+            markRouteChatApplied(chatId);
+            // S-22: the chat now exists server-side, so consume the
+            // `?prompt=` handoff by replacing the route with
+            // `#/chat/<chatId>` (no extra history entry; refresh
+            // lands on this chat). App's boundary key is the view
+            // only, so this mid-send replace does not remount us.
+            onConsumePrompt(chatId);
+          } else if (generationRef.current === generation) {
+            // Adoption rejected by the epoch check above: revoke
+            // this send's view ownership so its deltas and errors
+            // cannot paint into the newer selection. The created
+            // chat's history sync (postMessage, finish save,
+            // invalidation) is unaffected.
+            generationRef.current += 1;
           }
         },
         onDelta: (delta) => {
@@ -462,7 +923,7 @@ export function ChatView({
         signal: controller.signal,
       });
       if (finishError !== null) {
-        setChatError(finishError);
+        surfaceChatSendError({ generationRef, generation, setChatError, message: finishError });
         return;
       }
       // Clear only the submitted revision: text typed during the
@@ -470,7 +931,20 @@ export function ChatView({
       setDraft((current) => (current === submittedDraft ? "" : current));
       setStreamingText("");
     } catch (error) {
-      setChatError(chatSendError(error, controller.signal.aborted));
+      if (
+        !isSupersededBeforeAdoption({
+          activeChatId,
+          currentEpoch: selectionEpochRef.current,
+          capturedEpoch: creationEpoch,
+        })
+      ) {
+        surfaceChatSendError({
+          generationRef,
+          generation,
+          setChatError,
+          message: chatSendError(error, controller.signal.aborted),
+        });
+      }
     } finally {
       // Send lock releases ONLY after history sync completes, so a
       // retry can never race stale cache into a duplicate POST.
@@ -519,9 +993,12 @@ export function ChatView({
           chatsLoaded={chatsQuery.data !== undefined}
           selectedChatId={selectedChatId}
           confirmDeleteId={confirmDeleteId}
+          newChatDisabled={promptApplyPending}
           onNewChat={onNewChat}
           onSelectChat={(id) => {
             generationRef.current += 1;
+            selectionEpochRef.current += 1;
+            selectedChatIdRef.current = id;
             setSelectedChatId(id);
             setStreamingText("");
             setChatError(null);
@@ -553,11 +1030,11 @@ export function ChatView({
               <select
                 aria-label="System prompt"
                 value={promptId}
-                onChange={(event) => setPromptId(event.target.value)}
+                onChange={(event) => onPromptSelectChange(event.target.value)}
                 className="mt-1 block rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
               >
                 <option value="">No system prompt</option>
-                {prompts.map((prompt) => (
+                {promptOptionsWithHandoff(prompts, handoffPrompt).map((prompt) => (
                   <option key={prompt.id} value={prompt.id}>
                     {prompt.title}
                   </option>
@@ -623,7 +1100,16 @@ export function ChatView({
             <div className="mt-3 flex gap-2">
               <button
                 type="submit"
-                disabled={sending || draft.trim().length === 0 || !historyReady}
+                disabled={
+                  sending ||
+                  draft.trim().length === 0 ||
+                  chatSendGuard({
+                    historyReady,
+                    promptApplyPending,
+                    routeChatPending,
+                    routeAlias,
+                  }) !== null
+                }
                 className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
               >
                 {sending ? "Sending…" : "Send"}
