@@ -28,9 +28,11 @@ type DeleteAck = Awaited<ReturnType<typeof deleteChat> | ReturnType<typeof delet
 // stubs only — no in-page application mock. Every endpoint the
 // shell and views hit is enumerated from the closed dispatch in
 // `src/api.ts` (plus the two streaming fetches: telemetry and chat
-// completions). An unmocked gateway request is recorded in
+// completions). An unmocked gateway request in EITHER namespace
+// (`/api/v1/**` catch-all or the `/v1/**` fallback) is recorded in
 // `handle.unmocked` (the guard fixture asserts it empty) and
-// answered with a 404 error envelope so the app still renders.
+// answered with a 404 error envelope so the app still renders —
+// unmatched `/v1/` requests must never escape to the preview proxy.
 //
 // Polling note: views poll (Slots 5s, slot logs 2s, downloads
 // 2s/10s), so GET handlers are deliberately stateless/idempotent —
@@ -200,6 +202,10 @@ export interface MockApiHandle {
   readonly createdRouteAliases: string[];
   /// S-23: sources passed to POST /api/v1/downloads.
   readonly createdDownloadSources: string[];
+  /// Route patterns registered through `failRoute(..., { handle })`.
+  /// The guard exempts Chromium's 500 resource report ONLY for
+  /// these deliberate injections (see helpers/guard.ts).
+  readonly injectedFailurePatterns: string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -266,6 +272,7 @@ export async function installMockApi(
     unloadedSlots: [],
     createdRouteAliases: [],
     createdDownloadSources: [],
+    injectedFailurePatterns: [],
   };
   // Mutable so a DELETE (Unload) removes the Slot from later GETs,
   // like the real gateway (S-23 confirm-flow specs assert it is gone).
@@ -286,6 +293,39 @@ export async function installMockApi(
   await page.route("**/favicon.ico", async (route) => {
     await route.fulfill({ status: 204, body: "" });
   });
+
+  // Unmatched `/v1/**` fallback, registered BEFORE the specific
+  // completions stub (Playwright runs last-registered handlers
+  // first, so completions still wins for its path, and the
+  // `/api/v1/**` catch-all registered later still wins for the
+  // management namespace). Without it, a request such as
+  // `GET /v1/models` matched neither stub, was never recorded in
+  // `unmocked`, and escaped to the `vite preview` `/v1` proxy
+  // (web/vite.config.ts) — the configured gateway — breaking test
+  // isolation. The pathname check keeps `/api/v1/...` matches
+  // (the `**/v1/**` glob also matches them) on the management
+  // catch-all instead of double-recording them here.
+  const recordUnmatchedV1 = async (route: Route): Promise<void> => {
+    const request = route.request();
+    let pathname = "";
+    try {
+      pathname = new URL(request.url()).pathname;
+    } catch {
+      pathname = "";
+    }
+    if (pathname !== "/v1" && !pathname.startsWith("/v1/")) {
+      await route.fallback();
+      return;
+    }
+    handle.unmocked.push(`${request.method()} ${pathname}`);
+    await fulfillJson(
+      route,
+      errorEnvelope(`Unmocked smoke request: ${request.method()} ${pathname}`, "unmocked"),
+      404,
+    );
+  };
+  await page.route("**/v1/**", recordUnmatchedV1);
+  await page.route("**/v1", recordUnmatchedV1);
 
   await page.route("**/v1/chat/completions", async (route) => {
     await route.fulfill({
@@ -638,6 +678,16 @@ export async function installMockApi(
   return handle;
 }
 
+interface FailRouteOptions {
+  status?: number;
+  message?: string;
+  /// The spec's mock handle. When supplied, `pattern` is recorded
+  /// in `handle.injectedFailurePatterns` so the guard exempts the
+  /// resulting 500 resource report for THIS pattern only — an
+  /// unregistered 500 to the same namespace still trips the guard.
+  handle?: MockApiHandle;
+}
+
 /// Failure injection: register AFTER `installMockApi` (Playwright
 /// runs the last-registered matching handler first, so this stub
 /// wins). Answers with the gateway management error envelope
@@ -645,10 +695,11 @@ export async function installMockApi(
 export async function failRoute(
   page: Page,
   pattern: string,
-  options: { status?: number; message?: string } = {},
+  options: FailRouteOptions = {},
 ): Promise<void> {
   const status = options.status ?? 500;
   const message = options.message ?? `Smoke injected failure (${status})`;
+  options.handle?.injectedFailurePatterns.push(pattern);
   await page.route(pattern, async (route) => {
     await fulfillJson(route, errorEnvelope(message, "smoke_injected"), status);
   });
