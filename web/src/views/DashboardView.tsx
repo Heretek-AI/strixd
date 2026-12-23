@@ -133,15 +133,15 @@ function TelemetryPanel({ snapshot }: { snapshot: TelemetrySnapshot | null }) {
           <div className="mt-4 grid gap-4" aria-hidden="true">
             <div>
               <div className="flex items-baseline justify-between gap-2">
-                <SkeletonBlock className="h-4 w-10" />
-                <SkeletonBlock className="h-4 w-32" />
+                <SkeletonBlock className="h-5 w-10" />
+                <SkeletonBlock className="h-5 w-32" />
               </div>
               <SkeletonBlock className="mt-2 h-2 rounded-full" />
             </div>
             <div>
               <div className="flex items-baseline justify-between gap-2">
-                <SkeletonBlock className="h-4 w-10" />
-                <SkeletonBlock className="h-4 w-32" />
+                <SkeletonBlock className="h-5 w-10" />
+                <SkeletonBlock className="h-5 w-32" />
               </div>
               <SkeletonBlock className="mt-2 h-2 rounded-full" />
             </div>
@@ -321,6 +321,15 @@ export function DashboardView() {
   });
   const telemetry = useTelemetry();
   const slots = slotsQuery.data?.slots ?? [];
+  // Static explainer: rendered in both the pending and loaded
+  // Memory Budget states (hidden only on error), so the pending
+  // skeleton only has to reserve the data-dependent total line.
+  const memoryBudgetExplainer = (
+    <p className="mt-2 text-sm text-zinc-500">
+      The gateway API does not expose the configured Memory Budget ceiling, so a used-versus-total
+      bar is unavailable here — only the estimated total from live Slots is shown.
+    </p>
+  );
 
   return (
     <section aria-label="Dashboard">
@@ -328,7 +337,16 @@ export function DashboardView() {
 
       {doctorQuery.isPending ? (
         <SkeletonRegion label="Loading Doctor report…" className="mt-4">
-          <SkeletonBlock className="h-14 w-full rounded-lg border border-zinc-800 bg-zinc-800/60" />
+          {/* Same box as the healthy DoctorBanner (p-4 + one text-sm
+              line + borders = 54px), so pending -> loaded does not
+              shift. Warn/fail banners carry extra data-dependent
+              lines and inherently grow beyond this reservation. */}
+          <div
+            className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm"
+            aria-hidden="true"
+          >
+            <SkeletonBlock className="h-5 w-64 max-w-full" />
+          </div>
         </SkeletonRegion>
       ) : null}
       {doctorQuery.isError ? (
@@ -354,32 +372,33 @@ export function DashboardView() {
         >
           <h3 className="font-medium">Memory Budget</h3>
           {slotsQuery.isPending ? (
-            <SkeletonRegion label="Loading Slots…" className="mt-2">
-              <div className="grid gap-2" aria-hidden="true">
-                <SkeletonBlock className="h-5 w-56" />
-                <SkeletonBlock className="h-5 w-full" />
-                <SkeletonBlock className="h-5 w-3/4" />
-              </div>
-            </SkeletonRegion>
-          ) : null}
-          {slotsQuery.isError ? (
+            <>
+              <SkeletonRegion label="Loading Slots…">
+                {/* Reserve only the data-dependent first paragraph
+                    (mt-2 + one text-sm line); the static explainer
+                    renders below in both states, so pending ->
+                    loaded keeps the same total height at every
+                    viewport width. */}
+                <div className="mt-2 text-sm" aria-hidden="true">
+                  <SkeletonBlock className="h-5 w-56" />
+                </div>
+              </SkeletonRegion>
+              {memoryBudgetExplainer}
+            </>
+          ) : slotsQuery.isError ? (
             <div className="mt-3">
               <QueryError
                 message={errorMessage(slotsQuery.error)}
                 onRetry={() => slotsQuery.refetch()}
               />
             </div>
-          ) : slotsQuery.isPending ? null : (
+          ) : (
             <>
               <p className="mt-2 text-sm text-zinc-300">
                 {formatMemoryGiB(totalEstimatedBytes(slots))} estimated across {slots.length}{" "}
                 {slots.length === 1 ? "Slot" : "Slots"}.
               </p>
-              <p className="mt-2 text-sm text-zinc-500">
-                The gateway API does not expose the configured Memory Budget ceiling, so a
-                used-versus-total bar is unavailable here — only the estimated total from live Slots
-                is shown.
-              </p>
+              {memoryBudgetExplainer}
             </>
           )}
         </section>

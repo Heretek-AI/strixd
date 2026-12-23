@@ -54,13 +54,11 @@ function ChatSidebar({
   chatsLoaded,
   selectedChatId,
   deletingChatId,
-  confirmDeleteId,
   newChatDisabled,
   onNewChat,
   onSelectChat,
   onDeleteChat,
   onRetryChats,
-  onConfirmDeleteChange,
 }: {
   chats: ChatRecord[];
   chatsPending: boolean;
@@ -68,13 +66,11 @@ function ChatSidebar({
   chatsLoaded: boolean;
   selectedChatId: string;
   deletingChatId: string | null;
-  confirmDeleteId: string | null;
   newChatDisabled: boolean;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
   onDeleteChat: (id: string) => void;
   onRetryChats: () => void;
-  onConfirmDeleteChange: (id: string | null) => void;
 }) {
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
@@ -116,39 +112,17 @@ function ChatSidebar({
                 {chat.route_alias ?? "no Route"} · {new Date(chat.updated_at).toISOString()}
               </span>
             </button>
-            {confirmDeleteId === chat.id ? (
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-                <span className="text-red-300">Delete this chat?</span>
-                <button
-                  type="button"
-                  disabled={deletingChatId !== null}
-                  onClick={() => onDeleteChat(chat.id)}
-                  className="rounded-md bg-red-900 px-2 py-1 text-xs font-medium text-red-100 hover:bg-red-800 disabled:opacity-50"
-                >
-                  Confirm delete
-                </button>
-                <button
-                  type="button"
-                  disabled={deletingChatId !== null}
-                  onClick={() => onConfirmDeleteChange(null)}
-                  className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <div className="mt-2">
-                <ConfirmButton
-                  label="Delete"
-                  confirmLabel={`Delete chat ${chat.title}?`}
-                  consequence="Deletes the chat and all its messages permanently."
-                  disabled={deletingChatId !== null}
-                  onConfirm={() => onConfirmDeleteChange(chat.id)}
-                  className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
-                  cancelClassName="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
-                />
-              </div>
-            )}
+            <div className="mt-2">
+              <ConfirmButton
+                label="Delete"
+                confirmLabel={`Delete chat ${chat.title}?`}
+                consequence="Deletes the chat and all its messages permanently."
+                disabled={deletingChatId !== null}
+                onConfirm={() => onDeleteChat(chat.id)}
+                className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+                cancelClassName="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+              />
+            </div>
           </li>
         ))}
       </ul>
@@ -653,7 +627,6 @@ export function ChatView({
   const [streamingText, setStreamingText] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
   const [deletingChatId, setDeletingChatId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [handoffPrompt, setHandoffPrompt] = useState<PromptRecord | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
@@ -844,7 +817,6 @@ export function ChatView({
     setDeletingChatId(id);
     try {
       await deleteChat(id);
-      setConfirmDeleteId(null);
       if (id === selectedChatId) {
         setSelectedChatId("");
       }
@@ -1011,7 +983,6 @@ export function ChatView({
           chatsLoaded={chatsQuery.data !== undefined}
           selectedChatId={selectedChatId}
           deletingChatId={deletingChatId}
-          confirmDeleteId={confirmDeleteId}
           newChatDisabled={promptApplyPending}
           onNewChat={onNewChat}
           onSelectChat={(id) => {
@@ -1024,7 +995,6 @@ export function ChatView({
           }}
           onDeleteChat={onDeleteChat}
           onRetryChats={() => chatsQuery.refetch()}
-          onConfirmDeleteChange={setConfirmDeleteId}
         />
         <div>
           <div className="flex flex-wrap items-end gap-4">

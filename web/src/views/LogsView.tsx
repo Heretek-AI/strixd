@@ -14,6 +14,9 @@ export function LogsView() {
     refetchInterval: 5000,
   });
   const [selectedSlotId, setSelectedSlotId] = useState("");
+  // Owned here (not in SlotLogsPanel) so the setting survives the
+  // panel unmounting while the Slot list is temporarily empty.
+  const [autoScroll, setAutoScroll] = useState(true);
 
   const slots = slotsQuery.data?.slots ?? [];
   const firstSlotId = slots.length > 0 ? slots[0].id : "";
@@ -70,6 +73,8 @@ export function LogsView() {
           slots={slots}
           selectedSlotId={selectedSlotId}
           onSelectSlot={setSelectedSlotId}
+          autoScroll={autoScroll}
+          onAutoScrollChange={setAutoScroll}
         />
       ) : null}
     </section>
@@ -80,12 +85,15 @@ function SlotLogsPanel({
   slots,
   selectedSlotId,
   onSelectSlot,
+  autoScroll,
+  onAutoScrollChange,
 }: {
   slots: Array<{ id: string; recipe_id: string }>;
   selectedSlotId: string;
   onSelectSlot: (slotId: string) => void;
+  autoScroll: boolean;
+  onAutoScrollChange: (enabled: boolean) => void;
 }) {
-  const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLPreElement>(null);
   const logsQuery = useQuery({
     queryKey: ["slot-logs", selectedSlotId],
@@ -117,7 +125,7 @@ function SlotLogsPanel({
           <input
             type="checkbox"
             checked={autoScroll}
-            onChange={(event) => setAutoScroll(event.target.checked)}
+            onChange={(event) => onAutoScrollChange(event.target.checked)}
             className="h-4 w-4"
           />
           Auto-scroll
@@ -134,13 +142,16 @@ function SlotLogsPanel({
       ) : null}
       {logsQuery.isPending ? (
         <SkeletonRegion label="Loading logs…" className="mt-4">
-          <SkeletonBlock className="h-48 w-full rounded-lg border border-zinc-800" />
+          {/* Fixed height shared with the loaded <pre> below, so
+              pending -> loaded never shifts regardless of how many
+              log lines arrive (up to the 32rem panel cap). */}
+          <SkeletonBlock className="h-[32rem] w-full rounded-lg border border-zinc-800" />
         </SkeletonRegion>
       ) : null}
       {!logsQuery.isError && !logsQuery.isPending && lines.length === 0 ? (
         <EmptyState title="No log lines yet for this Slot." className="mt-4" />
       ) : null}
-      {!logsQuery.isPending ? (
+      {!logsQuery.isPending && lines.length > 0 ? (
         <pre
           ref={(element) => {
             logRef.current = element;
@@ -148,7 +159,7 @@ function SlotLogsPanel({
               element.scrollTop = element.scrollHeight;
             }
           }}
-          className="mt-4 min-h-48 max-h-[32rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-mono text-xs whitespace-pre-wrap text-zinc-200"
+          className="mt-4 h-[32rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-mono text-xs whitespace-pre-wrap text-zinc-200"
         >
           {lines.join("\n")}
         </pre>

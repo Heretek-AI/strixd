@@ -190,6 +190,12 @@ interface MockApiOverrides {
   /// S-23: delay the GET /api/v1/slots response so specs can observe
   /// the Dashboard slot-list skeleton before data arrives (CLS check).
   slotsDelayMs?: number;
+  /// S-23 CLS checks: delay the Doctor report / telemetry stream /
+  /// Slot logs responses so the pending skeletons can be measured
+  /// against the loaded boxes before data arrives.
+  doctorDelayMs?: number;
+  telemetryDelayMs?: number;
+  slotLogsDelayMs?: number;
 }
 
 export interface MockApiHandle {
@@ -202,6 +208,12 @@ export interface MockApiHandle {
   readonly createdRouteAliases: string[];
   /// S-23: sources passed to POST /api/v1/downloads.
   readonly createdDownloadSources: string[];
+  /// Chat ids passed to DELETE /api/v1/chats/<id>.
+  readonly deletedChatIds: string[];
+  /// Replace the Slots returned by later GET /api/v1/slots calls,
+  /// like the real gateway converging to a new Slot list (specs use
+  /// this to drive empty -> repopulated transitions across polls).
+  setSlots: (slots: Slot[]) => void;
   /// Route patterns registered through `failRoute(..., { handle })`.
   /// The guard exempts Chromium's 500 resource report ONLY for
   /// these deliberate injections (see helpers/guard.ts).
@@ -272,11 +284,18 @@ export async function installMockApi(
     unloadedSlots: [],
     createdRouteAliases: [],
     createdDownloadSources: [],
+    deletedChatIds: [],
     injectedFailurePatterns: [],
+    // Assigned below, once slotsState exists.
+    setSlots: () => undefined,
   };
   // Mutable so a DELETE (Unload) removes the Slot from later GETs,
   // like the real gateway (S-23 confirm-flow specs assert it is gone).
   const slotsState: Slot[] = [...(overrides.slots ?? defaultSlots)];
+  handle.setSlots = (slots: Slot[]) => {
+    slotsState.length = 0;
+    slotsState.push(...slots);
+  };
   const chats: ChatRecord[] = [...(overrides.chats ?? [defaultChat])];
   const routes: RouteList = [
     ...(overrides.routes ?? [{ alias: SMOKE_ROUTE_ALIAS, recipe_ids: ["recipe-smoke"] }]),
@@ -344,6 +363,9 @@ export async function installMockApi(
     // event-stream body is indistinguishable from the live gateway
     // stream to the reader, so no in-page EventSource stub exists.
     if (ctx.path === "/api/v1/telemetry/stream" && ctx.method === "GET") {
+      if (overrides.telemetryDelayMs !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, overrides.telemetryDelayMs));
+      }
       await ctx.route.fulfill({
         status: 200,
         contentType: "text/event-stream",
@@ -352,6 +374,9 @@ export async function installMockApi(
       return true;
     }
     if (ctx.path === "/api/v1/doctor" && ctx.method === "GET") {
+      if (overrides.doctorDelayMs !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, overrides.doctorDelayMs));
+      }
       await fulfillJson(ctx.route, overrides.doctor ?? defaultDoctor);
       return true;
     }
@@ -371,6 +396,9 @@ export async function installMockApi(
       return true;
     }
     if (segIs(ctx, "slots", 5) && ctx.seg[4] === "logs" && ctx.method === "GET") {
+      if (overrides.slotLogsDelayMs !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, overrides.slotLogsDelayMs));
+      }
       const logs: SlotLogsBody = {
         slot_id: ctx.seg[3] ?? "",
         lines: overrides.slotLogLines ?? ["smoke Slot log line"],
@@ -549,6 +577,7 @@ export async function installMockApi(
       return false;
     }
     const chatId = ctx.seg[3] ?? "";
+    handle.deletedChatIds.push(chatId);
     const index = chats.findIndex((chat) => chat.id === chatId);
     if (index >= 0) {
       chats.splice(index, 1);
