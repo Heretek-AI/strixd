@@ -72,35 +72,6 @@ pub enum Channel {
     Verified,
 }
 
-/// Credential scope of a bearer API key (S-40): `Inference`
-/// keys reach only the `/v1/*` inference surface; `Admin`
-/// keys also reach the management API (like the UI token).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum KeyScope {
-    #[default]
-    Inference,
-    Admin,
-}
-
-impl KeyScope {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inference => "inference",
-            Self::Admin => "admin",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "inference" => Some(Self::Inference),
-            "admin" => Some(Self::Admin),
-            _ => None,
-        }
-    }
-}
 
 /// Execution mode for a supervised `Slot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2290,6 +2261,36 @@ impl Route {
             )));
         }
         Ok(())
+    }
+}
+
+/// Credential scope of a bearer API key (S-40): `Inference`
+/// keys reach only the `/v1/*` inference surface; `Admin`
+/// keys also reach the management API (like the UI token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyScope {
+    #[default]
+    Inference,
+    Admin,
+}
+
+impl KeyScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inference => "inference",
+            Self::Admin => "admin",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inference" => Some(Self::Inference),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
     }
 }
 
