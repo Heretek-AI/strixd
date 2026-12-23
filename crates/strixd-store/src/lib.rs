@@ -329,24 +329,44 @@ pub async fn applied_schema_version_at(path: &Path) -> Result<Option<u32>, Store
         }
     }
     // Strictly read-only connection: doctor must never recover a
-    // hot journal or otherwise modify the probed database.
-    let options = SqliteConnectOptions::new()
+    // hot journal or otherwise modify the probed database. When
+    // the WAL is absent/empty (clean shutdown), go further and
+    // open `immutable` so the probe does not even recreate empty
+    // `-wal`/`-shm` sidecars; with a non-empty WAL, immutable
+    // would miss committed-but-uncheckpointed rows, so plain
+    // read-only is used (sidecars are then required to read).
+    let wal_path = {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        PathBuf::from(wal)
+    };
+    let wal_len = tokio::fs::metadata(&wal_path)
+        .await
+        .map_or(0, |metadata| metadata.len());
+    let mut options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false)
         .read_only(true)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
+    if wal_len == 0 {
+        options = options.immutable(true);
+    }
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await?;
     let applied = applied_versions(&pool).await?;
     pool.close().await;
-    Ok(applied
-        .iter()
-        .max()
-        .copied()
-        .and_then(|version| u32::try_from(version).ok()))
+    match applied.iter().max() {
+        None => Ok(None),
+        Some(version) => u32::try_from(*version).map(Some).map_err(|_| {
+            StoreError::Probe(format!(
+                "{}: applied schema version {version} does not fit in u32",
+                path.display()
+            ))
+        }),
+    }
 }
 
 /// Versions recorded in `_sqlx_migrations` (empty when the table
@@ -412,6 +432,30 @@ fn prepare_backup_file(
                 "backup path {} exists and is not a directory",
                 backups.display()
             )));
+        }
+        // A pre-existing dir must already be private: a
+        // group/world-accessible (or symlinked-to-such) dir would
+        // let others delete or replace snapshots despite the
+        // 0600 file mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(backups)
+                .map_err(|error| {
+                    migration_backup_error(format!(
+                        "stat backup dir {}: {error}",
+                        backups.display()
+                    ))
+                })?
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(migration_backup_error(format!(
+                    "backup dir {} must not be group/world accessible \
+                     (mode {:04o}); tighten it to 0700",
+                    backups.display(),
+                    mode & 0o777
+                )));
+            }
         }
     } else {
         create_backup_dir(backups)?;
@@ -511,19 +555,40 @@ async fn create_migration_backup(
 /// in-memory stores skip the snapshot.
 async fn migrate_with_backup(pool: &SqlitePool, db_path: Option<&Path>) -> Result<(), StoreError> {
     if let Some(path) = db_path {
-        let applied = applied_versions(pool).await?;
-        if !applied.is_empty() {
+        // Serialize the read→snapshot pair against concurrent
+        // openers: if applied versions moved while the snapshot
+        // was being written (another opener migrated first), the
+        // snapshot does not prove the pre-migration state its
+        // name claims — discard it and re-evaluate (the now-
+        // current database breaks the loop with no snapshot).
+        // Bounded: after a few lost races the migrator retry
+        // loop below still converges (migrations are idempotent
+        // and applied-version checks run per attempt).
+        for _attempt in 0..3 {
+            let applied = applied_versions(pool).await?;
+            if applied.is_empty() {
+                break;
+            }
             let all: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
             let pending: Vec<i64> = all
                 .iter()
                 .copied()
                 .filter(|version| !applied.contains(version))
                 .collect();
-            if !pending.is_empty() {
-                let from_version = *applied.iter().max().unwrap_or(&0);
-                let to_version = *all.iter().max().unwrap_or(&from_version);
-                create_migration_backup(pool, path, from_version, to_version).await?;
+            if pending.is_empty() {
+                break;
             }
+            let from_version = *applied.iter().max().unwrap_or(&0);
+            let to_version = *all.iter().max().unwrap_or(&from_version);
+            let backup = create_migration_backup(pool, path, from_version, to_version).await?;
+            if applied_versions(pool).await? == applied {
+                break;
+            }
+            let stale = backup.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(stale);
+            })
+            .await;
         }
     }
     run_migrator_with_retry(pool).await
@@ -2995,6 +3060,36 @@ mod tests {
                 .expect("probe existing"),
             Some(4)
         );
+        // Clean-close WAL is absent/empty, so the immutable probe
+        // path must not recreate a non-empty -wal sidecar.
+        let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        assert!(
+            !wal.exists() || std::fs::metadata(&wal).expect("wal stat").len() == 0,
+            "probe must not recreate a non-empty -wal sidecar"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn s42_loose_backup_dir_permissions_abort_before_migrating() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = s42_temp_dir("loose-backups");
+        let path = dir.join("strixd.db");
+        make_v3_database(&path).await;
+        let backups = dir.join("backups");
+        std::fs::create_dir(&backups).expect("create backups dir");
+        std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen backups dir");
+
+        let error = Store::connect(&path)
+            .await
+            .expect_err("loose backups dir must refuse");
+        assert!(
+            error.to_string().contains("group/world accessible"),
+            "typed permissions refusal, got: {error}"
+        );
+        assert_eq!(applied_max_version(&path).await, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
