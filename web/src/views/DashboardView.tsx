@@ -49,11 +49,11 @@ function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | n
           setError("Telemetry stream closed.");
         }
       })
-      .catch((caught: unknown) => {
+      .catch((error_: unknown) => {
         if (!cancelled) {
           // Keep the last-good snapshot (if any) and surface the
           // failure so the panel does not spin in "waiting" forever.
-          setError(errorMessage(caught));
+          setError(errorMessage(error_));
         }
       });
     return () => {
@@ -148,10 +148,10 @@ function MetricBar({
 function TelemetryPanel({
   snapshot,
   telemetryError,
-}: {
+}: Readonly<{
   snapshot: TelemetrySnapshot | null;
   telemetryError: string | null;
-}) {
+}>) {
   const gpuBusy = snapshot?.gpu_busy_percent ?? null;
   const sclk = snapshot?.sclk_mhz ?? null;
   let content: ReactNode;
@@ -374,13 +374,13 @@ function MemoryBudgetPanel({
   isError,
   error,
   onRetry,
-}: {
+}: Readonly<{
   slots: Slot[];
   isPending: boolean;
   isError: boolean;
   error: unknown;
   onRetry: () => void;
-}) {
+}>) {
   // Static explainer: rendered in both the pending and loaded
   // states (hidden only on error), so the pending skeleton only
   // has to reserve the data-dependent total line.

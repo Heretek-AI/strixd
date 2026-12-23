@@ -400,8 +400,9 @@ export async function installMockApi(
       // the body stays open like the real gateway's infinite SSE
       // stream (a fulfilled body would close it, which the app now
       // — correctly — surfaces as a stream failure).
+      const streamPort = await ensureTelemetryServer();
       await ctx.route.continue({
-        url: `http://127.0.0.1:${telemetryServerPort}/api/v1/telemetry/stream`,
+        url: `http://127.0.0.1:${streamPort}/api/v1/telemetry/stream`,
       });
       return true;
     }
@@ -420,40 +421,45 @@ export async function installMockApi(
   // Loopback SSE server for the default telemetry stream: writes
   // one frame immediately, then one per second, never ending the
   // response (the real gateway's unfold stream behaves the same).
-  // Closed when the page closes.
-  const telemetryServer = createServer((req, res) => {
-    if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "authorization,content-type",
-        "Access-Control-Allow-Methods": "GET",
-      });
+  // Started lazily on the first default-stream request (unit-test
+  // fake pages never reach it) and closed when the page closes.
+  let telemetryServerPort: number | null = null;
+  async function ensureTelemetryServer(): Promise<number> {
+    if (telemetryServerPort !== null) {
+      return telemetryServerPort;
+    }
+    const server = createServer((req, res) => {
+      if (req.method === "OPTIONS") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.url?.startsWith("/api/v1/telemetry/stream")) {
+        // No CORS headers: route.continue() presents this response
+        // as same-origin to the page, so none are needed.
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        const frame = `data: ${JSON.stringify(overrides.telemetry ?? defaultTelemetry)}\n\n`;
+        res.write(frame);
+        const timer = setInterval(() => res.write(frame), 1000);
+        req.on("close", () => clearInterval(timer));
+        return;
+      }
+      res.writeHead(404);
       res.end();
-      return;
-    }
-    if (req.url?.startsWith("/api/v1/telemetry/stream")) {
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Access-Control-Allow-Origin": "*",
-      });
-      const frame = `data: ${JSON.stringify(overrides.telemetry ?? defaultTelemetry)}\n\n`;
-      res.write(frame);
-      const timer = setInterval(() => res.write(frame), 1000);
-      req.on("close", () => clearInterval(timer));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  await new Promise<void>((resolve) => {
-    telemetryServer.listen(0, "127.0.0.1", resolve);
-  });
-  const telemetryServerPort = (telemetryServer.address() as AddressInfo).port;
-  page.on("close", () => {
-    telemetryServer.closeAllConnections();
-    telemetryServer.close();
-  });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    telemetryServerPort = (server.address() as AddressInfo).port;
+    page.on("close", () => {
+      server.closeAllConnections();
+      server.close();
+    });
+    return telemetryServerPort;
+  }
 
   const handleSlotsList: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/slots" && ctx.method === "GET") {
