@@ -74,9 +74,11 @@ selection heuristics nobody asked for.
    and S-28 changesets write `StrixdConfig`, not
    Routes/Assignments), so repointing is future work needing
    its own endpoint. Until then, recovery from a failing
-   bound Recipe/Tune means fixing that Recipe/Tune (or
-   correcting persisted state out-of-band), never expecting
-   request-time fallback.
+   Recipe/Tune means fixing the *resolved* Assignment's
+   Recipe/Tune — under assignment-first resolution that is
+   not necessarily the Route-bound one when names collide
+   (Decision 1 qualification) — or correcting persisted
+   state out-of-band, never expecting request-time fallback.
 3. **Legacy tail stays inert.** `legacy_recipe_ids_json`
    (`recipe_ids[1..]`) is preserved for one release for
    downgrade/inspection and is ignored by resolution; it is
