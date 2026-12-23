@@ -1685,9 +1685,18 @@ impl SlotScheduler {
                     SlotState::Running,
                     "starter outcome sync refused",
                 );
-                if let Some(now_ms) = stamp_ms {
-                    slot.last_used_at_unix_ms = now_ms;
-                }
+                // Recency (LRU + S-31 idle age) measures from
+                // load COMPLETION, not load start: a slow startup
+                // must not make a just-ready slot look idle or
+                // LRU-stale. Caller stamps on poll paths are
+                // load-start times, so take the max with the
+                // real completion stamp.
+                let completion_ms = crash_loop_completion_ms(
+                    self.slots[index].started_at_ms,
+                    self.slots[index].started_instant,
+                );
+                slot.last_used_at_unix_ms =
+                    stamp_ms.map_or(completion_ms, |now_ms| now_ms.max(completion_ms));
                 slot.pinned = self.slots[index].slot.pinned;
                 self.slots[index].slot = slot.clone();
                 self.slots[index].supervisor = None;
@@ -2611,12 +2620,27 @@ impl SlotScheduler {
                     idle_ttl_secs = self.idle_ttl.as_secs(),
                     "slot idle beyond TTL; evicting"
                 );
-                if let Err(error) = self.unload(&slot_id).await {
-                    warn!(
-                        slot_id = %slot_id,
-                        error = %error,
-                        "idle-TTL eviction unload failed (slot retained)"
-                    );
+                // Automatic eviction, NOT operator unload: stop
+                // and remove like capacity eviction, preserving
+                // flap/breaker history (operator-only reset).
+                let Some(index) = self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                else {
+                    continue;
+                };
+                match self.stop_managed(index).await {
+                    Ok(()) => {
+                        self.slots.remove(index);
+                    }
+                    Err(error) => {
+                        warn!(
+                            slot_id = %slot_id,
+                            error = %error,
+                            "idle-TTL eviction stop failed (slot retained)"
+                        );
+                    }
                 }
             }
         }

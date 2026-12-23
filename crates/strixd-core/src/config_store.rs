@@ -93,6 +93,7 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("memory_budget.reserve_bytes"),
     settings_field("tier_store.model_dir"),
     settings_field("tier_store.nvme_tier_dir"),
+    settings_field("idle_ttl_secs"),
 ];
 
 /// Leaves whose JSON `null` means "remove" (the `Option` fields).
@@ -1016,6 +1017,7 @@ mod tests {
                 model_dir: PathBuf::from(".local/share/strixd/models"),
                 nvme_tier_dir: Some(PathBuf::from("/nvme/models")),
             },
+            idle_ttl_secs: 900,
             ..StrixdConfig::default()
         }
     }
