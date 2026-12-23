@@ -4884,3 +4884,29 @@ Commands run locally (trimmed):
   `slot-not-ready`, `load-refused: ...`). The line records
   resolution, not starter outcome. Field shape pinned by
   `route_decision_fields_shape_is_pinned`.
+
+## S-31 (#55) — eviction priority tiers + idle-TTL sweep
+
+- Priority semantics live on the reserved `Assignment.priority`
+  seam (now defined): valid range 0..=255 strict in core
+  `Assignment::validate`, clamped at the Route-create API edge,
+  default tier 50 when absent. The gateway worker translates it
+  (default + clamp, defensive for pre-validation DB rows) into
+  `begin_load`; the scheduler stores it per ManagedSlot and in
+  `LaunchSpec` (rollback preserves the old tier, like pin).
+- Ordering: the ONE victim-selection path
+  (`evictable_candidates_excluding`, shared by admission plan
+  and eviction loop per S-19) now sorts
+  `(priority asc, last_used asc, slot_id asc)` after the
+  pinned/in-use/pending protection filter — pin stays absolute.
+  `EvictionCandidate` carries `priority` so plans are auditable.
+- Idle TTL: `idle_ttl_secs` config (default 0 = disabled),
+  wired CLI -> SchedulerBackend -> `SlotScheduler::with_idle_ttl`.
+  The watchdog tick evicts unpinned, unused, non-pending
+  Running slots idle past the TTL (deliberate stop via the
+  existing unload path; warn log is the lifecycle event, no
+  tombstone — same as operator unload). Pressure-based idle
+  eviction still waits for S-32's live probe.
+- Tests: plan ordering by priority-then-LRU, watchdog idle
+  eviction (pinned/in-use/fresh survive), core priority range
+  validation, API clamp via RouteRequest.

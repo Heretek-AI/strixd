@@ -80,7 +80,7 @@ use strixd_core::{
     ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, Route, Slot,
     SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
-use strixd_runtime::{BeginLoad, RuntimeError, SlotScheduler};
+use strixd_runtime::{BeginLoad, DEFAULT_SLOT_PRIORITY, RuntimeError, SlotScheduler};
 use strixd_store::{AssignmentRecord, SlotRecord, Store};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -725,6 +725,7 @@ impl SchedulerBackend {
             health_interval,
             assignments,
             TuneResolver::default(),
+            Duration::ZERO,
         )
     }
 
@@ -752,6 +753,7 @@ impl SchedulerBackend {
         host_memory: Option<strixd_sysfs::HostMemory>,
         assignments: HashMap<String, Assignment>,
         resolver: TuneResolver,
+        idle_ttl: Duration,
     ) -> Self {
         Self::with_tune_resolver(
             budget,
@@ -769,6 +771,7 @@ impl SchedulerBackend {
             HEALTH_INTERVAL,
             assignments,
             resolver,
+            idle_ttl,
         )
     }
 
@@ -796,6 +799,7 @@ impl SchedulerBackend {
         health_interval: Duration,
         assignments: HashMap<String, Assignment>,
         resolver: TuneResolver,
+        idle_ttl: Duration,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -833,7 +837,8 @@ impl SchedulerBackend {
                         factory,
                         live_pool_bytes,
                         host_ram_gib,
-                    );
+                    )
+                    .with_idle_ttl(idle_ttl);
                     // S-29 starter-completion wake: detached starter
                     // threads `try_send` here when an outcome parks;
                     // the loop below reconciles + replies waiters
@@ -1600,6 +1605,13 @@ impl SchedulerWorker {
             self.delete_evicted_slot_rows().await;
             self.scheduler.ack_tombstones(unacked);
         }
+        // S-31 review: TTL evictions are not tombstones, so the
+        // persistence sweep also keys off the eviction counter.
+        let unacked_evictions = self.scheduler.unacked_eviction_count();
+        if unacked_evictions > 0 {
+            self.delete_evicted_slot_rows().await;
+            self.scheduler.ack_evictions(unacked_evictions);
+        }
     }
 
     async fn handle(&mut self, command: BackendCommand) {
@@ -2009,6 +2021,10 @@ impl SchedulerWorker {
                 now_ms,
                 self.health_timeout,
                 self.health_interval,
+                assignment
+                    .priority
+                    .unwrap_or(DEFAULT_SLOT_PRIORITY)
+                    .clamp(0, 255),
             )
             .await;
         match begin_result {

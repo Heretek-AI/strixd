@@ -166,6 +166,9 @@ struct LaunchSpec {
     health_interval: Duration,
     /// Pin state captured for rollback preservation.
     pinned: bool,
+    /// Eviction priority captured for rollback preservation
+    /// (S-31): lower evicts first.
+    priority: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,6 +183,7 @@ fn make_launch_spec(
     image: Option<&str>,
     health_timeout: Duration,
     health_interval: Duration,
+    priority: i64,
 ) -> LaunchSpec {
     LaunchSpec {
         slot_id: slot_id.to_string(),
@@ -193,6 +197,7 @@ fn make_launch_spec(
         health_timeout,
         health_interval,
         pinned: false,
+        priority,
     }
 }
 
@@ -205,6 +210,10 @@ struct ManagedSlot {
     /// updates this record without restarting (reserved toggle, not
     /// yet consumed by engine argv).
     tune: Tune,
+    /// Eviction priority tier (S-31): lower evicts first under
+    /// memory pressure; captured from the Assignment at load
+    /// and preserved across rollback via [`LaunchSpec`].
+    priority: i64,
     /// The live supervisor once startup finalized. `None` while a
     /// detached starter thread owns startup/operation (the
     /// supervisor is `!Send` and never crosses threads; controls
@@ -234,6 +243,18 @@ struct ManagedSlot {
     /// timeout consume every pre-park backoff before the first
     /// retry could even be attempted (review defect 1).
     started_at_ms: i64,
+    /// Load-completion stamp for idle-age measurement (S-31):
+    /// set at registration to the load-start stamp, then to
+    /// the real completion time in `apply_start_outcome`.
+    ready_at_ms: i64,
+    /// Load-entry monotonic baseline (S-31 review): captured
+    /// before victim eviction so readiness never predates the
+    /// eviction stops the load itself performed.
+    load_baseline_instant: Instant,
+    /// Last release-to-idle stamp (S-31 review): set when the
+    /// in-use count drops to zero; idle age measures from the
+    /// release of the last in-flight request, not its start.
+    idle_since_ms: i64,
     /// Real monotonic start of this spawn attempt (S-03):
     /// completion stamp = `started_at_ms + started_instant.elapsed()`.
     started_instant: Instant,
@@ -341,8 +362,9 @@ pub enum BeginLoad {
 }
 
 /// One `Slot` an admission plan would evict, in eviction order:
-/// least-recently-used first (`last_used_at_unix_ms` ascending,
-/// slot-id tie-break — the order `ensure_loaded` evicts in).
+/// priority tier ascending first (S-31: lower evicts first),
+/// then least-recently-used (`last_used_at_unix_ms` ascending),
+/// slot-id tie-break — the order `ensure_loaded` evicts in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvictionCandidate {
     /// Identifier of the evictable `Slot`.
@@ -351,6 +373,8 @@ pub struct EvictionCandidate {
     pub estimated_ram_bytes: u64,
     /// `last_used_at_unix_ms` the LRU ordering is based on.
     pub last_used_at_unix_ms: i64,
+    /// Eviction priority tier the ordering is based on (S-31).
+    pub priority: i64,
 }
 
 /// Pure dry-run answer to "would a new `Slot` for this `Recipe`
@@ -476,6 +500,10 @@ impl AdmissionEvaluation {
 
 /// Enforces a [`MemoryBudget`] across concurrent `Slots` with LRU
 /// eviction of idle unpinned `Slots` and pin protection.
+/// Default eviction priority tier (S-31) for Assignments that
+/// carry no explicit `Assignment.priority`.
+pub const DEFAULT_SLOT_PRIORITY: i64 = 50;
+
 pub struct SlotScheduler {
     budget: MemoryBudget,
     factory: AdapterFactory,
@@ -495,6 +523,10 @@ pub struct SlotScheduler {
     /// via [`SlotScheduler::with_headroom_bytes`] (the gateway
     /// does not wire it yet — a later settings seam).
     headroom_bytes: u64,
+    /// Idle-slot TTL (S-31): unpinned, unused, non-pending
+    /// `Running` Slots idle longer than this are evicted on the
+    /// watchdog tick. `Duration::ZERO` (default) disables.
+    idle_ttl: Duration,
     /// Crash-loop breaker state per slot id (S-03), in-memory only.
     /// Keyed by the same stable slot id `ensure_loaded` receives
     /// (the gateway derives it injectively from the route alias),
@@ -515,6 +547,11 @@ pub struct SlotScheduler {
     /// prune), so the gateway worker can sweep persisted rows on
     /// its next tick for deaths discovered off-tick too.
     tombstones_unacked: u64,
+    /// Idle-TTL evictions since the consumer last acked a sweep
+    /// (S-31 review): the gateway persistence sweep keys off
+    /// this exactly like tombstones, so TTL removals do not
+    /// leave stale `running` rows behind.
+    evictions_unacked: u64,
     /// Watchdog health-probe client (S-05), bounded per request
     /// like the supervisor's health client.
     health_client: reqwest::Client,
@@ -573,10 +610,12 @@ impl SlotScheduler {
             live_pool_bytes: live_pool_bytes.filter(|value| *value > 0),
             host_ram_gib: host_ram_gib.filter(|value| *value > 0),
             headroom_bytes: 0,
+            idle_ttl: Duration::ZERO,
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
             tombstones_unacked: 0,
+            evictions_unacked: 0,
             health_client: reqwest::Client::builder()
                 .timeout(WATCHDOG_PROBE_TIMEOUT)
                 .connect_timeout(WATCHDOG_PROBE_TIMEOUT)
@@ -648,6 +687,22 @@ impl SlotScheduler {
     /// [`Self::with_headroom_bytes`].
     pub fn set_headroom_bytes(&mut self, headroom_bytes: u64) {
         self.headroom_bytes = headroom_bytes;
+    }
+
+    /// Builder: sets the idle-slot TTL (S-31) — unpinned,
+    /// unused, non-pending `Running` Slots idle longer than
+    /// this are evicted on the watchdog tick. Default zero
+    /// (disabled); the gateway wires `idle_ttl_secs` config.
+    #[must_use]
+    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
+
+    /// Configured idle-slot TTL (S-31); zero = disabled.
+    #[must_use]
+    pub const fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
     }
 
     /// Configured admission headroom in bytes (S-19); default 0.
@@ -799,6 +854,7 @@ impl SlotScheduler {
                 now_ms,
                 health_timeout,
                 health_interval,
+                DEFAULT_SLOT_PRIORITY,
             )
             .await?
         {
@@ -972,18 +1028,11 @@ impl SlotScheduler {
         now_ms: i64,
         health_timeout: Duration,
         health_interval: Duration,
+        priority: i64,
     ) -> Result<BeginLoad, RuntimeError> {
-        if slot_id.is_empty() || slot_id.chars().any(char::is_whitespace) {
-            return Err(RuntimeError::InvalidLaunch(format!(
-                "invalid slot id: {slot_id:?}"
-            )));
-        }
-        if now_ms < 0 {
-            return Err(RuntimeError::InvalidLaunch(format!(
-                "slot {slot_id} last_used_at_unix_ms must not be negative: {now_ms}"
-            )));
-        }
+        validate_begin_load(slot_id, now_ms)?;
 
+        let load_baseline = Instant::now();
         self.prune_dead();
         let existing = self
             .slots
@@ -1070,6 +1119,7 @@ impl SlotScheduler {
             image.as_deref(),
             health_timeout,
             health_interval,
+            priority,
         );
 
         // Build and validate the launch before evicting anything, so
@@ -1101,6 +1151,7 @@ impl SlotScheduler {
             rollback_spec,
             None,
             held_reserve_bytes,
+            load_baseline,
         );
         Ok(BeginLoad::Pending)
     }
@@ -1440,6 +1491,7 @@ impl SlotScheduler {
         rollback: Option<LaunchSpec>,
         rejected_tune: Option<Tune>,
         held_reserve_bytes: u64,
+        load_baseline: Instant,
     ) -> usize {
         let fallback = provisional.clone();
         // Retained for watchdog re-probes (S-05) after the launch
@@ -1467,6 +1519,7 @@ impl SlotScheduler {
         self.slots.push(ManagedSlot {
             slot: fallback.clone(),
             tune,
+            priority: launch_spec.priority,
             supervisor: None,
             pending: true,
             completion: Some(done_rx),
@@ -1475,6 +1528,9 @@ impl SlotScheduler {
             // The provisional Slot's `last_used_at_unix_ms` is the
             // spawning call's `now_ms` (set in `build_validated_launch`).
             started_at_ms: fallback.last_used_at_unix_ms,
+            ready_at_ms: fallback.last_used_at_unix_ms,
+            load_baseline_instant: load_baseline,
+            idle_since_ms: fallback.last_used_at_unix_ms,
             started_instant: Instant::now(),
             state_rx: Some(state_rx),
             health_url: Some(probe_health_url),
@@ -1647,6 +1703,17 @@ impl SlotScheduler {
                 if let Some(now_ms) = stamp_ms {
                     slot.last_used_at_unix_ms = now_ms;
                 }
+                // S-31 idle age measures from load COMPLETION,
+                // not load start (kept separate from last_used/
+                // LRU caller-clock semantics above): a slow
+                // startup must not make a just-ready slot
+                // instantly idle.
+                let completion_ms = crash_loop_completion_ms(
+                    self.slots[index].started_at_ms,
+                    self.slots[index].load_baseline_instant,
+                );
+                self.slots[index].ready_at_ms =
+                    stamp_ms.map_or(completion_ms, |now_ms| now_ms.max(completion_ms));
                 slot.pinned = self.slots[index].slot.pinned;
                 self.slots[index].slot = slot.clone();
                 self.slots[index].supervisor = None;
@@ -1738,6 +1805,7 @@ impl SlotScheduler {
                 return;
             }
         };
+        let load_baseline = Instant::now();
         let now_ms = now_unix_ms();
         match self.build_validated_launch(
             &slot_id,
@@ -1772,6 +1840,7 @@ impl SlotScheduler {
                     None,
                     Some(failed_tune),
                     0,
+                    load_baseline,
                 );
             }
             Err(error) => warn!(
@@ -2109,6 +2178,9 @@ impl SlotScheduler {
         {
             Some(managed) => {
                 managed.users = managed.users.saturating_sub(1);
+                if managed.users == 0 {
+                    managed.idle_since_ms = now_unix_ms();
+                }
                 true
             }
             None => false,
@@ -2457,6 +2529,18 @@ impl SlotScheduler {
         self.tombstones_unacked = self.tombstones_unacked.saturating_sub(count);
     }
 
+    /// Idle-TTL evictions since the consumer last acked a sweep
+    /// (S-31 review), mirroring [`Self::unacked_tombstone_count`].
+    #[must_use]
+    pub fn unacked_eviction_count(&self) -> u64 {
+        self.evictions_unacked
+    }
+
+    /// Acks `n` swept idle-TTL evictions (S-31 review).
+    pub fn ack_evictions(&mut self, n: u64) {
+        self.evictions_unacked = self.evictions_unacked.saturating_sub(n);
+    }
+
     /// Overrides the watchdog probe timeout (S-05; tests use short
     /// values against hanging fakes). Zero is ignored (the default
     /// stands) — a zero timeout would flag every `Slot` stalled.
@@ -2498,7 +2582,7 @@ impl SlotScheduler {
     /// tick approaches `N_slots × 200ms + N_running_idle × 2s`;
     /// a healthy tick is milliseconds plus fast local probes.
     pub async fn watchdog_tick(&mut self, now_ms: i64) -> Vec<SlotTombstone> {
-        let recorded = self.prune_dead_at(now_ms);
+        let mut recorded = self.prune_dead_at(now_ms);
         // Probe candidates by index: no `Slot` is added/removed
         // during probes (only this `&mut` scheduler mutates the
         // vec), so indices stay valid across the awaits.
@@ -2542,6 +2626,66 @@ impl SlotScheduler {
                         health_url = %url,
                         "slot health probe failing repeatedly; flagged stalled (not killed)"
                     );
+                }
+            }
+        }
+        // S-31 idle-TTL sweep: evict unpinned, unused,
+        // non-pending Running slots idle past the TTL. Pinned,
+        // in-use, and pending slots are never touched; the
+        // warn line is the lifecycle event for the eviction
+        // (a deliberate stop, not a death — no tombstone).
+        if !self.idle_ttl.is_zero() {
+            let ttl_ms = i64::try_from(self.idle_ttl.as_millis()).unwrap_or(i64::MAX);
+            let expired: Vec<String> = self
+                .slots
+                .iter()
+                .filter(|managed| {
+                    !managed.pending
+                        && managed.users == 0
+                        && !managed.slot.pinned
+                        && managed.slot.state == SlotState::Running
+                        && now_ms.saturating_sub(
+                            managed
+                                .ready_at_ms
+                                .max(managed.slot.last_used_at_unix_ms)
+                                .max(managed.idle_since_ms),
+                        ) > ttl_ms
+                })
+                .map(|managed| managed.slot.id.clone())
+                .collect();
+            // A slot that died during the probes above must be
+            // classified as a death (tombstone + flap), not a
+            // deliberate eviction: re-prune before any stop.
+            let deaths = self.prune_dead_at(now_ms);
+            recorded.extend(deaths);
+            for slot_id in expired {
+                warn!(
+                    slot_id = %slot_id,
+                    idle_ttl_secs = self.idle_ttl.as_secs(),
+                    "slot idle beyond TTL; evicting"
+                );
+                // Automatic eviction, NOT operator unload: stop
+                // and remove like capacity eviction, preserving
+                // flap/breaker history (operator-only reset).
+                let Some(index) = self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                else {
+                    continue;
+                };
+                match self.stop_managed(index).await {
+                    Ok(()) => {
+                        self.slots.remove(index);
+                        self.evictions_unacked = self.evictions_unacked.saturating_add(1);
+                    }
+                    Err(error) => {
+                        warn!(
+                            slot_id = %slot_id,
+                            error = %error,
+                            "idle-TTL eviction stop failed (slot retained)"
+                        );
+                    }
                 }
             }
         }
@@ -2612,11 +2756,13 @@ impl SlotScheduler {
                 slot_id: managed.slot.id.clone(),
                 estimated_ram_bytes: managed.slot.estimated_ram_bytes,
                 last_used_at_unix_ms: managed.slot.last_used_at_unix_ms,
+                priority: managed.priority,
             })
             .collect();
         candidates.sort_by(|left, right| {
-            left.last_used_at_unix_ms
-                .cmp(&right.last_used_at_unix_ms)
+            left.priority
+                .cmp(&right.priority)
+                .then_with(|| left.last_used_at_unix_ms.cmp(&right.last_used_at_unix_ms))
                 .then_with(|| left.slot_id.cmp(&right.slot_id))
         });
         candidates
@@ -2702,6 +2848,22 @@ fn crash_loop_retry_after_secs(remaining_ms: i64) -> u64 {
 /// instant; a 300s health-timeout attempt therefore starts its
 /// backoff at completion instead of having the backoff window
 /// already consumed by the attempt itself. Saturating throughout.
+/// `begin_load` argument validation, extracted to keep the
+/// load path itself under the line limit.
+fn validate_begin_load(slot_id: &str, now_ms: i64) -> Result<(), RuntimeError> {
+    if slot_id.is_empty() || slot_id.chars().any(char::is_whitespace) {
+        return Err(RuntimeError::InvalidLaunch(format!(
+            "invalid slot id: {slot_id:?}"
+        )));
+    }
+    if now_ms < 0 {
+        return Err(RuntimeError::InvalidLaunch(format!(
+            "slot {slot_id} last_used must not be negative: {now_ms}"
+        )));
+    }
+    Ok(())
+}
+
 fn crash_loop_completion_ms(started_at_ms: i64, started_instant: Instant) -> i64 {
     let elapsed_ms = i64::try_from(started_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
     started_at_ms.saturating_add(elapsed_ms)
@@ -4138,12 +4300,16 @@ mod tests {
                 stalled: false,
             },
             tune: tune(),
+            priority: DEFAULT_SLOT_PRIORITY,
             supervisor: None,
             pending: true,
             completion: None,
             control: None,
             users: 0,
             started_at_ms: 0,
+            ready_at_ms: 500,
+            load_baseline_instant: Instant::now(),
+            idle_since_ms: 500,
             started_instant: Instant::now(),
             state_rx: None,
             health_url: None,
@@ -4160,6 +4326,7 @@ mod tests {
                 health_timeout: Duration::from_secs(1),
                 health_interval: Duration::from_millis(10),
                 pinned: false,
+                priority: DEFAULT_SLOT_PRIORITY,
             },
             rollback: None,
             rejected_tune: None,
@@ -6777,6 +6944,7 @@ mod tests {
                 t0 + 1_000,
                 Duration::from_secs(5),
                 Duration::from_millis(25),
+                DEFAULT_SLOT_PRIORITY,
             )
             .await
             .expect("replacement begin");
@@ -6897,6 +7065,73 @@ mod tests {
                 .iter()
                 .any(|slot| slot.id == "tuned" && slot.state == SlotState::Running),
             "old slot must remain running after budget refusal"
+        );
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn eviction_plan_orders_by_priority_then_lru() {
+        // S-31: lower priority tier evicts first regardless of
+        // recency; equal tiers fall back to LRU then slot id.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        load_ok(&mut scheduler, "b", 10.0, 2000, port).await;
+        load_ok(&mut scheduler, "c", 10.0, 3000, port).await;
+        for managed in &mut scheduler.slots {
+            managed.priority = match managed.slot.id.as_str() {
+                "b" => 10,
+                "c" => 200,
+                _ => DEFAULT_SLOT_PRIORITY,
+            };
+        }
+        let plan = scheduler.plan_load(&recipe("d", 35.0)).expect("plan for d");
+        assert!(!plan.fits);
+        let order: Vec<&str> = plan
+            .evictable_lru
+            .iter()
+            .map(|candidate| candidate.slot_id.as_str())
+            .collect();
+        assert_eq!(order, ["b", "a", "c"]);
+        assert_eq!(plan.evictable_lru[0].priority, 10);
+        assert_eq!(plan.evictable_lru[2].priority, 200);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_ttl_watchdog_evicts_expired_unpinned_only() {
+        // S-31: past-TTL unpinned+unused slots evict on tick;
+        // pinned, in-use, and fresh slots survive.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(50 * GIB), fake_factory())
+            .with_idle_ttl(Duration::from_secs(60));
+        load_ok(&mut scheduler, "old", 10.0, 1_000, port).await;
+        load_ok(&mut scheduler, "pinned", 10.0, 1_000, port).await;
+        load_ok(&mut scheduler, "busy", 10.0, 1_000, port).await;
+        load_ok(&mut scheduler, "fresh", 10.0, 100_000, port).await;
+        scheduler.pin("pinned", true).expect("pin");
+        assert!(scheduler.mark_in_use("busy"), "busy slot marked in use");
+
+        scheduler.watchdog_tick(100_000).await;
+
+        let ids = slot_ids(&mut scheduler);
+        assert!(
+            !ids.iter().any(|id| id == "old"),
+            "expired slot evicted: {ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id == "pinned"),
+            "pinned survives: {ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id == "busy"),
+            "in-use survives: {ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id == "fresh"),
+            "fresh survives: {ids:?}"
         );
         unload_all(&mut scheduler).await;
         server.abort();
