@@ -715,6 +715,7 @@ fn build_scheduler_backend(
         assignments,
         resolver,
         std::time::Duration::from_secs(config.idle_ttl_secs),
+        std::path::PathBuf::from("/sys"),
     )
 }
 

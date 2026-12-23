@@ -90,6 +90,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/slots/{id}", delete(unload_slot))
         .route("/api/v1/slots/{id}/logs", get(slot_logs))
         .route("/api/v1/recipes", get(list_recipes))
+        .route("/api/v1/recipes/{id}/fit", get(get_recipe_fit))
         .route("/api/v1/runners", get(list_runners))
         .route("/api/v1/routes", get(list_routes).post(create_route))
         .route("/api/v1/routes/{alias}", get(get_route))
@@ -1423,6 +1424,27 @@ async fn get_effective_tune(
             Json(value).into_response()
         }
         Ok(None) => not_found(&format!("assignment {name} not found")),
+        Err(error) => backend_error(&error),
+    }
+}
+
+/// `GET /api/v1/recipes/{id}/fit` (S-32): advisory fit assessment
+/// for one catalog `Recipe` — read-only, never loads or evicts.
+/// `verdict` is `fits`/`tight`/`exceeds`/`unknown` (unknown when
+/// live counters are unavailable; never `fits` on estimates
+/// alone). `404`-shaped backend error when the recipe is not in
+/// the catalog the worker loaded.
+async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+    match state.backend.assess_fit(&id).await {
+        Ok(assessment) => Json(json!({
+            "recipe_id": assessment.recipe_id,
+            "verdict": assessment.verdict.as_str(),
+            "reason": assessment.reason,
+            "need_bytes": assessment.need_bytes,
+            "free_bytes": assessment.free_bytes,
+            "allocatable_bytes": assessment.allocatable_bytes,
+        }))
+        .into_response(),
         Err(error) => backend_error(&error),
     }
 }

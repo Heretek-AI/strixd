@@ -203,6 +203,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/slots",
             "/api/v1/slots/{id}/logs",
             "/api/v1/recipes",
+            "/api/v1/recipes/{id}/fit",
             "/api/v1/runners",
             "/api/v1/routes",
             "/api/v1/routes/{alias}",

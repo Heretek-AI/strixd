@@ -492,6 +492,56 @@ impl AdmissionEvaluation {
 /// carry no explicit `Assignment.priority`.
 pub const DEFAULT_SLOT_PRIORITY: i64 = 50;
 
+/// Live GPU memory footprint from sysfs telemetry (S-32): the
+/// reconciled used/total pair the admission gate tightens
+/// against when slot estimates understate reality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveFootprint {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Injected live-footprint probe (S-32): called once per
+/// admission evaluation / fit assessment. `None` = counters
+/// unavailable (unknown) — behaviour stays estimate-only and
+/// the assessor reports `Unknown`, never `Fits`.
+pub type LiveProbe = Arc<dyn Fn() -> Option<LiveFootprint> + Send + Sync>;
+
+/// Advisory fit verdict for one `Recipe` (S-32 picker surface).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitVerdict {
+    Fits,
+    Tight,
+    Exceeds,
+    Unknown,
+}
+
+impl FitVerdict {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fits => "fits",
+            Self::Tight => "tight",
+            Self::Exceeds => "exceeds",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Read-only fit assessment for one `Recipe` (S-32): never
+/// mutates scheduler state and never evicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitAssessment {
+    pub recipe_id: String,
+    pub verdict: FitVerdict,
+    pub reason: String,
+    pub need_bytes: u64,
+    /// Bytes free for this recipe after protected usage (live-
+    /// tightened when a probe is present); `None` when unknown.
+    pub free_bytes: Option<u64>,
+    pub allocatable_bytes: u64,
+}
+
 pub struct SlotScheduler {
     budget: MemoryBudget,
     factory: AdapterFactory,
@@ -515,6 +565,10 @@ pub struct SlotScheduler {
     /// `Running` Slots idle longer than this are evicted on the
     /// watchdog tick. `Duration::ZERO` (default) disables.
     idle_ttl: Duration,
+    /// Injected live-footprint probe (S-32); `None` = no live
+    /// reconciliation (estimate-only admission, assessor
+    /// reports `Unknown`).
+    live_probe: Option<LiveProbe>,
     /// Crash-loop breaker state per slot id (S-03), in-memory only.
     /// Keyed by the same stable slot id `ensure_loaded` receives
     /// (the gateway derives it injectively from the route alias),
@@ -594,6 +648,7 @@ impl SlotScheduler {
             host_ram_gib: host_ram_gib.filter(|value| *value > 0),
             headroom_bytes: 0,
             idle_ttl: Duration::ZERO,
+            live_probe: None,
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
@@ -687,6 +742,22 @@ impl SlotScheduler {
         self.idle_ttl
     }
 
+    /// Builder: injects the live-footprint probe (S-32). The
+    /// probe is consulted once per admission evaluation and
+    /// per fit assessment; returning `None` leaves admission
+    /// behaviour identical to estimate-only.
+    #[must_use]
+    pub fn with_live_probe(mut self, probe: LiveProbe) -> Self {
+        self.live_probe = Some(probe);
+        self
+    }
+
+    /// Current live footprint from the injected probe, if any
+    /// (S-32). `None` = counters unavailable (unknown).
+    fn live_footprint(&self) -> Option<LiveFootprint> {
+        self.live_probe.as_ref().and_then(|probe| probe())
+    }
+
     /// Configured admission headroom in bytes (S-19); default 0.
     #[must_use]
     pub const fn headroom_bytes(&self) -> u64 {
@@ -744,6 +815,97 @@ impl SlotScheduler {
     /// is not positive and finite (see [`Self::estimated_bytes`]).
     pub fn plan_load(&self, recipe: &Recipe) -> Result<AdmissionPlan, RuntimeError> {
         Ok(self.evaluate_admission(recipe)?.into_plan())
+    }
+
+    /// Advisory fit assessment for one `Recipe` (S-32): read-only
+    /// (no pruning, no eviction), combining slot estimates with
+    /// the live footprint probe when available. Without live
+    /// counters the verdict is `Unknown` — never `Fits` on
+    /// estimates alone when reality is unmeasured. `Tight` when
+    /// the load fits but leaves under 10% of the allocatable
+    /// ceiling free.
+    #[must_use]
+    pub fn assess_recipe(&self, recipe: &Recipe) -> FitAssessment {
+        let allocatable = self.allocatable();
+        let need = match Self::estimated_bytes(recipe.memory.estimated_ram_gib) {
+            Ok(need) => need,
+            Err(error) => {
+                return FitAssessment {
+                    recipe_id: recipe.id.clone(),
+                    verdict: FitVerdict::Unknown,
+                    reason: format!("invalid recipe estimate: {error}"),
+                    need_bytes: 0,
+                    free_bytes: None,
+                    allocatable_bytes: allocatable,
+                };
+            }
+        };
+        let base = |verdict: FitVerdict, reason: String, free_bytes: Option<u64>| FitAssessment {
+            recipe_id: recipe.id.clone(),
+            verdict,
+            reason,
+            need_bytes: need,
+            free_bytes,
+            allocatable_bytes: allocatable,
+        };
+        if let Some(host_gib) = self.host_ram_gib
+            && recipe.memory.min_host_ram_gib > host_gib
+        {
+            return base(
+                FitVerdict::Exceeds,
+                format!(
+                    "insufficient host RAM: recipe requires {} GiB, host has {host_gib} GiB",
+                    recipe.memory.min_host_ram_gib
+                ),
+                None,
+            );
+        }
+        let Some(fp) = self.live_footprint().filter(|fp| fp.total_bytes > 0) else {
+            return base(
+                FitVerdict::Unknown,
+                "live footprint unavailable; fit cannot be assessed from estimates alone"
+                    .to_string(),
+                None,
+            );
+        };
+        let allocatable = allocatable.min(fp.total_bytes);
+        let estimated_used = self.used_bytes_unpruned_excluding(None);
+        let protected = self.protected_used_bytes_excluding(None);
+        let unattributed = fp
+            .used_bytes
+            .min(allocatable)
+            .saturating_sub(estimated_used);
+        let protected_effective = protected.saturating_add(unattributed);
+        let free = allocatable.saturating_sub(protected_effective);
+        if need > free {
+            base(
+                FitVerdict::Exceeds,
+                format!(
+                    "need {need} bytes exceeds free {free} bytes \
+                     (live-tightened allocatable {allocatable})"
+                ),
+                Some(free),
+            )
+        } else if free - need < allocatable / 10 {
+            base(
+                FitVerdict::Tight,
+                format!(
+                    "fits but leaves under 10% of allocatable free \
+                     ({remaining} of {allocatable} bytes)",
+                    remaining = free - need
+                ),
+                Some(free),
+            )
+        } else {
+            base(
+                FitVerdict::Fits,
+                format!(
+                    "fits with {remaining} bytes to spare",
+                    remaining = free - need
+                ),
+                Some(free),
+            )
+        }
     }
 
     /// Returns the live `Slot` for `slot_id`, loading it if needed.
@@ -1270,6 +1432,34 @@ impl SlotScheduler {
         let evictable_bytes = evictable_lru.iter().fold(0_u64, |total, candidate| {
             total.saturating_add(candidate.estimated_ram_bytes)
         });
+        // S-32 live reconciliation: when counters are available,
+        // cap the ceiling at the live total and count live
+        // usage beyond slot estimates as protected (unattributed
+        // pressure cannot be evicted). Probe absent/empty-total
+        // leaves every figure estimate-only (parity).
+        let (allocatable_bytes, used_bytes, protected_bytes) =
+            match self.live_footprint().filter(|fp| fp.total_bytes > 0) {
+                Some(fp) => {
+                    let allocatable = allocatable_bytes.min(fp.total_bytes);
+                    let capped_live_used = fp.used_bytes.min(allocatable);
+                    if capped_live_used > used_bytes {
+                        warn!(
+                            live_used_bytes = fp.used_bytes,
+                            estimated_used_bytes = used_bytes,
+                            allocatable_bytes = allocatable,
+                            "live footprint exceeds slot estimates; admission budget tightened"
+                        );
+                        (
+                            allocatable,
+                            capped_live_used,
+                            protected_bytes.saturating_add(capped_live_used - used_bytes),
+                        )
+                    } else {
+                        (allocatable, used_bytes, protected_bytes)
+                    }
+                }
+                None => (allocatable_bytes, used_bytes, protected_bytes),
+            };
         let effective_need_bytes = reserved_need_bytes.saturating_add(self.headroom_bytes);
         let available_after_all_eviction = allocatable_bytes.saturating_sub(protected_bytes);
         AdmissionEvaluation {
@@ -7046,6 +7236,93 @@ mod tests {
             "fresh survives: {ids:?}"
         );
         unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn assess_unknown_without_probe_and_parity_with_none_probe() {
+        // S-32: no live counters => Unknown (never Fits), and a
+        // probe returning None is behaviour-identical to no
+        // probe for admission planning.
+        let plain = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let probed_none =
+            SlotScheduler::new(budget(30 * GIB), fake_factory()).with_live_probe(Arc::new(|| None));
+        for scheduler in [&plain, &probed_none] {
+            let assessment = scheduler.assess_recipe(&recipe("d", 10.0));
+            assert_eq!(assessment.verdict, FitVerdict::Unknown);
+            assert_eq!(assessment.free_bytes, None);
+        }
+        assert_eq!(
+            plain.plan_load(&recipe("d", 10.0)).expect("plain plan"),
+            probed_none
+                .plan_load(&recipe("d", 10.0))
+                .expect("probed plan")
+        );
+    }
+
+    #[test]
+    fn assess_fits_tight_exceeds_boundaries() {
+        // S-32 tight boundary: remaining == 10% of allocatable
+        // is Fits; just under is Tight; beyond free is Exceeds.
+        let probe: LiveProbe = Arc::new(|| {
+            Some(LiveFootprint {
+                used_bytes: 0,
+                total_bytes: 100 * GIB,
+            })
+        });
+        let scheduler =
+            SlotScheduler::new(budget(100 * GIB), fake_factory()).with_live_probe(probe);
+        assert_eq!(
+            scheduler.assess_recipe(&recipe("fits", 80.0)).verdict,
+            FitVerdict::Fits
+        );
+        assert_eq!(
+            scheduler.assess_recipe(&recipe("edge", 90.0)).verdict,
+            FitVerdict::Fits,
+            "remaining == 10% threshold is still Fits"
+        );
+        assert_eq!(
+            scheduler.assess_recipe(&recipe("tight", 95.0)).verdict,
+            FitVerdict::Tight
+        );
+        let exceeds = scheduler.assess_recipe(&recipe("big", 101.0));
+        assert_eq!(exceeds.verdict, FitVerdict::Exceeds);
+        assert_eq!(exceeds.free_bytes, Some(100 * GIB));
+    }
+
+    #[tokio::test]
+    async fn live_pressure_tightens_admission_plan() {
+        // S-32 pressure fixture: live used (25 GiB) beyond slot
+        // estimates (10 GiB) counts as protected, flipping a
+        // 20 GiB load from fits to shortfall.
+        let (port, server) = spawn_health_server().await;
+        let mut plain = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut plain, "a", 10.0, 1000, port).await;
+        assert!(
+            plain
+                .plan_load(&recipe("d", 20.0))
+                .expect("plain plan")
+                .fits,
+            "estimate-only plan fits by evicting a"
+        );
+
+        let live = Arc::new(std::sync::Mutex::new(None::<LiveFootprint>));
+        let probe_live = Arc::clone(&live);
+        let mut probed = SlotScheduler::new(budget(30 * GIB), fake_factory())
+            .with_live_probe(Arc::new(move || *probe_live.lock().expect("live lock")));
+        load_ok(&mut probed, "a", 10.0, 1000, port).await;
+        *live.lock().expect("live lock") = Some(LiveFootprint {
+            used_bytes: 25 * GIB,
+            total_bytes: 30 * GIB,
+        });
+        let pressured = probed.plan_load(&recipe("d", 20.0)).expect("probed plan");
+        assert!(!pressured.fits, "live pressure must refuse the 20 GiB load");
+        assert_eq!(
+            probed.assess_recipe(&recipe("d", 20.0)).verdict,
+            FitVerdict::Exceeds
+        );
+        unload_all(&mut plain).await;
+        unload_all(&mut probed).await;
         server.abort();
     }
 }
