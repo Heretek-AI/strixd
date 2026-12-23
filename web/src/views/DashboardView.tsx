@@ -60,7 +60,7 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
   if (severity === "fail") {
     return (
       <div
-        className="rounded-lg border border-red-900 bg-red-950/40 p-4 text-sm text-red-200"
+        className="max-h-full overflow-auto rounded-lg border border-red-900 bg-red-950/40 p-4 text-sm text-red-200"
         role="alert"
       >
         <p className="font-medium">Doctor checks are failing (AMD card: {failedCard}).</p>
@@ -74,7 +74,7 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
   if (severity === "warn") {
     return (
       <div
-        className="rounded-lg border border-amber-900 bg-amber-950/40 p-4 text-sm text-amber-200"
+        className="max-h-full overflow-auto rounded-lg border border-amber-900 bg-amber-950/40 p-4 text-sm text-amber-200"
         role="alert"
       >
         <p className="font-medium">Doctor checks have warnings (AMD card: {failedCard}).</p>
@@ -83,7 +83,7 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
     );
   }
   return (
-    <div className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-300">
+    <div className="max-h-full overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-300">
       <p>Doctor checks pass (AMD card: {failedCard}).</p>
     </div>
   );
@@ -392,13 +392,14 @@ export function DashboardView() {
     <section aria-label="Dashboard">
       <h2 className="text-xl font-semibold">Dashboard</h2>
 
-      {/* Shared consistent-height region for pending/error/loaded:
-          the min-height covers the warn/fail banner (title + detail
-          lines: 98px at phone width where the title wraps, 78px at
-          md+), so pending -> loaded does not shift for the healthy
-          (54px) or warn/fail banners. Longer detail lists grow the
-          region beyond the min-height instead of being clipped. */}
-      <div className="mt-4 min-h-[6.125rem] md:min-h-[4.875rem]">
+      {/* Shared bounded region for pending/error/loaded: fixed
+          height (98px at phone width, 78px at md+) covering the
+          healthy/warn/fail banners and the QueryError, so
+          pending -> loaded never shifts. Longer detail lists and
+          long error messages scroll inside the region (banner and
+          error carry max-h-full overflow-auto) instead of growing
+          it or being clipped. */}
+      <div className="mt-4 h-[6.125rem] md:h-[4.875rem]">
         {doctorQuery.isPending ? (
           <SkeletonRegion label="Loading Doctor report…">
             <div
@@ -410,10 +411,12 @@ export function DashboardView() {
           </SkeletonRegion>
         ) : null}
         {doctorQuery.isError ? (
-          <QueryError
-            message={errorMessage(doctorQuery.error)}
-            onRetry={() => doctorQuery.refetch()}
-          />
+          <div className="max-h-full overflow-auto">
+            <QueryError
+              message={errorMessage(doctorQuery.error)}
+              onRetry={() => doctorQuery.refetch()}
+            />
+          </div>
         ) : null}
         {doctorQuery.data !== undefined ? <DoctorBanner report={doctorQuery.data} /> : null}
       </div>

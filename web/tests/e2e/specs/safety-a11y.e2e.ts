@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { DoctorReport } from "../../../src/api";
-import { installMockApi } from "../fixtures/mockApi";
+import { failRoute, installMockApi } from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
 
 // S-23 (issue #48): keyboard focus ring, reduced-motion kill,
@@ -237,6 +237,64 @@ test("warn Doctor report reserves the same region height as its skeleton", async
   const regionLoadedBox = await bannerRegion.boundingBox();
   expect(regionLoadedBox).not.toBeNull();
   expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+});
+
+test("long failing Doctor report stays bounded to the shared region height", async ({ page }) => {
+  const longFailDoctor: DoctorReport = {
+    checks: Array.from({ length: 12 }, (_, index) => {
+      const name = `failing_check_${index}`;
+      return {
+        name,
+        id: name,
+        status: "fail" as const,
+        severity: "fail" as const,
+        confidence: "high",
+        detail: "Smoke failure detail.",
+        evidence: ["smoke"],
+        next_steps: [],
+        fixable: false,
+      };
+    }),
+    ok: false,
+    amd_card: "gfx1151 smoke",
+  };
+  await installMockApi(page, { doctorDelayMs: 2500, doctor: longFailDoctor });
+  await page.goto("/");
+
+  const regionSkeletonHeight = await pendingDoctorRegionHeight(page);
+
+  const bannerRegion = loadedDoctorRegion(page, /Doctor checks are failing/);
+  await expect(bannerRegion).toBeVisible();
+  const regionLoadedBox = await bannerRegion.boundingBox();
+  expect(regionLoadedBox).not.toBeNull();
+  expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+
+  // The long detail list scrolls inside the bounded banner rather
+  // than growing the region or being clipped away.
+  const banner = page.getByText(/Doctor checks are failing/).locator("..");
+  const scrollable = await banner.evaluate(
+    (element) => element.scrollHeight > element.clientHeight,
+  );
+  expect(scrollable).toBe(true);
+});
+
+test("Doctor query error stays bounded to the shared region height with Retry reachable", async ({
+  page,
+  mockApi,
+}) => {
+  await failRoute(page, "**/api/v1/doctor", { handle: mockApi });
+  await page.goto("/");
+
+  const region = page.getByRole("alert").locator("..");
+  await expect(region).toBeVisible();
+  const regionBox = await region.boundingBox();
+  expect(regionBox).not.toBeNull();
+  const expectedHeight = (page.viewportSize()?.width ?? 0) < 768 ? 98 : 78;
+  expect(Math.abs((regionBox?.height ?? 0) - expectedHeight)).toBeLessThanOrEqual(1);
+
+  const retry = page.getByRole("button", { name: "Retry" }).first();
+  await retry.scrollIntoViewIfNeeded();
+  await expect(retry).toBeVisible();
 });
 
 test("Unload confirm: Escape and Cancel are no-ops, second click unloads once", async ({
