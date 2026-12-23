@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   type DoctorReport,
   doctorSeverity,
@@ -312,6 +312,72 @@ function SlotCardSkeleton() {
     </article>
   );
 }
+function MemoryBudgetPanel({
+  slots,
+  isPending,
+  isError,
+  error,
+  onRetry,
+}: {
+  slots: Slot[];
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  onRetry: () => void;
+}) {
+  // Static explainer: rendered in both the pending and loaded
+  // states (hidden only on error), so the pending skeleton only
+  // has to reserve the data-dependent total line.
+  const explainer = (
+    <p className="mt-2 text-sm text-zinc-500">
+      The gateway API does not expose the configured Memory Budget ceiling, so a used-versus-total
+      bar is unavailable here — only the estimated total from live Slots is shown.
+    </p>
+  );
+  let body: ReactNode;
+  if (isPending) {
+    body = (
+      <>
+        <SkeletonRegion label="Loading Slots…">
+          {/* Reserve only the data-dependent first paragraph
+              (mt-2 + one text-sm line); the static explainer
+              renders below in both states, so pending -> loaded
+              keeps the same total height at every viewport width. */}
+          <div className="mt-2 text-sm" aria-hidden="true">
+            <SkeletonBlock className="h-5 w-56" />
+          </div>
+        </SkeletonRegion>
+        {explainer}
+      </>
+    );
+  } else if (isError) {
+    body = (
+      <div className="mt-3">
+        <QueryError message={errorMessage(error)} onRetry={onRetry} />
+      </div>
+    );
+  } else {
+    body = (
+      <>
+        <p className="mt-2 text-sm text-zinc-300">
+          {formatMemoryGiB(totalEstimatedBytes(slots))} estimated across {slots.length}{" "}
+          {slots.length === 1 ? "Slot" : "Slots"}.
+        </p>
+        {explainer}
+      </>
+    );
+  }
+  return (
+    <section
+      aria-label="Memory Budget"
+      className="rounded-lg border border-zinc-800 bg-zinc-900 p-4"
+    >
+      <h3 className="font-medium">Memory Budget</h3>
+      {body}
+    </section>
+  );
+}
+
 export function DashboardView() {
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
   const slotsQuery = useQuery({
@@ -321,15 +387,6 @@ export function DashboardView() {
   });
   const telemetry = useTelemetry();
   const slots = slotsQuery.data?.slots ?? [];
-  // Static explainer: rendered in both the pending and loaded
-  // Memory Budget states (hidden only on error), so the pending
-  // skeleton only has to reserve the data-dependent total line.
-  const memoryBudgetExplainer = (
-    <p className="mt-2 text-sm text-zinc-500">
-      The gateway API does not expose the configured Memory Budget ceiling, so a used-versus-total
-      bar is unavailable here — only the estimated total from live Slots is shown.
-    </p>
-  );
 
   return (
     <section aria-label="Dashboard">
@@ -366,42 +423,13 @@ export function DashboardView() {
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
         <TelemetryPanel snapshot={telemetry} />
 
-        <section
-          aria-label="Memory Budget"
-          className="rounded-lg border border-zinc-800 bg-zinc-900 p-4"
-        >
-          <h3 className="font-medium">Memory Budget</h3>
-          {slotsQuery.isPending ? (
-            <>
-              <SkeletonRegion label="Loading Slots…">
-                {/* Reserve only the data-dependent first paragraph
-                    (mt-2 + one text-sm line); the static explainer
-                    renders below in both states, so pending ->
-                    loaded keeps the same total height at every
-                    viewport width. */}
-                <div className="mt-2 text-sm" aria-hidden="true">
-                  <SkeletonBlock className="h-5 w-56" />
-                </div>
-              </SkeletonRegion>
-              {memoryBudgetExplainer}
-            </>
-          ) : slotsQuery.isError ? (
-            <div className="mt-3">
-              <QueryError
-                message={errorMessage(slotsQuery.error)}
-                onRetry={() => slotsQuery.refetch()}
-              />
-            </div>
-          ) : (
-            <>
-              <p className="mt-2 text-sm text-zinc-300">
-                {formatMemoryGiB(totalEstimatedBytes(slots))} estimated across {slots.length}{" "}
-                {slots.length === 1 ? "Slot" : "Slots"}.
-              </p>
-              {memoryBudgetExplainer}
-            </>
-          )}
-        </section>
+        <MemoryBudgetPanel
+          slots={slots}
+          isPending={slotsQuery.isPending}
+          isError={slotsQuery.isError}
+          error={slotsQuery.error}
+          onRetry={() => slotsQuery.refetch()}
+        />
       </div>
 
       <h3 className="mt-8 text-lg font-medium">Slots</h3>

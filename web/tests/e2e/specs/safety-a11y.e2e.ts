@@ -28,6 +28,38 @@ async function tabUntil(
   throw new Error("keyboard tab walk did not reach the target element");
 }
 
+const DOWNLOAD_SOURCE = "https://example.invalid/model.gguf";
+
+/// Enough log lines to overflow the fixed-height log panel.
+function longLogLines(): string[] {
+  return Array.from({ length: 60 }, (_, index) => `log line ${index + 1}`);
+}
+
+/// Open a view via its (visible) nav link — desktop aside or
+/// mobile bar, whichever the viewport renders.
+async function openView(page: Page, name: string): Promise<void> {
+  await page.getByRole("link", { name, exact: true }).filter({ visible: true }).click();
+}
+
+function armedDownloadButton(page: Page) {
+  return page.getByRole("button", {
+    name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/,
+  });
+}
+
+/// Fill the download Source URL and return its input locator.
+async function fillDownloadSource(page: Page) {
+  const sourceInput = page.getByPlaceholder(/model\.gguf or/);
+  await sourceInput.fill(DOWNLOAD_SOURCE);
+  return sourceInput;
+}
+
+/// Click Start download and assert the confirmation armed.
+async function armDownloadByClick(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Start download", exact: true }).click();
+  await expect(armedDownloadButton(page)).toBeVisible();
+}
+
 async function activeElementOutline(page: Page): Promise<{ width: string; style: string }> {
   return page.evaluate(() => {
     const el = document.activeElement;
@@ -243,17 +275,9 @@ test("route-create and download-create submits arm before firing", async ({ page
   expect(mockApi.createdRouteAliases).toEqual(["fast2"]);
   await expect(page.getByText("fast2", { exact: true })).toBeVisible();
 
-  await page
-    .getByRole("link", { name: "Models & Recipes", exact: true })
-    .filter({ visible: true })
-    .click();
-  await page.getByPlaceholder(/model\.gguf or/).fill("https://example.invalid/model.gguf");
-  await page.getByRole("button", { name: "Start download", exact: true }).click();
-  await expect(
-    page.getByRole("button", {
-      name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/,
-    }),
-  ).toBeVisible();
+  await openView(page, "Models & Recipes");
+  await fillDownloadSource(page);
+  await armDownloadByClick(page);
   await expect(
     page.getByText("Writes the artifact into the Tier Store (model_dir)."),
   ).toBeVisible();
@@ -262,10 +286,8 @@ test("route-create and download-create submits arm before firing", async ({ page
   expect(mockApi.createdDownloadSources).toEqual([]);
 
   await page.getByRole("button", { name: "Start download", exact: true }).click();
-  await page
-    .getByRole("button", { name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/ })
-    .click();
-  expect(mockApi.createdDownloadSources).toEqual(["https://example.invalid/model.gguf"]);
+  await armedDownloadButton(page).click();
+  expect(mockApi.createdDownloadSources).toEqual([DOWNLOAD_SOURCE]);
 });
 
 test("Escape pressed outside the confirm buttons disarms the download confirmation", async ({
@@ -273,18 +295,9 @@ test("Escape pressed outside the confirm buttons disarms the download confirmati
   mockApi,
 }) => {
   await page.goto("/");
-  await page
-    .getByRole("link", { name: "Models & Recipes", exact: true })
-    .filter({ visible: true })
-    .click();
-  const sourceInput = page.getByPlaceholder(/model\.gguf or/);
-  await sourceInput.fill("https://example.invalid/model.gguf");
-  await page.getByRole("button", { name: "Start download", exact: true }).click();
-  await expect(
-    page.getByRole("button", {
-      name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/,
-    }),
-  ).toBeVisible();
+  await openView(page, "Models & Recipes");
+  const sourceInput = await fillDownloadSource(page);
+  await armDownloadByClick(page);
 
   // Move focus back into the Source URL input, then Escape: the
   // keypress never reaches the confirm buttons, so only a global
@@ -295,18 +308,11 @@ test("Escape pressed outside the confirm buttons disarms the download confirmati
   expect(mockApi.createdDownloadSources).toEqual([]);
 
   // The next click re-arms; it must not fire the stale confirmation.
-  await page.getByRole("button", { name: "Start download", exact: true }).click();
-  await expect(
-    page.getByRole("button", {
-      name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/,
-    }),
-  ).toBeVisible();
+  await armDownloadByClick(page);
   expect(mockApi.createdDownloadSources).toEqual([]);
 
-  await page
-    .getByRole("button", { name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/ })
-    .click();
-  expect(mockApi.createdDownloadSources).toEqual(["https://example.invalid/model.gguf"]);
+  await armedDownloadButton(page).click();
+  expect(mockApi.createdDownloadSources).toEqual([DOWNLOAD_SOURCE]);
 });
 
 test("Enter in the download and route forms enters the arm-then-confirm flow", async ({
@@ -317,30 +323,19 @@ test("Enter in the download and route forms enters the arm-then-confirm flow", a
 
   // Download form (single text input): Enter must arm, not submit;
   // a second Enter confirms and submits exactly once.
-  await page
-    .getByRole("link", { name: "Models & Recipes", exact: true })
-    .filter({ visible: true })
-    .click();
-  const sourceInput = page.getByPlaceholder(/model\.gguf or/);
-  await sourceInput.fill("https://example.invalid/model.gguf");
+  await openView(page, "Models & Recipes");
+  const sourceInput = await fillDownloadSource(page);
   await sourceInput.press("Enter");
-  await expect(
-    page.getByRole("button", {
-      name: /Start download of https:\/\/example\.invalid\/model\.gguf\?/,
-    }),
-  ).toBeVisible();
+  await expect(armedDownloadButton(page)).toBeVisible();
   expect(mockApi.createdDownloadSources).toEqual([]);
   await sourceInput.press("Enter");
   await expect
     .poll(() => mockApi.createdDownloadSources, { timeout: 10_000 })
-    .toEqual(["https://example.invalid/model.gguf"]);
+    .toEqual([DOWNLOAD_SOURCE]);
 
   // Route form (two text inputs): Enter must arm, not do nothing;
   // a second Enter confirms and submits exactly once.
-  await page
-    .getByRole("link", { name: "Routes & API", exact: true })
-    .filter({ visible: true })
-    .click();
+  await openView(page, "Routes & API");
   await page.getByPlaceholder("fast-chat").fill("fast2");
   const recipeInput = page.getByPlaceholder("recipe-a, recipe-b");
   await recipeInput.fill("recipe-a");
@@ -355,7 +350,7 @@ test("Enter in the download and route forms enters the arm-then-confirm flow", a
 
 test("chat delete uses the shared confirmation as its final step", async ({ page, mockApi }) => {
   await page.goto("/");
-  await page.getByRole("link", { name: "Chat", exact: true }).filter({ visible: true }).click();
+  await openView(page, "Chat");
   await expect(page.getByText("Smoke chat")).toBeVisible();
 
   await page.getByRole("button", { name: "Delete", exact: true }).click();
@@ -371,10 +366,10 @@ test("chat delete uses the shared confirmation as its final step", async ({ page
 });
 
 test("log skeleton reserves the loaded panel height for long logs", async ({ page }) => {
-  const longLines = Array.from({ length: 60 }, (_, index) => `log line ${index + 1}`);
+  const longLines = longLogLines();
   await installMockApi(page, { slotLogsDelayMs: 1500, slotLogLines: longLines });
   await page.goto("/");
-  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
+  await openView(page, "Logs");
 
   const skeleton = page.getByRole("status", { name: "Loading logs…" });
   await expect(skeleton).toBeVisible();
@@ -398,16 +393,16 @@ test("log skeleton reserves the loaded panel height for long logs", async ({ pag
 test("empty Slot logs render only the empty state, no blank log panel", async ({ page }) => {
   await installMockApi(page, { slotLogLines: [] });
   await page.goto("/");
-  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
+  await openView(page, "Logs");
   await expect(page.getByText("No log lines yet for this Slot.")).toBeVisible();
   await expect(page.locator("pre")).toHaveCount(0);
 });
 
 test("Auto-scroll setting survives the Slot list emptying and repopulating", async ({ page }) => {
-  const longLines = Array.from({ length: 60 }, (_, index) => `log line ${index + 1}`);
+  const longLines = longLogLines();
   const handle = await installMockApi(page, { slotLogLines: longLines });
   await page.goto("/");
-  await page.getByRole("link", { name: "Logs", exact: true }).filter({ visible: true }).click();
+  await openView(page, "Logs");
   await expect(page.locator("pre").first()).toBeVisible();
 
   const autoScroll = page.getByRole("checkbox", { name: "Auto-scroll" });
