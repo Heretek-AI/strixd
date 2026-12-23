@@ -1051,8 +1051,11 @@ impl SlotScheduler {
         // zero spawns.
         self.crash_loop_gate(slot_id, now_ms)?;
         let new_need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
+        let reserved_need_bytes = evaluation
+            .effective_need_bytes
+            .saturating_sub(evaluation.headroom_bytes);
         let held_reserve_bytes = if replacing {
-            evaluation.need_bytes.saturating_sub(new_need)
+            reserved_need_bytes.saturating_sub(new_need)
         } else {
             0
         };
@@ -1194,8 +1197,14 @@ impl SlotScheduler {
                 host_ram_gib: host_gib,
             });
         }
-        let need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?.max(min_need);
-        Ok(self.admission_snapshot_excluding(need, self.allocatable(), exclude_slot_id))
+        let raw_need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
+        let reserved_need = raw_need.max(min_need);
+        Ok(self.admission_snapshot_excluding(
+            raw_need,
+            reserved_need,
+            self.allocatable(),
+            exclude_slot_id,
+        ))
     }
 
     /// Retained-map accounting for one admission (S-19), optionally
@@ -1211,6 +1220,7 @@ impl SlotScheduler {
     fn admission_snapshot_excluding(
         &self,
         need_bytes: u64,
+        reserved_need_bytes: u64,
         allocatable_bytes: u64,
         exclude_slot_id: Option<&str>,
     ) -> AdmissionEvaluation {
@@ -1220,7 +1230,7 @@ impl SlotScheduler {
         let evictable_bytes = evictable_lru.iter().fold(0_u64, |total, candidate| {
             total.saturating_add(candidate.estimated_ram_bytes)
         });
-        let effective_need_bytes = need_bytes.saturating_add(self.headroom_bytes);
+        let effective_need_bytes = reserved_need_bytes.saturating_add(self.headroom_bytes);
         let available_after_all_eviction = allocatable_bytes.saturating_sub(protected_bytes);
         AdmissionEvaluation {
             need_bytes,
@@ -1365,6 +1375,9 @@ impl SlotScheduler {
                 return Err(self
                     .admission_snapshot_excluding(
                         evaluation.need_bytes,
+                        evaluation
+                            .effective_need_bytes
+                            .saturating_sub(evaluation.headroom_bytes),
                         evaluation.allocatable_bytes,
                         exclude_slot_id,
                     )
@@ -1612,8 +1625,11 @@ impl SlotScheduler {
         self.slots[index].completion = None;
         self.slots[index].pending = false;
         let failed_tune = self.slots[index].tune.clone();
-        let rollback = self.slots[index].rollback.take();
-        let was_rollback = self.slots[index].rejected_tune.is_some();
+        let current_pinned = self.slots[index].slot.pinned;
+        let mut rollback = self.slots[index].rollback.take();
+        if let Some(spec) = rollback.as_mut() {
+            spec.pinned = current_pinned;
+        }
         self.slots[index].held_reserve_bytes = 0;
         match outcome.result {
             Ok(()) => {
@@ -1629,11 +1645,9 @@ impl SlotScheduler {
                     "starter outcome sync refused",
                 );
                 if let Some(now_ms) = stamp_ms {
-                    if !was_rollback {
-                        slot.pinned = false;
-                    }
                     slot.last_used_at_unix_ms = now_ms;
                 }
+                slot.pinned = self.slots[index].slot.pinned;
                 self.slots[index].slot = slot.clone();
                 self.slots[index].supervisor = None;
                 Ok(slot)
@@ -1690,7 +1704,11 @@ impl SlotScheduler {
     fn apply_starter_gone(&mut self, index: usize) -> RuntimeError {
         let failed_slot_id = self.slots[index].slot.id.clone();
         let failed_tune = self.slots[index].tune.clone();
-        let rollback = self.slots[index].rollback.take();
+        let current_pinned = self.slots[index].slot.pinned;
+        let mut rollback = self.slots[index].rollback.take();
+        if let Some(spec) = rollback.as_mut() {
+            spec.pinned = current_pinned;
+        }
         let failure_ms = crash_loop_completion_ms(
             self.slots[index].started_at_ms,
             self.slots[index].started_instant,
@@ -6265,6 +6283,7 @@ mod tests {
         )
         .await
         .expect("base tune load");
+        scheduler.pin("tuned", true).expect("pin base slot");
 
         // Context change: restart-required, new spawn with new ctx.
         let ctx = Tune {
@@ -6283,6 +6302,7 @@ mod tests {
         .await
         .expect("ctx restart");
         assert_ne!(restarted.pid, first.pid, "ctx change must respawn");
+        assert!(restarted.pinned, "successful replacement must preserve pin");
         {
             let builds = recorded.lock().expect("builds");
             assert_eq!(builds.len(), 2);
@@ -6808,5 +6828,77 @@ mod tests {
         unload_all(&mut scheduler).await;
         base_server.abort();
         new_server.abort();
+    }
+
+    #[tokio::test]
+    async fn replacement_budget_refusal_reports_raw_new_recipe_need() {
+        // S-27 review fix: BudgetExceeded.needed_bytes stays the raw
+        // new Recipe estimate even when admission used a larger
+        // rollback reservation floor.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let base = tune();
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "c",
+            &recipe("c", 10.0),
+            &base,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pinned c load");
+        scheduler.pin("c", true).expect("pin c");
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "tuned",
+            &recipe("tuned", 20.0),
+            &base,
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("tuned 20 GiB load");
+        scheduler.set_headroom_bytes(5 * GIB);
+        let changed = Tune {
+            context_length: 65_536,
+            ..base
+        };
+        let error = scheduler
+            .ensure_loaded(
+                "tuned",
+                &recipe("tuned", 10.0),
+                &changed,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                t0 + 2,
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("rollback reservation plus headroom must refuse");
+        let RuntimeError::BudgetExceeded { needed_bytes, .. } = &error else {
+            panic!("expected BudgetExceeded, got {error:?}");
+        };
+        assert_eq!(
+            *needed_bytes,
+            10 * GIB,
+            "needed_bytes must stay the raw 10 GiB replacement estimate"
+        );
+        assert!(
+            scheduler
+                .list_slots()
+                .iter()
+                .any(|slot| slot.id == "tuned" && slot.state == SlotState::Running),
+            "old slot must remain running after budget refusal"
+        );
+        unload_all(&mut scheduler).await;
+        server.abort();
     }
 }
