@@ -18,7 +18,7 @@ function snippetCopies(origin: string): { label: string; text: string }[] {
     `curl ${origin}/v1/chat/completions \\`,
     `  -H "Authorization: Bearer $STRIXD_API_KEY" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{"model":"<Route alias>","messages":[{"role":"user","content":"Hello"}]}'`,
+    `  -d '{"model":"<Assignment name>","messages":[{"role":"user","content":"Hello"}]}'`,
   ].join("\n");
   const anthropic = [
     `curl ${origin}/v1/messages \\`,
@@ -26,7 +26,7 @@ function snippetCopies(origin: string): { label: string; text: string }[] {
     `  -H "x-api-key: $STRIXD_API_KEY" \\`,
     `  -H "anthropic-version: 2023-06-01" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{"model":"<Route alias>","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'`,
+    `  -d '{"model":"<Assignment name>","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'`,
   ].join("\n");
   return [
     { label: "OpenAI", text: openAi },
@@ -117,7 +117,8 @@ export function RoutesView() {
     <section aria-label="Routes and API">
       <h2 className="text-xl font-semibold">Routes &amp; API</h2>
       <p className="mt-1 text-sm text-zinc-400">
-        A Route is a stable model alias on the gateway that maps requests to one or more Recipes.
+        A Route is a stable model alias on the gateway that names one Assignment — the persistent
+        binding to the Recipe it runs.
       </p>
 
       {routesQuery.isPending ? <p className="mt-6 text-sm text-zinc-400">Loading Routes…</p> : null}
@@ -145,7 +146,10 @@ export function RoutesView() {
                   Alias
                 </th>
                 <th scope="col" className="px-4 py-2 font-medium">
-                  Recipe ids
+                  Assignment
+                </th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Recipe id
                 </th>
               </tr>
             </thead>
@@ -153,7 +157,8 @@ export function RoutesView() {
               {routesQuery.data.map((route) => (
                 <tr key={route.alias} className="border-t border-zinc-800">
                   <td className="px-4 py-2 font-medium text-zinc-100">{route.alias}</td>
-                  <td className="px-4 py-2 text-zinc-300">{route.recipe_ids.join(", ")}</td>
+                  <td className="px-4 py-2 text-zinc-300">{route.assignment_name}</td>
+                  <td className="px-4 py-2 text-zinc-300">{route.recipe_id ?? "—"}</td>
                 </tr>
               ))}
             </tbody>

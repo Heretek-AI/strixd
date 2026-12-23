@@ -77,14 +77,14 @@ use strixd_core::budget::{
 };
 use strixd_core::redaction::redact_log_line;
 use strixd_core::{
-    ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone, StrixdConfig,
-    TierStore,
+    ApiKeyConfig, Assignment, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone,
+    StrixdConfig, TierStore,
 };
 use strixd_runtime::{BeginLoad, RuntimeError, SlotScheduler};
-use strixd_store::{SlotRecord, Store};
+use strixd_store::{AssignmentRecord, SlotRecord, Store};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tracing::warn;
+use tracing::{info, warn};
 
 pub mod anthropic;
 pub mod api;
@@ -278,6 +278,16 @@ pub trait SlotBackend: Send + Sync {
     fn remove_route(&self, _expected: Route) -> BackendFuture<Result<bool, GatewayError>> {
         Box::pin(async move { Ok(false) })
     }
+
+    /// Registers (or replaces) one persistent `Assignment` in the
+    /// backend's resolution map (S-25): the refresh path for
+    /// runtime-created implicit assignments and recipe swaps
+    /// behind a stable name. Resolves once ENQUEUED to the worker,
+    /// like [`Self::add_route`]. Default: no-op `Ok` (mock
+    /// backends resolve any name).
+    fn add_assignment(&self, _assignment: Assignment) -> BackendFuture<Result<(), GatewayError>> {
+        Box::pin(async move { Ok(()) })
+    }
 }
 
 /// Backend that always fails: the default for a bare local gateway
@@ -301,8 +311,10 @@ impl SlotBackend for UnavailableBackend {
 
 /// [`SlotBackend`] backed by the multi-`Slot` LRU scheduler.
 ///
-/// A `Route` alias maps to its first `Recipe`; the backend keeps
-/// the `Route`s, `Recipe`s, and their model paths, ensures the
+/// A `Route` alias (or an `Assignment` name used directly as the
+/// model) resolves through its persistent `Assignment` to that
+/// assignment's `Recipe`; the backend keeps the `Route`s,
+/// `Assignment`s, `Recipe`s, and their model paths, ensures the
 /// `Recipe` is loaded via [`SlotScheduler::ensure_loaded`], and
 /// proxies to `http://127.0.0.1:<port>` where the port is
 /// allocated per alias from a sequential counter starting at
@@ -344,12 +356,16 @@ pub struct SchedulerBackend {
 }
 
 enum BackendCommand {
+    /// Carries the client `model` name (alias or assignment
+    /// name, S-25): the worker resolves it to the assignment's
+    /// slot id, so touch/mark follow the same two-map resolution
+    /// as `Ensure`.
     MarkInUse {
-        slot_id: String,
+        model: String,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     UnmarkInUse {
-        slot_id: String,
+        model: String,
     },
     Shutdown {
         ack: tokio::sync::oneshot::Sender<()>,
@@ -359,7 +375,10 @@ enum BackendCommand {
         reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
     },
     Touch {
-        slot_id: String,
+        model: String,
+    },
+    AddAssignment {
+        assignment: Assignment,
     },
     ListSlots {
         reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
@@ -577,6 +596,50 @@ impl SchedulerBackend {
             watchdog_interval,
             HEALTH_TIMEOUT,
             HEALTH_INTERVAL,
+            HashMap::new(),
+        )
+    }
+
+    /// Builds a scheduler backend like
+    /// [`SchedulerBackend::with_mode_and_store_and_host_memory`],
+    /// additionally carrying the boot-loaded persistent
+    /// `Assignment`s (S-25) the worker resolves `Route`s through.
+    /// Runtime-created/swapped assignments refresh the worker map
+    /// via [`SlotBackend::add_assignment`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_mode_and_store_and_host_memory_and_assignments(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+        host_memory: Option<strixd_sysfs::HostMemory>,
+        assignments: HashMap<String, Assignment>,
+    ) -> Self {
+        Self::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            default_channel,
+            store,
+            host_memory,
+            DEFAULT_WATCHDOG_INTERVAL,
+            HEALTH_TIMEOUT,
+            HEALTH_INTERVAL,
+            assignments,
         )
     }
 
@@ -608,6 +671,7 @@ impl SchedulerBackend {
         watchdog_interval: Duration,
         health_timeout: Duration,
         health_interval: Duration,
+        assignments: HashMap<String, Assignment>,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -658,6 +722,7 @@ impl SchedulerBackend {
                             .into_iter()
                             .map(|route| (route.alias.clone(), route))
                             .collect(),
+                        assignments,
                         recipes,
                         model_paths,
                         ports: HashMap::new(),
@@ -825,6 +890,9 @@ impl Drop for SchedulerBackend {
 struct PendingEnsure {
     /// Allocated slot port for the eventual `UpstreamTarget`.
     port: u16,
+    /// Whether the resolved `Assignment` carries persistent pin
+    /// intent (S-25 pin mirror at finish).
+    assignment_pinned: bool,
     /// Pre-load live-slot pid snapshot as
     /// `(snapshot existed, snapshot pid)` — the NEW-vs-REUSED
     /// identity for stored-pin restoration.
@@ -879,6 +947,9 @@ fn reply_to_all(
 struct SchedulerWorker {
     scheduler: SlotScheduler,
     routes: HashMap<String, Route>,
+    /// Persistent `Assignment`s by name (S-25): `Route`s (and
+    /// assignment-named models) resolve through this map.
+    assignments: HashMap<String, Assignment>,
     recipes: HashMap<String, Recipe>,
     model_paths: HashMap<String, PathBuf>,
     ports: HashMap<String, u16>,
@@ -911,6 +982,155 @@ fn slot_record(slot: &Slot, now_ms: i64) -> SlotRecord {
         created_at: now_ms,
         failure_reason: None,
     }
+}
+
+/// Converts a core `Assignment` to its persisted record at
+/// `now_ms` (fresh-write shape; upserts preserve `created_at`).
+#[must_use]
+pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> AssignmentRecord {
+    AssignmentRecord {
+        name: assignment.name.clone(),
+        recipe_id: assignment.recipe_id.clone(),
+        tune_ref: assignment.tune_ref.clone(),
+        execution_mode: assignment.execution_mode.map(|mode| match mode {
+            ExecutionMode::Native => "native".to_string(),
+            ExecutionMode::Container => "container".to_string(),
+        }),
+        pinned: assignment.pinned,
+        priority: assignment.priority,
+        overrides_json: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+}
+
+/// Converts a persisted `Assignment` record back to the core type
+/// (the DB `CHECK` constrains `execution_mode` to
+/// `native`/`container`; anything else reads as the native
+/// default rather than failing boot).
+#[must_use]
+pub fn assignment_from_record(record: &AssignmentRecord) -> Assignment {
+    Assignment {
+        name: record.name.clone(),
+        recipe_id: record.recipe_id.clone(),
+        tune_ref: record.tune_ref.clone(),
+        execution_mode: match record.execution_mode.as_deref() {
+            Some("container") => Some(ExecutionMode::Container),
+            Some("native") => Some(ExecutionMode::Native),
+            _ => None,
+        },
+        pinned: record.pinned,
+        priority: record.priority,
+    }
+}
+
+/// Counts from one [`backfill_assignments`] pass (S-25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackfillOutcome {
+    /// Assignments upserted from legacy route rows.
+    pub assignments_upserted: usize,
+    /// Route rows rewired with `assignment_name`.
+    pub routes_updated: usize,
+    /// Legacy rows skipped (empty/unparseable `recipe_ids_json`):
+    /// they stay unresolvable (NULL `assignment_name`).
+    pub skipped: usize,
+}
+
+/// Boot backfill (S-25, ADR-0005 Q3): rewires every persisted
+/// `Route` row still carrying NULL `assignment_name`:
+///
+/// - an `Assignment` named `alias` with `recipe_id :=
+///   recipe_ids[0]` and `pinned` seeded from the persisted `Slot`
+///   row for `slot_id_for_assignment(alias)` (else false) is
+///   upserted;
+/// - the route row gains `assignment_name := alias` and
+///   `legacy_recipe_ids_json := json(recipe_ids[1..])` (or NULL).
+///
+/// Idempotent: rewired rows are skipped on later passes. Rows
+/// with an empty (or unparseable) legacy list are skipped with a
+/// warning and counted — their route stays unresolvable. Any
+/// store failure propagates; `serve` refuses to start on it
+/// (a half-migrated route set must not serve silently).
+///
+/// # Errors
+///
+/// Bubbles up the underlying [`strixd_store::StoreError`].
+pub async fn backfill_assignments(
+    store: &Store,
+) -> Result<BackfillOutcome, strixd_store::StoreError> {
+    let mut outcome = BackfillOutcome::default();
+    let now_ms = now_unix_ms();
+    for mut row in store.list_routes().await? {
+        if row.assignment_name.is_some() {
+            continue;
+        }
+        let recipe_ids: Vec<String> = match serde_json::from_str::<Vec<String>>(
+            &row.recipe_ids_json,
+        ) {
+            Ok(ids) => ids,
+            Err(error) => {
+                warn!(
+                    alias = %row.alias,
+                    error = %error,
+                    "skipping legacy route row with unparseable recipe_ids_json in assignment backfill"
+                );
+                outcome.skipped += 1;
+                continue;
+            }
+        };
+        let Some(recipe_id) = recipe_ids.first().cloned() else {
+            warn!(
+                alias = %row.alias,
+                "skipping broken legacy route row with empty recipe_ids in assignment backfill (route stays unresolvable)"
+            );
+            outcome.skipped += 1;
+            continue;
+        };
+        let pinned = match store.get_slot(&slot_id_for_assignment(&row.alias)).await {
+            Ok(Some(stored)) => stored.pinned,
+            Ok(None) => false,
+            Err(error) => {
+                // S-25 fix: a read ERROR (not an absent row) must
+                // not seed pinned=false permanently — skip this
+                // route (counted) and retry on the next boot.
+                warn!(
+                    alias = %row.alias,
+                    error = %error,
+                    "failed to read persisted slot pin for assignment backfill; skipping route (retried next boot)"
+                );
+                outcome.skipped += 1;
+                continue;
+            }
+        };
+        let assignment = Assignment {
+            name: row.alias.clone(),
+            recipe_id,
+            tune_ref: None,
+            execution_mode: None,
+            pinned,
+            priority: None,
+        };
+        store
+            .upsert_assignment(&assignment_record_from_core(&assignment, now_ms))
+            .await?;
+        outcome.assignments_upserted += 1;
+        row.assignment_name = Some(row.alias.clone());
+        row.legacy_recipe_ids_json = if recipe_ids.len() > 1 {
+            serde_json::to_string(&recipe_ids[1..]).ok()
+        } else {
+            None
+        };
+        row.updated_at = now_ms;
+        store.update_route(&row).await?;
+        outcome.routes_updated += 1;
+    }
+    info!(
+        assignments_upserted = outcome.assignments_upserted,
+        routes_updated = outcome.routes_updated,
+        skipped = outcome.skipped,
+        "assignment backfill complete (S-25)"
+    );
+    Ok(outcome)
 }
 
 /// Mirrors one `Slot` lifecycle event into the store, best-effort:
@@ -1030,6 +1250,47 @@ impl SchedulerWorker {
         }
     }
 
+    /// Resolves a slot id back to its `Assignment` name by the
+    /// injective `slot_id_for_assignment` encoding (S-25 fix).
+    fn assignment_name_for_slot(&self, slot_id: &str) -> Option<String> {
+        self.assignments
+            .keys()
+            .find(|name| slot_id_for_assignment(name) == slot_id)
+            .cloned()
+    }
+
+    /// Writes an operator pin change back to the owning
+    /// `Assignment`'s persistent intent (S-25 fix round): the
+    /// in-memory worker map updates first (so subsequent loads
+    /// this process mirror the new intent immediately), then the
+    /// store row best-effort (warn on failure, never fail the
+    /// pin — the slots-sink pattern). No matching assignment
+    /// (slot loaded by another path) = no-op. Flap semantics are
+    /// untouched: the operator `pin()` already reset the flap in
+    /// the scheduler; this only mirrors the resulting intent.
+    async fn persist_assignment_pin_best_effort(&mut self, slot_id: &str, pinned: bool) {
+        let Some(name) = self.assignment_name_for_slot(slot_id) else {
+            return;
+        };
+        if let Some(assignment) = self.assignments.get_mut(&name) {
+            assignment.pinned = pinned;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if let Err(error) = store
+            .update_assignment_pinned(&name, pinned, now_unix_ms())
+            .await
+        {
+            warn!(
+                assignment = %name,
+                slot_id,
+                error = %error,
+                "failed to persist assignment pin intent (continuing without persistence)"
+            );
+        }
+    }
+
     async fn shutdown_all(&mut self) {
         let ids: Vec<String> = self
             .scheduler
@@ -1125,11 +1386,16 @@ impl SchedulerWorker {
 
     async fn handle(&mut self, command: BackendCommand) {
         match command {
-            BackendCommand::MarkInUse { slot_id, reply } => {
-                let _ = reply.send(self.scheduler.mark_in_use(&slot_id));
+            BackendCommand::MarkInUse { model, reply } => {
+                let marked = self
+                    .resolve_assignment_name(&model)
+                    .is_some_and(|name| self.scheduler.mark_in_use(&slot_id_for_assignment(&name)));
+                let _ = reply.send(marked);
             }
-            BackendCommand::UnmarkInUse { slot_id } => {
-                self.scheduler.unmark_in_use(&slot_id);
+            BackendCommand::UnmarkInUse { model } => {
+                if let Some(name) = self.resolve_assignment_name(&model) {
+                    self.scheduler.unmark_in_use(&slot_id_for_assignment(&name));
+                }
             }
             BackendCommand::Shutdown { ack } => {
                 let _ = ack.send(());
@@ -1137,8 +1403,14 @@ impl SchedulerWorker {
             BackendCommand::Ensure { alias, reply } => {
                 self.begin_ensure(&alias, reply).await;
             }
-            BackendCommand::Touch { slot_id } => {
-                self.scheduler.touch(&slot_id, now_unix_ms());
+            BackendCommand::Touch { model } => {
+                if let Some(name) = self.resolve_assignment_name(&model) {
+                    self.scheduler
+                        .touch(&slot_id_for_assignment(&name), now_unix_ms());
+                }
+            }
+            BackendCommand::AddAssignment { assignment } => {
+                self.assignments.insert(assignment.name.clone(), assignment);
             }
             BackendCommand::ListSlots { reply } => {
                 let _ = reply.send(self.scheduler.list_slots());
@@ -1158,6 +1430,19 @@ impl SchedulerWorker {
                 };
                 if result.as_ref().is_ok_and(|found| *found) {
                     self.persist_pin_best_effort(&slot_id, pinned).await;
+                    // S-25 fix: write the operator's pin intent
+                    // back to the Assignment (store row + worker
+                    // map) so the next load mirrors the NEW intent
+                    // instead of silently re-pinning from stale
+                    // assignment intent. Covers the breaker-only
+                    // path too: `scheduler.pin` returns `Ok` there
+                    // (breaker reset, no live Slot), and that `Ok`
+                    // is exactly the `found` case above — pinning
+                    // sets next-load intent true, unpinning false,
+                    // symmetric with the live-slot path. A pure
+                    // `SlotNotFound` (404) writes nothing.
+                    self.persist_assignment_pin_best_effort(&slot_id, pinned)
+                        .await;
                 }
                 let _ = reply.send(result);
             }
@@ -1240,29 +1525,59 @@ impl SchedulerWorker {
     /// breaker feeding, one spawn) instead of loading again; a
     /// pending slot with no waiter (starter left by a settled
     /// entry) keeps the S-04 prompt `SlotNotReady` refusal.
-    /// Resolves a route alias to its `(Recipe, model path,
-    /// allocated port)` launch inputs (S-29 synchronous Ensure
-    /// inputs; errors are the historical backend-string refusals).
-    fn ensure_inputs(&mut self, alias: &str) -> Result<(Recipe, PathBuf, u16), GatewayError> {
-        let route = self
-            .routes
-            .get(alias)
-            .ok_or_else(|| GatewayError::Backend(format!("unknown route alias: {alias}")))?;
-        let recipe_id = route
-            .recipe_ids
-            .first()
+    /// Two-map model resolution (S-25): an `Assignment` name
+    /// resolves directly; otherwise the name is a `Route` alias
+    /// whose `assignment_name` is used (one-release alias shim —
+    /// `/v1/models` advertises assignment names, but aliases keep
+    /// working). `None` when neither map knows the name.
+    fn resolve_assignment_name(&self, model: &str) -> Option<String> {
+        if self.assignments.contains_key(model) {
+            return Some(model.to_string());
+        }
+        self.routes
+            .get(model)
+            .map(|route| route.assignment_name.clone())
+    }
+
+    /// Resolves a model name to its `(Assignment, Recipe, model
+    /// path, allocated port)` launch inputs (S-29 synchronous
+    /// Ensure inputs; errors are the historical backend-string
+    /// refusals). The port is keyed by the assignment-derived slot
+    /// id, so two aliases naming one `Assignment` share one `Slot`.
+    /// The assignment's `execution_mode` overrides the backend
+    /// default per load. `tune_ref` is carried on the `Assignment`
+    /// unused until S-26.
+    fn ensure_inputs(
+        &mut self,
+        model: &str,
+    ) -> Result<(Assignment, Recipe, PathBuf, u16, ExecutionMode), GatewayError> {
+        let assignment_name = self
+            .resolve_assignment_name(model)
+            .ok_or_else(|| GatewayError::Backend(format!("unknown route alias: {model}")))?;
+        let assignment = self
+            .assignments
+            .get(&assignment_name)
             .cloned()
-            .ok_or_else(|| GatewayError::Backend(format!("route {alias} has no recipe")))?;
+            .ok_or_else(|| {
+                GatewayError::Backend(format!(
+                    "unknown assignment {assignment_name} for route {model}"
+                ))
+            })?;
+        let recipe_id = assignment.recipe_id.clone();
         let recipe = self.recipes.get(&recipe_id).cloned().ok_or_else(|| {
-            GatewayError::Backend(format!("recipe {recipe_id} not found for route {alias}"))
+            GatewayError::Backend(format!(
+                "recipe {recipe_id} not found for assignment {assignment_name}"
+            ))
         })?;
         let model_path = self.model_paths.get(&recipe_id).cloned().ok_or_else(|| {
             GatewayError::Backend(format!("no model path for recipe {recipe_id}"))
         })?;
-        let port = self.port_for(alias).ok_or_else(|| {
+        let slot_id = slot_id_for_assignment(&assignment_name);
+        let port = self.port_for(&slot_id).ok_or_else(|| {
             GatewayError::Backend("slot port range exhausted (19000-19999)".to_string())
         })?;
-        Ok((recipe, model_path, port))
+        let effective_mode = assignment.execution_mode.unwrap_or(self.mode);
+        Ok((assignment, recipe, model_path, port, effective_mode))
     }
 
     async fn begin_ensure(
@@ -1270,14 +1585,17 @@ impl SchedulerWorker {
         alias: &str,
         reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
     ) {
-        let (recipe, model_path, port) = match self.ensure_inputs(alias) {
+        let (assignment, recipe, model_path, port, effective_mode) = match self.ensure_inputs(alias)
+        {
             Ok(inputs) => inputs,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
             }
         };
-        let slot_id = slot_id_for_alias(alias);
+        // Slot identity derives from the Assignment name (S-25),
+        // so aliases naming one Assignment share one Slot.
+        let slot_id = slot_id_for_assignment(&assignment.name);
         let now_ms = now_unix_ms();
         // S-29 join: a load for this slot is already in flight —
         // park this reply alongside the original caller's so both
@@ -1324,7 +1642,7 @@ impl SchedulerWorker {
                 model_path,
                 "127.0.0.1".to_string(),
                 port,
-                self.mode,
+                effective_mode,
                 self.image.clone(),
                 now_ms,
                 self.health_timeout,
@@ -1340,7 +1658,9 @@ impl SchedulerWorker {
                 let _ = reply.send(Err(GatewayError::from(error)));
             }
             Ok(BeginLoad::Ready(slot)) => {
-                let result = self.finish_load(&slot, port, snapshot_pid, now_ms).await;
+                let result = self
+                    .finish_load(&slot, port, snapshot_pid, now_ms, assignment.pinned)
+                    .await;
                 let _ = reply.send(result);
             }
             Ok(BeginLoad::Pending | BeginLoad::JoinPending) => {
@@ -1348,6 +1668,7 @@ impl SchedulerWorker {
                     slot_id,
                     PendingEnsure {
                         port,
+                        assignment_pinned: assignment.pinned,
                         snapshot_pid,
                         now_ms,
                         replies: vec![reply],
@@ -1372,6 +1693,7 @@ impl SchedulerWorker {
         port: u16,
         snapshot_pid: (bool, Option<u32>),
         now_ms: i64,
+        assignment_pinned: bool,
     ) -> Result<UpstreamTarget, GatewayError> {
         // The scheduler evicts LRU Slots BEFORE spawning, so a
         // load still evicted others (finding 6): sweep first.
@@ -1414,6 +1736,21 @@ impl SchedulerWorker {
             // S-05 flap count — only an operator `pin` does.
             let _ = self.scheduler.pin_for_state_restore(&slot.id, true);
         }
+        // S-25 assignment pin mirror: persistent pin intent on the
+        // Assignment re-pins its Slot on (re)load, also via state
+        // restoration (never the operator pin, so the S-05 flap
+        // count is untouched — the M-2 lesson). Best-effort: a
+        // failure warns and the load still succeeds.
+        if assignment_pinned && !record.pinned {
+            match self.scheduler.pin_for_state_restore(&slot.id, true) {
+                Ok(()) => record.pinned = true,
+                Err(error) => warn!(
+                    slot_id = %slot.id,
+                    error = %error,
+                    "failed to mirror assignment pin onto slot (continuing unpinned)"
+                ),
+            }
+        }
         persist_slot_best_effort(self.store.as_ref(), &record).await;
         // Sweep AGAIN (finding 11): the child may have exited
         // during the persist awaits above, leaving a `running`
@@ -1443,11 +1780,18 @@ impl SchedulerWorker {
             let Some(entry) = self.waiters.get(&slot_id) else {
                 continue;
             };
-            let (port, snapshot_pid, now_ms) = (entry.port, entry.snapshot_pid, entry.now_ms);
+            let (port, snapshot_pid, now_ms, assignment_pinned) = (
+                entry.port,
+                entry.snapshot_pid,
+                entry.now_ms,
+                entry.assignment_pinned,
+            );
             match self.scheduler.poll_pending_outcome(&slot_id, now_ms) {
                 Some(Ok(slot)) => {
                     let entry = self.waiters.remove(&slot_id).expect("waiter entry present");
-                    let result = self.finish_load(&slot, port, snapshot_pid, now_ms).await;
+                    let result = self
+                        .finish_load(&slot, port, snapshot_pid, now_ms, assignment_pinned)
+                        .await;
                     reply_to_all(entry.replies, &result);
                 }
                 Some(Err(error)) => {
@@ -1472,7 +1816,9 @@ impl SchedulerWorker {
                     let entry = self.waiters.remove(&slot_id).expect("waiter entry present");
                     match self.scheduler.slot_snapshot(&slot_id) {
                         Some(slot) if SlotScheduler::is_ready_for_dispatch(&slot) => {
-                            let result = self.finish_load(&slot, port, snapshot_pid, now_ms).await;
+                            let result = self
+                                .finish_load(&slot, port, snapshot_pid, now_ms, assignment_pinned)
+                                .await;
                             reply_to_all(entry.replies, &result);
                         }
                         Some(_) => {
@@ -1560,15 +1906,18 @@ fn slot_port_available(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// Injective alias-to-slot-id mapping: port-safe characters pass
-/// through; everything else is percent-escaped (`%XX` uppercase hex)
-/// so distinct aliases (`a/b` vs `a-b` vs `a%2Db`) never collide.
+/// Injective assignment-name-to-slot-id mapping (S-25): the same
+/// encoding `slot_id_for_alias` applied to aliases moves to the
+/// `Assignment` name, so two aliases naming one `Assignment`
+/// share one `Slot`. Port-safe characters pass through;
+/// everything else is percent-escaped (`%XX` uppercase hex)
+/// so distinct names (`a/b` vs `a-b` vs `a%2Db`) never collide.
 /// `-`, `_`, `.` pass through (they are unambiguous passthroughs:
 /// only `%` itself is escaped, keeping the encoding reversible).
-fn slot_id_for_alias(alias: &str) -> String {
+fn slot_id_for_assignment(name: &str) -> String {
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(alias.len());
-    for byte in alias.bytes() {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
             out.push(byte as char);
         } else {
@@ -1576,6 +1925,17 @@ fn slot_id_for_alias(alias: &str) -> String {
         }
     }
     out
+}
+
+/// Back-compat wrapper: alias-era tests naming
+/// `slot_id_for_alias` now derive from the assignment name
+/// (identical encoding; production code calls
+/// [`slot_id_for_assignment`]). Kept for the alias-era unit test;
+/// intentionally not `#[cfg(test)]` (the authz source-scan ratchet
+/// splits production source at the first `#[cfg(test)]`).
+#[allow(dead_code)]
+fn slot_id_for_alias(alias: &str) -> String {
+    slot_id_for_assignment(alias)
 }
 
 fn now_unix_ms() -> i64 {
@@ -1608,25 +1968,27 @@ impl SlotBackend for SchedulerBackend {
     }
 
     fn touch(&self, alias: &str) -> BackendFuture<()> {
+        // The worker resolves the model name (assignment-first,
+        // then alias) to the assignment-derived slot id (S-25).
         let sender = self.sender.clone();
-        let slot_id = slot_id_for_alias(alias);
+        let model = alias.to_string();
         Box::pin(async move {
             if let Some(sender) = sender {
-                let _ = sender.send(BackendCommand::Touch { slot_id }).await;
+                let _ = sender.send(BackendCommand::Touch { model }).await;
             }
         })
     }
 
     fn mark_in_use(&self, alias: &str) -> BackendFuture<bool> {
         let sender = self.sender.clone();
-        let slot_id = slot_id_for_alias(alias);
+        let model = alias.to_string();
         Box::pin(async move {
             let Some(sender) = sender else {
                 return false;
             };
             let (reply, response) = tokio::sync::oneshot::channel();
             if sender
-                .send(BackendCommand::MarkInUse { slot_id, reply })
+                .send(BackendCommand::MarkInUse { model, reply })
                 .await
                 .is_err()
             {
@@ -1638,10 +2000,10 @@ impl SlotBackend for SchedulerBackend {
 
     fn unmark_in_use(&self, alias: &str) -> BackendFuture<()> {
         let sender = self.sender.clone();
-        let slot_id = slot_id_for_alias(alias);
+        let model = alias.to_string();
         Box::pin(async move {
             if let Some(sender) = sender {
-                let _ = sender.send(BackendCommand::UnmarkInUse { slot_id }).await;
+                let _ = sender.send(BackendCommand::UnmarkInUse { model }).await;
             }
         })
     }
@@ -1764,6 +2126,21 @@ impl SlotBackend for SchedulerBackend {
             // closed worker channel is an error, never silent 201.
             sender
                 .send(BackendCommand::AddRoute { route })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))
+        })
+    }
+
+    fn add_assignment(&self, assignment: Assignment) -> BackendFuture<Result<(), GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            sender
+                .send(BackendCommand::AddAssignment { assignment })
                 .await
                 .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))
         })
@@ -2215,6 +2592,16 @@ impl GatewayState {
             .find(|route| route.alias == alias)
     }
 
+    /// Whether `model` resolves to a `Route`: as an `Assignment`
+    /// name (primary, S-25) or as a `Route` alias (one-release
+    /// compat shim). The backend worker applies the same two-map
+    /// resolution authoritatively.
+    fn resolve_model(&self, model: &str) -> bool {
+        self.routes_snapshot()
+            .iter()
+            .any(|route| route.alias == model || route.assignment_name == model)
+    }
+
     fn routes_snapshot(&self) -> Vec<Route> {
         lock_routes(&self.routes).clone()
     }
@@ -2290,16 +2677,24 @@ struct ModelEntry {
 }
 
 async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
-    let data: Vec<ModelEntry> = state
-        .routes_snapshot()
-        .iter()
-        .map(|route| ModelEntry {
-            id: route.alias.clone(),
+    // S-25: models are Assignment names. The list is the distinct
+    // `assignment_name` set of the loaded Routes (first-seen
+    // order): an Assignment no Route names is not model-callable,
+    // and aliases are the one-release compat shim, not advertised.
+    let mut seen: Vec<String> = Vec::new();
+    let mut data: Vec<ModelEntry> = Vec::new();
+    for route in state.routes_snapshot() {
+        if seen.contains(&route.assignment_name) {
+            continue;
+        }
+        seen.push(route.assignment_name.clone());
+        data.push(ModelEntry {
+            id: route.assignment_name.clone(),
             object: "model",
             created: 0,
             owned_by: "strixd",
-        })
-        .collect();
+        });
+    }
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -2525,7 +2920,7 @@ async fn proxy_with_model(
         Ok(meta) => meta,
         Err(response) => return response,
     };
-    if state.find_route(&model).is_none() {
+    if !state.resolve_model(&model) {
         return model_not_found(&model);
     }
     let target = match state.backend.ensure_loaded(&model).await {
@@ -3035,7 +3430,8 @@ mod tests {
     fn state_rejects_duplicate_alias_and_invalid_key() {
         let route = Route {
             alias: "alias".to_string(),
-            recipe_ids: vec!["recipes/one".to_string()],
+            assignment_name: "alias".to_string(),
+            legacy_recipe_ids_json: None,
         };
         let duplicate = GatewayState::new(
             vec![route.clone(), route],

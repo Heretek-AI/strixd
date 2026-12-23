@@ -305,7 +305,9 @@ export async function installMockApi(
   };
   const chats: ChatRecord[] = [...(overrides.chats ?? [defaultChat])];
   const routes: RouteList = [
-    ...(overrides.routes ?? [{ alias: SMOKE_ROUTE_ALIAS, recipe_ids: ["recipe-smoke"] }]),
+    ...(overrides.routes ?? [
+      { alias: SMOKE_ROUTE_ALIAS, assignment_name: SMOKE_ROUTE_ALIAS, recipe_id: "recipe-smoke" },
+    ]),
   ];
   const prompts: PromptRecord[] = [...(overrides.prompts ?? [defaultPrompt])];
   const messagesByChat = new Map<string, ChatMessageRecord[]>(
@@ -530,7 +532,8 @@ export async function installMockApi(
       };
       const createdRoute: RouteList[number] = {
         alias: created.alias,
-        recipe_ids: created.recipe_ids as string[],
+        assignment_name: created.alias,
+        recipe_id: (created.recipe_ids as string[])[0],
       };
       handle.createdRouteAliases.push(created.alias);
       routes.push(createdRoute);

@@ -67,9 +67,9 @@ GRAMMAR = "vX.Y.Z[-(alpha|beta|rc).N] with no leading zeros; build metadata is r
 
 # Duplicated floor, NOT a second source of truth: keep equal to
 # schema_version() in crates/strixd-store/src/lib.rs (test
-# schema_version_tracks_latest_migration pins 3 there). The
+# schema_version_tracks_latest_migration pins 4 there). The
 # release-check.sh schema-floor gate fails closed on drift.
-SCHEMA_FLOOR = 3
+SCHEMA_FLOOR = 4
 
 _NUM = r"(0|[1-9][0-9]*)"
 _STABLE_RE = re.compile(rf"^v(?P<major>{_NUM})\.(?P<minor>{_NUM})\.(?P<patch>{_NUM})$")

@@ -46,7 +46,7 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
 
   await visibleNavLink(page, "Routes & API").click();
   await expect(page.getByRole("heading", { name: "Routes & API", exact: true })).toBeVisible();
-  await expect(page.getByText("smoke-route", { exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "smoke-route" }).first()).toBeVisible();
 
   await visibleNavLink(page, "Logs").click();
   await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();

@@ -748,7 +748,10 @@ async fn routes_create_list_duplicate_and_models_shared_state() {
 
     let (status, body) = get_json(&client, &format!("{base}/api/v1/routes/new-model")).await;
     assert_eq!(status, 200);
-    assert_eq!(body["recipe_ids"], json!(["recipes/test"]));
+    // S-25 shape: assignment_name replaces recipe_ids (the legacy
+    // create derived the implicit assignment named after the alias).
+    assert_eq!(body["assignment_name"], json!("new-model"));
+    assert!(body.get("recipe_ids").is_none(), "body: {body}");
     let (status, _) = get_json(&client, &format!("{base}/api/v1/routes/missing")).await;
     assert_eq!(status, 404);
 
@@ -779,6 +782,122 @@ async fn routes_create_list_duplicate_and_models_shared_state() {
         .await
         .expect("invalid route");
     assert_eq!(response.status().as_u16(), 400);
+    handle.abort();
+}
+
+/// S-25 route-create normalization, all three paths against a
+/// store-backed state: explicit `assignment_name` (must exist),
+/// legacy `recipe_ids` (implicit assignment created), and
+/// neither (400 `loc: ["assignment_name"]`).
+#[tokio::test]
+async fn routes_create_assignment_paths_store_backed() {
+    let store = Store::connect_memory().await.expect("memory store");
+    // Pre-existing assignment the explicit path binds to.
+    store
+        .upsert_assignment(&strixd_store::AssignmentRecord {
+            name: "shared".to_string(),
+            recipe_id: "recipes/test".to_string(),
+            tune_ref: None,
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides_json: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        })
+        .await
+        .expect("seed assignment");
+    let state = GatewayState::with_store(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+        Some(store.clone()),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Neither field: 400 naming assignment_name.
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "bare-model" }))
+        .send()
+        .await
+        .expect("bare create");
+    assert_eq!(response.status().as_u16(), 400);
+    let body: Value = response.json().await.expect("bare json");
+    let fields = body["error"]["details"]["fields"]
+        .as_array()
+        .expect("fields array");
+    assert!(
+        fields
+            .iter()
+            .any(|field| field["loc"] == json!(["assignment_name"])),
+        "fields: {fields:?}"
+    );
+
+    // Explicit assignment that does not exist: 400, nothing stored.
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "ghost-model", "assignment_name": "nope" }))
+        .send()
+        .await
+        .expect("ghost create");
+    assert_eq!(response.status().as_u16(), 400);
+    assert_eq!(
+        store.get_route("ghost-model").await.expect("get route"),
+        None
+    );
+
+    // Explicit existing assignment: 201, joined recipe_id in shape.
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "alias-one", "assignment_name": "shared" }))
+        .send()
+        .await
+        .expect("explicit create");
+    assert_eq!(response.status().as_u16(), 201);
+    let body: Value = response.json().await.expect("explicit json");
+    assert_eq!(body["assignment_name"], json!("shared"));
+    assert_eq!(body["recipe_id"], json!("recipes/test"));
+
+    // Legacy recipe_ids: implicit assignment persisted (name :=
+    // alias, recipe := [0], tail preserved one release).
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({
+            "alias": "legacy-model",
+            "recipe_ids": ["recipes/test", "recipes/tail"]
+        }))
+        .send()
+        .await
+        .expect("legacy create");
+    assert_eq!(response.status().as_u16(), 201);
+    let body: Value = response.json().await.expect("legacy json");
+    assert_eq!(body["assignment_name"], json!("legacy-model"));
+    assert_eq!(body["recipe_id"], json!("recipes/test"));
+    assert_eq!(body["legacy_recipe_ids_json"], json!(r#"["recipes/tail"]"#));
+    let assignment = store
+        .get_assignment("legacy-model")
+        .await
+        .expect("get assignment")
+        .expect("implicit assignment persisted");
+    assert_eq!(assignment.recipe_id, "recipes/test");
+    let stored_route = store
+        .get_route("legacy-model")
+        .await
+        .expect("get route")
+        .expect("route persisted");
+    assert_eq!(
+        stored_route.assignment_name.as_deref(),
+        Some("legacy-model")
+    );
+    assert_eq!(
+        stored_route.legacy_recipe_ids_json.as_deref(),
+        Some(r#"["recipes/tail"]"#)
+    );
     handle.abort();
 }
 
