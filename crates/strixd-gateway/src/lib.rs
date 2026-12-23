@@ -3361,6 +3361,10 @@ async fn proxy_with_model(
         Err(response) => return response,
     };
     if !state.resolve_model(&model) {
+        // S-34: requests rejected here never reach the worker, so
+        // log their decision at this boundary (exactly one line
+        // per inference request, ADR-0006).
+        log_route_decision(&model, None, None, "unresolved: unknown model");
         return model_not_found(&model);
     }
     let target = match state.backend.ensure_loaded(&model).await {
