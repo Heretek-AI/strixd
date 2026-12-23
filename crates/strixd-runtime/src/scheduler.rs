@@ -247,6 +247,14 @@ struct ManagedSlot {
     /// set at registration to the load-start stamp, then to
     /// the real completion time in `apply_start_outcome`.
     ready_at_ms: i64,
+    /// Load-entry monotonic baseline (S-31 review): captured
+    /// before victim eviction so readiness never predates the
+    /// eviction stops the load itself performed.
+    load_baseline_instant: Instant,
+    /// Last release-to-idle stamp (S-31 review): set when the
+    /// in-use count drops to zero; idle age measures from the
+    /// release of the last in-flight request, not its start.
+    idle_since_ms: i64,
     /// Real monotonic start of this spawn attempt (S-03):
     /// completion stamp = `started_at_ms + started_instant.elapsed()`.
     started_instant: Instant,
@@ -539,6 +547,11 @@ pub struct SlotScheduler {
     /// prune), so the gateway worker can sweep persisted rows on
     /// its next tick for deaths discovered off-tick too.
     tombstones_unacked: u64,
+    /// Idle-TTL evictions since the consumer last acked a sweep
+    /// (S-31 review): the gateway persistence sweep keys off
+    /// this exactly like tombstones, so TTL removals do not
+    /// leave stale `running` rows behind.
+    evictions_unacked: u64,
     /// Watchdog health-probe client (S-05), bounded per request
     /// like the supervisor's health client.
     health_client: reqwest::Client,
@@ -602,6 +615,7 @@ impl SlotScheduler {
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
             tombstones_unacked: 0,
+            evictions_unacked: 0,
             health_client: reqwest::Client::builder()
                 .timeout(WATCHDOG_PROBE_TIMEOUT)
                 .connect_timeout(WATCHDOG_PROBE_TIMEOUT)
@@ -1016,17 +1030,9 @@ impl SlotScheduler {
         health_interval: Duration,
         priority: i64,
     ) -> Result<BeginLoad, RuntimeError> {
-        if slot_id.is_empty() || slot_id.chars().any(char::is_whitespace) {
-            return Err(RuntimeError::InvalidLaunch(format!(
-                "invalid slot id: {slot_id:?}"
-            )));
-        }
-        if now_ms < 0 {
-            return Err(RuntimeError::InvalidLaunch(format!(
-                "slot {slot_id} last_used_at_unix_ms must not be negative: {now_ms}"
-            )));
-        }
+        validate_begin_load(slot_id, now_ms)?;
 
+        let load_baseline = Instant::now();
         self.prune_dead();
         let existing = self
             .slots
@@ -1145,6 +1151,7 @@ impl SlotScheduler {
             rollback_spec,
             None,
             held_reserve_bytes,
+            load_baseline,
         );
         Ok(BeginLoad::Pending)
     }
@@ -1484,6 +1491,7 @@ impl SlotScheduler {
         rollback: Option<LaunchSpec>,
         rejected_tune: Option<Tune>,
         held_reserve_bytes: u64,
+        load_baseline: Instant,
     ) -> usize {
         let fallback = provisional.clone();
         // Retained for watchdog re-probes (S-05) after the launch
@@ -1521,6 +1529,8 @@ impl SlotScheduler {
             // spawning call's `now_ms` (set in `build_validated_launch`).
             started_at_ms: fallback.last_used_at_unix_ms,
             ready_at_ms: fallback.last_used_at_unix_ms,
+            load_baseline_instant: load_baseline,
+            idle_since_ms: fallback.last_used_at_unix_ms,
             started_instant: Instant::now(),
             state_rx: Some(state_rx),
             health_url: Some(probe_health_url),
@@ -1700,7 +1710,7 @@ impl SlotScheduler {
                 // instantly idle.
                 let completion_ms = crash_loop_completion_ms(
                     self.slots[index].started_at_ms,
-                    self.slots[index].started_instant,
+                    self.slots[index].load_baseline_instant,
                 );
                 self.slots[index].ready_at_ms =
                     stamp_ms.map_or(completion_ms, |now_ms| now_ms.max(completion_ms));
@@ -1795,6 +1805,7 @@ impl SlotScheduler {
                 return;
             }
         };
+        let load_baseline = Instant::now();
         let now_ms = now_unix_ms();
         match self.build_validated_launch(
             &slot_id,
@@ -1829,6 +1840,7 @@ impl SlotScheduler {
                     None,
                     Some(failed_tune),
                     0,
+                    load_baseline,
                 );
             }
             Err(error) => warn!(
@@ -2166,6 +2178,9 @@ impl SlotScheduler {
         {
             Some(managed) => {
                 managed.users = managed.users.saturating_sub(1);
+                if managed.users == 0 {
+                    managed.idle_since_ms = now_unix_ms();
+                }
                 true
             }
             None => false,
@@ -2514,6 +2529,18 @@ impl SlotScheduler {
         self.tombstones_unacked = self.tombstones_unacked.saturating_sub(count);
     }
 
+    /// Idle-TTL evictions since the consumer last acked a sweep
+    /// (S-31 review), mirroring [`Self::unacked_tombstone_count`].
+    #[must_use]
+    pub fn unacked_eviction_count(&self) -> u64 {
+        self.evictions_unacked
+    }
+
+    /// Acks `n` swept idle-TTL evictions (S-31 review).
+    pub fn ack_evictions(&mut self, n: u64) {
+        self.evictions_unacked = self.evictions_unacked.saturating_sub(n);
+    }
+
     /// Overrides the watchdog probe timeout (S-05; tests use short
     /// values against hanging fakes). Zero is ignored (the default
     /// stands) — a zero timeout would flag every `Slot` stalled.
@@ -2555,7 +2582,7 @@ impl SlotScheduler {
     /// tick approaches `N_slots × 200ms + N_running_idle × 2s`;
     /// a healthy tick is milliseconds plus fast local probes.
     pub async fn watchdog_tick(&mut self, now_ms: i64) -> Vec<SlotTombstone> {
-        let recorded = self.prune_dead_at(now_ms);
+        let mut recorded = self.prune_dead_at(now_ms);
         // Probe candidates by index: no `Slot` is added/removed
         // during probes (only this `&mut` scheduler mutates the
         // vec), so indices stay valid across the awaits.
@@ -2618,11 +2645,19 @@ impl SlotScheduler {
                         && !managed.slot.pinned
                         && managed.slot.state == SlotState::Running
                         && now_ms.saturating_sub(
-                            managed.ready_at_ms.max(managed.slot.last_used_at_unix_ms),
+                            managed
+                                .ready_at_ms
+                                .max(managed.slot.last_used_at_unix_ms)
+                                .max(managed.idle_since_ms),
                         ) > ttl_ms
                 })
                 .map(|managed| managed.slot.id.clone())
                 .collect();
+            // A slot that died during the probes above must be
+            // classified as a death (tombstone + flap), not a
+            // deliberate eviction: re-prune before any stop.
+            let deaths = self.prune_dead_at(now_ms);
+            recorded.extend(deaths);
             for slot_id in expired {
                 warn!(
                     slot_id = %slot_id,
@@ -2642,6 +2677,7 @@ impl SlotScheduler {
                 match self.stop_managed(index).await {
                     Ok(()) => {
                         self.slots.remove(index);
+                        self.evictions_unacked = self.evictions_unacked.saturating_add(1);
                     }
                     Err(error) => {
                         warn!(
@@ -2812,6 +2848,22 @@ fn crash_loop_retry_after_secs(remaining_ms: i64) -> u64 {
 /// instant; a 300s health-timeout attempt therefore starts its
 /// backoff at completion instead of having the backoff window
 /// already consumed by the attempt itself. Saturating throughout.
+/// `begin_load` argument validation, extracted to keep the
+/// load path itself under the line limit.
+fn validate_begin_load(slot_id: &str, now_ms: i64) -> Result<(), RuntimeError> {
+    if slot_id.is_empty() || slot_id.chars().any(char::is_whitespace) {
+        return Err(RuntimeError::InvalidLaunch(format!(
+            "invalid slot id: {slot_id:?}"
+        )));
+    }
+    if now_ms < 0 {
+        return Err(RuntimeError::InvalidLaunch(format!(
+            "slot {slot_id} last_used must not be negative: {now_ms}"
+        )));
+    }
+    Ok(())
+}
+
 fn crash_loop_completion_ms(started_at_ms: i64, started_instant: Instant) -> i64 {
     let elapsed_ms = i64::try_from(started_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
     started_at_ms.saturating_add(elapsed_ms)
@@ -4256,6 +4308,8 @@ mod tests {
             users: 0,
             started_at_ms: 0,
             ready_at_ms: 500,
+            load_baseline_instant: Instant::now(),
+            idle_since_ms: 500,
             started_instant: Instant::now(),
             state_rx: None,
             health_url: None,

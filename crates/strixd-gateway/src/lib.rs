@@ -1605,6 +1605,13 @@ impl SchedulerWorker {
             self.delete_evicted_slot_rows().await;
             self.scheduler.ack_tombstones(unacked);
         }
+        // S-31 review: TTL evictions are not tombstones, so the
+        // persistence sweep also keys off the eviction counter.
+        let unacked_evictions = self.scheduler.unacked_eviction_count();
+        if unacked_evictions > 0 {
+            self.delete_evicted_slot_rows().await;
+            self.scheduler.ack_evictions(unacked_evictions);
+        }
     }
 
     async fn handle(&mut self, command: BackendCommand) {

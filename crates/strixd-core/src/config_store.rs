@@ -442,6 +442,16 @@ pub fn compute_changeset_with_table(
         &serde_json::to_value(&merged)
             .map_err(|_| settings_invalid("", "merged settings could not be serialized", None))?,
     );
+    // `idle_ttl_secs` serializes absent when zero
+    // (`skip_serializing_if`): normalize absent to 0 on both
+    // sides so a patch to/from zero reports Changed, not
+    // Added/Removed with a misleading null side.
+    let mut before_map = before_map;
+    let mut after_map = after_map;
+    for map in [&mut before_map, &mut after_map] {
+        map.entry("idle_ttl_secs".to_string())
+            .or_insert_with(|| JsonValue::from(0_u64));
+    }
     let mut all_paths: BTreeSet<&str> = BTreeSet::new();
     all_paths.extend(before_map.keys().map(String::as_str));
     all_paths.extend(after_map.keys().map(String::as_str));
