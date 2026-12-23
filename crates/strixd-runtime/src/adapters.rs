@@ -863,6 +863,7 @@ mod tests {
             name: "Test Model".to_string(),
             engine,
             context_length: 32_768,
+            tune_ref: None,
             revision: None,
             sha256: None,
             memory: RecipeMemory {

@@ -320,6 +320,7 @@ fn fake_recipe() -> Recipe {
         name: "Test Recipe".to_string(),
         engine: Engine::LlamaCpp,
         context_length: 32_768,
+        tune_ref: None,
         revision: None,
         sha256: None,
         memory: RecipeMemory {
