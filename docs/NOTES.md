@@ -4755,3 +4755,22 @@ Commands run locally (trimmed):
 - `cargo test -p strixd-core -p strixd-runtime -p strixd-cli -p strixd-store -p strixd-sysfs` → `cargo test: 293 passed (9 suites, 1.56s)`
 - `cargo test -p strixd-gateway` → `cargo test: 172 passed (12 suites, 87.32s)`
 - `cd web && bun test` → 96 pass, 0 fail; `bun run lint` clean
+
+## S-26/S-27 third review pass (PR #125)
+
+- Replacement rollback: `ManagedSlot` now remembers its `LaunchSpec`
+  (recipe/tune/model path/host/port/mode/image/health windows). A
+  restart-class replacement records the previous working `LaunchSpec`
+  as its rollback source and keeps its `Tune`. If the replacement
+  fails startup after preflight (spawn/health/readiness/exit), the
+  scheduler removes the failed record, respawns the previous working
+  launch, and marks the restored slot with `rejected_tune` so a
+  repeated request for the same failing restart-class tune reuses the
+  restored slot without rebuilding or reapplying the failing tune.
+  Retained-child failures keep the rollback spec for later manual
+  unload (the retained child still owns the port).
+- Test `replacement_start_failure_rolls_back_and_reuses_working_slot`:
+  fake adapter fails spawn for context 65536 after preflight passes;
+  the old context 32768 slot is respawned and reaches `Running`; a
+  repeat request with the same failing tune is served by the restored
+  slot with zero additional builds.
