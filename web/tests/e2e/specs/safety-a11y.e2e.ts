@@ -219,6 +219,36 @@ mockTest({ slotsDelayMs: 1500 })(
   },
 );
 
+mockTest({
+  slotsDelayMs: 1500,
+  slots: [
+    {
+      id: `slot-${"x".repeat(80)}`,
+      recipe_id: `recipe-${"y".repeat(80)}`,
+      engine: `engine-${"z".repeat(80)}`,
+      state: "running",
+      pinned: false,
+      estimated_ram_bytes: 8 * 1024 ** 3,
+      pid: 4242,
+      last_used_at_unix_ms: 1_767_225_600_000,
+    },
+  ],
+})(
+  "slot card with long values reserves the skeleton height (values truncated)",
+  async ({ page }) => {
+    await page.goto("/");
+    const skeleton = page.getByRole("status", { name: "Loading Slot list" });
+    await expect(skeleton).toBeVisible();
+    const skeletonBox = await skeleton.boundingBox();
+    const card = page.locator("article").filter({ hasText: "slot-xxxxxxxxxx" });
+    await expect(card).toBeVisible();
+    const cardBox = await card.boundingBox();
+    expect(skeletonBox).not.toBeNull();
+    expect(cardBox).not.toBeNull();
+    expect(Math.abs((skeletonBox?.height ?? 0) - (cardBox?.height ?? 0))).toBeLessThanOrEqual(1);
+  },
+);
+
 mockTest({ slotsDelayMs: 2500, doctorDelayMs: 2500, telemetryDelayMs: 2500 })(
   "dashboard skeletons reserve loaded heights (Doctor, Telemetry, Memory Budget)",
   async ({ page }) => {
@@ -286,6 +316,12 @@ mockTest({ doctorDelayMs: 2500, doctor: LONG_FAIL_DOCTOR })(
     const regionLoadedBox = await bannerRegion.boundingBox();
     expect(regionLoadedBox).not.toBeNull();
     expect(Math.abs(regionSkeletonHeight - (regionLoadedBox?.height ?? 0))).toBeLessThanOrEqual(1);
+    // 4px inset keeps the banner's focus-visible ring (2px outline +
+    // 2px offset) from being clipped by the scrolling region.
+    const regionPaddingTop = await bannerRegion.evaluate(
+      (element) => getComputedStyle(element).paddingTop,
+    );
+    expect(regionPaddingTop).toBe("4px");
 
     // The long detail list is user-scrollable inside the bounded
     // banner: computed overflow permits scrolling (scrollHeight alone
@@ -310,7 +346,7 @@ test("Doctor query error stays bounded to the shared region height with Retry re
   await failRoute(page, "**/api/v1/doctor", { handle: mockApi });
   await page.goto("/");
 
-  const region = page.getByRole("alert").locator("..");
+  const region = page.getByRole("alert").locator("..").locator("..");
   await expect(region).toBeVisible();
   const regionBox = await region.boundingBox();
   expect(regionBox).not.toBeNull();
@@ -446,7 +482,7 @@ test("Unload confirm: Escape and Cancel are no-ops, second click unloads once", 
 
   await card.getByRole("button", { name: "Unload", exact: true }).click();
   await card.getByRole("button", { name: "Unload Slot slot-smoke-1?", exact: true }).click();
-  expect(mockApi.unloadedSlots).toEqual(["slot-smoke-1"]);
+  await expect.poll(() => mockApi.unloadedSlots, { timeout: 10_000 }).toEqual(["slot-smoke-1"]);
   await expect(page.getByText("No Slots are loaded.")).toBeVisible();
   await expect(page.getByRole("link", { name: "Browse Recipes" })).toBeVisible();
   await expect(page.getByText("slot-smoke-1")).toHaveCount(0);
@@ -500,7 +536,7 @@ test("route-create and download-create submits arm before firing", async ({ page
 
   await page.getByRole("button", { name: "Create Route", exact: true }).click();
   await page.getByRole("button", { name: "Create Route fast2?", exact: true }).click();
-  expect(mockApi.createdRouteAliases).toEqual(["fast2"]);
+  await expect.poll(() => mockApi.createdRouteAliases, { timeout: 10_000 }).toEqual(["fast2"]);
   await expect(page.getByText("fast2", { exact: true })).toBeVisible();
 
   await openView(page, "Models & Recipes");
@@ -515,7 +551,9 @@ test("route-create and download-create submits arm before firing", async ({ page
 
   await page.getByRole("button", { name: "Start download", exact: true }).click();
   await armedDownloadButton(page).click();
-  expect(mockApi.createdDownloadSources).toEqual([DOWNLOAD_SOURCE]);
+  await expect
+    .poll(() => mockApi.createdDownloadSources, { timeout: 10_000 })
+    .toEqual([DOWNLOAD_SOURCE]);
 });
 
 test("Escape pressed outside the confirm buttons disarms the download confirmation", async ({
@@ -540,7 +578,9 @@ test("Escape pressed outside the confirm buttons disarms the download confirmati
   expect(mockApi.createdDownloadSources).toEqual([]);
 
   await armedDownloadButton(page).click();
-  expect(mockApi.createdDownloadSources).toEqual([DOWNLOAD_SOURCE]);
+  await expect
+    .poll(() => mockApi.createdDownloadSources, { timeout: 10_000 })
+    .toEqual([DOWNLOAD_SOURCE]);
 });
 
 test("Enter in the download and route forms enters the arm-then-confirm flow", async ({

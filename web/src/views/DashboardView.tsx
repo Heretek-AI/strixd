@@ -287,19 +287,25 @@ function SlotCard({ slot }: { slot: Slot }) {
   return (
     <article className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="font-medium text-zinc-100">{slot.id}</h4>
+        <h4 className="min-w-0 flex-1 truncate font-medium text-zinc-100" title={slot.id}>
+          {slot.id}
+        </h4>
         <span className={`rounded-full px-2 py-0.5 text-xs ${stateBadgeClass(slot.state)}`}>
           {slot.state}
         </span>
       </div>
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
-        <div>
+        <div className="min-w-0">
           <dt className="text-zinc-500">Engine</dt>
-          <dd className="text-zinc-200">{slot.engine}</dd>
+          <dd className="truncate text-zinc-200" title={slot.engine}>
+            {slot.engine}
+          </dd>
         </div>
-        <div>
+        <div className="min-w-0">
           <dt className="text-zinc-500">Recipe</dt>
-          <dd className="text-zinc-200">{slot.recipe_id}</dd>
+          <dd className="truncate text-zinc-200" title={slot.recipe_id}>
+            {slot.recipe_id}
+          </dd>
         </div>
         <div>
           <dt className="text-zinc-500">Estimated memory</dt>
@@ -456,7 +462,10 @@ export function DashboardView() {
           error carry max-h-full overflow-auto) instead of growing
           it or being clipped. The region itself scrolls when a
           failed refetch stacks the error above the cached banner. */}
-      <div className="mt-4 h-[6.125rem] overflow-auto md:h-[4.875rem]">
+      {/* p-1 insets the scrollable region so the 4px focus-visible
+          ring (2px outline + 2px offset in index.css) of the
+          full-width banner/error is not clipped at its edges. */}
+      <div className="mt-4 h-[6.125rem] overflow-auto p-1 md:h-[4.875rem]">
         {doctorQuery.isPending ? (
           <SkeletonRegion label="Loading Doctor report…">
             <div
@@ -468,7 +477,7 @@ export function DashboardView() {
           </SkeletonRegion>
         ) : null}
         {doctorQuery.isError ? (
-          <div className="max-h-full overflow-auto">
+          <div className="max-h-full overflow-auto p-1">
             <QueryError
               message={errorMessage(doctorQuery.error)}
               onRetry={() => doctorQuery.refetch()}
