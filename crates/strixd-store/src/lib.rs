@@ -266,6 +266,14 @@ fn is_migration_race_error(message: &str) -> bool {
     message.contains("database is locked")
         || message.contains("database table is locked")
         || message.contains("UNIQUE constraint failed: _sqlx_migrations")
+        // Concurrent migrators can both pass the applied check
+        // and execute the same DDL migration; the loser sees the
+        // winner's objects already present. Retry (bounded)
+        // re-reads applied versions and converges once the
+        // winner commits; a genuine duplicate on a single opener
+        // still fails after the attempt budget.
+        || message.contains("duplicate column name")
+        || message.contains("already exists")
 }
 
 async fn migration_retry_sleep(attempt: u32) {
@@ -554,6 +562,30 @@ async fn create_migration_backup(
 /// touches the schema. Fresh databases (nothing applied) and
 /// in-memory stores skip the snapshot.
 async fn migrate_with_backup(pool: &SqlitePool, db_path: Option<&Path>) -> Result<(), StoreError> {
+    // Whole-segment retry: every stage (applied-version read,
+    // snapshot, migrator) can surface a first-open race error;
+    // retrying the segment re-reads applied versions and
+    // converges once the winning opener commits.
+    let mut attempt = 0;
+    loop {
+        match migrate_with_backup_once(pool, db_path).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_migration_race_error(&error.to_string()) => {
+                attempt += 1;
+                if attempt >= MIGRATION_RACE_MAX_ATTEMPTS {
+                    return Err(error);
+                }
+                migration_retry_sleep(attempt).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn migrate_with_backup_once(
+    pool: &SqlitePool,
+    db_path: Option<&Path>,
+) -> Result<(), StoreError> {
     if let Some(path) = db_path {
         // Serialize the read→snapshot pair against concurrent
         // openers: if applied versions moved while the snapshot
@@ -610,11 +642,7 @@ impl Store {
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
-            .await?;
-        Self::init(pool, false, Some(path.to_path_buf())).await
+        Self::connect_pool_with_retry(options, false, Some(path.to_path_buf())).await
     }
 
     /// Opens an in-memory `SQLite` database (`sqlite::memory:`) with a
@@ -653,7 +681,18 @@ impl Store {
             Some(options.get_filename().to_path_buf())
         };
         let options = options.busy_timeout(Duration::from_secs(5));
-        let pool_options = if is_memory {
+        Self::connect_pool_with_retry(options, is_memory, db_path).await
+    }
+
+    /// One connect attempt: pool creation (per-connection WAL
+    /// open included) plus `init`. The failed attempt's pool is
+    /// dropped before any retry.
+    async fn connect_once(
+        options: SqliteConnectOptions,
+        in_memory: bool,
+        db_path: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        let pool_options = if in_memory {
             SqlitePoolOptions::new()
                 .max_connections(1)
                 .test_before_acquire(false)
@@ -663,7 +702,32 @@ impl Store {
             SqlitePoolOptions::new().max_connections(5)
         };
         let pool = pool_options.connect_with(options).await?;
-        Self::init(pool, is_memory, db_path).await
+        Self::init(pool, in_memory, db_path).await
+    }
+
+    /// Retry the whole connect sequence on first-open race
+    /// errors (S-42): connection-open WAL switching and the
+    /// init pragmas can surface `database is locked` before the
+    /// migrator's own retry loop ever runs.
+    async fn connect_pool_with_retry(
+        options: SqliteConnectOptions,
+        in_memory: bool,
+        db_path: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        let mut attempt = 0;
+        loop {
+            match Self::connect_once(options.clone(), in_memory, db_path.clone()).await {
+                Ok(store) => return Ok(store),
+                Err(error) if is_migration_race_error(&error.to_string()) => {
+                    attempt += 1;
+                    if attempt >= MIGRATION_RACE_MAX_ATTEMPTS {
+                        return Err(error);
+                    }
+                    migration_retry_sleep(attempt).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Whether the underlying database is in-memory `SQLite`.
