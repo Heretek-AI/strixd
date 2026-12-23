@@ -24,7 +24,7 @@ pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
 pub use error::RuntimeError;
 pub use registry::RunnerRegistryClient;
 pub use scheduler::{
-    AdapterFactory, AdmissionPlan, EvictionCandidate, SlotScheduler, estimated_bytes,
+    AdapterFactory, AdmissionPlan, BeginLoad, EvictionCandidate, SlotScheduler, estimated_bytes,
 };
 pub use supervisor::{SlotLaunch, SlotSupervisor};
 pub use tier_store::{TierStoreManager, final_path, part_path};

@@ -249,6 +249,28 @@ struct StartOutcome {
     slot: Slot,
 }
 
+/// Synchronous portion of a load (S-29): the preflight gates
+/// (budget, crash-loop breaker, launch validation), any LRU
+/// eviction stops, and the pending-reservation registration all
+/// ran — only the detached starter's spawn/health wait remains
+/// outstanding for the `Pending`/`JoinPending` outcomes.
+#[derive(Debug, Clone)]
+pub enum BeginLoad {
+    /// An existing live `Slot` for the id (already-loaded
+    /// idempotent path; `last_used` stamped). May be a retained
+    /// `Failed` reservation under the legacy reuse semantics —
+    /// dispatch callers apply [`SlotScheduler::is_ready_for_dispatch`].
+    Ready(Slot),
+    /// This call registered the pending reservation and spawned
+    /// the detached starter; completion is observed via
+    /// [`SlotScheduler::poll_pending_outcome`] / reconcile paths.
+    Pending,
+    /// A starter from an earlier (possibly cancelled) call is
+    /// still in flight for this id; this call joined it without
+    /// building or spawning anything.
+    JoinPending,
+}
+
 /// One `Slot` an admission plan would evict, in eviction order:
 /// least-recently-used first (`last_used_at_unix_ms` ascending,
 /// slot-id tie-break — the order `ensure_loaded` evicts in).
@@ -429,6 +451,14 @@ pub struct SlotScheduler {
     health_client: reqwest::Client,
     /// Watchdog probe timeout (S-05); sanitized nonzero.
     probe_timeout: Duration,
+    /// Optional completion wake (S-29): the detached starter
+    /// thread best-effort `try_send`s on this channel after
+    /// parking its outcome, so a caller looping on commands (the
+    /// gateway worker) wakes immediately instead of waiting for
+    /// its next tick to reconcile. Fire-and-forget: a full or
+    /// closed channel drops the wake (reconcile on later entry
+    /// points still applies the buffered outcome).
+    completion_wake: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 impl SlotScheduler {
@@ -484,7 +514,18 @@ impl SlotScheduler {
                 .build()
                 .expect("watchdog health client build (bounded timeouts are required)"),
             probe_timeout: WATCHDOG_PROBE_TIMEOUT,
+            completion_wake: None,
         }
+    }
+
+    /// Registers a best-effort wake fired by detached starter
+    /// threads when a load outcome is parked (S-29). The gateway
+    /// worker sets this once at construction and selects on the
+    /// receiving end alongside its command channel; direct
+    /// scheduler callers that simply await `ensure_loaded` never
+    /// need it.
+    pub fn set_completion_wake(&mut self, wake: tokio::sync::mpsc::Sender<()>) {
+        self.completion_wake = Some(wake);
     }
 
     /// Estimated unified-RAM bytes a `Recipe` with `ram_gib` needs.
@@ -668,6 +709,124 @@ impl SlotScheduler {
         health_timeout: Duration,
         health_interval: Duration,
     ) -> Result<&Slot, RuntimeError> {
+        // S-29 split: `begin_load` runs every preflight/registration
+        // step; this blocking caller then awaits the detached
+        // starter exactly as before (new spawns via
+        // `await_pending_outcome`, joiners via
+        // `await_existing_pending`). Cancellation of this future
+        // drops only the await — the starter + pending record
+        // remain for later reconcile/join.
+        match self
+            .begin_load(
+                slot_id,
+                recipe,
+                model_path,
+                host,
+                port,
+                mode,
+                image,
+                now_ms,
+                health_timeout,
+                health_interval,
+            )
+            .await?
+        {
+            BeginLoad::Ready(slot) => {
+                let _ = slot;
+                let index = self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidLaunch(
+                            "slot lost immediately after successful start".to_string(),
+                        )
+                    })?;
+                Ok(&self.slots[index].slot)
+            }
+            BeginLoad::Pending => {
+                let index = self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidLaunch(
+                            "slot lost immediately after successful start".to_string(),
+                        )
+                    })?;
+                self.await_pending_outcome(index, now_ms).await?;
+                let index = self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidLaunch(
+                            "slot lost immediately after successful start".to_string(),
+                        )
+                    })?;
+                Ok(&self.slots[index].slot)
+            }
+            BeginLoad::JoinPending => {
+                let index = self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidLaunch(
+                            "slot lost immediately after successful start".to_string(),
+                        )
+                    })?;
+                let index = self.await_existing_pending(index, slot_id, now_ms).await?;
+                self.slots[index].slot.last_used_at_unix_ms = now_ms;
+                Ok(&self.slots[index].slot)
+            }
+        }
+    }
+
+    /// Non-blocking load entry (S-29): runs the synchronous
+    /// preflight/registration portion of [`Self::ensure_loaded`]
+    /// — slot-id/clock validation, entry prune, existing-slot
+    /// handling, budget gate, crash-loop gate, launch build +
+    /// validation, LRU eviction stops, and pending-reservation
+    /// registration with detached-starter spawn — and returns
+    /// WITHOUT awaiting spawn/health. [`Self::ensure_loaded`] is
+    /// this entry plus the completion await, so direct callers
+    /// keep identical semantics; command-loop callers (the
+    /// gateway worker) instead record a waiter and observe
+    /// completion later via [`Self::poll_pending_outcome`] (or
+    /// any reconcile entry point) while serving other commands.
+    ///
+    /// Semantics per outcome mirror `ensure_loaded`'s branches:
+    /// an already-pending id joins the in-flight starter
+    /// ([`BeginLoad::JoinPending`], zero builds); a pending id
+    /// whose outcome parked between entry points settles here to
+    /// the same verdict `await_existing_pending` surfaces
+    /// (breaker refusal, else `InvalidLaunch`); a retained
+    /// `Failed` reservation keeps the legacy ready semantics
+    /// (breaker gate, then the slot itself).
+    ///
+    /// # Errors
+    ///
+    /// The preflight subset of `ensure_loaded`'s errors:
+    /// `InvalidLaunch` (validation/build/settled-pending),
+    /// `BudgetExceeded`, `InsufficientHostRam`, `CrashLooping`,
+    /// and eviction-stop `TerminationUnconfirmed`. Spawn/health
+    /// failures are NOT returned here — they arrive via
+    /// [`Self::poll_pending_outcome`].
+    #[allow(clippy::too_many_arguments)] // Flat launch parameters mandated by the M6 API.
+    pub async fn begin_load(
+        &mut self,
+        slot_id: &str,
+        recipe: &Recipe,
+        model_path: PathBuf,
+        host: String,
+        port: u16,
+        mode: ExecutionMode,
+        image: Option<String>,
+        now_ms: i64,
+        health_timeout: Duration,
+        health_interval: Duration,
+    ) -> Result<BeginLoad, RuntimeError> {
         if slot_id.is_empty() || slot_id.chars().any(char::is_whitespace) {
             return Err(RuntimeError::InvalidLaunch(format!(
                 "invalid slot id: {slot_id:?}"
@@ -684,9 +843,37 @@ impl SlotScheduler {
             .slots
             .iter()
             .position(|managed| managed.slot.id == slot_id);
-        if let Some(mut index) = existing {
+        if let Some(index) = existing {
             if self.slots[index].pending {
-                index = self.await_existing_pending(index, slot_id, now_ms).await?;
+                // Join-or-settle (S-03 defect 3 verdicts): a parked
+                // outcome applies via reconcile; still-pending
+                // joins the detached starter with zero builds.
+                self.reconcile_pending();
+                match self
+                    .slots
+                    .iter()
+                    .position(|managed| managed.slot.id == slot_id)
+                {
+                    None => {
+                        self.crash_loop_gate(slot_id, now_ms)?;
+                        return Err(RuntimeError::InvalidLaunch(format!(
+                            "slot {slot_id} startup did not complete"
+                        )));
+                    }
+                    Some(index) if self.slots[index].pending => {
+                        return Ok(BeginLoad::JoinPending);
+                    }
+                    Some(index) => {
+                        if self.slots[index].slot.state == SlotState::Failed {
+                            self.crash_loop_gate(slot_id, now_ms)?;
+                            return Err(RuntimeError::InvalidLaunch(format!(
+                                "slot {slot_id} startup failed"
+                            )));
+                        }
+                        self.slots[index].slot.last_used_at_unix_ms = now_ms;
+                        return Ok(BeginLoad::Ready(self.slots[index].slot.clone()));
+                    }
+                }
             }
             // Retained-child `Failed` reservation (S-03 review
             // defect 2): never hand it out as `Ok` while the
@@ -700,7 +887,7 @@ impl SlotScheduler {
                 self.crash_loop_gate(slot_id, now_ms)?;
             }
             self.slots[index].slot.last_used_at_unix_ms = now_ms;
-            return Ok(&self.slots[index].slot);
+            return Ok(BeginLoad::Ready(self.slots[index].slot.clone()));
         }
 
         // Budget preflight (S-19 shared core): the same evaluation
@@ -724,7 +911,7 @@ impl SlotScheduler {
 
         self.evict_until_fits(&evaluation).await?;
 
-        let index = self.register_and_spawn_pending(
+        self.register_and_spawn_pending(
             provisional,
             command,
             health_url,
@@ -734,16 +921,7 @@ impl SlotScheduler {
             health_interval,
             recipe.engine,
         );
-        // Await completion on THIS call: cancellation of our future
-        // drops only this await — the task + pending record remain.
-        self.await_pending_outcome(index, now_ms).await?;
-        debug_assert!(!self.slots[index].pending);
-        match self.slots.last() {
-            Some(managed) => Ok(&managed.slot),
-            None => Err(RuntimeError::InvalidLaunch(
-                "slot lost immediately after successful start".to_string(),
-            )),
-        }
+        Ok(BeginLoad::Pending)
     }
 
     /// Budget preflight gate (S-19): evaluates admission through
@@ -992,6 +1170,7 @@ impl SlotScheduler {
         // factory is `Send + Sync` by type, so it can be cloned in.
         let starter_factory = Arc::clone(&self.factory);
         let starter_engine = engine;
+        let completion_wake = self.completion_wake.clone();
         // Register the reservation BEFORE starting: the provisional
         // Slot (Pending, full estimate) owns budget accounting from
         // this moment, so the child is never unaccounted.
@@ -1045,6 +1224,13 @@ impl SlotScheduler {
                         result,
                         slot: slot_snapshot,
                     });
+                    // S-29: wake the command loop promptly; the
+                    // outcome above is buffered regardless, so a
+                    // dropped wake (full/closed channel) only costs
+                    // latency until the next reconcile entry point.
+                    if let Some(wake) = &completion_wake {
+                        let _ = wake.try_send(());
+                    }
                     if failed_retained || result_is_ok {
                         // Ownership stays with this thread's supervisor
                         // until a Stop control confirms exit; the
@@ -1120,21 +1306,30 @@ impl SlotScheduler {
             .as_mut()
             .expect("pending completion present")
             .await;
-        let Ok(outcome) = outcome else {
-            // Starter thread died without sending (panic): no
-            // child handle survived; drop the reservation. This is
-            // a post-spawn failure, so it feeds the breaker (S-03).
-            let failed_slot_id = self.slots[index].slot.id.clone();
-            let failure_ms = crash_loop_completion_ms(
-                self.slots[index].started_at_ms,
-                self.slots[index].started_instant,
-            );
-            self.record_crash_loop_failure(&failed_slot_id, failure_ms);
-            self.slots.remove(index);
-            return Err(RuntimeError::InvalidLaunch(
-                "slot start task terminated without outcome".to_string(),
-            ));
-        };
+        match outcome {
+            Ok(outcome) => {
+                self.apply_start_outcome(index, outcome, Some(now_ms))?;
+                Ok(())
+            }
+            Err(_) => Err(self.apply_starter_gone(index)),
+        }
+    }
+
+    /// Applies a parked starter outcome to `slots[index]` (S-29:
+    /// the one application shared by the awaited, reconciled, and
+    /// polled completion paths). `stamp_ms` is the awaiting
+    /// caller's clock (historical await-path behavior: success
+    /// stamps `last_used` and clears `pinned`; retained failure
+    /// stamps `last_used`); reconcile passes `None` and keeps the
+    /// outcome snapshot as parked. Returns the installed `Slot`
+    /// on success, the starter's own error on failure (after
+    /// breaker/tombstone/reservation bookkeeping).
+    fn apply_start_outcome(
+        &mut self,
+        index: usize,
+        outcome: StartOutcome,
+        stamp_ms: Option<i64>,
+    ) -> Result<Slot, RuntimeError> {
         self.slots[index].completion = None;
         self.slots[index].pending = false;
         match outcome.result {
@@ -1150,11 +1345,13 @@ impl SlotScheduler {
                     SlotState::Running,
                     "starter outcome sync refused",
                 );
-                slot.pinned = false;
-                slot.last_used_at_unix_ms = now_ms;
-                self.slots[index].slot = slot;
+                if let Some(now_ms) = stamp_ms {
+                    slot.pinned = false;
+                    slot.last_used_at_unix_ms = now_ms;
+                }
+                self.slots[index].slot = slot.clone();
                 self.slots[index].supervisor = None;
-                Ok(())
+                Ok(slot)
             }
             Err(error) => {
                 // Post-spawn failure (spawn/health/readiness/
@@ -1180,7 +1377,9 @@ impl SlotScheduler {
                         SlotState::Failed,
                         "retained-failure sync refused",
                     );
-                    failed.last_used_at_unix_ms = now_ms;
+                    if let Some(now_ms) = stamp_ms {
+                        failed.last_used_at_unix_ms = now_ms;
+                    }
                     self.slots[index].slot = failed;
                     self.slots[index].supervisor = None;
                 } else {
@@ -1189,6 +1388,120 @@ impl SlotScheduler {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Drops the reservation for a starter that died without
+    /// parking an outcome (panic): no child handle survived. This
+    /// is a post-spawn failure, so it feeds the breaker (S-03).
+    /// Returns the error to surface.
+    fn apply_starter_gone(&mut self, index: usize) -> RuntimeError {
+        let failed_slot_id = self.slots[index].slot.id.clone();
+        let failure_ms = crash_loop_completion_ms(
+            self.slots[index].started_at_ms,
+            self.slots[index].started_instant,
+        );
+        self.record_crash_loop_failure(&failed_slot_id, failure_ms);
+        self.slots.remove(index);
+        RuntimeError::InvalidLaunch("slot start task terminated without outcome".to_string())
+    }
+
+    /// Polls one pending load for a parked starter outcome
+    /// without awaiting (S-29): `Some` once the starter finished
+    /// (the outcome is applied exactly as the awaited path
+    /// applies it, stamped at `stamp_ms`; the starter's own
+    /// error is preserved on failure), `None` while still
+    /// pending (or when no such pending load exists — callers
+    /// distinguish via [`Self::load_pending`]). Live supervisor
+    /// snapshots drain first, like reconcile.
+    pub fn poll_pending_outcome(
+        &mut self,
+        slot_id: &str,
+        stamp_ms: i64,
+    ) -> Option<Result<Slot, RuntimeError>> {
+        let index = self
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == slot_id)?;
+        if !self.slots[index].pending {
+            return None;
+        }
+        self.drain_state_snapshots(index);
+        match self.slots[index].completion.as_mut() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(outcome) => Some(self.apply_start_outcome(index, outcome, Some(stamp_ms))),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    Some(Err(self.apply_starter_gone(index)))
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Whether a detached starter is still in flight for
+    /// `slot_id` (S-29 waiter bookkeeping).
+    #[must_use]
+    pub fn load_pending(&self, slot_id: &str) -> bool {
+        self.slots
+            .iter()
+            .find(|managed| managed.slot.id == slot_id)
+            .is_some_and(|managed| managed.pending)
+    }
+
+    /// Non-mutating snapshot of one retained `Slot` (S-29 waiter
+    /// fallback: a load settled by an entry-point reconcile
+    /// between waiter registration and poll). No prune — the
+    /// retained map is read as-is, like `plan_load`.
+    #[must_use]
+    pub fn slot_snapshot(&self, slot_id: &str) -> Option<Slot> {
+        let managed = self
+            .slots
+            .iter()
+            .find(|managed| managed.slot.id == slot_id)?;
+        let mut slot = managed.slot.clone();
+        slot.stalled = managed.probe_failures >= STALL_PROBE_FAILURE_THRESHOLD;
+        Some(slot)
+    }
+
+    /// The crash-loop refusal for `slot_id` at `now_ms`, if the
+    /// breaker is currently tripped (S-29 waiter fallback for a
+    /// load that settled off the poll path).
+    #[must_use]
+    pub fn crash_loop_refusal(&self, slot_id: &str, now_ms: i64) -> Option<RuntimeError> {
+        self.crash_loop_gate(slot_id, now_ms).err()
+    }
+
+    /// Drains the starter's live `Slot` snapshots for
+    /// `slots[index]` into the retained record (S-04): only
+    /// state+pid cross over (the scheduler copy stays
+    /// authoritative for pin/`last_used`); a `Running` snapshot
+    /// is capped back to the pre-outcome state while still
+    /// pending — the completion outcome is what flips the
+    /// record to `Running`.
+    fn drain_state_snapshots(&mut self, index: usize) {
+        let snapshots: Vec<Slot> = match self.slots[index].state_rx.as_ref() {
+            Some(receiver) => {
+                let mut drained = Vec::new();
+                while let Ok(snapshot) = receiver.try_recv() {
+                    drained.push(snapshot);
+                }
+                drained
+            }
+            None => Vec::new(),
+        };
+        for snapshot in snapshots {
+            let managed = &mut self.slots[index];
+            if snapshot.state != SlotState::Running {
+                // Guarded (S-06): snapshots are applied
+                // through the legal table (with catch-up for
+                // the un-emitted initial `Starting` — see
+                // `sync_snapshot_state`); an illegal snapshot
+                // is refused (warn-logged) rather than
+                // free-assigned over the record.
+                sync_snapshot_state(&mut managed.slot, snapshot.state);
+            }
+            managed.slot.pid = snapshot.pid;
         }
     }
 
@@ -1578,35 +1891,8 @@ impl SlotScheduler {
                 continue;
             }
             // Drain live supervisor snapshots (S-04) so `Starting`/
-            // `Warming` are observable on the pending record. Only
-            // state+pid cross over (the scheduler copy stays
-            // authoritative for pin/`last_used`); a `Running`
-            // snapshot is capped back to the pre-outcome state
-            // while still pending — the completion outcome below
-            // is what flips the record to `Running`.
-            let snapshots: Vec<Slot> = match self.slots[index].state_rx.as_ref() {
-                Some(receiver) => {
-                    let mut drained = Vec::new();
-                    while let Ok(snapshot) = receiver.try_recv() {
-                        drained.push(snapshot);
-                    }
-                    drained
-                }
-                None => Vec::new(),
-            };
-            for snapshot in snapshots {
-                let managed = &mut self.slots[index];
-                if snapshot.state != SlotState::Running {
-                    // Guarded (S-06): snapshots are applied
-                    // through the legal table (with catch-up for
-                    // the un-emitted initial `Starting` — see
-                    // `sync_snapshot_state`); an illegal snapshot
-                    // is refused (warn-logged) rather than
-                    // free-assigned over the record.
-                    sync_snapshot_state(&mut managed.slot, snapshot.state);
-                }
-                managed.slot.pid = snapshot.pid;
-            }
+            // `Warming` are observable on the pending record.
+            self.drain_state_snapshots(index);
             let outcome = match self.slots[index].completion.as_mut() {
                 Some(receiver) => match receiver.try_recv() {
                     Ok(outcome) => Some(outcome),
@@ -1614,63 +1900,16 @@ impl SlotScheduler {
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         // Starter thread died without sending: drop
                         // reservation (no supervisor handle survived).
-                        // Post-spawn failure: feed the breaker (S-03),
-                        // stamped with the failure completion time.
-                        let failed_slot_id = self.slots[index].slot.id.clone();
-                        let failure_ms = crash_loop_completion_ms(
-                            self.slots[index].started_at_ms,
-                            self.slots[index].started_instant,
-                        );
-                        self.record_crash_loop_failure(&failed_slot_id, failure_ms);
-                        self.slots.remove(index);
+                        self.apply_starter_gone(index);
                         continue;
                     }
                 },
                 None => None,
             };
             let Some(outcome) = outcome else { continue };
-            self.slots[index].completion = None;
-            self.slots[index].pending = false;
-            match outcome.result {
-                Ok(()) => {
-                    // Success clears the breaker (S-03), including a
-                    // detached start whose caller was cancelled.
-                    self.crash_loops.remove(&outcome.slot.id);
-                    let mut slot = outcome.slot;
-                    // Live wins (S-05): see `await_pending_outcome`.
-                    self.clear_tombstone_for(&slot.id);
-                    transition_slot_state(
-                        &mut slot,
-                        SlotState::Running,
-                        "reconciled outcome sync refused",
-                    );
-                    self.slots[index].slot = slot;
-                    self.slots[index].supervisor = None;
-                }
-                Err(error) => {
-                    // Post-spawn failure feeds the breaker (S-03),
-                    // stamped with the failure completion time.
-                    let failed_slot_id = outcome.slot.id.clone();
-                    let failure_ms = crash_loop_completion_ms(
-                        self.slots[index].started_at_ms,
-                        self.slots[index].started_instant,
-                    );
-                    self.record_crash_loop_failure(&failed_slot_id, failure_ms);
-                    if matches!(error, RuntimeError::TerminationUnconfirmed { .. }) {
-                        let mut failed = outcome.slot;
-                        transition_slot_state(
-                            &mut failed,
-                            SlotState::Failed,
-                            "reconciled retained-failure sync refused",
-                        );
-                        self.slots[index].slot = failed;
-                        self.slots[index].supervisor = None;
-                    } else {
-                        self.slots[index].control = None;
-                        self.slots.remove(index);
-                    }
-                }
-            }
+            // No caller stamp on this path (S-29 shared applicator):
+            // the outcome snapshot installs as parked.
+            let _ = self.apply_start_outcome(index, outcome, None);
         }
     }
 

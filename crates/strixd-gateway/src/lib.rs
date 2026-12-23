@@ -80,7 +80,7 @@ use strixd_core::{
     ApiKeyConfig, Channel, Engine, ExecutionMode, Recipe, Route, Slot, SlotTombstone, StrixdConfig,
     TierStore,
 };
-use strixd_runtime::{RuntimeError, SlotScheduler};
+use strixd_runtime::{BeginLoad, RuntimeError, SlotScheduler};
 use strixd_store::{SlotRecord, Store};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -313,11 +313,18 @@ impl SlotBackend for UnavailableBackend {
 /// axum worker tasks. The backend therefore owns the scheduler on
 /// a dedicated thread with its own current-thread runtime and
 /// processes load/touch commands over a channel; gateway handler
-/// futures only send commands and await replies. The same worker
-/// runtime drives the S-05 watchdog tick (`select!` against the
-/// command channel, default 3s): a long load handled inline can
-/// delay ticks between commands — accepted until the S-29 command
-/// lanes land (see `docs/NOTES.md`, S-05).
+/// futures only send commands and await replies. Since S-29 an
+/// `Ensure` command runs only the synchronous preflight/
+/// registration portion on the worker (`SlotScheduler::begin_load`:
+/// gates, launch build, eviction stops, pending registration);
+/// the spawn/health wait runs on the scheduler's detached starter
+/// thread, and the caller waits on a per-Ensure oneshot held in
+/// the worker's waiter map. Starter completion wakes the worker
+/// (plus tick/entry-point reconcile), so `List`/`Pin`/`Touch`/
+/// `Unload` for other `Slot`s never queue behind a long load.
+/// The same worker runtime drives the S-05 watchdog tick
+/// (`select!` against the command + wake channels, default 3s),
+/// which now fires during loads as well.
 pub struct SchedulerBackend {
     sender: Option<tokio::sync::mpsc::Sender<BackendCommand>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -556,10 +563,66 @@ impl SchedulerBackend {
         host_memory: Option<strixd_sysfs::HostMemory>,
         watchdog_interval: Duration,
     ) -> Self {
+        Self::with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
+            budget,
+            factory,
+            routes,
+            recipes,
+            model_paths,
+            mode,
+            image,
+            default_channel,
+            store,
+            host_memory,
+            watchdog_interval,
+            HEALTH_TIMEOUT,
+            HEALTH_INTERVAL,
+        )
+    }
+
+    /// Builds a scheduler backend like
+    /// [`SchedulerBackend::with_mode_and_store_and_host_memory_and_watchdog_interval`],
+    /// additionally configuring the per-load health wait the
+    /// worker hands the scheduler (production defaults
+    /// [`HEALTH_TIMEOUT`] / [`HEALTH_INTERVAL`]; tests pass short
+    /// windows to drive failure/shutdown paths without waiting
+    /// out a production health budget). Zero values are sanitized
+    /// to the production defaults.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the worker thread cannot be spawned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
+    pub fn with_mode_and_store_and_host_memory_and_watchdog_interval_and_health_timeout(
+        budget: strixd_core::MemoryBudget,
+        factory: strixd_runtime::AdapterFactory,
+        routes: Vec<Route>,
+        recipes: HashMap<String, Recipe>,
+        model_paths: HashMap<String, PathBuf>,
+        mode: ExecutionMode,
+        image: Option<String>,
+        default_channel: Channel,
+        store: Option<Store>,
+        host_memory: Option<strixd_sysfs::HostMemory>,
+        watchdog_interval: Duration,
+        health_timeout: Duration,
+        health_interval: Duration,
+    ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
         } else {
             watchdog_interval
+        };
+        let health_timeout = if health_timeout.is_zero() {
+            HEALTH_TIMEOUT
+        } else {
+            health_timeout
+        };
+        let health_interval = if health_interval.is_zero() {
+            HEALTH_INTERVAL
+        } else {
+            health_interval
         };
         let (live_pool_bytes, host_ram_gib) = match &host_memory {
             Some(host) => (host.live_pool_bytes(), host.host_ram_gib()),
@@ -577,13 +640,20 @@ impl SchedulerBackend {
                     .build()
                     .expect("scheduler worker runtime");
                 runtime.block_on(async move {
+                    let mut scheduler = SlotScheduler::with_host_memory(
+                        budget,
+                        factory,
+                        live_pool_bytes,
+                        host_ram_gib,
+                    );
+                    // S-29 starter-completion wake: detached starter
+                    // threads `try_send` here when an outcome parks;
+                    // the loop below reconciles + replies waiters
+                    // promptly instead of at the next tick.
+                    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(64);
+                    scheduler.set_completion_wake(wake_tx);
                     let mut worker = SchedulerWorker {
-                        scheduler: SlotScheduler::with_host_memory(
-                            budget,
-                            factory,
-                            live_pool_bytes,
-                            host_ram_gib,
-                        ),
+                        scheduler,
                         routes: routes
                             .into_iter()
                             .map(|route| (route.alias.clone(), route))
@@ -595,17 +665,19 @@ impl SchedulerBackend {
                         mode,
                         image,
                         store,
+                        waiters: HashMap::new(),
+                        health_timeout,
+                        health_interval,
                     };
-                    // S-05 watchdog tick: `select!` between
-                    // commands and the interval, so deaths are
-                    // discovered in the background (no API call
-                    // needed). Documented acceptance (S-29 lanes
-                    // later): a long load handled inline below
-                    // keeps the worker busy awaiting `Ensure`, so
-                    // ticks fire between commands and may be
-                    // delayed by a load — they are not starved
-                    // into never firing (missed ticks skip, never
-                    // burst).
+                    // S-05 watchdog tick + S-29 lanes: `select!`
+                    // between commands, starter-completion wakes,
+                    // and the interval, so deaths are discovered in
+                    // the background AND ticks fire during long
+                    // loads (the health wait is detached now —
+                    // missed ticks still skip, never burst). Settled
+                    // waiter outcomes are also resolved at every
+                    // command entry, so a lost wake only costs
+                    // latency, never correctness.
                     let mut tick = tokio::time::interval(watchdog_interval);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut ack = None;
@@ -617,15 +689,26 @@ impl SchedulerBackend {
                                     ack = Some(reply);
                                     break;
                                 }
+                                worker.resolve_settled_ensures().await;
                                 worker.handle(command).await;
+                            }
+                            _ = wake_rx.recv() => {
+                                worker.resolve_settled_ensures().await;
                             }
                             _ = tick.tick() => {
                                 worker.watchdog_tick().await;
                             }
                         }
                     }
-                    // Graceful drain: stop every loaded Slot so no
-                    // Engine child outlives the backend.
+                    // Shutdown drain (S-29): settle in-flight
+                    // starters within the lifecycle budget, then
+                    // stop every loaded Slot so no Engine child
+                    // outlives the backend. Starters still pending
+                    // at the deadline are abandoned (waiters get a
+                    // shutting-down error; starter threads keep
+                    // their children — the same detach semantics
+                    // as a Drop-side timeout).
+                    worker.drain_pending_for_shutdown().await;
                     worker.shutdown_all().await;
                     if let Some(ack) = ack {
                         let _ = ack.send(());
@@ -731,6 +814,68 @@ impl Drop for SchedulerBackend {
     }
 }
 
+/// One in-flight gateway `Ensure` awaiting its detached starter
+/// (S-29): the worker registered the pending load and returned to
+/// the command loop; completion (wake / tick / entry reconcile)
+/// resolves every reply with the same result — joiners that
+/// arrive while pending push their oneshot onto `replies` instead
+/// of starting a second load. A reply whose receiver was dropped
+/// (caller timeout/disconnect) simply fails to send; the entry
+/// and the starter are unaffected.
+struct PendingEnsure {
+    /// Allocated slot port for the eventual `UpstreamTarget`.
+    port: u16,
+    /// Pre-load live-slot pid snapshot as
+    /// `(snapshot existed, snapshot pid)` — the NEW-vs-REUSED
+    /// identity for stored-pin restoration.
+    snapshot_pid: (bool, Option<u32>),
+    /// Originating call's clock, stamped into the settled slot.
+    now_ms: i64,
+    /// Original caller + joiners, in arrival order.
+    replies: Vec<tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>>,
+}
+
+/// Clones a gateway error for fan-out to joiner replies (the
+/// `Upstream`/`Io` transport variants stringify into `Backend` —
+/// resolution errors are never built from those variants).
+fn clone_gateway_error(error: &GatewayError) -> GatewayError {
+    match error {
+        GatewayError::AuthNotConfigured { bind } => GatewayError::AuthNotConfigured { bind: *bind },
+        GatewayError::InvalidConfig(message) => GatewayError::InvalidConfig(message.clone()),
+        GatewayError::Backend(message) => GatewayError::Backend(message.clone()),
+        GatewayError::CrashLooping {
+            slot_id,
+            retry_after_secs,
+        } => GatewayError::CrashLooping {
+            slot_id: slot_id.clone(),
+            retry_after_secs: *retry_after_secs,
+        },
+        GatewayError::SlotNotReady { slot_id } => GatewayError::SlotNotReady {
+            slot_id: slot_id.clone(),
+        },
+        GatewayError::SlotNotFound(slot_id) => GatewayError::SlotNotFound(slot_id.clone()),
+        GatewayError::Upstream(error) => GatewayError::Backend(error.to_string()),
+        GatewayError::HttpClient(message) => GatewayError::HttpClient(message.clone()),
+        GatewayError::Io(error) => GatewayError::Backend(error.to_string()),
+    }
+}
+
+/// Sends one shared load result to every waiter reply (original
+/// caller + joiners). Send failures (dropped receivers) are
+/// ignored by construction.
+fn reply_to_all(
+    replies: Vec<tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>>,
+    result: &Result<UpstreamTarget, GatewayError>,
+) {
+    for reply in replies {
+        let item = match result {
+            Ok(target) => Ok(target.clone()),
+            Err(error) => Err(clone_gateway_error(error)),
+        };
+        let _ = reply.send(item);
+    }
+}
+
 struct SchedulerWorker {
     scheduler: SlotScheduler,
     routes: HashMap<String, Route>,
@@ -742,6 +887,12 @@ struct SchedulerWorker {
     image: Option<String>,
     /// Best-effort `Slot` persistence sink (`None` = memory only).
     store: Option<Store>,
+    /// In-flight `Ensure` waiters keyed by slot id (S-29).
+    waiters: HashMap<String, PendingEnsure>,
+    /// Per-load health wait handed to the scheduler at begin.
+    health_timeout: Duration,
+    /// Per-load health poll cadence handed to the scheduler.
+    health_interval: Duration,
 }
 
 /// Converts a live `Slot` into its persisted shape. `created_at`
@@ -887,6 +1038,20 @@ impl SchedulerWorker {
             .map(|slot| slot.id.clone())
             .collect();
         for id in &ids {
+            // S-29: a still-pending starter is abandoned, not
+            // unload-waited — its Stop control cannot be served
+            // until spawn/health settles (bounded by the health
+            // budget, far beyond the shutdown ack budget). The
+            // drain deadline already gave it its bounded chance
+            // to settle; the starter thread keeps the child
+            // (Drop-timeout detach semantics).
+            if self.scheduler.load_pending(id) {
+                warn!(
+                    slot_id = %id,
+                    "slot load still pending at shutdown; abandoning starter"
+                );
+                continue;
+            }
             // Delete the persisted row best-effort once the Slot
             // is gone (unloaded, or already pruned as dead). A
             // retained child (unconfirmed termination, `Err`)
@@ -945,6 +1110,11 @@ impl SchedulerWorker {
     /// in-memory only, the S-01 persistence seam noted in
     /// `docs/NOTES.md` S-05.)
     async fn watchdog_tick(&mut self) {
+        // S-29: settled loads resolve (and persist) before the
+        // scheduler tick's own reconcile/prune runs, so a starter
+        // outcome parked since the last wake is applied through
+        // the waiter path (preserving its starter error).
+        self.resolve_settled_ensures().await;
         let _ = self.scheduler.watchdog_tick(now_unix_ms()).await;
         let unacked = self.scheduler.unacked_tombstone_count();
         if unacked > 0 {
@@ -965,8 +1135,7 @@ impl SchedulerWorker {
                 let _ = ack.send(());
             }
             BackendCommand::Ensure { alias, reply } => {
-                let result = self.ensure_loaded(&alias).await;
-                let _ = reply.send(result);
+                self.begin_ensure(&alias, reply).await;
             }
             BackendCommand::Touch { slot_id } => {
                 self.scheduler.touch(&slot_id, now_unix_ms());
@@ -1058,7 +1227,23 @@ impl SchedulerWorker {
         }
     }
 
-    async fn ensure_loaded(&mut self, alias: &str) -> Result<UpstreamTarget, GatewayError> {
+    /// Handles one `Ensure` command without blocking the worker
+    /// on the load (S-29): route/recipe/port resolution and the
+    /// dispatch pre-checks run inline, `begin_load` registers the
+    /// pending reservation and spawns the detached starter, and
+    /// the reply is parked in the waiter map — the worker loop
+    /// continues with the next command immediately. Preflight
+    /// refusals (unknown alias/recipe, port exhaustion, budget,
+    /// crash-loop gate, launch build) reply synchronously. A
+    /// second `Ensure` for a slot with a registered waiter JOINS
+    /// that completion (all joiners share one starter, one
+    /// breaker feeding, one spawn) instead of loading again; a
+    /// pending slot with no waiter (starter left by a settled
+    /// entry) keeps the S-04 prompt `SlotNotReady` refusal.
+    /// Resolves a route alias to its `(Recipe, model path,
+    /// allocated port)` launch inputs (S-29 synchronous Ensure
+    /// inputs; errors are the historical backend-string refusals).
+    fn ensure_inputs(&mut self, alias: &str) -> Result<(Recipe, PathBuf, u16), GatewayError> {
         let route = self
             .routes
             .get(alias)
@@ -1077,19 +1262,33 @@ impl SchedulerWorker {
         let port = self.port_for(alias).ok_or_else(|| {
             GatewayError::Backend("slot port range exhausted (19000-19999)".to_string())
         })?;
+        Ok((recipe, model_path, port))
+    }
+
+    async fn begin_ensure(
+        &mut self,
+        alias: &str,
+        reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
+    ) {
+        let (recipe, model_path, port) = match self.ensure_inputs(alias) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let slot_id = slot_id_for_alias(alias);
         let now_ms = now_unix_ms();
+        // S-29 join: a load for this slot is already in flight —
+        // park this reply alongside the original caller's so both
+        // share the one starter outcome.
+        if let Some(entry) = self.waiters.get_mut(&slot_id) {
+            entry.replies.push(reply);
+            return;
+        }
         // Pre-load snapshot identity for the returned Slot
-        // (finding 12+17): `ensure_loaded` returns an existing
-        // live Slot unchanged EXCEPT `last_used_at_unix_ms`
-        // (stamped with the caller's `now_ms`), so PID is the
-        // stable identity: equality with this snapshot proves
-        // reuse. A membership-only check (`pre_existing`) goes
-        // stale when the Engine exits between the snapshot prune
-        // and the load's own prune — the load then spawns a NEW
-        // Slot (new pid) that must still inherit the stored pin,
-        // while a truly reused Slot keeps its live pin
-        // (acknowledged unpin wins).
+        // (finding 12+17): PID is the stable identity — equality
+        // with this snapshot proves reuse (see `finish_load`).
         let snapshot_slot: Option<Slot> = self
             .scheduler
             .list_slots()
@@ -1098,25 +1297,28 @@ impl SchedulerWorker {
         // Single dispatch predicate (S-04): an existing slot that
         // is not `Running` — still `Warming` while layered
         // readiness runs (e.g. after a cancelled load left a
-        // detached starter pending), `Starting`, or a retained
-        // `Failed` reservation — refuses dispatch promptly with
-        // the structured not-ready error instead of proxying to
-        // a not-ready upstream. Scheduler-level `ensure_loaded`
-        // pending/reattach semantics are unchanged for direct
-        // scheduler callers; this is the gateway dispatch seam.
+        // detached starter pending with no waiter), `Starting`,
+        // or a retained `Failed` reservation — refuses dispatch
+        // promptly with the structured not-ready error instead of
+        // proxying to a not-ready upstream. Loads begun through
+        // this worker always carry a waiter (joined above), so
+        // this refusal covers waiter-less leftovers only.
         if let Some(existing) = &snapshot_slot
             && !SlotScheduler::is_ready_for_dispatch(existing)
         {
-            return Err(GatewayError::SlotNotReady {
+            let _ = reply.send(Err(GatewayError::SlotNotReady {
                 slot_id: slot_id.clone(),
-            });
+            }));
+            return;
         }
-        let snapshot_pid: Option<Option<u32>> = snapshot_slot.as_ref().map(|slot| slot.pid);
-        // Clone the owned Slot out of the scheduler result before
-        // the sweep: the scheduler borrow must end first.
-        let load = match self
+        let snapshot_pid: (bool, Option<u32>) = snapshot_slot
+            .as_ref()
+            .map_or((false, None), |slot| (true, slot.pid));
+        // Synchronous portion only (S-29): gates, launch build,
+        // eviction stops, pending registration + starter spawn.
+        match self
             .scheduler
-            .ensure_loaded(
+            .begin_load(
                 &slot_id,
                 &recipe,
                 model_path,
@@ -1125,30 +1327,63 @@ impl SchedulerWorker {
                 self.mode,
                 self.image.clone(),
                 now_ms,
-                HEALTH_TIMEOUT,
-                HEALTH_INTERVAL,
+                self.health_timeout,
+                self.health_interval,
             )
             .await
         {
-            Ok(slot) => Ok(slot.clone()),
-            Err(error) => Err(error),
-        };
-        // The scheduler evicts LRU Slots BEFORE spawning, so a
-        // failed replacement load still evicted others (finding
-        // 6): sweep evicted `running` rows on BOTH outcomes,
-        // then propagate the original error unchanged.
-        self.delete_evicted_slot_rows().await;
-        let slot = load?;
-        // Belt-and-braces post-load predicate check (S-04): the
-        // scheduler only returns `Ok` for a load that reached
-        // `Running` (plus the legacy retained-`Failed` reuse
-        // path, which the pre-check above now refuses first);
-        // never hand dispatch a not-ready slot.
-        if !SlotScheduler::is_ready_for_dispatch(&slot) {
-            return Err(GatewayError::SlotNotReady { slot_id });
+            Err(error) => {
+                // The scheduler evicts LRU Slots BEFORE spawning,
+                // so a failed replacement still evicted others
+                // (finding 6): sweep, then propagate unchanged.
+                self.delete_evicted_slot_rows().await;
+                let _ = reply.send(Err(GatewayError::from(error)));
+            }
+            Ok(BeginLoad::Ready(slot)) => {
+                let result = self.finish_load(&slot, port, snapshot_pid, now_ms).await;
+                let _ = reply.send(result);
+            }
+            Ok(BeginLoad::Pending | BeginLoad::JoinPending) => {
+                self.waiters.insert(
+                    slot_id,
+                    PendingEnsure {
+                        port,
+                        snapshot_pid,
+                        now_ms,
+                        replies: vec![reply],
+                    },
+                );
+                // A fast starter (instant spawn failure) may
+                // already have parked its outcome.
+                self.resolve_settled_ensures().await;
+            }
         }
-        // Best-effort persistence sink: the load has already
-        // succeeded, so a store-write failure only warns (S-01).
+    }
+
+    /// Post-load completion shared by the ready path and waiter
+    /// resolution (S-01 sink): evicted-row sweep, dispatch
+    /// predicate, stored-pin restoration for genuinely new slots,
+    /// best-effort persistence, and a second sweep. The load has
+    /// already succeeded when this runs for a fresh slot, so a
+    /// store-write failure only warns.
+    async fn finish_load(
+        &mut self,
+        slot: &Slot,
+        port: u16,
+        snapshot_pid: (bool, Option<u32>),
+        now_ms: i64,
+    ) -> Result<UpstreamTarget, GatewayError> {
+        // The scheduler evicts LRU Slots BEFORE spawning, so a
+        // load still evicted others (finding 6): sweep first.
+        self.delete_evicted_slot_rows().await;
+        // Belt-and-braces post-load predicate check (S-04): never
+        // hand dispatch a not-ready slot (e.g. the legacy
+        // retained-`Failed` reuse path under an expired breaker).
+        if !SlotScheduler::is_ready_for_dispatch(slot) {
+            return Err(GatewayError::SlotNotReady {
+                slot_id: slot.id.clone(),
+            });
+        }
         // Preserve a stored pin (finding 7) ONLY for a newly
         // loaded Slot (finding 12): a fresh Slot starts unpinned,
         // so a pin reconciled/kept in the row across restarts
@@ -1156,20 +1391,20 @@ impl SchedulerWorker {
         // live pin — restoring the stored value there would
         // silently reverse an acknowledged unpin whose store
         // write failed.
-        let mut record = slot_record(&slot, now_ms);
+        let mut record = slot_record(slot, now_ms);
         // NEW-vs-REUSED from the load itself (finding 17): the
         // returned Slot is the snapshot Slot only when its pid
         // matches exactly (the scheduler stamps `now_ms` into
         // `last_used` on reuse, so that field cannot identify).
-        // `Some(None) == Some(None)` (both pids unknown) also
+        // `(true, None) == (true, None)` (both pids unknown) also
         // counts as reuse — the pre-load slot was live either
         // way. A reused Slot keeps its live pin; a genuinely new
         // Slot (no snapshot, or a different pid after
         // prune+respawn) inherits the stored pin.
-        let reused = snapshot_pid.is_some_and(|pid| pid == slot.pid);
+        let reused = snapshot_pid.0 && snapshot_pid.1 == slot.pid;
         if !reused
             && let Some(store) = self.store.as_ref()
-            && let Ok(Some(stored)) = store.get_slot(&slot_id).await
+            && let Ok(Some(stored)) = store.get_slot(&slot.id).await
             && stored.pinned
             && !record.pinned
         {
@@ -1177,7 +1412,7 @@ impl SchedulerWorker {
             // State restoration, NOT an operator pin (review
             // M-2): restoring the stored pin must not reset the
             // S-05 flap count — only an operator `pin` does.
-            let _ = self.scheduler.pin_for_state_restore(&slot_id, true);
+            let _ = self.scheduler.pin_for_state_restore(&slot.id, true);
         }
         persist_slot_best_effort(self.store.as_ref(), &record).await;
         // Sweep AGAIN (finding 11): the child may have exited
@@ -1190,6 +1425,119 @@ impl SchedulerWorker {
             base_url: format!("http://127.0.0.1:{port}"),
             engine: slot.engine,
         })
+    }
+
+    /// Resolves every waiter whose starter has settled (S-29):
+    /// polls each pending load (the one path that preserves the
+    /// starter's own error for the waiter replies), falling back
+    /// to retained-map state for a load settled off-poll by an
+    /// entry-point reconcile. Runs on starter wake, on every
+    /// command entry, and at the head of the watchdog tick, so
+    /// completion latency is wake-bound in practice.
+    async fn resolve_settled_ensures(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let slot_ids: Vec<String> = self.waiters.keys().cloned().collect();
+        for slot_id in slot_ids {
+            let Some(entry) = self.waiters.get(&slot_id) else {
+                continue;
+            };
+            let (port, snapshot_pid, now_ms) = (entry.port, entry.snapshot_pid, entry.now_ms);
+            match self.scheduler.poll_pending_outcome(&slot_id, now_ms) {
+                Some(Ok(slot)) => {
+                    let entry = self.waiters.remove(&slot_id).expect("waiter entry present");
+                    let result = self.finish_load(&slot, port, snapshot_pid, now_ms).await;
+                    reply_to_all(entry.replies, &result);
+                }
+                Some(Err(error)) => {
+                    let entry = self.waiters.remove(&slot_id).expect("waiter entry present");
+                    // Failed replacement loads still evicted
+                    // others (finding 6): sweep, then propagate
+                    // the starter error unchanged to every waiter.
+                    self.delete_evicted_slot_rows().await;
+                    let result = Err(GatewayError::from(error));
+                    reply_to_all(entry.replies, &result);
+                }
+                None => {
+                    if self.scheduler.load_pending(&slot_id) {
+                        continue;
+                    }
+                    // Settled off-poll (an entry-point reconcile
+                    // applied the outcome first): read the
+                    // retained verdict. Running finishes through
+                    // the normal post-load path; anything else
+                    // mirrors the scheduler joiner verdicts
+                    // (breaker refusal, else startup-failed).
+                    let entry = self.waiters.remove(&slot_id).expect("waiter entry present");
+                    match self.scheduler.slot_snapshot(&slot_id) {
+                        Some(slot) if SlotScheduler::is_ready_for_dispatch(&slot) => {
+                            let result = self.finish_load(&slot, port, snapshot_pid, now_ms).await;
+                            reply_to_all(entry.replies, &result);
+                        }
+                        Some(_) => {
+                            self.delete_evicted_slot_rows().await;
+                            let result =
+                                Err(match self.scheduler.crash_loop_refusal(&slot_id, now_ms) {
+                                    Some(refusal) => GatewayError::from(refusal),
+                                    None => GatewayError::Backend(format!(
+                                        "slot {slot_id} startup failed"
+                                    )),
+                                });
+                            reply_to_all(entry.replies, &result);
+                        }
+                        None => {
+                            self.delete_evicted_slot_rows().await;
+                            let result =
+                                Err(match self.scheduler.crash_loop_refusal(&slot_id, now_ms) {
+                                    Some(refusal) => GatewayError::from(refusal),
+                                    None => GatewayError::Backend(format!(
+                                        "slot {slot_id} startup did not complete"
+                                    )),
+                                });
+                            reply_to_all(entry.replies, &result);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shutdown drain for in-flight starters (S-29): polls
+    /// waiter completion until every pending load settles or
+    /// the one-unload lifecycle budget elapses (the same derived
+    /// bound the Drop ack wait builds on). Starters still
+    /// pending at the deadline are abandoned: their waiters get
+    /// a shutting-down error, and the starter threads keep
+    /// their children — the documented detach semantics of a
+    /// Drop-side timeout, never a wedged shutdown.
+    async fn drain_pending_for_shutdown(&mut self) {
+        if self.waiters.is_empty() {
+            self.scheduler.reconcile_pending();
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(lifecycle_timeout_s(0, 1));
+        loop {
+            self.resolve_settled_ensures().await;
+            if self.waiters.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !self.waiters.is_empty() {
+            let abandoned: Vec<String> = self.waiters.keys().cloned().collect();
+            warn!(
+                slot_ids = %abandoned.join(","),
+                "pending slot loads abandoned at shutdown drain deadline"
+            );
+            let shutdown_result = Err(GatewayError::Backend("scheduler shutting down".to_string()));
+            for (_, entry) in self.waiters.drain() {
+                reply_to_all(entry.replies, &shutdown_result);
+            }
+        }
+        // Apply any outcome parked during the drain; anything
+        // still pending after this is abandoned above.
+        self.scheduler.reconcile_pending();
     }
 }
 
