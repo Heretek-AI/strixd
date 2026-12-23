@@ -617,6 +617,121 @@ impl DoctorCheck {
             )],
         )
     }
+
+    /// The CLI-side store schema check (S-42): surfaces the
+    /// on-disk Tier Store schema version against this binary's
+    /// embedded schema and upgrade floor. A database NEWER than
+    /// the binary fails (downgrade consequence: the schema stays
+    /// up, the old binary refuses to serve it); an older database
+    /// warns (next `serve` snapshots then migrates it); no
+    /// database yet and an exact match pass.
+    #[must_use]
+    pub fn schema_version(applied: Option<u32>, embedded: u32, floor: u32) -> Self {
+        let evidence = |applied: Option<u32>| match applied {
+            Some(version) => vec![
+                format!("store schema version {version}"),
+                format!("embedded schema version {embedded}"),
+                format!("minimum supported schema version {floor}"),
+            ],
+            None => vec![
+                "no store database file found".to_string(),
+                format!("embedded schema version {embedded}"),
+                format!("minimum supported schema version {floor}"),
+            ],
+        };
+        match applied {
+            None => diagnosed(
+                "schema_version",
+                DoctorStatus::Pass,
+                DoctorConfidence::High,
+                format!(
+                    "no store database yet; embedded schema v{embedded} (floor \
+                     v{floor}) applies on first serve"
+                ),
+                evidence(None),
+                Vec::new(),
+            ),
+            Some(version) if version < floor => diagnosed(
+                "schema_version",
+                DoctorStatus::Fail,
+                DoctorConfidence::High,
+                format!(
+                    "store schema v{version} is below the minimum supported \
+                     v{floor}; this binary cannot open it"
+                ),
+                evidence(applied),
+                vec![fix_step(
+                    "upgrade-strixd",
+                    "Upgrade strixd to a release that can migrate this store, \
+                     then re-run doctor",
+                    None,
+                )],
+            ),
+            Some(version) if version > embedded => {
+                let label = format!("Run a strixd release with embedded schema >= v{version}");
+                diagnosed(
+                    "schema_version",
+                    DoctorStatus::Fail,
+                    DoctorConfidence::High,
+                    format!(
+                        "store schema v{version} is newer than this binary \
+                         (embedded v{embedded}): the schema stays up on \
+                         downgrade, so this binary refuses to serve it"
+                    ),
+                    evidence(applied),
+                    vec![fix_step("upgrade-strixd", &label, None)],
+                )
+            }
+            Some(version) if version < embedded => diagnosed(
+                "schema_version",
+                DoctorStatus::Warn,
+                DoctorConfidence::High,
+                format!(
+                    "store schema v{version} will be snapshot-backed and \
+                     migrated to v{embedded} on next serve (floor v{floor})"
+                ),
+                evidence(applied),
+                Vec::new(),
+            ),
+            Some(version) => diagnosed(
+                "schema_version",
+                DoctorStatus::Pass,
+                DoctorConfidence::High,
+                format!(
+                    "store schema v{version} matches embedded v{embedded} \
+                     (floor v{floor})"
+                ),
+                evidence(applied),
+                Vec::new(),
+            ),
+        }
+    }
+
+    /// The CLI-side store schema check when the existing database
+    /// cannot be read (S-42): a `Fail` with the read error as
+    /// evidence, never a silent pass.
+    #[must_use]
+    pub fn schema_version_unreadable(detail: String, embedded: u32, floor: u32) -> Self {
+        diagnosed(
+            "schema_version",
+            DoctorStatus::Fail,
+            DoctorConfidence::High,
+            format!(
+                "cannot read store schema version (embedded v{embedded}, \
+                 floor v{floor}): {detail}"
+            ),
+            vec![
+                detail,
+                format!("embedded schema version {embedded}"),
+                format!("minimum supported schema version {floor}"),
+            ],
+            vec![fix_step(
+                "check-store-path",
+                "Check the store database path and permissions, then re-run doctor",
+                None,
+            )],
+        )
+    }
 }
 
 /// Read-only host-readiness report produced by [`doctor`].
@@ -2278,6 +2393,50 @@ mod tests {
         assert_eq!(entry.next_steps[0].id, "fix-config");
         assert_eq!(entry.next_steps[0].command, None);
         assert!(!entry.fixable);
+    }
+
+    #[test]
+    fn doctor_schema_version_check_covers_match_pending_newer_and_floor() {
+        // S-42: exact match and no-database pass; pending upgrade
+        // warns; newer-than-binary and below-floor fail.
+        let matched = DoctorCheck::schema_version(Some(4), 4, 1);
+        assert_eq!(matched.id, "schema_version");
+        assert_eq!(matched.status, DoctorStatus::Pass);
+        assert_eq!(matched.severity, DoctorSeverity::Ok);
+
+        let fresh = DoctorCheck::schema_version(None, 4, 1);
+        assert_eq!(fresh.status, DoctorStatus::Pass);
+
+        let pending = DoctorCheck::schema_version(Some(3), 4, 1);
+        assert_eq!(pending.status, DoctorStatus::Warn);
+        assert_eq!(pending.severity, DoctorSeverity::Warn);
+        assert!(
+            pending.detail.contains("snapshot-backed and migrated"),
+            "pending detail must name the snapshot+migrate path: {}",
+            pending.detail
+        );
+
+        let newer = DoctorCheck::schema_version(Some(5), 4, 1);
+        assert_eq!(newer.status, DoctorStatus::Fail);
+        assert_eq!(newer.severity, DoctorSeverity::Fail);
+        assert!(
+            newer.detail.contains("schema stays up on downgrade"),
+            "newer detail must state the downgrade consequence: {}",
+            newer.detail
+        );
+        assert_eq!(newer.next_steps.len(), 1);
+        assert_eq!(newer.next_steps[0].id, "upgrade-strixd");
+
+        let below_floor = DoctorCheck::schema_version(Some(0), 4, 1);
+        assert_eq!(below_floor.status, DoctorStatus::Fail);
+
+        let unreadable = DoctorCheck::schema_version_unreadable("boom".to_string(), 4, 1);
+        assert_eq!(unreadable.status, DoctorStatus::Fail);
+        assert!(
+            unreadable.evidence.iter().any(|line| line == "boom"),
+            "unreadable error must be evidence: {:?}",
+            unreadable.evidence
+        );
     }
 
     #[test]

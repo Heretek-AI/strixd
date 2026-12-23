@@ -6,8 +6,9 @@
 //! audit tables used by later milestones. Timestamps are Unix epoch
 //! milliseconds unless a column name says otherwise.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use thiserror::Error;
@@ -25,6 +26,16 @@ pub enum StoreError {
     Sqlite(#[from] sqlx::Error),
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    /// Pre-migration snapshot could not be written (S-42): startup
+    /// aborts typed, before any migration runs, so the database is
+    /// left unchanged rather than migrated without a way back.
+    #[error("migration backup failed: {0}")]
+    MigrationBackup(String),
+    /// Read-only probe of an existing store failed (S-42 doctor
+    /// surface): distinct from `MigrationBackup` — no migration
+    /// was attempted.
+    #[error("store probe failed: {0}")]
+    Probe(String),
     #[error("invalid benchmark measurement: {0} must not be NaN")]
     InvalidBenchmarkMeasurement(&'static str),
 }
@@ -33,6 +44,14 @@ pub enum StoreError {
 pub const fn schema_version() -> u32 {
     5
 }
+
+/// Lowest schema version this binary will open (S-42 upgrade
+/// floor): migration `0001`. A database stamped below the floor
+/// has no migrator path in this binary; a database stamped above
+/// [`schema_version`] is newer than the binary (downgrade) and
+/// the migrator refuses it — the schema stays up, the old binary
+/// simply will not serve it (documented in `docs/NOTES.md`).
+pub const MIN_SCHEMA_VERSION: u32 = 1;
 
 /// `failure_reason` stamped on persisted `Slot` rows that boot
 /// reconciliation moved to `failed` because the previous daemon
@@ -231,6 +250,382 @@ pub struct Store {
     /// Whether the database is in-memory `SQLite` (tracked separately
     /// from pool settings; see `is_memory_url`).
     in_memory: bool,
+    /// On-disk database path for file-backed stores (S-42 backup
+    /// location); `None` for in-memory stores.
+    db_path: Option<PathBuf>,
+}
+
+/// S-42 retry budget for migration races between concurrent
+/// first-opens: each retry re-reads applied versions, so the
+/// opener that lost the race normally converges within a few
+/// attempts while the winner's transactions commit.
+const MIGRATION_RACE_MAX_ATTEMPTS: u32 = 20;
+
+/// Whether a migrator/pragma error is a benign first-open race
+/// (another opener mid-WAL-switch or mid-migration) worth a
+/// retry rather than a genuine failure.
+fn is_migration_race_error(message: &str) -> bool {
+    message.contains("database is locked")
+        || message.contains("database table is locked")
+        || message.contains("UNIQUE constraint failed: _sqlx_migrations")
+        // Concurrent migrators can both pass the applied check
+        // and execute the same DDL migration; the loser sees the
+        // winner's objects already present. Retry (bounded)
+        // re-reads applied versions and converges once the
+        // winner commits; a genuine duplicate on a single opener
+        // still fails after the attempt budget.
+        || message.contains("duplicate column name")
+        || message.contains("already exists")
+}
+
+async fn migration_retry_sleep(attempt: u32) {
+    // 50ms doubling, capped at 800ms: short enough that 20
+    // concurrent openers converge quickly, long enough to let
+    // the winning migration transaction commit between rounds.
+    let millis = 50u64.checked_shl(attempt.min(4)).unwrap_or(800).min(800);
+    tokio::time::sleep(Duration::from_millis(millis)).await;
+}
+
+async fn journal_mode_wal_with_retry(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mut attempt = 0;
+    loop {
+        match sqlx::query_scalar::<_, String>("PRAGMA journal_mode=WAL")
+            .fetch_one(pool)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(error) if is_migration_race_error(&error.to_string()) => {
+                attempt += 1;
+                if attempt >= MIGRATION_RACE_MAX_ATTEMPTS {
+                    return Err(error.into());
+                }
+                migration_retry_sleep(attempt).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+async fn run_migrator_with_retry(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mut attempt = 0;
+    loop {
+        match MIGRATOR.run(pool).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_migration_race_error(&error.to_string()) => {
+                attempt += 1;
+                if attempt >= MIGRATION_RACE_MAX_ATTEMPTS {
+                    return Err(error.into());
+                }
+                migration_retry_sleep(attempt).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Read the applied schema version from an existing store
+/// database WITHOUT migrating it (S-42 doctor surface): `None`
+/// when the file does not exist (nothing is created) or has no
+/// applied migrations yet. Opens a single-connection pool and
+/// runs no migrator — the on-disk schema is left untouched.
+pub async fn applied_schema_version_at(path: &Path) -> Result<Option<u32>, StoreError> {
+    // `try_exists`, not `exists`: a permission error must surface
+    // as a probe failure, never masquerade as "no database yet".
+    match tokio::fs::try_exists(path).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(error) => {
+            return Err(StoreError::Probe(format!("{}: {error}", path.display())));
+        }
+    }
+    // Strictly read-only connection: doctor must never recover a
+    // hot journal or otherwise modify the probed database. When
+    // the WAL is absent/empty (clean shutdown), go further and
+    // open `immutable` so the probe does not even recreate empty
+    // `-wal`/`-shm` sidecars; with a non-empty WAL, immutable
+    // would miss committed-but-uncheckpointed rows, so plain
+    // read-only is used (sidecars are then required to read).
+    let wal_path = {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        PathBuf::from(wal)
+    };
+    let wal_len = tokio::fs::metadata(&wal_path)
+        .await
+        .map_or(0, |metadata| metadata.len());
+    let mut options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(5))
+        .foreign_keys(true);
+    if wal_len == 0 {
+        options = options.immutable(true);
+    }
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let applied = applied_versions(&pool).await?;
+    pool.close().await;
+    match applied.iter().max() {
+        None => Ok(None),
+        Some(version) => u32::try_from(*version).map(Some).map_err(|_| {
+            StoreError::Probe(format!(
+                "{}: applied schema version {version} does not fit in u32",
+                path.display()
+            ))
+        }),
+    }
+}
+
+/// Versions recorded in `_sqlx_migrations` (empty when the table
+/// does not exist yet, i.e. a fresh database).
+async fn applied_versions(pool: &SqlitePool) -> Result<Vec<i64>, StoreError> {
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if table_count == 0 {
+        return Ok(Vec::new());
+    }
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    Ok(versions)
+}
+
+fn migration_backup_error(detail: String) -> StoreError {
+    StoreError::MigrationBackup(detail)
+}
+
+/// Create the backups directory, tolerating a concurrent opener
+/// that won the create race (`AlreadyExists` + still a directory
+/// is success; anything else stays fatal).
+fn create_backup_dir(backups: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(backups)
+    };
+    #[cfg(not(unix))]
+    let result = std::fs::create_dir(backups);
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && backups.is_dir() => {
+            Ok(())
+        }
+        Err(error) => Err(migration_backup_error(format!(
+            "create backup dir {}: {error}",
+            backups.display()
+        ))),
+    }
+}
+
+/// Blocking filesystem preparation for the S-42 snapshot: ensure
+/// `<db_dir>/backups/` exists (`0700`), then create the empty
+/// `0600` target file `O_EXCL` (retrying suffixed names on
+/// collision within the same millisecond). Runs on the blocking
+/// pool via `spawn_blocking` (Sonar rust:S7493).
+fn prepare_backup_file(
+    backups: &Path,
+    file_name: &str,
+    from_version: i64,
+    to_version: i64,
+    now_ms: u128,
+) -> Result<PathBuf, StoreError> {
+    if backups.exists() {
+        if !backups.is_dir() {
+            return Err(migration_backup_error(format!(
+                "backup path {} exists and is not a directory",
+                backups.display()
+            )));
+        }
+        // A pre-existing dir must already be private: a
+        // group/world-accessible (or symlinked-to-such) dir would
+        // let others delete or replace snapshots despite the
+        // 0600 file mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(backups)
+                .map_err(|error| {
+                    migration_backup_error(format!(
+                        "stat backup dir {}: {error}",
+                        backups.display()
+                    ))
+                })?
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(migration_backup_error(format!(
+                    "backup dir {} must not be group/world accessible \
+                     (mode {:04o}); tighten it to 0700",
+                    backups.display(),
+                    mode & 0o777
+                )));
+            }
+        }
+    } else {
+        create_backup_dir(backups)?;
+    }
+
+    for attempt in 0..100u32 {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let path = backups.join(format!(
+            "{file_name}.pre-migration-v{from_version}-v{to_version}-{now_ms}{suffix}.db"
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(_file) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(migration_backup_error(format!(
+                    "create backup file {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(migration_backup_error(format!(
+        "could not allocate a unique backup file name under {}",
+        backups.display()
+    )))
+}
+
+/// Snapshot the database to `<db_dir>/backups/` before pending
+/// migrations run (S-42): `VACUUM INTO` a fresh `0600` file
+/// created `O_EXCL`, so a snapshot can never clobber an earlier
+/// one. Any failure aborts typed BEFORE the migrator runs —
+/// the database stays at its old schema.
+async fn create_migration_backup(
+    pool: &SqlitePool,
+    db_path: &Path,
+    from_version: i64,
+    to_version: i64,
+) -> Result<PathBuf, StoreError> {
+    let parent = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let backups = dir.join("backups");
+    let file_name = db_path.file_name().map_or_else(
+        || "strixd.db".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    // Filesystem preparation runs on the blocking pool: the
+    // async-context blocking file APIs would stall the runtime.
+    let candidate = tokio::task::spawn_blocking(move || {
+        prepare_backup_file(&backups, &file_name, from_version, to_version, now_ms)
+    })
+    .await
+    .map_err(|error| migration_backup_error(format!("backup preparation task: {error}")))??;
+
+    // Audited dynamic SQL (S-42): `VACUUM INTO` takes only a string
+    // literal (no bind parameter), and the path is the operator's
+    // own local DB path with single quotes doubled — no external
+    // input reaches this statement.
+    let escaped = candidate.to_string_lossy().replace('\'', "''");
+    if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
+        .execute(pool)
+        .await
+    {
+        let stale = candidate.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(stale);
+        })
+        .await;
+        return Err(migration_backup_error(format!(
+            "vacuum into {}: {error}",
+            candidate.display()
+        )));
+    }
+    Ok(candidate)
+}
+
+/// Run pending migrations, snapshot-guarded on file-backed
+/// stores (S-42): when migrations are pending on a database that
+/// already has applied versions, a `VACUUM INTO` snapshot is
+/// written first; failure to write it aborts before the migrator
+/// touches the schema. Fresh databases (nothing applied) and
+/// in-memory stores skip the snapshot.
+async fn migrate_with_backup(pool: &SqlitePool, db_path: Option<&Path>) -> Result<(), StoreError> {
+    // Whole-segment retry: every stage (applied-version read,
+    // snapshot, migrator) can surface a first-open race error;
+    // retrying the segment re-reads applied versions and
+    // converges once the winning opener commits.
+    let mut attempt = 0;
+    loop {
+        match migrate_with_backup_once(pool, db_path).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_migration_race_error(&error.to_string()) => {
+                attempt += 1;
+                if attempt >= MIGRATION_RACE_MAX_ATTEMPTS {
+                    return Err(error);
+                }
+                migration_retry_sleep(attempt).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn migrate_with_backup_once(
+    pool: &SqlitePool,
+    db_path: Option<&Path>,
+) -> Result<(), StoreError> {
+    if let Some(path) = db_path {
+        // Serialize the read→snapshot pair against concurrent
+        // openers: if applied versions moved while the snapshot
+        // was being written (another opener migrated first), the
+        // snapshot does not prove the pre-migration state its
+        // name claims — discard it and re-evaluate (the now-
+        // current database breaks the loop with no snapshot).
+        // Bounded: after a few lost races the migrator retry
+        // loop below still converges (migrations are idempotent
+        // and applied-version checks run per attempt).
+        for _attempt in 0..3 {
+            let applied = applied_versions(pool).await?;
+            if applied.is_empty() {
+                break;
+            }
+            let all: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
+            let pending: Vec<i64> = all
+                .iter()
+                .copied()
+                .filter(|version| !applied.contains(version))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            let from_version = *applied.iter().max().unwrap_or(&0);
+            let to_version = *all.iter().max().unwrap_or(&from_version);
+            let backup = create_migration_backup(pool, path, from_version, to_version).await?;
+            if applied_versions(pool).await? == applied {
+                break;
+            }
+            let stale = backup.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(stale);
+            })
+            .await;
+        }
+    }
+    run_migrator_with_retry(pool).await
 }
 
 impl Store {
@@ -247,12 +642,9 @@ impl Store {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
-            .await?;
-        Self::init(pool, false).await
+        Self::connect_pool_with_retry(options, false, Some(path.to_path_buf())).await
     }
 
     /// Opens an in-memory `SQLite` database (`sqlite::memory:`) with a
@@ -271,7 +663,7 @@ impl Store {
             .max_lifetime(None)
             .connect_with(options)
             .await?;
-        Self::init(pool, true).await
+        Self::init(pool, true, None).await
     }
 
     /// Opens the `SQLite` database at `url` (for example
@@ -285,7 +677,24 @@ impl Store {
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
             .create_if_missing(true);
-        let pool_options = if is_memory {
+        let db_path = if is_memory {
+            None
+        } else {
+            Some(options.get_filename().to_path_buf())
+        };
+        let options = options.busy_timeout(Duration::from_secs(5));
+        Self::connect_pool_with_retry(options, is_memory, db_path).await
+    }
+
+    /// One connect attempt: pool creation (per-connection WAL
+    /// open included) plus `init`. The failed attempt's pool is
+    /// dropped before any retry.
+    async fn connect_once(
+        options: SqliteConnectOptions,
+        in_memory: bool,
+        db_path: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        let pool_options = if in_memory {
             SqlitePoolOptions::new()
                 .max_connections(1)
                 .test_before_acquire(false)
@@ -295,7 +704,32 @@ impl Store {
             SqlitePoolOptions::new().max_connections(5)
         };
         let pool = pool_options.connect_with(options).await?;
-        Self::init(pool, is_memory).await
+        Self::init(pool, in_memory, db_path).await
+    }
+
+    /// Retry the whole connect sequence on first-open race
+    /// errors (S-42): connection-open WAL switching and the
+    /// init pragmas can surface `database is locked` before the
+    /// migrator's own retry loop ever runs.
+    async fn connect_pool_with_retry(
+        options: SqliteConnectOptions,
+        in_memory: bool,
+        db_path: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        let mut attempt = 0;
+        loop {
+            match Self::connect_once(options.clone(), in_memory, db_path.clone()).await {
+                Ok(store) => return Ok(store),
+                Err(error) if is_migration_race_error(&error.to_string()) => {
+                    attempt += 1;
+                    if attempt >= MIGRATION_RACE_MAX_ATTEMPTS {
+                        return Err(error);
+                    }
+                    migration_retry_sleep(attempt).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Whether the underlying database is in-memory `SQLite`.
@@ -304,22 +738,35 @@ impl Store {
         self.in_memory
     }
 
-    async fn init(pool: SqlitePool, in_memory: bool) -> Result<Self, StoreError> {
+    async fn init(
+        pool: SqlitePool,
+        in_memory: bool,
+        db_path: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        // S-42: busy timeout FIRST, before the WAL switch, so a
+        // concurrent first-open waits instead of failing with
+        // `database is locked` while another opener is switching
+        // journal mode or running migrations.
+        sqlx::query("PRAGMA busy_timeout=5000")
+            .execute(&pool)
+            .await?;
         sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
         // On a file database this switches (or confirms) `WAL` mode; on an
         // in-memory database it returns `memory` and is not an error.
-        let _journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
-            .fetch_one(&pool)
-            .await?;
-        MIGRATOR.run(&pool).await?;
-        Ok(Self { pool, in_memory })
+        journal_mode_wal_with_retry(&pool).await?;
+        migrate_with_backup(&pool, db_path.as_deref()).await?;
+        Ok(Self {
+            pool,
+            in_memory,
+            db_path,
+        })
     }
 
     /// Re-runs embedded migrations. Already-applied migrations are skipped
-    /// by the migrator's own bookkeeping table.
+    /// by the migrator's own bookkeeping table. Pending migrations on a
+    /// file-backed store are snapshot-guarded first (S-42).
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
-        MIGRATOR.run(&self.pool).await?;
-        Ok(())
+        migrate_with_backup(&self.pool, self.db_path.as_deref()).await
     }
 
     /// Inserts a `Slot` record and returns it.
@@ -2489,6 +2936,246 @@ mod tests {
             "audit row written before restart must survive"
         );
         store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- S-42 migration safety ----
+
+    fn s42_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-store-s42-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn latest_schema_version() -> i64 {
+        MIGRATOR
+            .iter()
+            .last()
+            .map_or(0, |migration| migration.version)
+    }
+
+    /// Build a database at schema v3 (all migrations but the last)
+    /// by running a subset `Migrator` over the embedded set.
+    async fn make_v3_database(path: &Path) {
+        let subset = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Borrowed(
+                &MIGRATOR.migrations[..MIGRATOR.migrations.len() - 1],
+            ),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        let latest = MIGRATOR
+            .iter()
+            .last()
+            .map_or(0, |migration| migration.version);
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("fixture pool");
+        subset.run(&pool).await.expect("apply v3 subset");
+        let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("fixture applied version");
+        assert_eq!(applied, latest - 1, "fixture must stop one version short");
+        pool.close().await;
+    }
+
+    async fn applied_max_version(path: &Path) -> i64 {
+        let options = SqliteConnectOptions::new().filename(path);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("probe pool");
+        let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("probe applied version");
+        pool.close().await;
+        applied
+    }
+
+    fn backup_files(dir: &Path) -> Vec<std::path::PathBuf> {
+        let backups = dir.join("backups");
+        if !backups.is_dir() {
+            return Vec::new();
+        }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&backups)
+            .expect("read backups dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn s42_pending_migration_snapshots_before_migrating() {
+        // Acceptance: v(N-1) fixture + vN binary ⇒ snapshot exists,
+        // migrates.
+        let dir = s42_temp_dir("snapshot");
+        let path = dir.join("strixd.db");
+        make_v3_database(&path).await;
+
+        let store = Store::connect(&path).await.expect("connect migrates");
+        assert_eq!(
+            schema_version(),
+            u32::try_from(latest_schema_version()).expect("latest fits u32")
+        );
+        // v4 object now exists.
+        let assignments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM assignments")
+            .fetch_one(store.pool())
+            .await
+            .expect("assignments table after migration");
+        assert_eq!(assignments, 0);
+        store.pool().close().await;
+
+        let backups = backup_files(&dir);
+        assert_eq!(backups.len(), 1, "exactly one pre-migration snapshot");
+        let bytes = std::fs::read(&backups[0]).expect("read snapshot");
+        assert!(
+            bytes.starts_with(b"SQLite format 3\0"),
+            "snapshot is a sqlite database"
+        );
+        assert_eq!(
+            applied_max_version(&backups[0]).await,
+            latest_schema_version() - 1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn s42_unwritable_backup_dir_aborts_before_migrating() {
+        // Acceptance: unwritable backup dir ⇒ typed startup
+        // failure, DB unchanged.
+        let dir = s42_temp_dir("unwritable");
+        let path = dir.join("strixd.db");
+        make_v3_database(&path).await;
+        // Block snapshot creation: `backups` exists as a file.
+        std::fs::write(dir.join("backups"), b"not a directory").expect("plant blocker");
+
+        let error = Store::connect(&path)
+            .await
+            .expect_err("connect must refuse when the backup cannot be written");
+        assert!(
+            error.to_string().contains("migration backup"),
+            "typed backup error, got: {error}"
+        );
+        assert_eq!(
+            applied_max_version(&path).await,
+            latest_schema_version() - 1,
+            "database must be unchanged (still at fixture version)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn s42_fresh_and_current_databases_take_no_snapshot() {
+        // No applied migrations (fresh) and no pending migrations
+        // (current) both skip the snapshot.
+        let dir = s42_temp_dir("fresh");
+        let path = dir.join("strixd.db");
+        let store = Store::connect(&path).await.expect("fresh connect");
+        store.pool().close().await;
+        assert!(backup_files(&dir).is_empty(), "fresh DB: no snapshot");
+
+        let store = Store::connect(&path).await.expect("second connect");
+        store.pool().close().await;
+        assert!(backup_files(&dir).is_empty(), "current DB: no snapshot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn s42_concurrent_first_opens_do_not_lock() {
+        // Acceptance: 20 concurrent first-opens ⇒ no
+        // `database is locked`.
+        let dir = s42_temp_dir("concurrent");
+        let path = dir.join("strixd.db");
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let path = path.clone();
+            handles.push(tokio::spawn(async move { Store::connect(&path).await }));
+        }
+        for handle in handles {
+            let store = handle
+                .await
+                .expect("join connect task")
+                .expect("concurrent first-open must succeed");
+            store.pool().close().await;
+        }
+        assert_eq!(applied_max_version(&path).await, latest_schema_version());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn s42_probe_reads_version_without_creating() {
+        // Doctor probe: missing file => None and still missing
+        // afterwards; existing current DB => Some(schema_version()) read-only.
+        let dir = s42_temp_dir("probe");
+        let missing = dir.join("strixd.db");
+        assert_eq!(
+            applied_schema_version_at(&missing)
+                .await
+                .expect("probe missing"),
+            None
+        );
+        assert!(!missing.exists(), "probe must not create the database");
+
+        let path = dir.join("live.db");
+        let store = Store::connect(&path).await.expect("connect");
+        store.pool().close().await;
+        assert_eq!(
+            applied_schema_version_at(&path)
+                .await
+                .expect("probe existing"),
+            Some(schema_version())
+        );
+        // Clean-close WAL is absent/empty, so the immutable probe
+        // path must not recreate a non-empty -wal sidecar.
+        let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        assert!(
+            !wal.exists() || std::fs::metadata(&wal).expect("wal stat").len() == 0,
+            "probe must not recreate a non-empty -wal sidecar"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn s42_loose_backup_dir_permissions_abort_before_migrating() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = s42_temp_dir("loose-backups");
+        let path = dir.join("strixd.db");
+        make_v3_database(&path).await;
+        let backups = dir.join("backups");
+        std::fs::create_dir(&backups).expect("create backups dir");
+        std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen backups dir");
+
+        let error = Store::connect(&path)
+            .await
+            .expect_err("loose backups dir must refuse");
+        assert!(
+            error.to_string().contains("group/world accessible"),
+            "typed permissions refusal, got: {error}"
+        );
+        assert_eq!(
+            applied_max_version(&path).await,
+            latest_schema_version() - 1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
