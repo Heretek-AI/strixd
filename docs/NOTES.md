@@ -4961,3 +4961,48 @@ Commands run locally (trimmed):
   with `TimedOut` then EOF) and a handler test (held stream
   tail terminates promptly with an error item under a 150ms
   idle bound).
+
+## S-40 (#61) — key tiers/rotation, stream revalidation, secrets discipline
+
+- Scopes: `KeyScope` in core (`inference` default / `admin`),
+  persisted as `api_keys.scopes` (migration 0006, schema v6;
+  release-policy floor pin bumped in step). Env-minted keys are
+  inference-only unless explicitly minted admin via the API —
+  the migration note for operators: `STRIXD_API_KEYS` keys can
+  no longer reach management routes; use the UI token or a
+  minted admin key.
+- Tiers: `PresentedTier::ApiKeyAdmin` joins the enum
+  (auth-status wire value `api_key_admin`). Admission in
+  `require_auth`: Inference class admits any valid credential;
+  Management/ManagementWrite admit admin-tier only (UI token or
+  admin-scoped key) and answer `403 insufficient_scope` —
+  distinct from `401` for missing/invalid credentials.
+- Key management API (all audited, secrets stripped from audit
+  snapshots): `POST /api/v1/keys` (201, secret once),
+  `GET /api/v1/keys` (fingerprints only),
+  `POST /api/v1/keys/{id}/rotate` (new secret once; old hash
+  invalid immediately → next request `401`; live streams
+  revoked by fingerprint), `DELETE /api/v1/keys/{id}` (row gone
+  + streams revoked). Env-managed keys refuse rotate/delete
+  with `400`; unknown ids `404`. Labels validated (non-empty,
+  no control chars — core `ApiKeyConfig::validate`).
+- UI token: hashed at ingestion in `with_store`
+  (`ui_token_hash` state field); comparisons hash the presented
+  token and compare digests. Plaintext is never retained.
+- Streams: telemetry + slot-logs register store-key
+  fingerprints in `StreamRevocationRegistry`; rotate/delete
+  revoke immediately (`event: revoked` frame, select-woken
+  ≤1 tick), and a 30s ticker revalidates the key row
+  (missing/disabled/rotated → revoked; lookup errors forgive
+  once, revoke at the second consecutive error). Env-key
+  streams register for rotate-style revocation by fingerprint
+  but skip ticker revalidation (no store row).
+- Deferred: login limiter (C-04b) — there is no login/session
+  endpoint to throttle (per-request bearer auth with
+  constant-time compares); revisit only if a cookie/session
+  login surface is added.
+- Tests: tier matrix (authz), keys API end-to-end (scopes,
+  403 vs 401, rotate kills old secret, env refusal, audit
+  secret-strip), registry unit test, telemetry revoke
+  end-to-end test; existing LAN/audit tests updated to
+  admin-scoped credentials where they exercise management.

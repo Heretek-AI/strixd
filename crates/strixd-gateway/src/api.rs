@@ -40,8 +40,8 @@ use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_t
 use strixd_core::{ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
-    AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord, PromptRecord,
-    RouteRecord, Store, StoreError, new_record_id,
+    ApiKeyRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord,
+    PromptRecord, RouteRecord, Store, StoreError, new_record_id,
 };
 
 use super::{GatewayError, GatewayState, SlotBackend, WebAssets, is_loopback_bind};
@@ -126,6 +126,9 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             get(get_benchmark).delete(delete_benchmark),
         )
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/keys", get(list_keys).post(create_key))
+        .route("/api/v1/keys/{id}", delete(delete_key))
+        .route("/api/v1/keys/{id}/rotate", post(rotate_key))
         .route("/api/v1/config/preview", post(config_preview))
         .route("/api/v1/config", put(update_config))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
@@ -966,25 +969,45 @@ async fn doctor(State(state): State<GatewayState>) -> Response {
     Json(report).into_response()
 }
 
-async fn telemetry_stream(State(state): State<GatewayState>) -> Response {
+async fn telemetry_stream(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+) -> Response {
     let interval = state.telemetry_interval;
     let sys_root = state.sysfs_roots.sys.clone();
+    // S-40: streams authenticated with a store API key register
+    // for immediate revocation on rotate/delete; the 30s ticker
+    // revalidates the key row (2-error forgiveness).
+    let (fingerprint, key_id) = match &actor {
+        Some(Extension(info))
+            if matches!(
+                info.tier,
+                crate::authz::PresentedTier::ApiKey | crate::authz::PresentedTier::ApiKeyAdmin
+            ) =>
+        {
+            (info.fingerprint.clone(), info.key_id.clone())
+        }
+        _ => (None, None),
+    };
+    let revoke_rx = fingerprint
+        .as_deref()
+        .map(|fp| state.stream_registry.register(fp));
+    let initial = TelemetryStreamState {
+        sys_root,
+        interval,
+        revoke_rx,
+        finished: false,
+        store: state.store.clone(),
+        key_id,
+        fingerprint,
+        error_count: 0,
+        last_check: Instant::now(),
+    };
     // `read_telemetry` is a short synchronous `sysfs` read per
     // tick; on a host without an AMD card it yields an all-`None`
     // snapshot, never a panic, so the stream simply ticks on.
-    let stream = futures_util::stream::unfold((), move |()| {
-        let sys_root = sys_root.clone();
-        async move {
-            tokio::time::sleep(interval).await;
-            let snapshot = strixd_sysfs::read_telemetry(&sys_root);
-            let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
-            let chunk = Bytes::from(format!("data: {payload}\n\n"));
-            Some((
-                Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(chunk),
-                (),
-            ))
-        }
-    });
+    let stream =
+        futures_util::stream::unfold(initial, |st| async move { pull_telemetry(st).await });
     let mut builder = Response::builder().status(StatusCode::OK);
     if let Some(headers) = builder.headers_mut() {
         headers.insert(
@@ -1002,6 +1025,113 @@ async fn telemetry_stream(State(state): State<GatewayState>) -> Response {
         )
     })
 }
+
+struct TelemetryStreamState {
+    sys_root: PathBuf,
+    interval: Duration,
+    revoke_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    finished: bool,
+    store: Option<Store>,
+    key_id: Option<String>,
+    fingerprint: Option<String>,
+    error_count: u32,
+    last_check: Instant,
+}
+
+/// SSE revocation frame (S-40), yielded once before the stream ends.
+fn revoked_frame() -> Bytes {
+    Bytes::from("event: revoked\ndata: {\"reason\":\"key_revoked\"}\n\n")
+}
+
+async fn pull_telemetry(
+    mut st: TelemetryStreamState,
+) -> Option<(
+    Result<Bytes, Box<dyn std::error::Error + Send + Sync>>,
+    TelemetryStreamState,
+)> {
+    if st.finished {
+        return None;
+    }
+    if let Some(rx) = st.revoke_rx.as_mut()
+        && rx.try_recv().is_ok()
+    {
+        st.finished = true;
+        return Some((Ok(revoked_frame()), st));
+    }
+    if st.last_check.elapsed() >= STREAM_REVALIDATE_INTERVAL
+        && stream_key_revoked(
+            st.store.as_ref(),
+            st.key_id.as_ref(),
+            st.fingerprint.as_ref(),
+            &mut st.error_count,
+        )
+        .await
+    {
+        st.finished = true;
+        return Some((Ok(revoked_frame()), st));
+    }
+    if st.last_check.elapsed() >= STREAM_REVALIDATE_INTERVAL {
+        st.last_check = Instant::now();
+    }
+    // Sleep on the tick, but wake immediately on revocation
+    // (S-40: revoked frame ≤1s after rotate).
+    match &mut st.revoke_rx {
+        Some(rx) => {
+            tokio::select! {
+                biased;
+                revoked = rx => {
+                    if revoked.is_ok() {
+                        st.finished = true;
+                        return Some((Ok(revoked_frame()), st));
+                    }
+                }
+                () = tokio::time::sleep(st.interval) => {}
+            }
+        }
+        None => tokio::time::sleep(st.interval).await,
+    }
+    let snapshot = strixd_sysfs::read_telemetry(&st.sys_root);
+    let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
+    let chunk = Bytes::from(format!("data: {payload}\n\n"));
+    Some((Ok(chunk), st))
+}
+
+/// Revalidate a stream's store key (S-40): `true` when the key
+/// is gone, disabled, or its hash rotated away from the
+/// connected fingerprint. Lookup errors forgive once (revoke
+/// at the second consecutive error).
+async fn stream_key_revoked(
+    store: Option<&Store>,
+    key_id: Option<&String>,
+    fingerprint: Option<&String>,
+    error_count: &mut u32,
+) -> bool {
+    let (Some(store), Some(key_id), Some(fingerprint)) = (store, key_id, fingerprint) else {
+        return false;
+    };
+    match store.get_api_key(key_id).await {
+        Ok(Some(record)) => {
+            *error_count = 0;
+            record.disabled || crate::key_fingerprint(&record.key_hash) != *fingerprint
+        }
+        Ok(None) => true,
+        Err(error) => {
+            *error_count += 1;
+            if *error_count >= 2 {
+                tracing::warn!(
+                    key_id = %key_id,
+                    error = %error,
+                    "stream key revalidation failed twice; revoking stream"
+                );
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+const STREAM_REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
 
 async fn list_slots(State(state): State<GatewayState>) -> Response {
     // S-05 additive envelope: live `Slot`s under `slots`
@@ -1092,11 +1222,30 @@ async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
 /// polls the backend (adapter-funded interval) for new lines until
 /// the client disconnects (stream drop cancels the unfold future).
 /// Unknown slots 404 BEFORE the stream starts.
-async fn slot_logs(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+async fn slot_logs(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    Path(id): Path<String>,
+) -> Response {
     let first = match state.backend.slot_logs(&id).await {
         Ok(lines) => lines,
         Err(error) => return backend_error(&error),
     };
+    // S-40: same revocation registration as the telemetry stream.
+    let (fingerprint, key_id) = match &actor {
+        Some(Extension(info))
+            if matches!(
+                info.tier,
+                crate::authz::PresentedTier::ApiKey | crate::authz::PresentedTier::ApiKeyAdmin
+            ) =>
+        {
+            (info.fingerprint.clone(), info.key_id.clone())
+        }
+        _ => (None, None),
+    };
+    let revoke_rx = fingerprint
+        .as_deref()
+        .map(|fp| state.stream_registry.register(fp));
     let initial = LogStreamState {
         backend: std::sync::Arc::clone(&state.backend),
         slot_id: id,
@@ -1104,6 +1253,12 @@ async fn slot_logs(State(state): State<GatewayState>, Path(id): Path<String>) ->
         pending: std::collections::VecDeque::from(first),
         poll_interval: state.telemetry_interval,
         done: false,
+        revoke_rx,
+        store: state.store.clone(),
+        key_id,
+        fingerprint,
+        error_count: 0,
+        last_check: Instant::now(),
     };
     let stream =
         futures_util::stream::unfold(initial, |state| async move { pull_log_lines(state).await });
@@ -1127,6 +1282,12 @@ struct LogStreamState {
     pending: std::collections::VecDeque<String>,
     poll_interval: Duration,
     done: bool,
+    revoke_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    store: Option<Store>,
+    key_id: Option<String>,
+    fingerprint: Option<String>,
+    error_count: u32,
+    last_check: Instant,
 }
 
 /// One SSE log frame: `data: {"slot_id":...,"line":...}`.
@@ -1149,6 +1310,28 @@ async fn pull_log_lines(
     if state.done {
         return None;
     }
+    // S-40: revocation preempts queued lines; the ticker
+    // revalidates the store key every 30s (2-error forgiveness).
+    if let Some(rx) = state.revoke_rx.as_mut()
+        && rx.try_recv().is_ok()
+    {
+        state.done = true;
+        return Some((Ok(revoked_frame()), state));
+    }
+    if state.last_check.elapsed() >= STREAM_REVALIDATE_INTERVAL {
+        state.last_check = Instant::now();
+        if stream_key_revoked(
+            state.store.as_ref(),
+            state.key_id.as_ref(),
+            state.fingerprint.as_ref(),
+            &mut state.error_count,
+        )
+        .await
+        {
+            state.done = true;
+            return Some((Ok(revoked_frame()), state));
+        }
+    }
     if let Some(line) = state.pending.pop_front() {
         return Some((
             Ok(Bytes::from(log_line_payload(&state.slot_id, &line))),
@@ -1165,8 +1348,23 @@ async fn pull_log_lines(
                 state,
             ));
         }
-        // No new lines (or ring trimmed): emit heartbeat comment.
-        tokio::time::sleep(state.poll_interval).await;
+        // No new lines (or ring trimmed): emit heartbeat comment,
+        // waking immediately if the stream key was revoked.
+        match &mut state.revoke_rx {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    revoked = rx => {
+                        if revoked.is_ok() {
+                            state.done = true;
+                            return Some((Ok(revoked_frame()), state));
+                        }
+                    }
+                    () = tokio::time::sleep(state.poll_interval) => {}
+                }
+            }
+            None => tokio::time::sleep(state.poll_interval).await,
+        }
         return Some((Ok(Bytes::from(": keep-alive\n\n")), state));
     }
     state.done = true;
@@ -1446,6 +1644,260 @@ async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String
         }))
         .into_response(),
         Err(error) => backend_error(&error),
+    }
+}
+
+/// Public JSON shape of one API key record (S-40): never the
+/// hash; `secret` appears only in create/rotate responses.
+fn key_json(record: &ApiKeyRecord, secret: Option<&str>) -> Value {
+    let mut value = json!({
+        "id": record.id,
+        "label": record.label,
+        "scopes": record.scopes,
+        "fingerprint": crate::key_fingerprint(&record.key_hash),
+        "disabled": record.disabled,
+        "created_at_unix_ms": record.created_at_unix_ms,
+    });
+    if let Some(secret) = secret {
+        value["secret"] = json!(secret);
+    }
+    value
+}
+
+/// Audit snapshot minimization for key mutations: the secret
+/// (and any hash) must never reach the audit table.
+fn strip_key_secret(value: &mut Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("secret");
+        object.remove("key_hash");
+    }
+}
+
+fn generate_key_secret() -> String {
+    format!(
+        "{}{}",
+        new_record_id().replace('-', ""),
+        new_record_id().replace('-', "")
+    )
+}
+
+fn env_managed_key_refusal(state: &GatewayState, id: &str) -> Option<Response> {
+    if state.api_keys.iter().any(|key| key.id == id) {
+        Some(bad_request_field(
+            "id",
+            "env-managed keys cannot be modified via the API; change the environment and restart",
+        ))
+    } else {
+        None
+    }
+}
+
+/// `GET /api/v1/keys` (S-40): store-backed key inventory —
+/// labels/scopes/fingerprints only, never hashes or secrets.
+async fn list_keys(State(state): State<GatewayState>) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    match store.list_api_keys().await {
+        Ok(records) => {
+            let mut value = Value::Array(
+                records
+                    .iter()
+                    .map(|record| key_json(record, None))
+                    .collect(),
+            );
+            redact_text_tree(&mut value);
+            redact_config(&mut value);
+            Json(value).into_response()
+        }
+        Err(error) => store_failure(&error),
+    }
+}
+
+/// `POST /api/v1/keys` body (S-40).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateKeyRequest {
+    label: String,
+    #[serde(default)]
+    scopes: Option<String>,
+}
+
+/// `POST /api/v1/keys` (S-40): mint a store-backed key. The
+/// plaintext secret is returned exactly once (201); only its
+/// SHA-256 hash is persisted, and the audit snapshot strips
+/// the secret via `strip_key_secret`.
+async fn create_key(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "key.create",
+        String::new(),
+        None,
+        strip_key_secret,
+        create_key_inner(state, body),
+    )
+    .await
+}
+
+async fn create_key_inner(state: GatewayState, body: Bytes) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let request: CreateKeyRequest = match parse_json_body(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let label = request.label.trim().to_string();
+    if label.is_empty() {
+        return bad_request_field("label", "label must be a non-empty string");
+    }
+    let scopes = match request.scopes.as_deref() {
+        None => strixd_core::KeyScope::Inference,
+        Some(raw) => match strixd_core::KeyScope::parse(raw) {
+            Some(scope) => scope,
+            None => {
+                return bad_request_field("scopes", "scopes must be 'inference' or 'admin'");
+            }
+        },
+    };
+    let secret = generate_key_secret();
+    let record = ApiKeyRecord {
+        id: new_record_id(),
+        label,
+        key_hash: crate::sha256_hex(&secret),
+        created_at_unix_ms: Some(now_ms()),
+        disabled: false,
+        scopes: scopes.as_str().to_string(),
+    };
+    let config = strixd_core::ApiKeyConfig {
+        id: record.id.clone(),
+        label: record.label.clone(),
+        key_hash: record.key_hash.clone(),
+        created_at_unix_ms: record.created_at_unix_ms,
+        disabled: false,
+        scopes,
+    };
+    if let Err(error) = config.validate() {
+        let message = redact_log_line(&error.to_string());
+        return bad_request_field("label", &message);
+    }
+    match store.insert_api_key(&record).await {
+        Ok(_) => (StatusCode::CREATED, Json(key_json(&record, Some(&secret)))).into_response(),
+        Err(error) => store_failure(&error),
+    }
+}
+
+/// `POST /api/v1/keys/{id}/rotate` (S-40): regenerate the
+/// secret in place. The old hash stops authenticating
+/// immediately (next request `401`) and every live stream
+/// authenticated with it is revoked (≤1s). Env-managed keys
+/// cannot rotate (`400`); unknown ids `404`.
+async fn rotate_key(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "key.rotate",
+        id.clone(),
+        None,
+        strip_key_secret,
+        rotate_key_inner(state, id),
+    )
+    .await
+}
+
+async fn rotate_key_inner(state: GatewayState, id: String) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let mut record = match store.get_api_key(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            if let Some(response) = env_managed_key_refusal(&state, &id) {
+                return response;
+            }
+            return not_found(&format!("api key {id} not found"));
+        }
+        Err(error) => return store_failure(&error),
+    };
+    let old_fingerprint = crate::key_fingerprint(&record.key_hash);
+    let secret = generate_key_secret();
+    record.key_hash = crate::sha256_hex(&secret);
+    match store.update_api_key(&record).await {
+        Ok(true) => {
+            state.stream_registry.revoke(&old_fingerprint);
+            Json(key_json(&record, Some(&secret))).into_response()
+        }
+        Ok(false) => not_found(&format!("api key {id} not found")),
+        Err(error) => store_failure(&error),
+    }
+}
+
+/// `DELETE /api/v1/keys/{id}` (S-40): delete a store-backed
+/// key and revoke its live streams. Env-managed keys refuse
+/// (`400`); unknown ids `404`.
+async fn delete_key(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let before = match &state.store {
+        Some(store) => match store.get_api_key(&id).await {
+            Ok(Some(record)) => Some(key_json(&record, None)),
+            _ => None,
+        },
+        None => None,
+    };
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "key.delete",
+        id.clone(),
+        before,
+        strip_key_secret,
+        delete_key_inner(state, id),
+    )
+    .await
+}
+
+async fn delete_key_inner(state: GatewayState, id: String) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let record = match store.get_api_key(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            if let Some(response) = env_managed_key_refusal(&state, &id) {
+                return response;
+            }
+            return not_found(&format!("api key {id} not found"));
+        }
+        Err(error) => return store_failure(&error),
+    };
+    match store.delete_api_key(&id).await {
+        Ok(true) => {
+            state
+                .stream_registry
+                .revoke(&crate::key_fingerprint(&record.key_hash));
+            Json(json!({ "id": id, "deleted": true })).into_response()
+        }
+        Ok(false) => not_found(&format!("api key {id} not found")),
+        Err(error) => store_failure(&error),
     }
 }
 

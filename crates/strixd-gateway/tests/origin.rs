@@ -29,9 +29,14 @@ fn allowlist(value: &str) -> OriginPolicy {
 }
 
 fn lan_state(policy: OriginPolicy) -> GatewayState {
+    // S-40: env keys are inference-scoped by default; these
+    // tests exercise Origin behaviour on management routes, so
+    // mint the env key as admin-scoped.
+    let mut keys = api_keys_from_plaintext(&["secret".to_string()]);
+    keys[0].scopes = strixd_core::KeyScope::Admin;
     GatewayState::new(
         vec![test_route("test-model")],
-        api_keys_from_plaintext(&["secret".to_string()]),
+        keys,
         None,
         "0.0.0.0:0".parse().expect("wildcard bind"),
         Arc::new(UnavailableBackend),

@@ -12,21 +12,16 @@
 //! entry) has no counterpart, so a new route cannot ship
 //! unclassified.
 //!
-//! Credential requirement today is deliberately one-bit and
-//! EXACTLY preserves the pre-S-08 behavior:
+//! Credential requirement (S-40 tiers consume the S-08 split):
 //!
 //! * `Public` — never requires a credential (loopback or LAN).
-//! * `Inference`, `Management`, `ManagementWrite` — on a loopback
-//!   bind every request passes; on a non-loopback bind a valid
-//!   bearer credential is required (in-memory API key, store-backed
-//!   API key, or the UI token presented as a bearer credential).
-//!
-//! The `Management` / `ManagementWrite` split is
-//! classification-only groundwork for S-40 (credential tiers and
-//! rotation): mutating management routes are already labelled
-//! `ManagementWrite`, but S-08 does NOT implement tiers — a valid
-//! `Inference`-tier credential today still satisfies any
-//! non-`Public` class. S-40 consumes this split.
+//! * Loopback binds pass every class without a credential.
+//! * On a non-loopback bind: `Inference` class admits any valid
+//!   bearer credential (in-memory/store API key, UI token);
+//!   `Management`/`ManagementWrite` admit only admin-tier
+//!   credentials (UI token or an `admin`-scoped API key) and
+//!   answer `403` for inference-scoped keys, `401` when no valid
+//!   credential is presented at all.
 //!
 //! # Method sensitivity and the `HEAD`/`OPTIONS` audit
 //!
@@ -73,13 +68,11 @@
 
 use axum::http::Method;
 
-/// Authorization class of a gateway route (S-08).
+/// Authorization class of a gateway route (S-08; tiers in S-40).
 ///
 /// Ordered by increasing restrictiveness for documentation
-/// purposes only: today the credential requirement is one-bit
-/// (`Public` open, everything else credential-gated on LAN
-/// binds — see the module docs). The `ManagementWrite` split is
-/// groundwork for the S-40 tiers, not an S-08 behavior change.
+/// purposes. Admission by presented tier is defined in the
+/// module docs (inference-scoped keys stop at `Inference`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RouteClass {
     /// No credential ever required (`/healthz`, SPA fallback,
@@ -204,6 +197,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/slots/{id}/logs",
             "/api/v1/recipes",
             "/api/v1/recipes/{id}/fit",
+            "/api/v1/keys",
             "/api/v1/runners",
             "/api/v1/routes",
             "/api/v1/routes/{alias}",
@@ -239,7 +233,13 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Post,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/routes", "/api/v1/downloads", "/api/v1/chats"],
+        patterns: &[
+            "/api/v1/routes",
+            "/api/v1/downloads",
+            "/api/v1/chats",
+            "/api/v1/keys",
+            "/api/v1/keys/{id}/rotate",
+        ],
     },
     RouteRun {
         method: MethodTag::Put,
@@ -249,7 +249,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Delete,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}"],
+        patterns: &["/api/v1/chats/{id}", "/api/v1/keys/{id}"],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -371,9 +371,12 @@ pub enum PresentedTier {
     /// No credential presented, an invalid credential, or a
     /// credential-store lookup failure (fail-closed).
     Unauthenticated,
-    /// Presented credential matched an API key (in-memory or
-    /// store-backed).
+    /// Presented credential matched an inference-scoped API key
+    /// (in-memory or store-backed) (S-40).
     ApiKey,
+    /// Presented credential matched an admin-scoped API key
+    /// (S-40): management-tier privileges like the UI token.
+    ApiKeyAdmin,
     /// Presented credential matched the UI token.
     UiToken,
 }
@@ -386,30 +389,40 @@ impl PresentedTier {
             Self::Loopback => "loopback",
             Self::Unauthenticated => "unauthenticated",
             Self::ApiKey => "api_key",
+            Self::ApiKeyAdmin => "api_key_admin",
             Self::UiToken => "ui_token",
         }
     }
 }
 
-/// Maps validation outcomes to a [`PresentedTier`].
+/// Maps validation outcomes to a [`PresentedTier`] (S-40:
+/// `api_key_scope` is the matched key's scope, `None` when no
+/// API key matched).
 ///
 /// Precedence: loopback bypass first (a presented credential is
-/// not consulted on a loopback bind), then `ApiKey` over
-/// `UiToken` when the same presented string matches both.
+/// not consulted on a loopback bind), then API key (admin
+/// scope → `ApiKeyAdmin`, otherwise `ApiKey`) over `UiToken`
+/// when the same presented string matches both.
 #[must_use]
 pub const fn presented_tier_for(
     bind_loopback: bool,
-    api_key_valid: bool,
+    api_key_scope: Option<strixd_core::KeyScope>,
     ui_token_valid: bool,
 ) -> PresentedTier {
     if bind_loopback {
         PresentedTier::Loopback
-    } else if api_key_valid {
-        PresentedTier::ApiKey
-    } else if ui_token_valid {
-        PresentedTier::UiToken
     } else {
-        PresentedTier::Unauthenticated
+        match api_key_scope {
+            Some(strixd_core::KeyScope::Admin) => PresentedTier::ApiKeyAdmin,
+            Some(strixd_core::KeyScope::Inference) => PresentedTier::ApiKey,
+            None => {
+                if ui_token_valid {
+                    PresentedTier::UiToken
+                } else {
+                    PresentedTier::Unauthenticated
+                }
+            }
+        }
     }
 }
 
@@ -436,8 +449,11 @@ pub struct ActorInfo {
     /// Credential tier label (see [`PresentedTier`]).
     pub tier: PresentedTier,
     /// First 8 hex chars of the matched stored API-key hash;
-    /// `None` for every non-`ApiKey` tier.
+    /// `None` for every non-API-key tier.
     pub fingerprint: Option<String>,
+    /// Id of the matched API key (S-40 stream revalidation);
+    /// `None` for non-API-key tiers and legacy constructions.
+    pub key_id: Option<String>,
 }
 
 impl ActorInfo {
@@ -445,7 +461,18 @@ impl ActorInfo {
     /// fingerprint.
     #[must_use]
     pub const fn new(tier: PresentedTier, fingerprint: Option<String>) -> Self {
-        Self { tier, fingerprint }
+        Self {
+            tier,
+            fingerprint,
+            key_id: None,
+        }
+    }
+
+    /// Attaches the matched API key's id (S-40).
+    #[must_use]
+    pub fn with_key_id(mut self, key_id: Option<String>) -> Self {
+        self.key_id = key_id;
+        self
     }
 
     /// The no-credential actor (Public pass on a non-loopback
@@ -456,6 +483,7 @@ impl ActorInfo {
         Self {
             tier: PresentedTier::Unauthenticated,
             fingerprint: None,
+            key_id: None,
         }
     }
 
@@ -471,6 +499,12 @@ impl ActorInfo {
                     format!("api_key:{fingerprint}")
                 }
                 _ => "api_key".to_string(),
+            },
+            PresentedTier::ApiKeyAdmin => match &self.fingerprint {
+                Some(fingerprint) if !fingerprint.is_empty() => {
+                    format!("api_key_admin:{fingerprint}")
+                }
+                _ => "api_key_admin".to_string(),
             },
         }
     }
@@ -669,30 +703,42 @@ mod tests {
         // Loopback precedence: presented credentials are not
         // consulted on a loopback bind.
         assert_eq!(
-            presented_tier_for(true, false, false),
+            presented_tier_for(true, None, false),
             PresentedTier::Loopback
         );
         assert_eq!(
-            presented_tier_for(true, true, true),
+            presented_tier_for(true, Some(strixd_core::KeyScope::Admin), true),
             PresentedTier::Loopback
         );
         assert_eq!(
-            presented_tier_for(false, false, false),
+            presented_tier_for(false, None, false),
             PresentedTier::Unauthenticated
         );
         assert_eq!(
-            presented_tier_for(false, true, false),
+            presented_tier_for(false, Some(strixd_core::KeyScope::Inference), false),
             PresentedTier::ApiKey
         );
         assert_eq!(
-            presented_tier_for(false, false, true),
+            presented_tier_for(false, Some(strixd_core::KeyScope::Admin), false),
+            PresentedTier::ApiKeyAdmin
+        );
+        assert_eq!(
+            presented_tier_for(false, None, true),
             PresentedTier::UiToken
         );
         // Same string matching both: API key wins (documented).
-        assert_eq!(presented_tier_for(false, true, true), PresentedTier::ApiKey);
+        assert_eq!(
+            presented_tier_for(false, Some(strixd_core::KeyScope::Inference), true),
+            PresentedTier::ApiKey
+        );
+        assert_eq!(
+            presented_tier_for(false, Some(strixd_core::KeyScope::Admin), true),
+            PresentedTier::ApiKeyAdmin
+        );
         assert_eq!(PresentedTier::Loopback.as_str(), "loopback");
         assert_eq!(PresentedTier::Unauthenticated.as_str(), "unauthenticated");
         assert_eq!(PresentedTier::ApiKey.as_str(), "api_key");
+        assert_eq!(PresentedTier::ApiKeyAdmin.as_str(), "api_key_admin");
         assert_eq!(PresentedTier::UiToken.as_str(), "ui_token");
     }
 

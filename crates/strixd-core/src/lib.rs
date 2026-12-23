@@ -2263,6 +2263,36 @@ impl Route {
     }
 }
 
+/// Credential scope of a bearer API key (S-40): `Inference`
+/// keys reach only the `/v1/*` inference surface; `Admin`
+/// keys also reach the management API (like the UI token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyScope {
+    #[default]
+    Inference,
+    Admin,
+}
+
+impl KeyScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inference => "inference",
+            Self::Admin => "admin",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inference" => Some(Self::Inference),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+}
+
 /// One managed bearer credential for the `/v1/*` gateway. `key_hash` is the
 /// lowercase hex `SHA-256` digest of the bearer key, never the plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2275,6 +2305,10 @@ pub struct ApiKeyConfig {
     pub created_at_unix_ms: Option<i64>,
     #[serde(default)]
     pub disabled: bool,
+    /// Credential scope (S-40); absent = `Inference` (env keys
+    /// are inference-only unless explicitly minted admin).
+    #[serde(default)]
+    pub scopes: KeyScope,
 }
 
 impl ApiKeyConfig {
@@ -2284,6 +2318,12 @@ impl ApiKeyConfig {
             return Err(validation(
                 "api key id must be a non-empty string without whitespace".to_string(),
             ));
+        }
+        if self.label.chars().any(char::is_control) {
+            return Err(validation(format!(
+                "api key {} label must not contain control characters",
+                self.id
+            )));
         }
         if !is_sha256_hex(&self.key_hash) {
             return Err(validation(format!(
@@ -3654,6 +3694,7 @@ sha256 = "{sha}"
             key_hash: sample_sha256(),
             created_at_unix_ms: Some(1_700_000_000_000),
             disabled: false,
+            scopes: KeyScope::Inference,
         };
         assert!(api_key.validate().is_ok());
         api_key.key_hash = "plaintext-secret".to_string();

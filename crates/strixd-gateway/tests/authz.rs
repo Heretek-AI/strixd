@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use strixd_core::{ApiKeyConfig, Route};
 use strixd_gateway::{GatewayState, SlotBackend, UnavailableBackend, api_keys_from_plaintext};
 use tokio::net::TcpListener;
@@ -230,5 +230,228 @@ async fn loopback_behavior_unchanged() {
             .expect("loopback request");
         assert_eq!(response.status().as_u16(), 200, "GET {path} on loopback");
     }
+    handle.abort();
+}
+
+async fn keys_api_setup() -> (String, tokio::task::JoinHandle<()>, strixd_store::Store) {
+    let store = strixd_store::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let audit_store = store.clone();
+    let state = GatewayState::with_store(
+        vec![test_route("test-model")],
+        api_keys_from_plaintext(&["env-secret".to_string()]),
+        Some("ui-secret".to_string()),
+        "0.0.0.0:0".parse().expect("wildcard bind"),
+        Arc::new(UnavailableBackend),
+        Some(store),
+    )
+    .expect("valid LAN state");
+    let (base, handle) = spawn_gateway(state).await;
+    (base, handle, audit_store)
+}
+
+async fn create_inference_key(client: &reqwest::Client, base: &str) -> (String, String) {
+    let created = client
+        .post(format!("{base}/api/v1/keys"))
+        .bearer_auth("ui-secret")
+        .json(&json!({"label": "ci", "scopes": "inference"}))
+        .send()
+        .await
+        .expect("create key");
+    assert_eq!(created.status().as_u16(), 201);
+    let created: Value = created.json().await.expect("create json");
+    (
+        created["id"].as_str().expect("key id").to_string(),
+        created["secret"].as_str().expect("secret once").to_string(),
+    )
+}
+
+#[tokio::test]
+async fn keys_api_scopes_admit_inference_only() {
+    // S-40: inference-scoped keys (minted or env) admit /v1/*
+    // but 403 on management; list never exposes secrets.
+    let (base, handle, _audit_store) = keys_api_setup().await;
+    let client = reqwest::Client::new();
+    let (_key_id, secret) = create_inference_key(&client, &base).await;
+
+    for token in [&secret, &"env-secret".to_string()] {
+        let denied = client
+            .get(format!("{base}/api/v1/slots"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("slots list");
+        assert_eq!(denied.status().as_u16(), 403, "inference key on management");
+        let body: Value = denied.json().await.expect("403 json");
+        assert_eq!(body["error"]["code"], "insufficient_scope");
+    }
+
+    // Inference key admits chat (UnavailableBackend 503, not 401/403).
+    let chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&secret)
+        .json(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(
+        chat.status().as_u16(),
+        503,
+        "admitted past authz to backend"
+    );
+
+    let list = client
+        .get(format!("{base}/api/v1/keys"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .expect("list keys");
+    assert_eq!(list.status().as_u16(), 200);
+    let list: Value = list.json().await.expect("list json");
+    assert_eq!(list.as_array().expect("array").len(), 1);
+    assert!(
+        list[0].get("secret").is_none(),
+        "list must not carry secret"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn keys_api_rotate_kills_old_secret_and_strips_audit() {
+    // S-40: rotate returns a new secret once; the old secret is
+    // 401 immediately; env keys refuse rotation; audit rows
+    // never carry either secret.
+    let (base, handle, audit_store) = keys_api_setup().await;
+    let client = reqwest::Client::new();
+    let (key_id, secret) = create_inference_key(&client, &base).await;
+
+    let rotated = client
+        .post(format!("{base}/api/v1/keys/{key_id}/rotate"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .expect("rotate key");
+    assert_eq!(rotated.status().as_u16(), 200);
+    let rotated: Value = rotated.json().await.expect("rotate json");
+    let new_secret = rotated["secret"].as_str().expect("new secret").to_string();
+    assert_ne!(new_secret, secret);
+
+    let old_after = client
+        .get(format!("{base}/api/v1/slots"))
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .expect("old secret request");
+    assert_eq!(
+        old_after.status().as_u16(),
+        401,
+        "rotated-away secret is invalid"
+    );
+
+    let env_rotate = client
+        .post(format!("{base}/api/v1/keys/env-1/rotate"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .expect("rotate env key");
+    assert_eq!(env_rotate.status().as_u16(), 400);
+
+    let bad_scope = client
+        .post(format!("{base}/api/v1/keys"))
+        .bearer_auth("ui-secret")
+        .json(&json!({"label": "x", "scopes": "root"}))
+        .send()
+        .await
+        .expect("create bad scope");
+    assert_eq!(bad_scope.status().as_u16(), 400);
+
+    let bad_label = client
+        .post(format!("{base}/api/v1/keys"))
+        .bearer_auth("ui-secret")
+        .json(&json!({"label": "bad\u{1}label"}))
+        .send()
+        .await
+        .expect("create bad label");
+    assert_eq!(bad_label.status().as_u16(), 400);
+
+    let rows = audit_store
+        .list_audit(None, None, None, 50)
+        .await
+        .expect("audit rows");
+    let debug = format!("{rows:?}");
+    assert!(
+        !debug.contains(&secret),
+        "audit must never carry the secret"
+    );
+    assert!(
+        !debug.contains(&new_secret),
+        "audit must never carry the new secret"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn telemetry_stream_receives_revoked_frame_on_rotate() {
+    // S-40 acceptance: an open SSE stream authenticated with a
+    // store key receives `event: revoked` promptly after the
+    // key rotates, then the stream ends.
+    use futures_util::StreamExt;
+    let (base, handle, _audit_store) = keys_api_setup().await;
+    let client = reqwest::Client::new();
+
+    let created = client
+        .post(format!("{base}/api/v1/keys"))
+        .bearer_auth("ui-secret")
+        .json(&json!({"label": "streamer", "scopes": "admin"}))
+        .send()
+        .await
+        .expect("create admin key");
+    assert_eq!(created.status().as_u16(), 201);
+    let created: Value = created.json().await.expect("create json");
+    let key_id = created["id"].as_str().expect("key id").to_string();
+    let secret = created["secret"].as_str().expect("secret").to_string();
+
+    let mut stream = client
+        .get(format!("{base}/api/v1/telemetry/stream"))
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .expect("telemetry stream request")
+        .bytes_stream();
+    // First telemetry frame proves the stream is live.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("first frame prompt")
+        .expect("first frame present")
+        .expect("first frame ok");
+    assert!(
+        String::from_utf8_lossy(&first).contains("data:"),
+        "{first:?}"
+    );
+
+    let rotated = client
+        .post(format!("{base}/api/v1/keys/{key_id}/rotate"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .expect("rotate key");
+    assert_eq!(rotated.status().as_u16(), 200);
+
+    // Revoked frame arrives promptly (select wakes the tick).
+    let revoked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut saw_revoked = false;
+        while let Some(item) = stream.next().await {
+            let chunk = item.expect("stream chunk");
+            if String::from_utf8_lossy(&chunk).contains("event: revoked") {
+                saw_revoked = true;
+                break;
+            }
+        }
+        saw_revoked
+    })
+    .await
+    .expect("revoked frame must arrive promptly after rotate");
+    assert!(revoked, "stream must yield event: revoked after rotate");
     handle.abort();
 }

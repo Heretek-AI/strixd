@@ -149,9 +149,11 @@ async fn lan_api_key_actor_is_fingerprint_prefix_only() {
     let expected_fingerprint: String = sha256_hex(presented_key).chars().take(8).collect();
     let store = Store::connect_memory().await.expect("memory store");
     let audit_store = store.clone();
+    let mut keys = api_keys_from_plaintext(&[presented_key.to_string()]);
+    keys[0].scopes = strixd_core::KeyScope::Admin;
     let state = GatewayState::with_store(
         Vec::new(),
-        api_keys_from_plaintext(&[presented_key.to_string()]),
+        keys,
         None,
         "0.0.0.0:8080".parse().expect("bind"),
         Arc::new(MockBackend::empty()),
@@ -187,7 +189,7 @@ async fn lan_api_key_actor_is_fingerprint_prefix_only() {
         .expect("list audit");
     assert_eq!(rows.len(), 1);
     let actor = &rows[0].actor;
-    assert_eq!(actor, &format!("api_key:{expected_fingerprint}"));
+    assert_eq!(actor, &format!("api_key_admin:{expected_fingerprint}"));
     assert!(
         !actor.contains(presented_key),
         "actor must never carry the plaintext key: {actor}"
@@ -419,6 +421,7 @@ async fn store_key_matching_ui_token_records_api_key_actor() {
             key_hash: sha256_hex(shared_secret),
             created_at_unix_ms: Some(1_700_000_000_000),
             disabled: false,
+            scopes: "admin".to_string(),
         })
         .await
         .expect("insert store key");
@@ -450,7 +453,7 @@ async fn store_key_matching_ui_token_records_api_key_actor() {
         .json()
         .await
         .expect("status json");
-    assert_eq!(status["presented_tier"], "api_key");
+    assert_eq!(status["presented_tier"], "api_key_admin");
     assert_eq!(status["auth_required"], true);
     let rows = audit_store
         .list_audit(None, Some("slot.unload"), None, 10)
@@ -459,8 +462,8 @@ async fn store_key_matching_ui_token_records_api_key_actor() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].actor,
-        format!("api_key:{expected_fingerprint}"),
-        "store-key + UI-token both-match must record the api_key tier"
+        format!("api_key_admin:{expected_fingerprint}"),
+        "store-key + UI-token both-match must record the api_key_admin tier"
     );
     handle.abort();
 }

@@ -42,7 +42,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    5
+    6
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -147,6 +147,10 @@ pub struct ApiKeyRecord {
     pub key_hash: String,
     pub created_at_unix_ms: Option<i64>,
     pub disabled: bool,
+    /// Credential scope text (S-40): `inference` (default) or
+    /// `admin`; the DB CHECK constrains values, the gateway
+    /// parses fail-closed to inference.
+    pub scopes: String,
 }
 
 /// One persisted chat conversation bound to a `Route` or a `Recipe`.
@@ -1254,14 +1258,15 @@ impl Store {
     /// Inserts an API key record (hash only) and returns it.
     pub async fn insert_api_key(&self, record: &ApiKeyRecord) -> Result<ApiKeyRecord, StoreError> {
         sqlx::query(
-            "INSERT INTO api_keys (id, label, key_hash, created_at_unix_ms, disabled) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO api_keys (id, label, key_hash, created_at_unix_ms, disabled, scopes) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.label)
         .bind(&record.key_hash)
         .bind(record.created_at_unix_ms)
         .bind(record.disabled)
+        .bind(&record.scopes)
         .execute(&self.pool)
         .await?;
         Ok(record.clone())
@@ -1270,7 +1275,7 @@ impl Store {
     /// Fetches one API key by id, if present.
     pub async fn get_api_key(&self, id: &str) -> Result<Option<ApiKeyRecord>, StoreError> {
         let record = sqlx::query_as::<_, ApiKeyRecord>(
-            "SELECT id, label, key_hash, created_at_unix_ms, disabled \
+            "SELECT id, label, key_hash, created_at_unix_ms, disabled, scopes \
              FROM api_keys WHERE id = ?",
         )
         .bind(id)
@@ -1285,7 +1290,7 @@ impl Store {
         key_hash: &str,
     ) -> Result<Option<ApiKeyRecord>, StoreError> {
         let record = sqlx::query_as::<_, ApiKeyRecord>(
-            "SELECT id, label, key_hash, created_at_unix_ms, disabled \
+            "SELECT id, label, key_hash, created_at_unix_ms, disabled, scopes \
              FROM api_keys WHERE key_hash = ?",
         )
         .bind(key_hash)
@@ -1297,7 +1302,7 @@ impl Store {
     /// Lists all API key records oldest-first.
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRecord>, StoreError> {
         let records = sqlx::query_as::<_, ApiKeyRecord>(
-            "SELECT id, label, key_hash, created_at_unix_ms, disabled \
+            "SELECT id, label, key_hash, created_at_unix_ms, disabled, scopes \
              FROM api_keys ORDER BY created_at_unix_ms ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -1309,12 +1314,13 @@ impl Store {
     pub async fn update_api_key(&self, record: &ApiKeyRecord) -> Result<bool, StoreError> {
         let result = sqlx::query(
             "UPDATE api_keys SET label = ?, key_hash = ?, \
-             created_at_unix_ms = ?, disabled = ? WHERE id = ?",
+             created_at_unix_ms = ?, disabled = ?, scopes = ? WHERE id = ?",
         )
         .bind(&record.label)
         .bind(&record.key_hash)
         .bind(record.created_at_unix_ms)
         .bind(record.disabled)
+        .bind(&record.scopes)
         .bind(&record.id)
         .execute(&self.pool)
         .await?;
@@ -1899,6 +1905,7 @@ mod tests {
             key_hash: sample_sha256(),
             created_at_unix_ms: Some(1_700_000_000_000),
             disabled: false,
+            scopes: "inference".to_string(),
         }
     }
 
@@ -1953,9 +1960,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0005 (assignment max_inflight, S-30) is the
-        // latest embedded migration.
-        assert_eq!(schema_version(), 5);
+        // Migration 0006 (api key scopes, S-40) is the latest
+        // embedded migration.
+        assert_eq!(schema_version(), 6);
     }
 
     #[test]
