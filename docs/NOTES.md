@@ -4290,6 +4290,55 @@ same script+pins to strixd-runners/strixd-recipes CI, pointer
 `docs/adr/README.md` files there, and the AGENTS.md drift
 rule in all three repos.
 
+## S-58 (#77) — Assignment+Tune design spike (ADR-0005, Proposed)
+
+GATE: S-25/S-26/S-27 are blocked pending the Depth-0/user
+decision on ADR-0005; no implementation of Q1–Q8 ahead of it.
+
+DESIGN SPIKE ONLY — zero code changed (no `.rs`/`.ts`/`.py`
+behavior change; `GLOSSARY.md` byte-identical, drift pin intact).
+Produced `docs/adr/0005-assignment-and-tune-ownership.md`
+(Proposed, not Accepted — acceptance is the Depth-0/user
+decision the ADR is written for), its index row in
+`docs/adr/README.md`, and this entry. The glossary amendment is
+presented *inside* the ADR (§4, exact proposed text) rather
+than applied to `GLOSSARY.md`: interpretation flagged here per
+the spike brief — proposal-only means the file stays untouched
+this PR, the pinned hash in `scripts/check-drift.py` stands,
+and the diff lands (×3 repos, pin updated in lockstep) only on
+acceptance. Hal0 evidence was re-read at the pinned tree
+(`docs/adr/0029-profile-centric-config.md` ownership table +
+refusal-enforced separation in `config/schema.py`;
+`docs/adr/0045-slots-carry-a-sparse-tune-override-table.md`
+sparse overrides + `tune_effective`); every strixd claim cites
+verified `file:line` in the ADR. Recommendations: adopt
+Assignment+Tune nouns and slim Recipe to file facts (Q2 table);
+Route replaced by Assignment binding — `recipe_ids[0]`→
+Assignment, `[1..]` deprecated-ignored (Q3, the S-34 answer);
+4-layer argv with save+launch screening and preview==launch
+(Q5); `strixd.tune.v1` + `catalog.v2` sketch for recipes#9/S-26
+(Q6); additive 4-phase migration, assignments migration 0004
+before S-37's 0005 (Q7). Six open questions listed in the ADR
+for Depth-0/user (sentinel home, tune engine constraint,
+override granularity, `/v1/models` identity, catalog embedding,
+toggle names). Gate: `check-drift --all`, scripts unittest,
+cargo test — see commit report.
+
+**Acceptance (2026-12-22, user decision via Depth-0):**
+ADR-0005 flipped Proposed → Accepted with all six open
+questions resolved to the ADR recommendations (sentinel home
+= Tune; `Tune.engine` nullable-any; `extra_args` override =
+replace-whole-vector; `/v1/models` identity = Assignment
+name; `tunes[]` embedded in `catalog.v2`; reserved toggle
+names `vision`/`speculation`/`enable_thinking` adopted now,
+semantics per-Engine in S-26/S-27). The §4 glossary diff is
+applied verbatim to `GLOSSARY.md` (Recipe slimmed; Tune and
+Assignment added; Route → one Assignment; Slot unchanged)
+and the drift pin in `scripts/check-drift.py` updated in
+lockstep (`ce55f6f1…c04e`); sibling repos receive identical
+text via their leads (Depth-0 relay; not edited here). S-25,
+S-26, and S-27 are unblocked.
+
 **WAIVER GRANTED (user decision 2026-12-21, relayed via
 Depth-0):** the literal acceptance criterion "upstream
 `redaction_shapes.json` corpus passes" is waived for S-11

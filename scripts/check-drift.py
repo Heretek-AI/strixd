@@ -44,7 +44,7 @@ from pathlib import Path
 # Canonical GLOSSARY.md SHA-256 (all three repos carry the same
 # pinned value; update in lockstep on any glossary change).
 PINNED_GLOSSARY_SHA256 = (
-    "4b06c5fe983492072d3d1aa0b25afdd8e52a359f0c9a1edb211184aa7a4b613d"
+    "ce55f6f172c8dcb5ce7a56b58753472d5aad4bfc40e8d1f515e3c903daf5c04e"
 )
 
 # The Engine kebab-case set, mirrored in strixd-core (Rust
