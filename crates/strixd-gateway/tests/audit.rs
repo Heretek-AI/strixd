@@ -30,6 +30,9 @@ fn sample_slot(id: &str, pinned: bool) -> Slot {
         pid: None,
         last_used_at_unix_ms: 1_700_000_000_000,
         stalled: false,
+        requests_served: 0,
+        requests_failed: 0,
+        last_ttft_ms: None,
     }
 }
 

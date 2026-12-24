@@ -123,6 +123,9 @@ enum Command {
         /// Maximum completion tokens to request.
         #[arg(long = "max-tokens", default_value_t = 64)]
         max_tokens: u32,
+        /// Repetitions to run; medians are posted (S-37).
+        #[arg(long, default_value_t = 1)]
+        reps: u32,
     },
 }
 
@@ -387,6 +390,13 @@ fn print_json(value: &Value) -> Result<()> {
 /// Estimated output tokens: total generated characters / 4
 /// (ceil). A heuristic only — documented as such wherever the
 /// resulting tokens/second figures are printed or stored.
+/// Token counts are small (bounded by `max_tokens`); the cast
+/// precision lint does not apply at bench scale.
+#[allow(clippy::cast_precision_loss)]
+fn tokens_as_f64(tokens: usize) -> f64 {
+    tokens as f64
+}
+
 fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
@@ -423,24 +433,52 @@ fn sse_line_content_delta(line: &str) -> Option<String> {
 }
 
 #[allow(clippy::cast_precision_loss)] // token counts are small; the cast is for tok/s display math
-async fn run_bench(
+struct BenchRep {
+    ttft_ms: f64,
+    total_ms: f64,
+    est_tokens: usize,
+    decode_tok_s: f64,
+}
+
+/// Sorted median of finite samples; `None` for empty input.
+fn median(samples: &[f64]) -> Option<f64> {
+    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some(f64::midpoint(sorted[mid - 1], sorted[mid]))
+    }
+}
+
+/// One streaming bench repetition (S-37): TTFT uses the CLI
+/// definition (first complete SSE line carrying content delta);
+/// raw bytes accumulate across chunks (multibyte splits safe).
+async fn bench_once(
     api: &ApiClient,
-    alias: &str,
-    prompt: Option<String>,
-    engine: Option<String>,
-    max_tokens: u32,
-) -> Result<()> {
-    let prompt = prompt.unwrap_or_else(|| "Hello, bench! Reply briefly.".to_string());
-    let payload = json!({
-        "model": alias,
-        "stream": true,
-        "max_tokens": max_tokens,
-        "messages": [{ "role": "user", "content": prompt }],
-    });
+    payload: &Value,
+    sys_root: &std::path::Path,
+) -> Result<(BenchRep, Option<u64>, Option<u64>)> {
     let request = api
         .request(reqwest::Method::POST, "/v1/chat/completions")
-        .json(&payload);
+        .json(payload);
     let started = Instant::now();
+    let mut peak_gtt: Option<u64> = None;
+    let mut peak_vram: Option<u64> = None;
+    let sample_peaks = |peak_gtt: &mut Option<u64>, peak_vram: &mut Option<u64>| {
+        let snap = strixd_sysfs::read_telemetry(sys_root);
+        if let Some(v) = snap.gtt_used_bytes {
+            *peak_gtt = Some(peak_gtt.map_or(v, |p| p.max(v)));
+        }
+        if let Some(v) = snap.vram_used_bytes {
+            *peak_vram = Some(peak_vram.map_or(v, |p| p.max(v)));
+        }
+    };
+    sample_peaks(&mut peak_gtt, &mut peak_vram);
     let response = request.send().await?;
     let status = response.status();
     if !status.is_success() {
@@ -448,11 +486,6 @@ async fn run_bench(
         bail!("bench chat request failed ({status}): {text}");
     }
     let mut stream = response.bytes_stream();
-    // Raw bytes accumulate across chunks (a multibyte character may
-    // split at a chunk boundary — per-chunk lossy decoding would
-    // corrupt it); decode once at the end. TTFT stamps when the
-    // first COMPLETE SSE line carrying nonempty delta content
-    // arrives (role-only/heartbeat events do not count).
     let mut raw_bytes: Vec<u8> = Vec::new();
     let mut ttft_ms: Option<f64> = None;
     while let Some(chunk) = stream.next().await {
@@ -467,6 +500,7 @@ async fn run_bench(
                 ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
             }
         }
+        sample_peaks(&mut peak_gtt, &mut peak_vram);
     }
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ttft_ms = ttft_ms.unwrap_or(total_ms);
@@ -475,39 +509,213 @@ async fn run_bench(
     let est_tokens = estimate_tokens(&output);
     let decode_secs = (total_ms - ttft_ms) / 1000.0;
     let decode_tok_s = if decode_secs > 0.0 {
-        est_tokens as f64 / decode_secs
+        tokens_as_f64(est_tokens) / decode_secs
     } else {
         0.0
     };
-    println!(
-        "bench {alias}: ttft_ms={ttft_ms:.1} total_ms={total_ms:.1} est_tokens={est_tokens} decode_tok_s={decode_tok_s:.2}"
-    );
-    println!(
-        "token estimate uses the chars/4 heuristic ({} output chars); figures are estimates, not tokenizer counts",
-        output.chars().count()
-    );
+    Ok((
+        BenchRep {
+            ttft_ms,
+            total_ms,
+            est_tokens,
+            decode_tok_s,
+        },
+        peak_gtt,
+        peak_vram,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Runs `reps` bench repetitions, merging peak samples and
+/// stopping at the first failure (S-37).
+async fn bench_reps(
+    api: &ApiClient,
+    alias: &str,
+    payload: &Value,
+    sys_root: &std::path::Path,
+    reps: u32,
+) -> (Vec<BenchRep>, Option<u64>, Option<u64>, bool) {
+    let mut rep_results = Vec::new();
+    let mut peak_gtt: Option<u64> = None;
+    let mut peak_vram: Option<u64> = None;
+    let mut failed = false;
+    for _ in 0..reps {
+        match bench_once(api, payload, sys_root).await {
+            Ok((rep, gtt, vram)) => {
+                println!(
+                    "bench {alias}: ttft_ms={:.1} total_ms={:.1} est_tokens={} decode_tok_s={:.2}",
+                    rep.ttft_ms, rep.total_ms, rep.est_tokens, rep.decode_tok_s
+                );
+                peak_gtt = Some(peak_gtt.unwrap_or(0).max(gtt.unwrap_or(0)));
+                peak_vram = Some(peak_vram.unwrap_or(0).max(vram.unwrap_or(0)));
+                rep_results.push(rep);
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("bench rep failed: {error}");
+                break;
+            }
+        }
+    }
+    (rep_results, peak_gtt, peak_vram, failed)
+}
+
+/// Builds the S-37 benchmark report + post body from rep
+/// medians, peaks, and the host snapshot.
+#[allow(clippy::too_many_arguments)]
+fn bench_report_body(
+    alias: &str,
+    engine_label: &str,
+    prompt: &str,
+    max_tokens: u32,
+    outcome: &str,
+    ttft_med: f64,
+    decode_med: f64,
+    est_med: f64,
+    rep_results: &[BenchRep],
+    peak_gtt: Option<u64>,
+    peak_vram: Option<u64>,
+    contended: bool,
+) -> (Value, Value) {
+    let workload = json!({
+        "kind": "chat-stream",
+        "prompt_tokens": estimate_tokens(prompt),
+        "gen_tokens": est_med,
+        "depth": 1,
+        "sampler": "default",
+        "concurrency": 1,
+        "reps": rep_results.len(),
+        "rep_ttft_ms": rep_results.iter().map(|r| r.ttft_ms).collect::<Vec<_>>(),
+        "rep_decode_tok_s": rep_results.iter().map(|r| r.decode_tok_s).collect::<Vec<_>>(),
+        "median_ttft_ms": ttft_med,
+        "median_decode_tok_s": decode_med,
+    });
+    let host_memory = strixd_sysfs::HostMemoryReader::live().read();
+    let host = json!({
+        "kernel": kernel_release(),
+        "rocm_version": "unknown",
+        "total_memory_bytes": host_memory.mem_total_bytes,
+        "exclusive": !contended,
+        "user_count": if contended { 2 } else { 1 },
+    });
     let report = json!({
         "alias": alias,
-        "ttft_ms": ttft_ms,
-        "total_ms": total_ms,
-        "est_tokens": est_tokens,
-        "decode_tok_s": decode_tok_s,
+        "outcome": outcome,
+        "ttft_ms": ttft_med,
+        "depth": 1,
+        "est_tokens": est_med,
+        "decode_tok_s": decode_med,
         "heuristic": "chars/4",
         "max_tokens": max_tokens,
+        "workload": workload,
+        "host": host,
     });
     let body = json!({
-        "engine": engine.unwrap_or_else(|| "unknown".to_string()),
+        "engine": engine_label,
         "route": alias,
-        "ttft_ms": ttft_ms,
-        "decode_tok_s": decode_tok_s,
+        "ttft_ms": ttft_med,
+        "decode_tok_s": decode_med,
+        "peak_gtt_bytes": peak_gtt,
+        "peak_vram_bytes": peak_vram,
         "notes": "bench via strixd CLI (chars/4 token heuristic)",
         "report_json": report.to_string(),
+        "outcome": outcome,
+        "heuristic": true,
+        "workload": workload,
+        "host": host,
     });
+    (report, body)
+}
+
+async fn run_bench(
+    api: &ApiClient,
+    alias: &str,
+    prompt: Option<String>,
+    engine: Option<String>,
+    max_tokens: u32,
+    reps: u32,
+) -> Result<()> {
+    let reps = reps.max(1);
+    let prompt = prompt.unwrap_or_else(|| "Hello, bench! Reply briefly.".to_string());
+    let payload = json!({
+        "model": alias,
+        "stream": true,
+        "max_tokens": max_tokens,
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    let sys_root = std::path::Path::new("/sys");
+    // S-37: other slots serving suppresses measurement validity.
+    let contended = api
+        .get_json("/api/v1/slots")
+        .await
+        .ok()
+        .and_then(|slots| slots["slots"].as_array().cloned())
+        .is_some_and(|slots| slots.iter().any(|s| s["users"].as_u64().unwrap_or(0) > 0));
+    let (rep_results, peak_gtt, peak_vram, failed) =
+        bench_reps(api, alias, &payload, sys_root, reps).await;
+    let outcome = if failed {
+        "failed"
+    } else if contended {
+        "skipped-contended"
+    } else {
+        "ok"
+    };
+    if rep_results.is_empty() {
+        bail!("bench produced no successful repetitions (outcome={outcome})");
+    }
+    let ttft_med = median(&rep_results.iter().map(|r| r.ttft_ms).collect::<Vec<_>>())
+        .unwrap_or(rep_results[0].ttft_ms);
+    let decode_med = median(
+        &rep_results
+            .iter()
+            .map(|r| r.decode_tok_s)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or(rep_results[0].decode_tok_s);
+    let est_med = median(
+        &rep_results
+            .iter()
+            .map(|r| tokens_as_f64(r.est_tokens))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|| tokens_as_f64(rep_results[0].est_tokens));
+    println!(
+        "bench {alias} median over {} rep(s): ttft_ms={ttft_med:.1} decode_tok_s={decode_med:.2} est_tokens~{est_med:.0}",
+        rep_results.len()
+    );
+    println!(
+        "token estimate uses the chars/4 heuristic; figures are estimates, not tokenizer counts"
+    );
+    if contended {
+        println!(
+            "WARNING: other slots were serving concurrently; outcome recorded as skipped-contended (not gate evidence)"
+        );
+    }
+    let (report, body) = bench_report_body(
+        alias,
+        &engine.unwrap_or_else(|| "unknown".to_string()),
+        &prompt,
+        max_tokens,
+        outcome,
+        ttft_med,
+        decode_med,
+        est_med,
+        &rep_results,
+        peak_gtt,
+        peak_vram,
+        contended,
+    );
+    let _ = report;
     let posted = api.post_json("/api/v1/benchmarks", &body).await?;
     if let Some(id) = posted.get("id").and_then(Value::as_str) {
-        println!("posted benchmark {id}");
+        println!("posted benchmark {id} (outcome={outcome})");
     }
     Ok(())
+}
+
+fn kernel_release() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_or_else(|_| "unknown".to_string(), |text| text.trim().to_string())
 }
 
 /// Human doctor rendering (S-18): the legacy
@@ -1623,9 +1831,10 @@ async fn main() -> Result<()> {
             prompt,
             engine,
             max_tokens,
+            reps,
         } => {
             let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
-            run_bench(&api, &alias, prompt, engine, max_tokens).await?;
+            run_bench(&api, &alias, prompt, engine, max_tokens, reps).await?;
         }
     }
     Ok(())
@@ -1707,6 +1916,16 @@ mod tests {
         assert_eq!(check["severity"], "fail");
         assert_eq!(check["confidence"], "high");
         assert_eq!(check["fixable"], false);
+    }
+
+    #[test]
+    fn median_of_reps() {
+        // S-37: odd counts take the middle, even counts average
+        // the pair, empty/non-finite yield None.
+        assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[f64::NAN, 5.0]), Some(5.0));
     }
 
     #[test]

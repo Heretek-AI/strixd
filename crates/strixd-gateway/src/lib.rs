@@ -227,10 +227,21 @@ pub trait SlotBackend: Send + Sync {
         Box::pin(async {})
     }
 
+    /// Records one completed request's outcome on the live Slot
+    /// (S-37 live counters). Default: no-op (mock backends).
+    fn record_request_outcome(&self, _alias: &str, _success: bool, _ttft_ms: Option<f64>) {}
+
     /// Snapshots of live `Slot`s (LRU order). Default: empty
     /// (backends that cannot enumerate, e.g. [`UnavailableBackend`]).
     fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
         Box::pin(async move { Vec::new() })
+    }
+
+    /// In-flight request count for one live Slot (S-37 DTO
+    /// `users` field). Default: unknown (`None` renders a
+    /// degraded `users: null`, never a fabricated zero).
+    fn in_use_count(&self, _slot_id: &str) -> BackendFuture<Option<u32>> {
+        Box::pin(async move { None })
     }
 
     /// Retained dead-`Slot` records (S-05 tombstones, oldest
@@ -421,6 +432,12 @@ enum BackendCommand {
     UnmarkInUse {
         model: String,
     },
+    /// Record one completed request outcome (S-37 counters).
+    RecordOutcome {
+        model: String,
+        success: bool,
+        ttft_ms: Option<f64>,
+    },
     Shutdown {
         ack: tokio::sync::oneshot::Sender<()>,
     },
@@ -449,6 +466,10 @@ enum BackendCommand {
     },
     ListSlots {
         reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
+    },
+    InUseCount {
+        slot_id: String,
+        reply: tokio::sync::oneshot::Sender<Option<u32>>,
     },
     Tombstones {
         reply: tokio::sync::oneshot::Sender<Vec<SlotTombstone>>,
@@ -1690,6 +1711,42 @@ impl SchedulerWorker {
         );
     }
 
+    async fn handle_pin_slot(
+        &mut self,
+        slot_id: &str,
+        pinned: bool,
+        reply: tokio::sync::oneshot::Sender<Result<bool, GatewayError>>,
+    ) {
+        let result = match self.scheduler.pin(slot_id, pinned) {
+            Ok(()) => Ok(true),
+            Err(RuntimeError::SlotNotFound { .. }) => Ok(false),
+            Err(error) => Err(GatewayError::from(error)),
+        };
+        if result.as_ref().is_ok_and(|found| *found) {
+            self.persist_pin_best_effort(slot_id, pinned).await;
+            // S-25 fix: write the operator's pin intent back to
+            // the Assignment (store row + worker map) so the next
+            // load mirrors the NEW intent instead of silently
+            // re-pinning from stale assignment intent. Covers the
+            // breaker-only path too: `scheduler.pin` returns `Ok`
+            // there (breaker reset, no live Slot), and that `Ok`
+            // is exactly the `found` case above — pinning sets
+            // next-load intent true, unpinning false, symmetric
+            // with the live-slot path. A pure `SlotNotFound`
+            // (404) writes nothing.
+            self.persist_assignment_pin_best_effort(slot_id, pinned)
+                .await;
+        }
+        let _ = reply.send(result);
+    }
+
+    fn record_outcome_for_model(&mut self, model: &str, success: bool, ttft_ms: Option<f64>) {
+        if let Some(name) = self.resolve_assignment_name(model) {
+            self.scheduler
+                .record_request_outcome(&slot_id_for_assignment(&name), success, ttft_ms);
+        }
+    }
+
     fn mark_for_model(&mut self, model: &str) -> bool {
         self.resolve_assignment_name(model)
             .is_some_and(|name| self.scheduler.mark_in_use(&slot_id_for_assignment(&name)))
@@ -1716,6 +1773,11 @@ impl SchedulerWorker {
                 let _ = reply.send(self.mark_for_model(&model));
             }
             BackendCommand::UnmarkInUse { model } => self.unmark_for_model(&model),
+            BackendCommand::RecordOutcome {
+                model,
+                success,
+                ttft_ms,
+            } => self.record_outcome_for_model(&model, success, ttft_ms),
             BackendCommand::Shutdown { ack } => {
                 let _ = ack.send(());
             }
@@ -1741,6 +1803,9 @@ impl SchedulerWorker {
             BackendCommand::ListSlots { reply } => {
                 let _ = reply.send(self.scheduler.list_slots());
             }
+            BackendCommand::InUseCount { slot_id, reply } => {
+                let _ = reply.send(Some(self.scheduler.in_use_count(&slot_id)));
+            }
             BackendCommand::Tombstones { reply } => {
                 let _ = reply.send(self.scheduler.tombstones());
             }
@@ -1749,28 +1814,7 @@ impl SchedulerWorker {
                 pinned,
                 reply,
             } => {
-                let result = match self.scheduler.pin(&slot_id, pinned) {
-                    Ok(()) => Ok(true),
-                    Err(RuntimeError::SlotNotFound { .. }) => Ok(false),
-                    Err(error) => Err(GatewayError::from(error)),
-                };
-                if result.as_ref().is_ok_and(|found| *found) {
-                    self.persist_pin_best_effort(&slot_id, pinned).await;
-                    // S-25 fix: write the operator's pin intent
-                    // back to the Assignment (store row + worker
-                    // map) so the next load mirrors the NEW intent
-                    // instead of silently re-pinning from stale
-                    // assignment intent. Covers the breaker-only
-                    // path too: `scheduler.pin` returns `Ok` there
-                    // (breaker reset, no live Slot), and that `Ok`
-                    // is exactly the `found` case above — pinning
-                    // sets next-load intent true, unpinning false,
-                    // symmetric with the live-slot path. A pure
-                    // `SlotNotFound` (404) writes nothing.
-                    self.persist_assignment_pin_best_effort(&slot_id, pinned)
-                        .await;
-                }
-                let _ = reply.send(result);
+                self.handle_pin_slot(&slot_id, pinned, reply).await;
             }
             BackendCommand::UnloadSlot { slot_id, reply } => {
                 let result = self
@@ -2800,6 +2844,24 @@ impl SlotBackend for SchedulerBackend {
         })
     }
 
+    fn record_request_outcome(&self, alias: &str, success: bool, ttft_ms: Option<f64>) {
+        let Some(sender) = self.sender.clone() else {
+            return;
+        };
+        let model = alias.to_string();
+        // Fire-and-forget on a detached task: the caller is a
+        // stream-drop path where awaiting could stall teardown.
+        tokio::spawn(async move {
+            let _ = sender
+                .send(BackendCommand::RecordOutcome {
+                    model,
+                    success,
+                    ttft_ms,
+                })
+                .await;
+        });
+    }
+
     fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
         let sender = self.sender.clone();
         Box::pin(async move {
@@ -2815,6 +2877,23 @@ impl SlotBackend for SchedulerBackend {
                 return Vec::new();
             }
             response.await.unwrap_or_default()
+        })
+    }
+
+    fn in_use_count(&self, slot_id: &str) -> BackendFuture<Option<u32>> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let sender = sender?;
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender
+                .send(BackendCommand::InUseCount { slot_id, reply })
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            response.await.ok().flatten()
         })
     }
 
@@ -3848,6 +3927,7 @@ pub(crate) fn attach_guard_to_response(
     response: &mut Response,
     guard: SlotGuard,
     admission_permit: AdmissionPermit,
+    mut outcome: OutcomeRecorder,
 ) {
     let placeholder = Response::builder()
         .status(StatusCode::OK)
@@ -3856,6 +3936,7 @@ pub(crate) fn attach_guard_to_response(
     let (parts, body) = std::mem::replace(response, placeholder).into_parts();
     let data_stream = body.into_data_stream().map(
         move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
+            outcome.note_item(&item);
             let _held = &guard;
             let _held_permit = &admission_permit;
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
@@ -3870,6 +3951,7 @@ async fn proxy_with_model(
     body: axum::body::Bytes,
     path: &str,
 ) -> Response {
+    let dispatch_started = Instant::now();
     let (model, stream) = match completion_meta(&body) {
         Ok(meta) => meta,
         Err(response) => return response,
@@ -3916,6 +3998,14 @@ async fn proxy_with_model(
         DispatchGuards {
             slot_guard: guard,
             admission_permit,
+            outcome: OutcomeRecorder {
+                backend: Arc::clone(&state.backend),
+                model: model.clone(),
+                started: dispatch_started,
+                first_content_at: None,
+                saw_error: false,
+                done: false,
+            },
         },
     )
     .await
@@ -3932,6 +4022,55 @@ async fn proxy_with_model(
 struct DispatchGuards {
     slot_guard: SlotGuard,
     admission_permit: AdmissionPermit,
+    /// S-37 outcome recorder: backend + original model name +
+    /// request start. Dropping (stream end/error/cancel) records
+    /// the outcome exactly once via `finished` take-semantics.
+    outcome: OutcomeRecorder,
+}
+
+struct OutcomeRecorder {
+    backend: Arc<dyn SlotBackend>,
+    model: String,
+    started: Instant,
+    first_content_at: Option<Instant>,
+    saw_error: bool,
+    done: bool,
+}
+
+impl OutcomeRecorder {
+    fn note_item<E>(&mut self, item: &Result<axum::body::Bytes, E>) {
+        match item {
+            Ok(chunk) if self.first_content_at.is_none() => {
+                // Cheap content sniff mirroring the CLI bench
+                // definition (first chunk carrying delta content
+                // is approximated by first non-empty chunk here;
+                // exact SSE parsing stays in the CLI).
+                if !chunk.is_empty() {
+                    self.first_content_at = Some(Instant::now());
+                }
+            }
+            Err(_) => self.saw_error = true,
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let ttft_ms = self
+            .first_content_at
+            .map(|at| at.duration_since(self.started).as_secs_f64() * 1000.0);
+        self.backend
+            .record_request_outcome(&self.model, !self.saw_error, ttft_ms);
+    }
+}
+
+impl Drop for OutcomeRecorder {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 async fn proxy_to_upstream_guarded(
@@ -3948,8 +4087,10 @@ async fn proxy_to_upstream_guarded(
     // Hold the guards in the stream map closure's capture: they
     // drop (releasing the slot mark and the admission permit)
     // when the stream finishes, errors, or is cancelled.
+    let mut guards = guards;
     let data_stream = body.into_data_stream().map(
         move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
+            guards.outcome.note_item(&item);
             let _held = &guards.slot_guard;
             let _held_permit = &guards.admission_permit;
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
@@ -4603,6 +4744,9 @@ mod tests {
             pid: Some(4242),
             last_used_at_unix_ms: 1_700_000_000_000,
             stalled: false,
+            requests_served: 0,
+            requests_failed: 0,
+            last_ttft_ms: None,
         }
     }
 
@@ -4958,5 +5102,31 @@ mod tests {
             rx2.try_recv().is_err(),
             "registration after revoke must stay pending"
         );
+    }
+
+    #[test]
+    fn bench_cell_key_is_identity_only_and_host_free() {
+        // S-37: same workload+engine+lane => same cell; prompt
+        // changes change the cell; host fields never enter.
+        let a = crate::api::bench_cell_key(
+            "llama-cpp",
+            Some("sha256:abc"),
+            Some("lane-0"),
+            Some(r#"{"prompt_tokens":10}"#),
+        );
+        let b = crate::api::bench_cell_key(
+            "llama-cpp",
+            Some("sha256:abc"),
+            Some("lane-0"),
+            Some(r#"{"prompt_tokens":10}"#),
+        );
+        assert_eq!(a, b);
+        let c = crate::api::bench_cell_key(
+            "llama-cpp",
+            Some("sha256:abc"),
+            Some("lane-0"),
+            Some(r#"{"prompt_tokens":99}"#),
+        );
+        assert_ne!(a, c, "distinct workloads must be distinct cells");
     }
 }

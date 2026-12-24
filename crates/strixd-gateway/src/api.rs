@@ -1414,9 +1414,20 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
     // S-05 additive envelope: live `Slot`s under `slots`
     // (each carrying the additive `stalled` flag when hung) plus
     // retained dead-`Slot` tombstones under `tombstones`.
+    // S-37 DTO enrichment: each live slot also carries `users`
+    // (in-flight count; `null` = degraded/unknown, never a
+    // fabricated zero) — counters ride the `Slot` itself.
     let slots = state.backend.list_slots().await;
     let tombstones = state.backend.tombstones().await;
-    let slots_value = serde_json::to_value(&slots).unwrap_or(Value::Array(Vec::new()));
+    let mut slots_value = serde_json::to_value(&slots).unwrap_or(Value::Array(Vec::new()));
+    if let Some(array) = slots_value.as_array_mut() {
+        for (index, slot) in slots.iter().enumerate() {
+            let users = state.backend.in_use_count(&slot.id).await;
+            if let Some(entry) = array.get_mut(index).and_then(Value::as_object_mut) {
+                entry.insert("users".to_string(), json!(users));
+            }
+        }
+    }
     let tombstones_value = serde_json::to_value(&tombstones).unwrap_or(Value::Array(Vec::new()));
     // S-11: tombstone `last_error` is free text from a dead `Slot` —
     // text-scan string values first (secret under an innocent key),
@@ -2990,6 +3001,16 @@ fn benchmark_json(record: &BenchmarkRecord) -> Value {
         "created_at": record.created_at,
         "notes": record.notes,
         "report_json": record.report_json,
+        "outcome": record.outcome,
+        "heuristic": record.heuristic,
+        "workload_json": record.workload_json,
+        "host_json": record.host_json,
+        "engine_digest": record.engine_digest,
+        "engine_build": record.engine_build,
+        "lane": record.lane,
+        "device": record.device,
+        "argv_hash": record.argv_hash,
+        "cell_key": record.cell_key,
     });
     redact_text_tree(&mut value);
     value
@@ -3437,6 +3458,25 @@ struct CreateBenchmarkRequest {
     peak_vram_bytes: Option<i64>,
     notes: Option<String>,
     report_json: Option<Value>,
+    /// Classified outcome (S-37); absent = `unknown`.
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    heuristic: bool,
+    #[serde(default)]
+    workload: Option<Value>,
+    #[serde(default)]
+    host: Option<Value>,
+    #[serde(default)]
+    engine_digest: Option<String>,
+    #[serde(default)]
+    engine_build: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    argv_hash: Option<String>,
 }
 
 async fn list_benchmarks(State(state): State<GatewayState>) -> Response {
@@ -3469,6 +3509,24 @@ async fn create_benchmark(
         create_benchmark_inner(state, body),
     )
     .await
+}
+
+/// Identity-only bench cell key (S-37, Hal0 `cell_key`
+/// precedent): engine + digest + lane + workload identity —
+/// host data deliberately excluded so identical workloads on
+/// different hosts share a cell. sha256 of the joined identity.
+pub(crate) fn bench_cell_key(
+    engine: &str,
+    engine_digest: Option<&str>,
+    lane: Option<&str>,
+    workload_json: Option<&str>,
+) -> String {
+    crate::sha256_hex(&format!(
+        "{engine}|{}|{}|{}",
+        engine_digest.unwrap_or(""),
+        lane.unwrap_or(""),
+        workload_json.unwrap_or("")
+    ))
 }
 
 async fn create_benchmark_inner(state: GatewayState, body: Bytes) -> Response {
@@ -3507,6 +3565,32 @@ async fn create_benchmark_inner(state: GatewayState, body: Bytes) -> Response {
     {
         return bad_request_body("peak byte counts must not be negative");
     }
+    let outcome = request
+        .outcome
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    if !strixd_store::BENCHMARK_OUTCOMES.contains(&outcome.as_str()) {
+        return bad_request_field(
+            "outcome",
+            "outcome must be one of ok|failed|oom|hang|skipped-contended|unknown",
+        );
+    }
+    let workload_json = request
+        .workload
+        .as_ref()
+        .map(std::string::ToString::to_string)
+        .filter(|text| !text.is_empty() && text != "null");
+    let host_json = request
+        .host
+        .as_ref()
+        .map(std::string::ToString::to_string)
+        .filter(|text| !text.is_empty() && text != "null");
+    let cell_key = bench_cell_key(
+        request.engine.as_str(),
+        request.engine_digest.as_deref(),
+        request.lane.as_deref(),
+        workload_json.as_deref(),
+    );
     let report_json = request.report_json.as_ref().map(|value| match value {
         Value::String(text) => text.clone(),
         Value::Null => String::new(),
@@ -3526,6 +3610,16 @@ async fn create_benchmark_inner(state: GatewayState, body: Bytes) -> Response {
         created_at: now_ms(),
         notes: request.notes,
         report_json,
+        outcome,
+        heuristic: request.heuristic,
+        workload_json,
+        host_json,
+        engine_digest: request.engine_digest,
+        engine_build: request.engine_build,
+        lane: request.lane,
+        device: request.device,
+        argv_hash: request.argv_hash,
+        cell_key: Some(cell_key),
     };
     match store.insert_benchmark(&record).await {
         Ok(inserted) => created_json(benchmark_json(&inserted)),
@@ -3708,6 +3802,62 @@ async fn create_gate_report(
     .await
 }
 
+fn gate_report_record(
+    request: &GateReportRequest,
+    engine: String,
+    document_json: String,
+) -> BenchmarkRecord {
+    let workload_json = request
+        .metrics
+        .as_ref()
+        .map(std::string::ToString::to_string);
+    let cell_key = bench_cell_key(
+        &engine,
+        Some(&request.sha256),
+        None,
+        workload_json.as_deref(),
+    );
+    BenchmarkRecord {
+        id: new_record_id(),
+        recipe_id: None,
+        route: request
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.get("route"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        engine,
+        ttft_ms: metric_f64(request.metrics.as_ref(), "ttft_ms"),
+        prefill_tok_s: metric_f64(request.metrics.as_ref(), "prefill_tok_s"),
+        decode_tok_s: metric_f64(request.metrics.as_ref(), "decode_tok_s"),
+        peak_gtt_bytes: metric_bytes(request.metrics.as_ref(), "peak_gtt_bytes"),
+        peak_vram_bytes: metric_bytes(request.metrics.as_ref(), "peak_vram_bytes"),
+        outcome: if request.result == "pass" {
+            "ok".to_string()
+        } else {
+            "failed".to_string()
+        },
+        heuristic: false,
+        workload_json,
+        host_json: request
+            .hardware
+            .as_ref()
+            .map(std::string::ToString::to_string),
+        engine_digest: Some(request.sha256.clone()),
+        engine_build: Some(request.version.clone()),
+        lane: None,
+        device: None,
+        argv_hash: None,
+        cell_key: Some(cell_key),
+        created_at: now_ms(),
+        notes: Some(format!(
+            "gate report ({}) for {}",
+            request.result, request.runner_id
+        )),
+        report_json: Some(document_json),
+    }
+}
+
 async fn create_gate_report_inner(state: GatewayState, body: Bytes) -> Response {
     let request: GateReportRequest = match parse_json_body(&body) {
         Ok(request) => request,
@@ -3777,28 +3927,7 @@ async fn create_gate_report_inner(state: GatewayState, body: Bytes) -> Response 
     if let Some(store) = state.store.clone()
         && let Some(engine) = gate_report_engine(&request)
     {
-        let record = BenchmarkRecord {
-            id: new_record_id(),
-            recipe_id: None,
-            route: request
-                .metrics
-                .as_ref()
-                .and_then(|metrics| metrics.get("route"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            engine,
-            ttft_ms: metric_f64(request.metrics.as_ref(), "ttft_ms"),
-            prefill_tok_s: metric_f64(request.metrics.as_ref(), "prefill_tok_s"),
-            decode_tok_s: metric_f64(request.metrics.as_ref(), "decode_tok_s"),
-            peak_gtt_bytes: metric_bytes(request.metrics.as_ref(), "peak_gtt_bytes"),
-            peak_vram_bytes: metric_bytes(request.metrics.as_ref(), "peak_vram_bytes"),
-            created_at: now_ms(),
-            notes: Some(format!(
-                "gate report ({}) for {}",
-                request.result, request.runner_id
-            )),
-            report_json: Some(document.to_string()),
-        };
+        let record = gate_report_record(&request, engine, document.to_string());
         if let Err(error) = store.insert_benchmark(&record).await {
             return store_failure(&error);
         }
