@@ -78,6 +78,19 @@ fn anthropic_backend_unavailable(error: &GatewayError) -> Response {
             &format!("slot {slot_id} is not ready for dispatch (still warming)"),
         );
     }
+    if let GatewayError::AssignmentQuarantined { name, reason } = error {
+        // S-63: naming a quarantined persisted Assignment is a
+        // structured refusal carrying its quarantine reason
+        // (Anthropic envelope has no code field; the message names
+        // the assignment, state, and reason).
+        return anthropic_error(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            &strixd_core::redaction::redact_log_line(&format!(
+                "assignment {name} is quarantined: {reason}"
+            )),
+        );
+    }
     anthropic_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "api_error",

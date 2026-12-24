@@ -96,6 +96,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/runners", get(list_runners))
         .route("/api/v1/routes", get(list_routes).post(create_route))
         .route("/api/v1/routes/{alias}", get(get_route))
+        .route("/api/v1/assignments", get(list_assignments))
         .route(
             "/api/v1/assignments/{name}/effective-tune",
             get(get_effective_tune),
@@ -339,6 +340,17 @@ fn not_found(message: &str) -> Response {
 fn backend_error(error: &GatewayError) -> Response {
     if let GatewayError::SlotNotFound(slot_id) = error {
         return not_found(&format!("slot {slot_id} not found"));
+    }
+    if let GatewayError::AssignmentQuarantined { name, reason } = error {
+        // S-63: naming a quarantined persisted Assignment is a
+        // structured refusal carrying its quarantine reason.
+        let message = redact_log_line(&format!("assignment {name} is quarantined: {reason}"));
+        return api_error(
+            StatusCode::CONFLICT,
+            &message,
+            "invalid_request_error",
+            "assignment_quarantined",
+        );
     }
     // S-11: the message we synthesize from backend error text is
     // scanned; management envelope shape unchanged.
@@ -1907,11 +1919,43 @@ async fn get_route(State(state): State<GatewayState>, Path(alias): Path<String>)
     }
 }
 
+/// `GET /api/v1/assignments` (S-63 read contract): the active
+/// loaded `Assignment`s plus the entries quarantined at load with
+/// their reasons — `{assignments: [...], quarantined: [{name,
+/// reason}]}`. Both lists are redacted like effective-tune.
+async fn list_assignments(State(state): State<GatewayState>) -> Response {
+    let active = match state.backend.list_assignments().await {
+        Ok(assignments) => assignments,
+        Err(error) => return backend_error(&error),
+    };
+    let quarantined = match state.backend.quarantined_assignments().await {
+        Ok(entries) => entries,
+        Err(error) => return backend_error(&error),
+    };
+    let assignments: Vec<Value> = active
+        .iter()
+        .map(|assignment| serde_json::to_value(assignment).unwrap_or(Value::Null))
+        .collect();
+    let quarantined: Vec<Value> = quarantined
+        .iter()
+        .map(|entry| json!({"name": entry.name, "reason": entry.reason}))
+        .collect();
+    let mut body = json!({
+        "assignments": assignments,
+        "quarantined": quarantined,
+    });
+    redact_text_tree(&mut body);
+    redact_config(&mut body);
+    redact_secret_argv(&mut body);
+    Json(body).into_response()
+}
+
 /// `GET /api/v1/assignments/{name}/effective-tune` (S-27 read
 /// contract): the resolved effective tune for one `Assignment` —
 /// flat `Tune` fields plus per-key `sources` provenance and the
 /// `restart_required` / `restart_required_keys` marker. `404` when
-/// the assignment is unknown.
+/// the assignment is unknown; `409` `assignment_quarantined` when
+/// it was quarantined at load (S-63).
 async fn get_effective_tune(
     State(state): State<GatewayState>,
     Path(name): Path<String>,
@@ -2432,6 +2476,25 @@ async fn normalize_route_request(
     let mut legacy_full_ids: Option<Vec<String>> = None;
     let (assignment_name, legacy_recipe_ids_json) = match request.assignment_name {
         Some(name) => {
+            // S-63: referencing a quarantined Assignment is a
+            // structured refusal carrying the quarantine reason.
+            match state.backend.quarantined_assignments().await {
+                Ok(entries) => {
+                    if let Some(entry) = entries.into_iter().find(|entry| entry.name == name) {
+                        let message = redact_log_line(&format!(
+                            "assignment {} is quarantined: {}",
+                            entry.name, entry.reason
+                        ));
+                        return Err(api_error(
+                            StatusCode::CONFLICT,
+                            &message,
+                            "invalid_request_error",
+                            "assignment_quarantined",
+                        ));
+                    }
+                }
+                Err(error) => return Err(backend_error(&error)),
+            }
             if let Some(store) = &state.store {
                 match store.get_assignment(&name).await {
                     Ok(Some(record)) => explicit_recipe_id = Some(record.recipe_id),

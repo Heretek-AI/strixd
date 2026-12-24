@@ -2995,7 +2995,7 @@ fn assignment_record_round_trips_sparse_overrides() {
         .expect("non-empty overrides serialize");
     assert!(raw.contains("\"context_length\":4096"), "got {raw}");
     assert!(raw.contains("\"enable_thinking\":true"), "got {raw}");
-    let restored = strixd_gateway::assignment_from_record(&record);
+    let restored = strixd_gateway::assignment_from_record(&record).expect("valid record decodes");
     assert_eq!(restored, assignment);
 
     let plain = test_assignment("plain", "recipes/test");
@@ -3005,12 +3005,18 @@ fn assignment_record_round_trips_sparse_overrides() {
         "empty overrides must persist as NULL"
     );
 
-    // Corrupt/unknown override JSON is ignored (defaults empty) and
-    // never breaks boot conversion.
+    // S-63: corrupt/unknown override JSON is refused with a reason
+    // (the loader quarantines the entry) instead of silently
+    // defaulting to empty overrides.
     let mut corrupt = record.clone();
     corrupt.overrides_json = Some(r#"{"bogus":1}"#.to_string());
-    let restored = strixd_gateway::assignment_from_record(&corrupt);
-    assert!(restored.overrides.is_empty());
+    let err = strixd_gateway::assignment_from_record(&corrupt)
+        .expect_err("unknown override key is refused");
+    assert!(err.contains("overrides_json"), "got {err}");
+    corrupt.overrides_json = Some("{not-json".to_string());
+    let err = strixd_gateway::assignment_from_record(&corrupt)
+        .expect_err("unparseable overrides JSON is refused");
+    assert!(err.contains("overrides_json"), "got {err}");
 }
 
 #[tokio::test]
@@ -3029,7 +3035,8 @@ async fn assignment_recipe_swap_leaves_alias_and_model_untouched() {
         records
             .iter()
             .map(|record| {
-                let assignment = strixd_gateway::assignment_from_record(record);
+                let assignment = strixd_gateway::assignment_from_record(record)
+                    .expect("seeded assignment record decodes");
                 (assignment.name.clone(), assignment)
             })
             .collect::<HashMap<_, _>>()
@@ -3545,4 +3552,382 @@ async fn assess_fit_reports_unknown_without_live_counters() {
     assert_eq!(assessment.verdict.as_str(), "unknown");
     assert_eq!(assessment.free_bytes, None);
     drop(backend);
+}
+
+// ---------------------------------------------------------------------------
+// S-63 persisted Assignment quarantine tests.
+
+#[test]
+fn assignment_from_record_rejects_every_invalid_column_with_reason() {
+    let valid = test_assignment("tuned", "recipes/test");
+    let record = strixd_gateway::assignment_record_from_core(&valid, 1_700_000_000_000);
+    assert_eq!(
+        strixd_gateway::assignment_from_record(&record).expect("valid record"),
+        valid
+    );
+
+    let mut bad_mode = record.clone();
+    bad_mode.execution_mode = Some("gpu".to_string());
+    let reason = strixd_gateway::assignment_from_record(&bad_mode).expect_err("bad mode");
+    assert!(reason.contains("execution_mode"), "got {reason}");
+
+    let mut zero_cap = record.clone();
+    zero_cap.max_inflight = Some(0);
+    let reason = strixd_gateway::assignment_from_record(&zero_cap).expect_err("zero cap");
+    assert!(reason.contains("max_inflight"), "got {reason}");
+
+    let mut huge_cap = record.clone();
+    huge_cap.max_inflight = Some(i64::from(u32::MAX) + 1);
+    let reason = strixd_gateway::assignment_from_record(&huge_cap).expect_err("huge cap");
+    assert!(reason.contains("max_inflight"), "got {reason}");
+
+    let mut bad_priority = record.clone();
+    bad_priority.priority = Some(256);
+    let reason = strixd_gateway::assignment_from_record(&bad_priority).expect_err("priority");
+    assert!(reason.contains("priority"), "got {reason}");
+
+    let mut bad_tune = record.clone();
+    bad_tune.tune_ref = Some("Bad Tune".to_string());
+    let reason = strixd_gateway::assignment_from_record(&bad_tune).expect_err("tune_ref");
+    assert!(reason.contains("tune_ref"), "got {reason}");
+
+    let mut bad_recipe = record;
+    bad_recipe.recipe_id = "  ".to_string();
+    let reason = strixd_gateway::assignment_from_record(&bad_recipe).expect_err("recipe_id");
+    assert!(reason.contains("recipe_id"), "got {reason}");
+}
+
+#[tokio::test]
+async fn load_assignments_quarantines_invalid_store_rows_and_keeps_rest() {
+    // S-63: operator-edited rows with a bad override JSON, priority,
+    // max_inflight, missing recipe or dangling tune_ref are quarantined
+    // with reasons while valid rows (including an unbound row that
+    // migrates to its derived tune) keep serving.
+    let store = Store::connect_memory().await.expect("memory store");
+    let good = test_assignment("good", "recipes/test");
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(&good, 1))
+        .await
+        .expect("seed good");
+
+    let mut bad_overrides = strixd_gateway::assignment_record_from_core(
+        &test_assignment("bad-overrides", "recipes/test"),
+        2,
+    );
+    bad_overrides.overrides_json = Some("{not-json".to_string());
+    store
+        .upsert_assignment(&bad_overrides)
+        .await
+        .expect("seed bad overrides");
+
+    let mut bad_priority = strixd_gateway::assignment_record_from_core(
+        &test_assignment("bad-priority", "recipes/test"),
+        3,
+    );
+    bad_priority.priority = Some(999);
+    store
+        .upsert_assignment(&bad_priority)
+        .await
+        .expect("seed bad priority");
+
+    let mut bad_cap =
+        strixd_gateway::assignment_record_from_core(&test_assignment("bad-cap", "recipes/test"), 4);
+    bad_cap.max_inflight = Some(5_000_000_000);
+    store
+        .upsert_assignment(&bad_cap)
+        .await
+        .expect("seed bad cap");
+
+    let missing_recipe = strixd_gateway::assignment_record_from_core(
+        &test_assignment("missing-recipe", "recipes/missing"),
+        5,
+    );
+    store
+        .upsert_assignment(&missing_recipe)
+        .await
+        .expect("seed missing recipe");
+
+    let mut dangling = test_assignment("dangling-tune", "recipes/test");
+    dangling.tune_ref = Some("missing-tune".to_string());
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(&dangling, 6))
+        .await
+        .expect("seed dangling tune");
+
+    let mut unbound = test_assignment("unbound-legacy", "recipes/test");
+    unbound.tune_ref = None;
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(&unbound, 7))
+        .await
+        .expect("seed unbound");
+
+    let recipes = HashMap::from([("recipes/test".to_string(), fake_recipe())]);
+    let resolver = TuneResolver::from_tunes(vec![
+        test_tune(),
+        Tune {
+            id: "recipes-test".to_string(),
+            ..test_tune()
+        },
+    ]);
+    let records = store.list_assignments().await.expect("list assignments");
+    let outcome =
+        strixd_gateway::load_assignments_from_store(records, &recipes, &resolver, Some(&store))
+            .await;
+
+    let mut active: Vec<&str> = outcome.assignments.keys().map(String::as_str).collect();
+    active.sort_unstable();
+    assert_eq!(active, vec!["good", "unbound-legacy"]);
+    assert_eq!(outcome.bound, 1, "unbound valid row migrated");
+    assert_eq!(
+        outcome.assignments["unbound-legacy"].tune_ref.as_deref(),
+        Some("recipes-test")
+    );
+
+    let names: Vec<&str> = outcome
+        .quarantined
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "quarantine report is deterministic");
+    let reasons: HashMap<&str, &str> = outcome
+        .quarantined
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.reason.as_str()))
+        .collect();
+    assert_eq!(reasons.len(), 5, "got {reasons:?}");
+    assert!(reasons["bad-overrides"].contains("overrides_json"));
+    assert!(reasons["bad-priority"].contains("priority"));
+    assert!(reasons["bad-cap"].contains("max_inflight"));
+    assert!(reasons["missing-recipe"].contains("recipe recipes/missing not found"));
+    assert!(
+        reasons["dangling-tune"].contains("tune_ref"),
+        "got {}",
+        reasons["dangling-tune"]
+    );
+
+    // Quarantine never deletes or rewrites the operator's bad row.
+    let kept = store
+        .get_assignment("bad-overrides")
+        .await
+        .expect("get assignment")
+        .expect("bad row still present");
+    assert_eq!(kept.overrides_json.as_deref(), Some("{not-json"));
+}
+
+#[tokio::test]
+async fn quarantined_assignment_management_surface_is_structured() {
+    let routes = vec![
+        assignment_route("bad-alias", "bad"),
+        assignment_route("good-alias", "good"),
+    ];
+    let assignments =
+        HashMap::from([("good".to_string(), test_assignment("good", "recipes/test"))]);
+    let backend = Arc::new(two_recipe_backend(
+        routes.clone(),
+        assignments,
+        fake_factory(),
+    ));
+    let reason = "invalid overrides_json: unknown field `bogus`";
+    backend
+        .set_quarantined_assignments(vec![strixd_gateway::QuarantinedAssignment {
+            name: "bad".to_string(),
+            reason: reason.to_string(),
+        }])
+        .await
+        .expect("install quarantine");
+    let state = GatewayState::new(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Read surface: active assignment plus quarantined entry w/ reason.
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/assignments")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["assignments"][0]["name"], "good");
+    assert_eq!(body["quarantined"][0]["name"], "bad");
+    assert_eq!(body["quarantined"][0]["reason"], reason);
+
+    // Naming it on management effective-tune: structured 409.
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/assignments/bad/effective-tune"),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(body["error"]["code"], "assignment_quarantined");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains(reason)
+    );
+
+    // The valid assignment's effective tune still serves.
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/assignments/good/effective-tune"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], "test-tune");
+
+    // Registered route referencing the quarantined Assignment: 409
+    // structured refusal (never a route that cannot resolve).
+    let response = client
+        .post(format!("{base}/api/v1/routes"))
+        .json(&json!({ "alias": "new-alias", "assignment_name": "bad" }))
+        .send()
+        .await
+        .expect("create route");
+    assert_eq!(response.status().as_u16(), 409);
+    let body: Value = response.json().await.expect("json body");
+    assert_eq!(body["error"]["code"], "assignment_quarantined");
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+#[tokio::test]
+async fn quarantined_assignment_inference_refused_and_rest_served() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let routes = vec![
+        assignment_route("bad-alias", "bad"),
+        assignment_route("good-alias", "good"),
+    ];
+    let assignments =
+        HashMap::from([("good".to_string(), test_assignment("good", "recipes/test"))]);
+    let backend = Arc::new(two_recipe_backend(
+        routes.clone(),
+        assignments,
+        fake_factory(),
+    ));
+    let reason = "invalid overrides_json: unknown field `bogus`";
+    backend
+        .set_quarantined_assignments(vec![strixd_gateway::QuarantinedAssignment {
+            name: "bad".to_string(),
+            reason: reason.to_string(),
+        }])
+        .await
+        .expect("install quarantine");
+    let state = GatewayState::new(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+    )
+    .expect("valid state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Naming it on inference (via Route alias or directly as the
+    // Assignment-named model): OpenAI-envelope structured 409.
+    for model in ["bad-alias", "bad"] {
+        let response = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "hello" }],
+            }))
+            .send()
+            .await
+            .expect("chat completion request");
+        assert_eq!(response.status().as_u16(), 409, "model {model}");
+        let body: Value = response.json().await.expect("json body");
+        assert_eq!(body["error"]["code"], "assignment_quarantined");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains(reason)
+        );
+    }
+
+    // Anthropic surface is a structured 409 too.
+    let response = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({
+            "model": "bad-alias",
+            "max_tokens": 8,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .send()
+        .await
+        .expect("messages request");
+    assert_eq!(response.status().as_u16(), 409);
+    let body: Value = response.json().await.expect("json body");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains(reason)
+    );
+
+    // /v1/models does not advertise the quarantined assignment.
+    let (status, body) = get_json(&client, &format!("{base}/v1/models")).await;
+    assert_eq!(status, 200);
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec!["good"]);
+
+    // The rest still serves end-to-end.
+    assert_eq!(post_chat_status(&client, &base, "good-alias").await, 200);
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+#[tokio::test]
+async fn add_assignment_clears_quarantine_for_repaired_name() {
+    let backend = Arc::new(two_recipe_backend(
+        Vec::new(),
+        HashMap::new(),
+        fake_factory(),
+    ));
+    backend
+        .set_quarantined_assignments(vec![strixd_gateway::QuarantinedAssignment {
+            name: "bad".to_string(),
+            reason: "invalid overrides_json".to_string(),
+        }])
+        .await
+        .expect("install quarantine");
+    assert_eq!(
+        backend
+            .quarantined_assignments()
+            .await
+            .expect("quarantine")
+            .len(),
+        1
+    );
+    backend
+        .add_assignment(test_assignment("bad", "recipes/test"))
+        .await
+        .expect("repair assignment");
+    assert_eq!(
+        backend
+            .quarantined_assignments()
+            .await
+            .expect("quarantine")
+            .len(),
+        0
+    );
+    let active = backend.list_assignments().await.expect("assignments");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name, "bad");
+    assert_eq!(active[0].tune_ref.as_deref(), Some("test-tune"));
 }

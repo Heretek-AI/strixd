@@ -5409,6 +5409,43 @@ Commands run locally (trimmed):
 - Builder side lands in strixd-recipes (kits derived from
   distinct min_host_ram_gib floors; curated 32 GiB members).
 
+## S-63 (#79) — quarantine invalid operator-edited store entries
+
+- Assignment store load is now strict: `assignment_from_record`
+  returns `Result<Assignment, String>` and refuses (instead of
+  silently defaulting) bad `execution_mode`, unparseable or
+  unknown-key `overrides_json`, out-of-range `max_inflight`
+  (`0`, negative, `> u32::MAX`), `priority` outside `0..=255`,
+  malformed name/`recipe_id`/`tune_ref`, and core `validate()`
+  failures.
+- `load_assignments_from_store(records, recipes, resolver, store)`
+  returns `AssignmentLoadOutcome { assignments, quarantined,
+  bound }`: shape-invalid rows are quarantined with `reason`
+  before any migration; valid unbound rows still bind to derived
+  tunes (S-26); rows whose binding still fails (missing recipe,
+  dangling `tune_ref`, engine mismatch, unresolvable overrides)
+  are quarantined with the resolver's reason. Quarantined rows
+  are never deleted or rewritten; shipped config/catalog files
+  remain fail-loud.
+- Worker carries the quarantine snapshot (`QuarantinedAssignment
+  { name, reason }`); naming a quarantined entry is a structured
+  `409` `assignment_quarantined` error carrying the reason on
+  `/v1/chat/completions`, `/v1/responses`, `/v1/messages`
+  (Anthropic envelope), management effective-tune, and route
+  creation referencing it. `/v1/models` omits quarantined
+  assignments; all other assignments keep serving.
+- `GET /api/v1/assignments` (read `Management`) returns
+  `{assignments: [...], quarantined: [{name, reason}]}` (redacted)
+  and `GET /api/v1/assignments/{name}/effective-tune` answers the
+  structured `409` for quarantined names. `AddAssignment` (e.g.
+  implicit route repair) clears the quarantine for that name.
+- CLI boot logs each quarantined entry + reason (redacted) and
+  installs the snapshot on the scheduler backend. Tests cover
+  strict decode columns, store load partition (active kept,
+  5 bad rows quarantined with reasons, unbound row bound), both
+  HTTP surfaces, `/v1/models` filtering, route-create refusal,
+  and repair clearing quarantine.
+
 ## S-69 (#85) — visual baselines `toHaveScreenshot`
 
 - `web/tests/e2e/specs/screenshots.e2e.ts`: every one of the 8
