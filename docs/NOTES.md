@@ -5100,3 +5100,27 @@ Commands run locally (trimmed):
   positive int), and `evaluated_at` freshness (24h default,
   5m future skew; `--max-age-hours`/`--now` seams). Legacy
   pass reports without evidence no longer promote.
+
+## S-44 (#64) — disposable-box + hardware-smoke release gate
+
+- `scripts/hw-smoke.py`: install -> doctor -> load -> chat ->
+  unload against a running strixd, emitting one JSON line
+  (`strixd.hw-smoke.v1`: `install_ok`/`smoke_ok`/`unload_ok`
+  plus S-15 wrapper-shape rows `install`, `doctor`,
+  `load-chat`, `unload` with summary counts). Rows feed
+  `check-gate-report.py --require <name>` so promotion can
+  require the smoke by name; doctor failure short-circuits
+  chat. Token comes from `--token-env` (an env-var *name*,
+  never printed). Stdlib only.
+- `scripts/fresh-test.sh`: CI-lab disposable-box lifecycle —
+  install deb -> doctor -> smoke (starts the binary briefly
+  when no service answers) -> reinstall-as-upgrade ->
+  rollback to `--prev-deb` when supplied (skipped-ok
+  otherwise) -> purge, then asserts zero residue under the
+  watched paths (`/etc/strixd`, state dir, unit files,
+  `/usr/bin/strixd`, `/home/strixd`). Emits one JSON line
+  `{install_ok,smoke_ok,upgrade_ok,rollback_ok,residue}`.
+  Never run against a live container/host.
+- Tests (`scripts/tests/test_hw_smoke.py`): fake doctor binary
+  + loopback stub API — healthy path all-pass with unload
+  DELETE asserted; doctor failure short-circuits smoke.
