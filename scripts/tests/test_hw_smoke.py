@@ -10,6 +10,7 @@ fails smoke. No network beyond loopback, no real strixd needed.
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -24,6 +25,8 @@ SCRIPT = REPO_ROOT / "scripts" / "hw-smoke.py"
 
 
 def write_fake_doctor(directory: Path, ok: bool) -> Path:
+    """Install a fake `strixd` into `directory` (put it first on
+    PATH; hw-smoke always resolves the literal name `strixd`)."""
     binary = directory / "strixd"
     report = {"ok": ok, "checks": [], "amd_card": "card1"}
     binary.write_text(
@@ -31,7 +34,7 @@ def write_fake_doctor(directory: Path, ok: bool) -> Path:
         encoding="utf-8",
     )
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
-    return binary
+    return directory
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -70,15 +73,17 @@ class StubHandler(BaseHTTPRequestHandler):
 
 
 class HwSmokeTests(unittest.TestCase):
-    def run_smoke(self, binary: Path, port: int) -> subprocess.CompletedProcess:
+    def run_smoke(self, fake_dir: Path, port: int) -> subprocess.CompletedProcess:
+        env = {
+            **os.environ,
+            "PATH": f"{fake_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
         return subprocess.run(
             [
                 sys.executable,
                 str(SCRIPT),
                 "--api",
                 f"http://127.0.0.1:{port}",
-                "--binary",
-                str(binary),
                 "--timeout-secs",
                 "10",
             ],
@@ -86,6 +91,7 @@ class HwSmokeTests(unittest.TestCase):
             text=True,
             timeout=60,
             check=False,
+            env=env,
         )
 
     def test_healthy_path_all_pass(self) -> None:

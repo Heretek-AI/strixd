@@ -29,10 +29,11 @@ Exit 0 iff every row passes; 1 otherwise; 2 on usage errors.
 Stdlib only. Never prints credential material.
 
 Operator-supplied arguments are validated before use (API URL
-scheme/host, binary resolution through PATH or an executable
-path, report path must stay a plain file path with a parent
-directory); this is a local operator tool, so anything else
-about the targets is the operator's explicit intent.
+scheme/host/credentials, report path must be a .json path with
+an existing parent directory); the doctor binary is always the
+installed `strixd` resolved from PATH. This is a local
+operator tool, so anything else about the targets is the
+operator's explicit intent.
 """
 
 from __future__ import annotations
@@ -69,7 +70,7 @@ def _request(
             return resp.status, body
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError) as exc:
+    except OSError as exc:
         return 0, str(exc)
 
 
@@ -99,24 +100,19 @@ def validate_api_url(raw: str) -> str:
     return base
 
 
-def resolve_binary(raw: str) -> str:
-    """Resolve the doctor binary: PATH lookup for bare names, or an
-    existing executable path. Unresolvable names pass through so the
-    doctor row reports the spawn failure instead of crashing."""
-    if "/" in raw:
-        candidate = Path(raw)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate.resolve())
-        return raw
-    found = shutil.which(raw)
-    return found if found is not None else raw
+def doctor_binary() -> str:
+    """The installed `strixd` binary via PATH (literal name; the
+    smoke always targets the installed binary, never a
+    caller-named path). Falls back to the bare name so a missing
+    binary surfaces as a doctor-row failure, not a crash."""
+    return shutil.which("strixd") or "strixd"
 
 
-def run_doctor(binary: str, timeout: float) -> tuple[bool, bool, str]:
+def run_doctor(timeout: float) -> tuple[bool, bool, str]:
     """(binary_ok, doctor_ok, detail): run `strixd doctor --json`."""
     try:
         proc = subprocess.run(
-            [binary, "doctor", "--json"],
+            [doctor_binary(), "doctor", "--json"],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -233,7 +229,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="env var holding the bearer token (never printed)",
     )
     parser.add_argument("--slot", default=None)
-    parser.add_argument("--binary", default="strixd")
     parser.add_argument("--timeout-secs", type=float, default=120.0)
     parser.add_argument("--report", default=None)
     return parser.parse_args(argv)
@@ -249,9 +244,7 @@ def main(argv: list[str] | None = None) -> int:
 
     token = os.environ.get(args.token_env) if args.token_env else None
     alias = args.slot or "smoke"
-    binary_ok, doctor_ok, doctor_detail = run_doctor(
-        resolve_binary(args.binary), args.timeout_secs
-    )
+    binary_ok, doctor_ok, doctor_detail = run_doctor(args.timeout_secs)
     rows = [
         _row("install", binary_ok, "" if binary_ok else doctor_detail),
         _row("doctor", doctor_ok, doctor_detail),
