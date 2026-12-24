@@ -5236,3 +5236,21 @@ Commands run locally (trimmed):
   client fn verified present in `api.ts`. Not codegen.
 - Gates: bun 127 pass (incl. 6 shape/audit tests); tsc,
   Biome, fallow, build green; gateway cargo tests green.
+
+## S-52 (#71) — phone bottom bar: 5 primary + More drawer
+
+- `PhoneBar` in `app/areas.tsx` (renders from the AREAS
+  registry): fixed bottom bar below `md:` with Dashboard /
+  Models / Chat / Logs primary links (short labels from
+  `COPY.navShort`) + More button toggling a drawer with
+  Runners / Routes & API / Prompts / Benchmarks. ≥44px
+  targets, `env(safe-area-inset-bottom)` padding,
+  `aria-current` on the active slot and on More when the
+  current area lives in the drawer; drawer links close it.
+- The scrolling mobile nav in the header is removed (desktop
+  aside unchanged); `main` reserves `pb-24` on mobile so
+  page-end content (Logs `<pre>`, Chat composer) scrolls
+  clear of the fixed bar.
+- Tests: `app/PhoneBar.dom.test.tsx` (slot order/labels,
+  aria-current, More expand/collapse, secondary marking).
+  Bun 130 pass; tsc/Biome/fallow/build green.
