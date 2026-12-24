@@ -1,32 +1,30 @@
 import { describe, expect, test } from "bun:test";
 import {
   assertSameOriginPath,
-  buildSystemMessage,
   type ChatMessageRecord,
   type ChatRecord,
   type DoctorReport,
   type DownloadRecord,
+  type PromptRecord,
+  type RunnerEntry,
+  type Slot,
+} from "./api";
+import { summarizeBenchmark, validateGateReportPayload } from "./lib/benchmark";
+import { buildSystemMessage, exportChatJson, exportChatMarkdown } from "./lib/chatStream";
+import {
   doctorSeverity,
-  estimateTokens,
-  exportChatJson,
-  exportChatMarkdown,
   failingChecks,
   filterRunnersByChannel,
   formatBytes,
   formatTemp,
   hasActiveDownloads,
-  isValidToken,
-  type PromptRecord,
   parseRecipeIds,
   percentUsed,
-  type RunnerEntry,
-  type Slot,
-  SseDeltaParser,
   shortDigest,
-  summarizeBenchmark,
   totalEstimatedBytes,
-  validateGateReportPayload,
-} from "./api";
+} from "./lib/format";
+import { SseDeltaParser } from "./lib/sse";
+import { estimateTokens, isValidToken } from "./lib/token";
 import { formatMemoryGiB } from "./views/DashboardView";
 
 describe("isValidToken", () => {

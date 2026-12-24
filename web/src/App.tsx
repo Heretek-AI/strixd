@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { type ComponentType, useEffect } from "react";
-import { type DoctorReport, doctorSeverity, getDoctor } from "./api";
+import { type DoctorReport, getDoctor } from "./api";
 import { AREAS, NavList } from "./app/areas";
 import { useRoute } from "./app/route";
+import { doctorSeverity } from "./lib/format";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { ChatView } from "./views";
 

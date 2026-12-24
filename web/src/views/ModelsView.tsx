@@ -4,15 +4,12 @@ import {
   createDownload,
   type DownloadRecord,
   type DownloadTier,
-  formatBytes,
   getDownloads,
   getRecipes,
-  hasActiveDownloads,
-  percentUsed,
   type Recipe,
-  shortDigest,
 } from "../api";
 import { errorMessage } from "../lib/errors";
+import { formatBytes, hasActiveDownloads, percentUsed, shortDigest } from "../lib/format";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";

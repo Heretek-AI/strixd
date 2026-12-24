@@ -2,22 +2,24 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useState } from "react";
 import {
   type DoctorReport,
-  doctorSeverity,
-  failingChecks,
-  formatBytes,
-  formatTemp,
   getDoctor,
   getSlots,
-  percentUsed,
   pinSlot,
   type Slot,
   streamTelemetry,
   type TelemetrySnapshot,
-  totalEstimatedBytes,
   unloadSlot,
 } from "../api";
 import { viewHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
+import {
+  doctorSeverity,
+  failingChecks,
+  formatBytes,
+  formatTemp,
+  percentUsed,
+  totalEstimatedBytes,
+} from "../lib/format";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";

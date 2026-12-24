@@ -16,7 +16,10 @@
 // - Downloads rows: `download_json` in crates/strixd-gateway/src/api.rs.
 // - Error envelope `{error:{message,type,code}}`: `api_error` in api.rs.
 
+import { type CompletionMessage, completionContentFromJson } from "./lib/chatStream";
 import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
+import { SseDeltaParser } from "./lib/sse";
+import { storedToken } from "./lib/token";
 
 export type ChannelName = "nightly" | "verified";
 
@@ -48,7 +51,7 @@ export interface DoctorReport {
   amd_card: string | null;
 }
 
-type DoctorSeverity = "ok" | "warn" | "fail";
+export type DoctorSeverity = "ok" | "warn" | "fail";
 
 export interface TelemetrySnapshot {
   gpu_busy_percent: number | null;
@@ -287,57 +290,6 @@ interface GateReportRequest {
   hardware?: Record<string, unknown>;
   metrics?: Record<string, unknown>;
   engine?: string;
-}
-
-const TOKEN_KEY = "strixd-token";
-
-function storedToken(): string | null {
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function hasStoredToken(): boolean {
-  const token = storedToken();
-  return token !== null && token.trim().length > 0;
-}
-
-/// Bearer-token shape accepted for storage: printable ASCII
-/// without whitespace or control characters (API keys / UI tokens
-/// are opaque and never need spaces or non-ASCII bytes). Anything
-/// else is rejected rather than stored verbatim.
-const TOKEN_PATTERN = /^[!-~]+$/;
-
-export function isValidToken(token: string): boolean {
-  const trimmed = token.trim();
-  return trimmed.length > 0 && trimmed.length <= 4096 && TOKEN_PATTERN.test(trimmed);
-}
-
-export function saveToken(token: string): boolean {
-  const trimmed = token.trim();
-  if (!isValidToken(trimmed)) {
-    return false;
-  }
-  try {
-    localStorage.setItem(TOKEN_KEY, trimmed);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function clearToken(): void {
-  try {
-    localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    return;
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 /// Same-origin guard for API paths: every gateway request goes to a
@@ -801,308 +753,7 @@ function completionOrAuthHeaders(): Record<string, string> {
   return headers;
 }
 
-// Pure formatting/filtering helpers used by the views (unit-tested).
-
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  if (unitIndex === 0) {
-    return `${Math.round(value)} B`;
-  }
-  return `${value.toFixed(1)} ${units[unitIndex]}`;
-}
-
-export function formatTemp(millicelsius: number | null): string {
-  if (millicelsius === null) {
-    return "—";
-  }
-  return `${(millicelsius / 1000).toFixed(1)} °C`;
-}
-
-export function shortDigest(value: string | null | undefined): string {
-  if (value === null || value === undefined || value.length === 0) {
-    return "—";
-  }
-  if (value.length <= 12) {
-    return value;
-  }
-  return `${value.slice(0, 12)}…`;
-}
-
-export function percentUsed(used: number | null, total: number | null): number | null {
-  if (used === null || total === null || total <= 0) {
-    return null;
-  }
-  const percent = (used / total) * 100;
-  if (percent <= 0) {
-    return 0;
-  }
-  if (percent >= 100) {
-    return 100;
-  }
-  return Math.round(percent * 10) / 10;
-}
-
-export function doctorSeverity(report: DoctorReport): DoctorSeverity {
-  if (!report.ok || report.checks.some((check) => check.status === "fail")) {
-    return "fail";
-  }
-  if (report.checks.some((check) => check.status === "warn")) {
-    return "warn";
-  }
-  return "ok";
-}
-
-export function failingChecks(report: DoctorReport): string[] {
-  return report.checks.filter((check) => check.status === "fail").map((check) => check.name);
-}
-
-export function filterRunnersByChannel(
-  entries: RunnerEntry[],
-  channel: ChannelName,
-): RunnerEntry[] {
-  return entries.filter((entry) =>
-    channel === "nightly" ? entry.channels.nightly !== null : entry.channels.verified !== null,
-  );
-}
-
-export function parseRecipeIds(input: string): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const part of input.split(",")) {
-    const id = part.trim();
-    if (id.length > 0 && !seen.has(id)) {
-      seen.add(id);
-      result.push(id);
-    }
-  }
-  return result;
-}
-
-export function totalEstimatedBytes(slots: Slot[]): number {
-  return slots.reduce((sum, slot) => sum + slot.estimated_ram_bytes, 0);
-}
-
-export function hasActiveDownloads(downloads: DownloadRecord[]): boolean {
-  return downloads.some(
-    (download) => download.state === "downloading" || download.state === "pending",
-  );
-}
-
 // --- M11 pure helpers (unit-tested) ---
-
-/// Token estimate via the documented heuristic: character count
-/// (Unicode code points, matching the CLI bench) divided by 4,
-/// rounded up. An estimate, never a tokenizer count.
-export function estimateTokens(text: string): number {
-  return Math.ceil(Array.from(text).length / 4);
-}
-
-function deltaFromSseLine(line: string): string {
-  const cleaned = line.endsWith("\r") ? line.slice(0, -1) : line;
-  if (!cleaned.startsWith("data:")) {
-    return "";
-  }
-  const payload = cleaned.slice("data:".length).trim();
-  if (payload.length === 0 || payload === "[DONE]") {
-    return "";
-  }
-  let value: unknown;
-  try {
-    value = JSON.parse(payload) as unknown;
-  } catch {
-    // Malformed data lines are ignored (resilient to partial or
-    // non-JSON frames); explicit error payloads below still fail.
-    return "";
-  }
-  if (
-    isRecord(value) &&
-    isRecord(value.error) &&
-    typeof value.error.message === "string" &&
-    value.error.message.length > 0
-  ) {
-    throw new Error(value.error.message);
-  }
-  if (!isRecord(value) || !Array.isArray(value.choices)) {
-    return "";
-  }
-  const first: unknown = value.choices[0];
-  if (!isRecord(first) || !isRecord(first.delta)) {
-    return "";
-  }
-  return typeof first.delta.content === "string" ? first.delta.content : "";
-}
-
-/// Incremental `SSE` delta extractor for streamed chat
-/// completions: `push` accepts arbitrary chunk boundaries (a
-/// `data:` line may be split across reads) and returns the delta
-/// text completed by that chunk; `flush` drains a final line
-/// that never received its newline. `[DONE]`, non-`data:` lines,
-/// and malformed JSON payloads are ignored.
-export class SseDeltaParser {
-  private buffer = "";
-
-  push(chunk: string): string {
-    this.buffer += chunk;
-    const lines = this.buffer.split("\n");
-    this.buffer = lines.pop() ?? "";
-    return lines.map((line) => deltaFromSseLine(line)).join("");
-  }
-
-  flush(): string {
-    const line = this.buffer;
-    this.buffer = "";
-    return deltaFromSseLine(line);
-  }
-}
-
-interface BenchmarkTimingInput {
-  startedAtMs: number;
-  firstTokenAtMs: number | null;
-  endedAtMs: number;
-  outputText: string;
-}
-
-interface BenchmarkTimingSummary {
-  ttftMs: number;
-  totalMs: number;
-  decodeMs: number;
-  estTokens: number;
-  decodeTokS: number | null;
-}
-
-/// Partitions a streamed run into time-to-first-token (request
-/// start to the first delta, or the whole run when no token ever
-/// arrived) and the remaining decode window, then derives output
-/// tokens/second from the chars/4 estimate over that decode
-/// window (`null` when the window is empty). Prefill is not
-/// separated: TTFT already includes queueing and prefill, so no
-/// prefill rate is claimed from it.
-export function summarizeBenchmark(input: BenchmarkTimingInput): BenchmarkTimingSummary {
-  const totalMs = Math.max(0, input.endedAtMs - input.startedAtMs);
-  const rawTtft =
-    input.firstTokenAtMs === null ? totalMs : Math.max(0, input.firstTokenAtMs - input.startedAtMs);
-  const ttftMs = Math.min(rawTtft, totalMs);
-  const decodeMs = Math.max(0, totalMs - ttftMs);
-  const estTokens = estimateTokens(input.outputText);
-  const decodeTokS = decodeMs > 0 ? estTokens / (decodeMs / 1000) : null;
-  return { ttftMs, totalMs, decodeMs, estTokens, decodeTokS };
-}
-
-/// Markdown export of a chat: a `# title` heading, a metadata
-/// list, then one `## <role>` section per message, separated by
-/// blank lines and terminated by a trailing newline.
-export function exportChatMarkdown(chat: ChatRecord, messages: ChatMessageRecord[]): string {
-  const header = [
-    `# ${chat.title}`,
-    "",
-    `- Chat: ${chat.id}`,
-    `- Route: ${chat.route_alias ?? "—"}`,
-    `- Recipe: ${chat.recipe_id ?? "—"}`,
-    `- Created: ${chat.created_at}`,
-    `- Updated: ${chat.updated_at}`,
-  ].join("\n");
-  const body = messages.map((message) => `## ${message.role}\n\n${message.content}`).join("\n\n");
-  return body.length > 0 ? `${header}\n\n${body}\n` : `${header}\n`;
-}
-
-/// JSON export of a chat: `{chat, messages}` pretty-printed.
-export function exportChatJson(chat: ChatRecord, messages: ChatMessageRecord[]): string {
-  return JSON.stringify({ chat, messages }, null, 2);
-}
-
-function isValidHttpsUrl(value: string): boolean {
-  if (/\s/.test(value)) {
-    return false;
-  }
-  if (!value.startsWith("https://")) {
-    return false;
-  }
-  const rest = value.slice("https://".length);
-  const authority = rest.split(/[/?#]/)[0] ?? "";
-  const host = authority.startsWith("[")
-    ? (authority.slice(1).split("]")[0] ?? "")
-    : (authority.split(":")[0] ?? "");
-  return host.length > 0;
-}
-
-interface GateValidationInput {
-  runner_id: string;
-  version: string;
-  sha256: string;
-  url?: string;
-  result: string;
-  hardware?: unknown;
-  metrics?: unknown;
-}
-
-/// Client-side mirror of the gate-report validation the gateway
-/// (and the sibling `strixd-runners` validator) enforce; returns
-/// one message per violation, empty when the payload is valid.
-export function validateGateReportPayload(input: GateValidationInput): string[] {
-  const errors: string[] = [];
-  if (input.runner_id.length === 0 || /\s/.test(input.runner_id)) {
-    errors.push("Runner id must be non-empty without whitespace.");
-  }
-  if (input.version.length === 0 || /\s/.test(input.version)) {
-    errors.push("Version must be non-empty without whitespace.");
-  }
-  if (!/^[0-9a-f]{64}$/.test(input.sha256)) {
-    errors.push("SHA-256 must be 64 lowercase hex characters.");
-  }
-  if (input.result !== "pass" && input.result !== "fail") {
-    errors.push('Result must be "pass" or "fail".');
-  }
-  if (input.url !== undefined && !isValidHttpsUrl(input.url)) {
-    errors.push("URL must be a valid https URL with a non-empty host.");
-  }
-  if (
-    input.hardware !== undefined &&
-    (typeof input.hardware !== "object" || input.hardware === null || Array.isArray(input.hardware))
-  ) {
-    errors.push("Hardware must be an object when present.");
-  }
-  if (
-    input.metrics !== undefined &&
-    (typeof input.metrics !== "object" || input.metrics === null || Array.isArray(input.metrics))
-  ) {
-    errors.push("Metrics must be an object when present.");
-  }
-  return errors;
-}
-
-interface CompletionMessage {
-  role: string;
-  content: string;
-}
-
-/// Builds the `system` message applied to a chat run from a
-/// Prompt Library entry: its `system_prompt` when set, else its
-/// body; `null` when neither carries text.
-export function buildSystemMessage(
-  prompt: PromptRecord | null | undefined,
-): CompletionMessage | null {
-  if (prompt === null || prompt === undefined) {
-    return null;
-  }
-  const fromSystem = prompt.system_prompt;
-  const content =
-    fromSystem !== undefined && fromSystem !== null && fromSystem.trim().length > 0
-      ? fromSystem
-      : prompt.body;
-  if (content.trim().length === 0) {
-    return null;
-  }
-  return { role: "system", content };
-}
 
 interface CompletionRequest {
   model: string;
@@ -1140,17 +791,6 @@ async function responseError(response: Response): Promise<ApiError> {
     // Keep the status-based message when the body is not JSON.
   }
   return apiErrorFromEnvelope(response.status, body, `Chat request failed (${response.status})`);
-}
-
-function completionContentFromJson(value: unknown): string {
-  if (!isRecord(value) || !Array.isArray(value.choices)) {
-    return "";
-  }
-  const first: unknown = value.choices[0];
-  if (!isRecord(first) || !isRecord(first.message)) {
-    return "";
-  }
-  return typeof first.message.content === "string" ? first.message.content : "";
 }
 
 async function readJsonCompletion(
