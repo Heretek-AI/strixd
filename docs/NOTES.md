@@ -5479,3 +5479,34 @@ Commands run locally (trimmed):
   builds in the foreground, backgrounds preview, and waits for
   HTTP 200 before Docker (the container has no Bun, so Playwright's
   webServer fallback must not be triggered).
+
+## S-68 (#84) — ownership/permissions table + drift audit
+
+- `strixd-sysfs::perms` owns the single `PERMISSION_TABLE`:
+  `/etc/strixd` 0750, `/etc/strixd/config.toml` 0640,
+  `/var/lib/strixd` 0750, `/var/lib/strixd/models` 0750,
+  `/var/lib/strixd/strixd.db` 0644 (service:service), and
+  `/usr/bin/strixd` 0755 / `/usr/lib/systemd/system/strixd.service`
+  0644 (root:root). `packaging/strixd.service` sets
+  `StateDirectoryMode=0750` / `ConfigurationDirectoryMode=0750`
+  (pinned by a CLI unit test against the table).
+- `audit_permissions(root, identity)` audits present rows only
+  (absent rows skipped so user-mode/dev hosts are not flagged),
+  reporting mode, uid/gid and kind drift (symlink/wrong type is
+  non-fixable and never followed). Service identity resolves from
+  `/etc/passwd` first, then systemd `DynamicUser`
+  `/run/systemd/dynamic-uid/<uid>` (uid used for uid+gid); when
+  unresolved, ownership is skipped honestly (mode still audited,
+  confidence Medium). CLI doctor appends the `permissions` check:
+  Pass/High when converged, Pass/Low when nothing is installed,
+  Warn with evidence naming path + expected/actual and the
+  `strixd doctor --fix` step on drift.
+- `strixd doctor --fix` is explicit and root-gated before any change
+  (`/proc/self/status` effective uid must be 0; non-root errors with
+  "nothing was changed"), applies chown/chmod for fixable rows,
+  verifies each by re-audit, prints failures to stderr, and reports
+  the converged check. Covered by sysfs tests (table invariants,
+  static/dynamic identity resolution, clean→hand-chmod drift→Warn
+  with evidence→fix→re-audit Pass, owner drift + symlink refusal,
+  unresolved identity skip, no-paths Pass/Low) and CLI tests (root
+  gate refusal, unit/table mode sync).

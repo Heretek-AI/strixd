@@ -56,6 +56,10 @@ enum Command {
         /// store database (postinstall failure evidence, S-46).
         #[arg(long = "write-report")]
         write_report: bool,
+        /// Converge ownership/permissions drift on managed system
+        /// paths (S-68). Requires root; read-only without this flag.
+        #[arg(long)]
+        fix: bool,
     },
     /// Authenticate a signed channel manifest (`stable.json` /
     /// `nightly.json`) against its cosign bundle BEFORE parsing it,
@@ -1803,7 +1807,59 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
     Ok(())
 }
 
-async fn run_doctor(json: bool, write_report: bool) -> Result<()> {
+/// S-68 ownership/permissions drift audit over managed system paths
+/// (read-only). With root-gated `--fix`, converge first so the
+/// report shows the converged state.
+fn append_permissions_check(report: &mut strixd_sysfs::DoctorReport, fix: bool) {
+    let identity = strixd_sysfs::PermIdentity::resolve(
+        std::path::Path::new("/etc/passwd"),
+        std::path::Path::new("/run/systemd/dynamic-uid"),
+    );
+    let audit_root = std::path::Path::new("/");
+    let mut permissions = strixd_sysfs::audit_permissions(audit_root, &identity);
+    if fix {
+        let outcome = strixd_sysfs::fix_permissions(audit_root, &identity);
+        for failure in &outcome.failed {
+            eprintln!("permission fix failed: {failure}");
+        }
+        if !outcome.fixed.is_empty() {
+            eprintln!(
+                "converged {} managed path(s) (S-68 permissions)",
+                outcome.fixed.len()
+            );
+        }
+        permissions = strixd_sysfs::audit_permissions(audit_root, &identity);
+    }
+    report
+        .checks
+        .push(strixd_sysfs::permission_check(&permissions));
+}
+
+/// Root gate for `doctor --fix` (S-68): explicit, checked before
+/// any host change; a non-root invocation changes nothing.
+fn require_root_for_doctor_fix(proc_status: &std::path::Path) -> Result<()> {
+    let content = std::fs::read_to_string(proc_status).map_err(|error| {
+        anyhow::anyhow!(
+            "--fix requires root (could not read {}: {error}); nothing was changed",
+            proc_status.display()
+        )
+    })?;
+    match strixd_sysfs::parse_effective_uid(&content) {
+        Some(0) => Ok(()),
+        Some(uid) => {
+            anyhow::bail!("--fix requires root (effective uid {uid}); nothing was changed")
+        }
+        None => anyhow::bail!(
+            "--fix requires root (could not determine effective uid from {}); nothing was changed",
+            proc_status.display()
+        ),
+    }
+}
+
+async fn run_doctor(json: bool, write_report: bool, fix: bool) -> Result<()> {
+    if fix {
+        require_root_for_doctor_fix(std::path::Path::new("/proc/self/status"))?;
+    }
     // `doctor` command body (config-aware `O_DIRECT` probe).
     // Config load so the `O_DIRECT` probe sees the configured
     // `nvme_tier_dir`; a corrupt existing config becomes a
@@ -1887,6 +1943,7 @@ async fn run_doctor(json: bool, write_report: bool) -> Result<()> {
             checked,
             envelope,
         ));
+    append_permissions_check(&mut report, fix);
     if write_report {
         write_install_report(&report)?;
     }
@@ -1898,16 +1955,23 @@ async fn run_doctor(json: bool, write_report: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { bind } => run_serve(bind.as_deref()).await?,
-        Command::Doctor { json, write_report } => run_doctor(json, write_report).await?,
+        Command::Doctor {
+            json,
+            write_report,
+            fix,
+        } => run_doctor(json, write_report, fix).await?,
         Command::VerifyChannel {
             manifest,
             bundle,
@@ -3040,5 +3104,35 @@ mod tests {
         .expect_err("missing cosign must be a clean error");
         assert!(error.to_string().contains("cosign not found"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_fix_root_gate_rejects_non_root_and_missing() {
+        let dir = unique_temp_dir("doctor-root-gate");
+        let status = dir.join("status");
+        std::fs::write(&status, "Name:\ttest\nUid:\t0\t0\t0\t0\n").expect("write status");
+        assert!(require_root_for_doctor_fix(&status).is_ok());
+        std::fs::write(&status, "Uid:\t1000\t1000\t1000\t1000\n").expect("write status");
+        let error = require_root_for_doctor_fix(&status).expect_err("non-root refused");
+        assert!(error.to_string().contains("requires root"), "{error}");
+        assert!(error.to_string().contains("nothing was changed"), "{error}");
+        let missing = dir.join("missing");
+        let error = require_root_for_doctor_fix(&missing).expect_err("missing status refused");
+        assert!(error.to_string().contains("requires root"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_directory_modes_match_permission_table() {
+        let unit = include_str!("../../../packaging/strixd.service");
+        assert!(unit.contains("StateDirectoryMode=0750"));
+        assert!(unit.contains("ConfigurationDirectoryMode=0750"));
+        for id in ["state_dir", "config_dir"] {
+            let row = strixd_sysfs::PERMISSION_TABLE
+                .iter()
+                .find(|entry| entry.id == id)
+                .expect("permission row");
+            assert_eq!(row.mode, 0o750, "{id}");
+        }
     }
 }
