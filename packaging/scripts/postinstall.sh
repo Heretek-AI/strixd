@@ -43,4 +43,12 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   fi
 fi
 
+# S-46 install/upgrade failure evidence: write the doctor
+# diagnosis (which names failed checks such as a missing
+# /dev/kfd) beside the store DB. Fail-soft like everything
+# above: a report-write failure must never fail the install.
+if command -v strixd >/dev/null 2>&1; then
+  strixd doctor --write-report >/dev/null 2>&1 || true
+fi
+
 exit 0
