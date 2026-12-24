@@ -58,6 +58,10 @@ export function PromptsView() {
   const [body, setBody] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  // Baseline record as loaded by onEdit's getPrompt (S-55 review):
+  // the cached list can be staler than the fetched record, and
+  // the dirty gate must compare against what the form shows.
+  const [editBaseline, setEditBaseline] = useState<PromptRecord | null>(null);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -82,11 +86,12 @@ export function PromptsView() {
     title,
     body,
     systemPrompt,
-    editing: editingPromptFor(editingId, promptsQuery.data ?? []),
+    editing: editBaseline ?? editingPromptFor(editingId, promptsQuery.data ?? []),
   });
 
   function resetForm() {
     setEditingId(null);
+    setEditBaseline(null);
     setTitle("");
     setBody("");
     setSystemPrompt("");
@@ -97,6 +102,7 @@ export function PromptsView() {
     setFormError(null);
     try {
       const prompt = await getPrompt(id);
+      setEditBaseline(prompt);
       setEditingId(prompt.id);
       setTitle(prompt.title);
       setBody(prompt.body);
