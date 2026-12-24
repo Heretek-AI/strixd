@@ -37,6 +37,11 @@ Group=strixd
 DynamicUser=yes
 StateDirectory=strixd
 ConfigurationDirectory=strixd
+# S-68: declared in strixd-sysfs PERMISSION_TABLE; `strixd doctor`
+# audits these modes/ownership and `doctor --fix` (root) converges
+# drift.
+StateDirectoryMode=0750
+ConfigurationDirectoryMode=0750
 Environment=STATE_DIRECTORY=/var/lib/strixd
 Environment=CONFIGURATION_DIRECTORY=/etc/strixd
 

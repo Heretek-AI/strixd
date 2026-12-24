@@ -1,8 +1,14 @@
+mod perms;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+pub use perms::{
+    PERMISSION_TABLE, PermAudit, PermAuditEntry, PermEntry, PermFixOutcome, PermIdentity, PermKind,
+    PermOwner, audit_permissions, fix_permissions, parse_effective_uid, permission_check,
+};
 
 /// PCI vendor ID of an AMD graphics device, as printed in `device/vendor`.
 pub const AMD_VENDOR_ID: &str = "0x1002";
