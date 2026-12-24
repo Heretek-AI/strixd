@@ -5511,6 +5511,25 @@ Commands run locally (trimmed):
   unresolved identity skip, no-paths Pass/Low) and CLI tests (root
   gate refusal, unit/table mode sync).
 
+## S-72 (#88) — chat starter cards from the Prompt Library
+
+- `ChatView`: when the current chat has no messages (and messages
+  settled, not sending), renders `ChatStarters` (aria-label "Chat
+  starters") sourced from the loaded Prompt Library: each card shows
+  the prompt title and a deterministic single-line body excerpt
+  (`starterPreview`, 140 chars + ellipsis). Picking a card sets the
+  composer draft to the prompt body and focuses the textarea via a
+  ref; it never posts a message or selects/sends automatically
+  (a caption states "fills the composer without sending; review or
+  edit it before you send"). Empty prompt library renders nothing.
+- Tests: Playwright `chat.e2e.ts` asserts the starter card is visible
+  in the empty chat and that clicking it fills the textarea with the
+  prompt body, focuses the textarea, keeps the chat empty ("No
+  messages in this chat yet.") and enables Send. Chat visual baselines
+  (`chat-chromium-1440-linux.png`, `chat-chromium-390-linux.png`)
+  regenerated in the Playwright 1.66.1 noble container; full 16-shot
+  screenshot suite passes.
+
 ## S-74 (#90) — nightly-only coverage signal
 
 - `.github/workflows/nightly-coverage.yml`: schedule (`17 3 * * *`)
