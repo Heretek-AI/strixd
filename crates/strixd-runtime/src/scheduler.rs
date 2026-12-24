@@ -601,6 +601,10 @@ pub struct SlotScheduler {
     /// prune), so the gateway worker can sweep persisted rows on
     /// its next tick for deaths discovered off-tick too.
     tombstones_unacked: u64,
+    /// Deaths recorded since the last bus drain (S-41 review):
+    /// every tombstone insertion queues here so deaths
+    /// discovered outside the watchdog tick still publish.
+    pending_tombstones: VecDeque<SlotTombstone>,
     /// Idle-TTL evictions since the consumer last acked a sweep
     /// (S-31 review): the gateway persistence sweep keys off
     /// this exactly like tombstones, so TTL removals do not
@@ -670,6 +674,7 @@ impl SlotScheduler {
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
             tombstones_unacked: 0,
+            pending_tombstones: VecDeque::new(),
             evictions_unacked: 0,
             health_client: reqwest::Client::builder()
                 .timeout(WATCHDOG_PROBE_TIMEOUT)
@@ -2670,6 +2675,7 @@ impl SlotScheduler {
         // M-3: counted here so EVERY discovery path (entry-point
         // prunes included) is visible to the next tick's sweep.
         self.tombstones_unacked = self.tombstones_unacked.saturating_add(1);
+        self.pending_tombstones.push_back(tombstone.clone());
         Some(tombstone)
     }
 
@@ -2717,6 +2723,13 @@ impl SlotScheduler {
     /// for non-serialized callers) stay unacked for the next tick.
     pub fn ack_tombstones(&mut self, count: u64) {
         self.tombstones_unacked = self.tombstones_unacked.saturating_sub(count);
+    }
+
+    /// Drains deaths recorded since the last drain (S-41
+    /// review): the gateway worker publishes these on the bus
+    /// regardless of which entry point discovered the death.
+    pub fn drain_pending_tombstones(&mut self) -> Vec<SlotTombstone> {
+        self.pending_tombstones.drain(..).collect()
     }
 
     /// Idle-TTL evictions since the consumer last acked a sweep

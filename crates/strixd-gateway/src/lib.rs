@@ -1652,7 +1652,7 @@ impl SchedulerWorker {
         // outcome parked since the last wake is applied through
         // the waiter path (preserving its starter error).
         self.resolve_settled_ensures().await;
-        let recorded = self.scheduler.watchdog_tick(now_unix_ms()).await;
+        let _recorded_this_tick = self.scheduler.watchdog_tick(now_unix_ms()).await;
         let unacked = self.scheduler.unacked_tombstone_count();
         if unacked > 0 {
             self.delete_evicted_slot_rows().await;
@@ -1665,9 +1665,10 @@ impl SchedulerWorker {
             self.delete_evicted_slot_rows().await;
             self.scheduler.ack_evictions(unacked_evictions);
         }
-        // S-41 bus: tombstones recorded this tick ride the bus as
-        // slot lifecycle events (severity error).
-        for tombstone in &recorded {
+        // S-41 bus: drain every death recorded since the last
+        // tick (including deaths discovered by entry-point
+        // prunes outside the tick) as slot lifecycle events.
+        for tombstone in &self.scheduler.drain_pending_tombstones() {
             let mut payload = serde_json::to_value(tombstone).unwrap_or(serde_json::Value::Null);
             if let Some(object) = payload.as_object_mut() {
                 let _ = object.remove("last_error");
