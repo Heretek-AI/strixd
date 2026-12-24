@@ -998,23 +998,46 @@ fn build_scheduler_backend(
     )
 }
 
-/// Loads persisted `Assignment`s for boot (by name). A store read
-/// failure yields none with a warning (routes naming them then
-/// fail resolution with a typed backend error, never silently).
-async fn persisted_assignments(store: &Store) -> HashMap<String, strixd_core::Assignment> {
-    match store.list_assignments().await {
-        Ok(records) => records
-            .into_iter()
-            .map(|record| {
-                let assignment = strixd_gateway::assignment_from_record(&record);
-                (assignment.name.clone(), assignment)
-            })
-            .collect(),
+/// Loads persisted `Assignment`s for boot (S-25/S-26/S-63): valid
+/// entries stay active (unbound rows migrate to derived tunes),
+/// invalid operator-edited entries are quarantined with a reason
+/// so the rest keep serving. A store read failure yields none with
+/// a warning (routes naming them then fail resolution with a typed
+/// backend error, never silently).
+async fn persisted_assignments(
+    store: &Store,
+    recipes: &HashMap<String, Recipe>,
+    resolver: &TuneResolver,
+) -> strixd_gateway::AssignmentLoadOutcome {
+    let records = match store.list_assignments().await {
+        Ok(records) => records,
         Err(error) => {
             warn!(error = %error, "failed to load persisted assignments at boot; starting with none");
-            HashMap::new()
+            return strixd_gateway::AssignmentLoadOutcome::default();
         }
+    };
+    let outcome =
+        strixd_gateway::load_assignments_from_store(records, recipes, resolver, Some(store)).await;
+    if outcome.bound > 0 {
+        info!(
+            bound = outcome.bound,
+            "bound unbound assignments to derived catalog tunes (S-26)"
+        );
     }
+    for entry in &outcome.quarantined {
+        warn!(
+            assignment = %entry.name,
+            reason = %strixd_core::redaction::redact_log_line(&entry.reason),
+            "quarantining invalid persisted assignment at boot (S-63)"
+        );
+    }
+    if !outcome.quarantined.is_empty() {
+        warn!(
+            count = outcome.quarantined.len(),
+            "invalid persisted assignments quarantined at boot; remaining assignments still served"
+        );
+    }
+    outcome
 }
 
 /// Loads persisted `Route`s for boot (post-backfill shape, S-25).
@@ -1166,25 +1189,6 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
-/// S-26 slim-break migration at boot: bind unbound Assignments
-/// to derived catalog tunes (persisted best-effort) so pre-slim
-/// routes keep resolving against a slim catalog.
-async fn bind_unbound_at_boot(
-    assignments: &mut HashMap<String, strixd_core::Assignment>,
-    recipes: &HashMap<String, Recipe>,
-    resolver: &TuneResolver,
-    store: &Store,
-) {
-    let bound =
-        strixd_gateway::bind_unbound_assignments(assignments, recipes, resolver, Some(store)).await;
-    if bound > 0 {
-        info!(
-            bound,
-            "bound unbound assignments to derived catalog tunes (S-26)"
-        );
-    }
-}
-
 async fn run_serve(bind: Option<&str>) -> Result<()> {
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
@@ -1251,21 +1255,28 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         },
     );
     let routes = persisted_routes(&store).await;
-    let mut assignments = persisted_assignments(&store).await;
     let resolver = catalog
         .as_ref()
         .map_or_else(TuneResolver::default, RecipeCatalog::tune_resolver);
-    bind_unbound_at_boot(&mut assignments, &recipes, &resolver, &store).await;
+    // S-26/S-63: bind unbound valid assignments to derived tunes,
+    // quarantine invalid operator-edited entries with reasons.
+    let assignment_load = persisted_assignments(&store, &recipes, &resolver).await;
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
         recipes,
         model_paths,
-        assignments,
+        assignment_load.assignments,
         resolver,
         catalog.as_ref().map_or_else(Vec::new, |c| c.kits.clone()),
         Some(store.clone()),
     ));
+    backend
+        .set_quarantined_assignments(assignment_load.quarantined)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("failed to install quarantined assignment report: {error}")
+        })?;
     // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
     // (S-09): a skipped typo would silently punch a hole in
     // the Origin defence.

@@ -49,6 +49,7 @@ not codegen — the TS interfaces remain hand-owned).
 | GET | `/api/v1/runners` | `getRunners` |
 | GET, POST | `/api/v1/routes` | `getRoutes`, `createRoute` |
 | GET | `/api/v1/routes/{alias}` | — |
+| GET | `/api/v1/assignments` | — |
 | GET | `/api/v1/assignments/{name}/effective-tune` | — |
 | GET, POST | `/api/v1/downloads` | `getDownloads`, `createDownload` |
 | GET, POST | `/api/v1/chats` | `listChats`, `createChat` |

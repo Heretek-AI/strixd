@@ -151,6 +151,17 @@ pub enum GatewayError {
     /// No live `Slot` has the requested id (management-API `404`).
     #[error("slot not found: {0}")]
     SlotNotFound(String),
+    /// A persisted `Assignment` entry was quarantined at load
+    /// (S-63): naming it is a structured refusal (`409`,
+    /// `assignment_quarantined`) carrying the quarantine reason
+    /// instead of a generic backend failure.
+    #[error("assignment {name} is quarantined: {reason}")]
+    AssignmentQuarantined {
+        /// Operator-chosen Assignment name.
+        name: String,
+        /// Why the entry was refused at load.
+        reason: String,
+    },
     /// The upstream `Engine` request failed at the transport layer.
     #[error(transparent)]
     Upstream(#[from] reqwest::Error),
@@ -343,6 +354,21 @@ pub trait SlotBackend: Send + Sync {
         Box::pin(async move { Ok(None) })
     }
 
+    /// Active `Assignment`s loaded into the backend, sorted by
+    /// name (S-63 read surface). Default: empty (mock/unavailable
+    /// backends hold no assignments).
+    fn list_assignments(&self) -> BackendFuture<Result<Vec<Assignment>, GatewayError>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    /// Persisted `Assignment` entries quarantined at load, sorted
+    /// by name, each with its reason (S-63). Default: empty.
+    fn quarantined_assignments(
+        &self,
+    ) -> BackendFuture<Result<Vec<QuarantinedAssignment>, GatewayError>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
     /// Validates an `Assignment`'s tune binding against the backend's
     /// catalog (S-26/S-27), returning it with a defaulted
     /// `tune_ref` (derived recipe slug) when the recipe is slim and
@@ -459,6 +485,18 @@ enum BackendCommand {
     },
     AddAssignment {
         assignment: Assignment,
+    },
+    /// Replaces the quarantined-assignment snapshot (S-63 boot
+    /// wiring) and confirms once applied.
+    SetQuarantinedAssignments {
+        entries: Vec<QuarantinedAssignment>,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    ListAssignments {
+        reply: tokio::sync::oneshot::Sender<Result<Vec<Assignment>, GatewayError>>,
+    },
+    ListQuarantinedAssignments {
+        reply: tokio::sync::oneshot::Sender<Result<Vec<QuarantinedAssignment>, GatewayError>>,
     },
     ResolveTune {
         assignment_name: String,
@@ -926,6 +964,7 @@ impl SchedulerBackend {
                             .map(|route| (route.alias.clone(), route))
                             .collect(),
                         assignments,
+                        quarantined: HashMap::new(),
                         recipes,
                         model_paths,
                         resolver,
@@ -973,6 +1012,27 @@ impl SchedulerBackend {
     #[must_use]
     pub fn container_image(&self) -> Option<&str> {
         self.container_image.as_deref()
+    }
+
+    /// Installs the boot-time quarantined-assignment snapshot
+    /// (S-63) and resolves once the worker applied it.
+    pub async fn set_quarantined_assignments(
+        &self,
+        entries: Vec<QuarantinedAssignment>,
+    ) -> Result<(), GatewayError> {
+        let Some(sender) = self.sender.clone() else {
+            return Err(GatewayError::Backend(
+                "scheduler backend is shut down".to_string(),
+            ));
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        sender
+            .send(BackendCommand::SetQuarantinedAssignments { entries, reply })
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+        response
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
     }
 }
 
@@ -1092,6 +1152,12 @@ fn clone_gateway_error(error: &GatewayError) -> GatewayError {
             slot_id: slot_id.clone(),
         },
         GatewayError::SlotNotFound(slot_id) => GatewayError::SlotNotFound(slot_id.clone()),
+        GatewayError::AssignmentQuarantined { name, reason } => {
+            GatewayError::AssignmentQuarantined {
+                name: name.clone(),
+                reason: reason.clone(),
+            }
+        }
         GatewayError::Upstream(error) => GatewayError::Backend(error.to_string()),
         GatewayError::HttpClient(message) => GatewayError::HttpClient(message.clone()),
         GatewayError::Io(error) => GatewayError::Backend(error.to_string()),
@@ -1120,6 +1186,10 @@ struct SchedulerWorker {
     /// Persistent `Assignment`s by name (S-25): `Route`s (and
     /// assignment-named models) resolve through this map.
     assignments: HashMap<String, Assignment>,
+    /// Invalid persisted `Assignment` entries quarantined at load
+    /// (S-63) by name: excluded from resolution, refused with a
+    /// structured error when named.
+    quarantined: HashMap<String, QuarantinedAssignment>,
     recipes: HashMap<String, Recipe>,
     model_paths: HashMap<String, PathBuf>,
     /// S-26/S-27 tune resolver (catalog tunes + legacy v1 fields).
@@ -1187,41 +1257,157 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
     }
 }
 
-/// Converts a persisted `Assignment` record back to the core type
-/// (the DB `CHECK` constrains `execution_mode` to
-/// `native`/`container`; anything else reads as the native
-/// default rather than failing boot).
-#[must_use]
-pub fn assignment_from_record(record: &AssignmentRecord) -> Assignment {
+/// One invalid persisted `Assignment` entry quarantined at load
+/// (S-63): excluded from active resolution while the rest of the
+/// store keeps serving. Naming it returns a structured error
+/// carrying `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct QuarantinedAssignment {
+    pub name: String,
+    /// Why the entry was refused at load.
+    pub reason: String,
+}
+
+/// Outcome of loading persisted `Assignment`s (S-63): the valid
+/// active map, quarantined entries with reasons, and the count of
+/// unbound assignments migrated to derived tunes.
+#[derive(Debug, Default)]
+pub struct AssignmentLoadOutcome {
+    pub assignments: HashMap<String, Assignment>,
+    pub quarantined: Vec<QuarantinedAssignment>,
+    pub bound: usize,
+}
+
+/// Strictly converts a persisted `Assignment` record back to the
+/// core type (S-63). Unlike the old lossy conversion, no invalid
+/// operator-edited column is silently coerced to a default: a bad
+/// `execution_mode`, unparseable/unknown-key `overrides_json`,
+/// out-of-range `max_inflight`/`priority`, malformed name or
+/// `tune_ref` is an `Err(reason)` the loader quarantines.
+pub fn assignment_from_record(record: &AssignmentRecord) -> Result<Assignment, String> {
+    let execution_mode = match record.execution_mode.as_deref() {
+        None => None,
+        Some("native") => Some(ExecutionMode::Native),
+        Some("container") => Some(ExecutionMode::Container),
+        Some(other) => {
+            return Err(format!(
+                "invalid execution_mode {other:?}: expected `native` or `container`"
+            ));
+        }
+    };
     let overrides = match record.overrides_json.as_deref() {
         None => TuneOverrides::default(),
-        Some(raw) => match TuneOverrides::from_json(raw) {
-            Ok(overrides) => overrides,
-            Err(error) => {
-                warn!(
-                    assignment = %record.name,
-                    error = %error,
-                    "ignoring invalid assignment overrides_json (S-27 closed set)"
-                );
-                TuneOverrides::default()
+        Some(raw) => TuneOverrides::from_json(raw)
+            .map_err(|error| format!("invalid overrides_json: {error}"))?,
+    };
+    let max_inflight = match record.max_inflight {
+        None => None,
+        Some(value) => match u32::try_from(value) {
+            Ok(0) | Err(_) => {
+                return Err(format!(
+                    "invalid max_inflight {value}: must be within 1..={}",
+                    u32::MAX
+                ));
             }
+            Ok(value) => Some(value),
         },
     };
-    Assignment {
+    let assignment = Assignment {
         name: record.name.clone(),
         recipe_id: record.recipe_id.clone(),
         tune_ref: record.tune_ref.clone(),
-        execution_mode: match record.execution_mode.as_deref() {
-            Some("container") => Some(ExecutionMode::Container),
-            Some("native") => Some(ExecutionMode::Native),
-            _ => None,
-        },
+        execution_mode,
         pinned: record.pinned,
         priority: record.priority,
         overrides,
-        max_inflight: record
-            .max_inflight
-            .and_then(|value| u32::try_from(value).ok()),
+        max_inflight,
+    };
+    assignment.validate().map_err(|error| error.to_string())?;
+    Ok(assignment)
+}
+
+/// Validates an `Assignment` binding against the catalog and tune
+/// resolver (S-26/S-27/S-63): the recipe must exist and the
+/// effective tune must resolve. An unbound slim recipe defaults to
+/// the derived tune id (`recipe.id` with `/` -> `-`) when that tune
+/// exists. Shared by API route-creation validation and load-time
+/// quarantine so both apply identical rules.
+fn resolve_assignment_binding<S: std::hash::BuildHasher>(
+    mut assignment: Assignment,
+    recipes: &HashMap<String, Recipe, S>,
+    resolver: &TuneResolver,
+) -> Result<Assignment, String> {
+    let recipe = recipes
+        .get(&assignment.recipe_id)
+        .ok_or_else(|| format!("recipe {} not found", assignment.recipe_id))?;
+    // Try the binding as-is first: a normalized legacy v1
+    // recipe resolves through its own legacy tune selection
+    // even with no Assignment.tune_ref. Only when that fails
+    // and the caller supplied no tune_ref does the slim-recipe
+    // derived-tune default apply.
+    if resolver.effective_tune(recipe, &assignment).is_err() && assignment.tune_ref.is_none() {
+        let derived = strixd_core::derived_tune_id(&recipe.id);
+        if resolver.has_tune(&derived) {
+            assignment.tune_ref = Some(derived);
+        }
+    }
+    resolver
+        .effective_tune(recipe, &assignment)
+        .map_err(|error| error.to_string())?;
+    Ok(assignment)
+}
+
+/// Loads persisted `Assignment` records into active and
+/// quarantined sets (S-63): shape-invalid records are quarantined
+/// with their decode/validation reason before any migration runs;
+/// shape-valid unbound records are bound to derived tunes
+/// (persisting best-effort, S-26); remaining records whose binding
+/// still fails (missing recipe, dangling `tune_ref`, engine
+/// mismatch, unresolvable overrides) are quarantined with the
+/// resolver's reason. Active assignments keep serving; the caller
+/// installs the returned quarantine snapshot on the backend.
+pub async fn load_assignments_from_store<S: std::hash::BuildHasher + Default>(
+    records: impl IntoIterator<Item = AssignmentRecord>,
+    recipes: &HashMap<String, Recipe, S>,
+    resolver: &TuneResolver,
+    store: Option<&Store>,
+) -> AssignmentLoadOutcome {
+    let mut active: HashMap<String, Assignment, S> = HashMap::with_hasher(S::default());
+    let mut quarantined: Vec<QuarantinedAssignment> = Vec::new();
+    for record in records {
+        match assignment_from_record(&record) {
+            Ok(assignment) => {
+                active.insert(assignment.name.clone(), assignment);
+            }
+            Err(reason) => {
+                quarantined.push(QuarantinedAssignment {
+                    name: record.name.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    let bound = bind_unbound_assignments(&mut active, recipes, resolver, store).await;
+    let names: Vec<String> = active.keys().cloned().collect();
+    for name in names {
+        let Some(assignment) = active.get(&name).cloned() else {
+            continue;
+        };
+        match resolve_assignment_binding(assignment, recipes, resolver) {
+            Ok(validated) => {
+                active.insert(name, validated);
+            }
+            Err(reason) => {
+                active.remove(&name);
+                quarantined.push(QuarantinedAssignment { name, reason });
+            }
+        }
+    }
+    quarantined.sort_by(|left, right| left.name.cmp(&right.name));
+    AssignmentLoadOutcome {
+        assignments: active.into_iter().collect(),
+        quarantined,
+        bound,
     }
 }
 
@@ -1782,6 +1968,55 @@ impl SchedulerWorker {
         }
     }
 
+    /// Replaces the quarantine snapshot and confirms (S-63 boot
+    /// wiring).
+    fn replace_quarantine(
+        &mut self,
+        entries: Vec<QuarantinedAssignment>,
+        reply: tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.quarantined = entries
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let _ = reply.send(());
+    }
+
+    /// Registers a fresh valid assignment; replaces any quarantined
+    /// entry under the same name (operator repair path, S-63).
+    fn apply_assignment(&mut self, assignment: Assignment) {
+        self.quarantined.remove(&assignment.name);
+        self.assignments.insert(assignment.name.clone(), assignment);
+    }
+
+    /// Active assignments sorted by name (S-63 read surface).
+    fn active_assignments_sorted(&self) -> Vec<Assignment> {
+        let mut assignments: Vec<Assignment> = self.assignments.values().cloned().collect();
+        assignments.sort_by(|left, right| left.name.cmp(&right.name));
+        assignments
+    }
+
+    /// Quarantined entries sorted by name (S-63 read surface).
+    fn quarantined_assignments_sorted(&self) -> Vec<QuarantinedAssignment> {
+        let mut entries: Vec<QuarantinedAssignment> = self.quarantined.values().cloned().collect();
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries
+    }
+
+    fn reply_assignments(
+        &self,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<Assignment>, GatewayError>>,
+    ) {
+        let _ = reply.send(Ok(self.active_assignments_sorted()));
+    }
+
+    fn reply_quarantined(
+        &self,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<QuarantinedAssignment>, GatewayError>>,
+    ) {
+        let _ = reply.send(Ok(self.quarantined_assignments_sorted()));
+    }
+
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::MarkInUse { model, reply } => {
@@ -1800,9 +2035,13 @@ impl SchedulerWorker {
                 self.begin_ensure(&alias, reply).await;
             }
             BackendCommand::Touch { model } => self.touch_model(&model),
-            BackendCommand::AddAssignment { assignment } => {
-                self.assignments.insert(assignment.name.clone(), assignment);
+            BackendCommand::AddAssignment { assignment } => self.apply_assignment(assignment),
+            BackendCommand::SetQuarantinedAssignments { entries, reply } => {
+                self.replace_quarantine(entries, reply);
             }
+
+            BackendCommand::ListAssignments { reply } => self.reply_assignments(reply),
+            BackendCommand::ListQuarantinedAssignments { reply } => self.reply_quarantined(reply),
             BackendCommand::ResolveTune {
                 assignment_name,
                 reply,
@@ -1942,39 +2181,35 @@ impl SchedulerWorker {
     /// `tune_ref`, engine mismatch, bad override) is returned.
     fn validate_assignment_binding(
         &self,
-        mut assignment: Assignment,
+        assignment: Assignment,
     ) -> Result<Assignment, GatewayError> {
-        let recipe = self.recipes.get(&assignment.recipe_id).ok_or_else(|| {
-            GatewayError::Backend(format!("recipe {} not found", assignment.recipe_id))
-        })?;
-        // Try the binding as-is first: a normalized legacy v1
-        // recipe resolves through its own legacy tune selection
-        // even with no Assignment.tune_ref. Only when that fails
-        // and the caller supplied no tune_ref does the slim-recipe
-        // derived-tune default apply.
-        if self.resolver.effective_tune(recipe, &assignment).is_err()
-            && assignment.tune_ref.is_none()
-        {
-            let derived = strixd_core::derived_tune_id(&recipe.id);
-            if self.resolver.has_tune(&derived) {
-                assignment.tune_ref = Some(derived);
-            }
-        }
-        self.resolver
-            .effective_tune(recipe, &assignment)
-            .map_err(|error| GatewayError::Backend(error.to_string()))?;
-        Ok(assignment)
+        resolve_assignment_binding(assignment, &self.recipes, &self.resolver)
+            .map_err(GatewayError::Backend)
+    }
+
+    /// Structured refusal when `name` is quarantined (S-63).
+    fn quarantined_error(&self, name: &str) -> Option<GatewayError> {
+        self.quarantined
+            .get(name)
+            .map(|entry| GatewayError::AssignmentQuarantined {
+                name: entry.name.clone(),
+                reason: entry.reason.clone(),
+            })
     }
 
     /// Resolves an `Assignment` name to its effective tune (S-27
     /// read contract). `Ok(None)` for an unknown assignment; a
-    /// missing recipe or unresolved `tune_ref`/override error is a
-    /// backend error naming the cause.
+    /// quarantined assignment is a structured error carrying its
+    /// reason; a missing recipe or unresolved `tune_ref`/override
+    /// error is a backend error naming the cause.
     fn resolve_effective_tune(
         &self,
         assignment_name: &str,
     ) -> Result<Option<EffectiveTune>, GatewayError> {
         let Some(assignment) = self.assignments.get(assignment_name) else {
+            if let Some(error) = self.quarantined_error(assignment_name) {
+                return Err(error);
+            }
             return Ok(None);
         };
         let recipe = self.recipes.get(&assignment.recipe_id).ok_or_else(|| {
@@ -2012,9 +2247,18 @@ impl SchedulerWorker {
         ),
         GatewayError,
     > {
+        // S-63: naming a quarantined assignment directly (model
+        // identity = Assignment name) or through a Route pointing
+        // at it is a structured refusal carrying the reason.
+        if let Some(error) = self.quarantined_error(model) {
+            return Err(error);
+        }
         let assignment_name = self
             .resolve_assignment_name(model)
             .ok_or_else(|| GatewayError::Backend(format!("unknown route alias: {model}")))?;
+        if let Some(error) = self.quarantined_error(&assignment_name) {
+            return Err(error);
+        }
         let assignment = self
             .assignments
             .get(&assignment_name)
@@ -3089,6 +3333,46 @@ impl SlotBackend for SchedulerBackend {
         })
     }
 
+    fn list_assignments(&self) -> BackendFuture<Result<Vec<Assignment>, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::ListAssignments { reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn quarantined_assignments(
+        &self,
+    ) -> BackendFuture<Result<Vec<QuarantinedAssignment>, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::ListQuarantinedAssignments { reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
     fn remove_route(&self, expected: Route) -> BackendFuture<Result<bool, GatewayError>> {
         let sender = self.sender.clone();
         Box::pin(async move {
@@ -3700,9 +3984,20 @@ async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
     // `assignment_name` set of the loaded Routes (first-seen
     // order): an Assignment no Route names is not model-callable,
     // and aliases are the one-release compat shim, not advertised.
+    // S-63: quarantined Assignments are not advertised as
+    // available models; the rest of the list still serves.
+    let quarantined: std::collections::HashSet<String> = state
+        .backend
+        .quarantined_assignments()
+        .await
+        .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
+        .unwrap_or_default();
     let mut seen: Vec<String> = Vec::new();
     let mut data: Vec<ModelEntry> = Vec::new();
     for route in state.routes_snapshot() {
+        if quarantined.contains(&route.assignment_name) {
+            continue;
+        }
         if seen.contains(&route.assignment_name) {
             continue;
         }
@@ -3796,6 +4091,17 @@ fn backend_unavailable(error: &GatewayError) -> Response {
             &format!("slot {slot_id} is not ready for dispatch (still warming)"),
             "server_error",
             "slot_not_ready",
+        );
+    }
+    if let GatewayError::AssignmentQuarantined { name, reason } = error {
+        // S-63: naming a quarantined persisted Assignment is a
+        // structured refusal carrying its quarantine reason.
+        let message = redact_log_line(&format!("assignment {name} is quarantined: {reason}"));
+        return openai_error(
+            StatusCode::CONFLICT,
+            &message,
+            "invalid_request_error",
+            "assignment_quarantined",
         );
     }
     // S-11: only the message WE synthesize from backend/upstream
