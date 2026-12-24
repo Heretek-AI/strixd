@@ -126,6 +126,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             get(get_benchmark).delete(delete_benchmark),
         )
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/events", get(events_stream))
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{id}", delete(delete_key))
         .route("/api/v1/keys/{id}/rotate", post(rotate_key))
@@ -642,6 +643,22 @@ where
             );
         }
     }
+    // S-41 bus: every audited mutation also rides the event bus
+    // (payload is the already-redacted record shape).
+    state.event_bus.publish(
+        "audit",
+        if success { "info" } else { "error" },
+        json!({
+            "ts_ms": record.ts_ms,
+            "actor": record.actor,
+            "action": record.action,
+            "target": record.target,
+            "outcome": record.outcome,
+            "error": record.error,
+            "duration_ms": record.duration_ms,
+            "request_id": record.request_id,
+        }),
+    );
     Response::from_parts(parts, Body::from(bytes))
 }
 
@@ -1132,6 +1149,266 @@ async fn stream_key_revoked(
 }
 
 const STREAM_REVALIDATE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Query parameters for `GET /api/v1/events` (S-41).
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    epoch: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+}
+
+/// `GET /api/v1/events` (S-41): the single-bus SSE surface.
+/// First frame is `event: epoch`; then replay (`?since=` —
+/// exactly the retained events with `id > since`, or
+/// `event: reset` when the cursor is stale or the `epoch`
+/// mismatches) followed by live delivery. `?type=`/`?severity=`
+/// take comma lists. Store-key streams are revocable like the
+/// legacy streams (immediate + 30s revalidation).
+async fn events_stream(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    let bus = state.event_bus.clone();
+    let filters = crate::sse_bus::parse_filters(query.kind.as_deref(), query.severity.as_deref());
+    let sub = bus.subscribe(filters.clone());
+    let epoch = bus.epoch().to_string();
+    let (fingerprint, key_id) = match &actor {
+        Some(Extension(info))
+            if matches!(
+                info.tier,
+                crate::authz::PresentedTier::ApiKey | crate::authz::PresentedTier::ApiKeyAdmin
+            ) =>
+        {
+            (info.fingerprint.clone(), info.key_id.clone())
+        }
+        _ => (None, None),
+    };
+    let revoke_rx = fingerprint
+        .as_deref()
+        .map(|fp| state.stream_registry.register(fp));
+
+    let since: Option<u64> = match query.since.as_deref() {
+        None => None,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return bad_request_field("since", "since must be a non-negative integer event id");
+            }
+        },
+    };
+    let epoch_mismatch = query.epoch.as_deref().is_some_and(|given| given != epoch);
+    let replay = match since {
+        Some(cursor) if !epoch_mismatch => bus.replay_since(cursor, &filters),
+        _ => Some(Vec::new()),
+    };
+    let reset_reason = if epoch_mismatch {
+        Some("epoch_mismatch")
+    } else if since.is_some() && replay.is_none() {
+        Some("stale_since")
+    } else {
+        None
+    };
+
+    let mut pending: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
+    // Epoch frames first, always, before any replay/live data.
+    pending.push_back(crate::sse_bus::epoch_frame(&epoch));
+    let replay_events = replay.unwrap_or_default();
+    let replay_cursor = replay_events.iter().map(|e| e.id).max().unwrap_or(0);
+    pending.extend(replay_events.iter().map(crate::sse_bus::format_event));
+    let initial = EventsStreamState {
+        sub,
+        pending,
+        reset_reason: reset_reason.map(str::to_string),
+        epoch,
+        finished: false,
+        revoke_rx,
+        store: state.store.clone(),
+        key_id,
+        fingerprint,
+        error_count: 0,
+        last_check: Instant::now(),
+        delivered_cursor: since.unwrap_or(0).max(replay_cursor),
+        keepalive_at: Instant::now() + crate::sse_bus::BUS_KEEPALIVE,
+    };
+    let stream = futures_util::stream::unfold(initial, |st| async move { pull_events(st).await });
+    let mut builder = Response::builder().status(StatusCode::OK);
+    if let Some(headers) = builder.headers_mut() {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        headers.insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        );
+    }
+    builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to build events stream",
+            "server_error",
+            "stream_error",
+        )
+    })
+}
+
+struct EventsStreamState {
+    sub: crate::sse_bus::Subscription,
+    pending: std::collections::VecDeque<Bytes>,
+    reset_reason: Option<String>,
+    epoch: String,
+    finished: bool,
+    revoke_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    store: Option<Store>,
+    key_id: Option<String>,
+    fingerprint: Option<String>,
+    error_count: u32,
+    last_check: Instant,
+    /// Highest event id already delivered to this client
+    /// (S-41 review): replay and live queues both skip events
+    /// at/below the cursor, so subscribe-then-replay overlap
+    /// and ahead-of-bus cursors cannot duplicate or regress.
+    delivered_cursor: u64,
+    /// Separate 15s keep-alive deadline (S-41 review): never
+    /// inherits the legacy telemetry poll cadence.
+    keepalive_at: Instant,
+}
+
+enum EventsWaitOutcome {
+    Published,
+    Revoked,
+    KeepAlive,
+}
+
+/// Next live event past the delivery cursor (S-41 review
+/// dedup): gap frames always pass; data events at/below the
+/// cursor were already delivered via replay or live.
+fn next_live_event(st: &mut EventsStreamState) -> Option<Bytes> {
+    while let Some(event) = st.sub.poll_next() {
+        if event.kind == "events.gap" || event.id > st.delivered_cursor {
+            if event.kind != "events.gap" {
+                st.delivered_cursor = event.id;
+            }
+            return Some(crate::sse_bus::format_event(&event));
+        }
+    }
+    None
+}
+
+async fn pull_events(
+    mut st: EventsStreamState,
+) -> Option<(
+    Result<Bytes, Box<dyn std::error::Error + Send + Sync>>,
+    EventsStreamState,
+)> {
+    if st.finished {
+        return None;
+    }
+    if let Some(frame) = st.pending.pop_front() {
+        return Some((Ok(frame), st));
+    }
+    if let Some(reason) = st.reset_reason.take() {
+        st.finished = true;
+        return Some((Ok(crate::sse_bus::reset_frame(&reason, &st.epoch)), st));
+    }
+    if let Some(rx) = st.revoke_rx.as_mut()
+        && rx.try_recv().is_ok()
+    {
+        st.finished = true;
+        return Some((Ok(revoked_frame()), st));
+    }
+    if st.last_check.elapsed() >= STREAM_REVALIDATE_INTERVAL {
+        st.last_check = Instant::now();
+        if stream_key_revoked(
+            st.store.as_ref(),
+            st.key_id.as_ref(),
+            st.fingerprint.as_ref(),
+            &mut st.error_count,
+        )
+        .await
+        {
+            st.finished = true;
+            return Some((Ok(revoked_frame()), st));
+        }
+    }
+    if let Some(frame) = next_live_event(&mut st) {
+        return Some((Ok(frame), st));
+    }
+    // Idle until publish, the separate 15s keep-alive deadline,
+    // or revocation — whichever fires first; revocation is
+    // re-checked before any post-wait delivery (S-41 review).
+    let wake = st.sub.wake.clone();
+    let keepalive_wait = st.keepalive_at.saturating_duration_since(Instant::now());
+    let outcome = if let Some(rx) = st.revoke_rx.as_mut() {
+        tokio::select! {
+            biased;
+            revoked = rx => {
+                if revoked.is_ok() {
+                    EventsWaitOutcome::Revoked
+                } else {
+                    EventsWaitOutcome::Published
+                }
+            }
+            () = async {
+                loop {
+                    if wake.take() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => EventsWaitOutcome::Published,
+            () = tokio::time::sleep(keepalive_wait) => EventsWaitOutcome::KeepAlive,
+        }
+    } else {
+        tokio::select! {
+            biased;
+            () = async {
+                loop {
+                    if wake.take() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => EventsWaitOutcome::Published,
+            () = tokio::time::sleep(keepalive_wait) => EventsWaitOutcome::KeepAlive,
+        }
+    };
+    match outcome {
+        EventsWaitOutcome::Revoked => {
+            st.finished = true;
+            Some((Ok(revoked_frame()), st))
+        }
+        EventsWaitOutcome::Published => {
+            // Revocation may have landed during the wait (e.g.
+            // the rotate audit publish woke us): check before
+            // delivering anything queued behind it.
+            if let Some(rx) = st.revoke_rx.as_mut()
+                && rx.try_recv().is_ok()
+            {
+                st.finished = true;
+                return Some((Ok(revoked_frame()), st));
+            }
+            if let Some(frame) = next_live_event(&mut st) {
+                return Some((Ok(frame), st));
+            }
+            // Spurious wake (filtered publish): keep-alive now.
+            st.keepalive_at = Instant::now() + crate::sse_bus::BUS_KEEPALIVE;
+            Some((Ok(Bytes::from(": keep-alive\n\n")), st))
+        }
+        EventsWaitOutcome::KeepAlive => {
+            st.keepalive_at = Instant::now() + crate::sse_bus::BUS_KEEPALIVE;
+            Some((Ok(Bytes::from(": keep-alive\n\n")), st))
+        }
+    }
+}
 
 async fn list_slots(State(state): State<GatewayState>) -> Response {
     // S-05 additive envelope: live `Slot`s under `slots`

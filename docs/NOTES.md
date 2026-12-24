@@ -5006,3 +5006,31 @@ Commands run locally (trimmed):
   secret-strip), registry unit test, telemetry revoke
   end-to-end test; existing LAN/audit tests updated to
   admin-scoped credentials where they exercise management.
+
+## S-41 (#62) — single-bus SSE contract (epoch/replay/gap/reset)
+
+- `crates/strixd-gateway/src/sse_bus.rs`: one bus per process,
+  owned by `SchedulerBackend` (worker publishes telemetry per
+  tick and slot tombstones as `slot`/`error` events) and adopted
+  by `GatewayState` via `SlotBackend::event_bus` (stable
+  fallback bus for mock/unavailable backends). Audit mutations
+  publish in `with_audit` after the best-effort insert (bus-only
+  when no store), carrying the already-redacted record shape.
+- Contract: monotonic ids on data frames; first frame
+  `event: epoch` (boot-random); `?since=&epoch=` on
+  `GET /api/v1/events` replays exactly `id > since`
+  (subscribe-first-then-backfill) or answers `event: reset`
+  (`stale_since` below retained history, `epoch_mismatch` on a
+  foreign boot epoch); bounded per-subscriber queues drop-oldest
+  with one synthetic `event: events.gap {dropped}` frame;
+  `?type=`/`?severity=` comma filters; 15s keep-alives; 30s
+  key revalidation ticker + immediate registry revocation on
+  rotate/delete (epoch/replay still precede a pending revoked
+  frame so clients learn the cursor state first).
+- Legacy telemetry/slot-log streams keep their cadence and
+  payloads (the S-40 revocation wiring is unchanged); the bus
+  surface is additive. Web consumers can migrate incrementally.
+- Tests: bus unit tests (monotonic ids/replay window,
+  subscribe-first dedup, gap synthesis, stale cursor, filters,
+  frame formats) and an events end-to-end test (epoch-first,
+  exact replay, typed live frame, epoch-mismatch reset).
