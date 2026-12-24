@@ -5593,3 +5593,42 @@ Commands run locally (trimmed):
   with evidence→fix→re-audit Pass, owner drift + symlink refusal,
   unresolved identity skip, no-paths Pass/Low) and CLI tests (root
   gate refusal, unit/table mode sync).
+
+## S-72 (#88) — chat starter cards from the Prompt Library
+
+- `ChatView`: when the current chat has no messages (and messages
+  settled, not sending), renders `ChatStarters` (aria-label "Chat
+  starters") sourced from the loaded Prompt Library: each card shows
+  the prompt title and a deterministic single-line body excerpt
+  (`starterPreview`, 140 chars + ellipsis). Picking a card sets the
+  composer draft to the prompt body and focuses the textarea via a
+  ref; it never posts a message or selects/sends automatically
+  (a caption states "fills the composer without sending; review or
+  edit it before you send"). Empty prompt library renders nothing.
+- Tests: Playwright `chat.e2e.ts` asserts the starter card is visible
+  in the empty chat and that clicking it fills the textarea with the
+  prompt body, focuses the textarea, keeps the chat empty ("No
+  messages in this chat yet.") and enables Send. Chat visual baselines
+  (`chat-chromium-1440-linux.png`, `chat-chromium-390-linux.png`)
+  regenerated in the Playwright 1.66.1 noble container; full 16-shot
+  screenshot suite passes.
+
+## S-74 (#90) — nightly-only coverage signal
+
+- `.github/workflows/nightly-coverage.yml`: schedule (`17 3 * * *`)
+  + `workflow_dispatch` only — no `pull_request`/`push` triggers, so
+  PR time is unchanged and coverage is never a PR gate. No
+  `fail-under` threshold anywhere.
+- `rust-coverage`: stable toolchain + `llvm-tools-preview`; pinned
+  `cargo-llvm-cov` 0.9.4 binary (SHA-256 verified release asset);
+  `cargo llvm-cov --workspace --lcov` produces `coverage/rust-lcov.info`
+  and `cargo llvm-cov report --summary-only` writes
+  `coverage/rust-summary.txt`; uploaded as `coverage-rust-<run_id>`
+  artifact (14-day retention).
+- `web-coverage`: pinned Bun setup; `bun test --coverage` with text +
+  lcov reporters writes `coverage/web-summary.txt` and
+  `coverage/web-lcov.info`; uploaded as `coverage-web-<run_id>`
+  artifact (14-day retention).
+- Deliverable is the artifact signal only (no UI/status badge, no
+  thresholds); nothing reads it automatically — matching the Hal0
+  "nothing read it" warning while keeping an opt-in nightly trail.
