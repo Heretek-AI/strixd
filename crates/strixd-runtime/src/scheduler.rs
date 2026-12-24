@@ -553,8 +553,10 @@ pub struct FitAssessment {
     /// tightened when a probe is present); `None` when unknown.
     pub free_bytes: Option<u64>,
     pub allocatable_bytes: u64,
-    /// Context/KV-envelope advisory (S-36) against the default
-    /// tune context when the recipe declares an assumption;
+    /// Context/KV-envelope advisory (S-36) for the recipe's
+    /// declared `context_assumption` (not any tune's context —
+    /// the load path warns on the effective tune via
+    /// `assess_context`, so the two can legitimately differ);
     /// `None` when no assumption is declared (the doctor/load
     /// warn paths carry the missing-assumption warning).
     pub context_advisory: Option<ContextEnvelope>,
@@ -870,6 +872,10 @@ impl SlotScheduler {
                 };
             }
         };
+        // Assumption-declared context only (not tune context):
+        // the load path warns on the full tune context via
+        // `assess_context`; this field answers "does the
+        // declared budget assumption itself fit?".
         let context_advisory = recipe.memory.context_assumption.map(|assumption| {
             assess_context_envelope(&recipe.memory, assumption, allocatable, need, 0)
         });

@@ -215,6 +215,7 @@ impl MemoryBudget {
 /// envelope. Saturating throughout: absurd inputs degrade to
 /// the smaller side, never wrap.
 #[must_use]
+#[allow(clippy::cast_possible_truncation)] // guarded by the > u64::MAX check above the cast
 pub const fn affordable_context(
     envelope_bytes: u64,
     weights_bytes: u64,
@@ -225,25 +226,36 @@ pub const fn affordable_context(
     }
     let kv_bytes = envelope_bytes - weights_bytes;
     // tokens = bytes * 1000 / (MiB per 1K tokens), floored.
-    let per_1k = kv_mib_per_1k.saturating_mul(1024 * 1024);
-    kv_bytes.saturating_mul(1000) / per_1k
+    // u128 intermediates: a saturating u64 divisor would shrink
+    // absurd rates and overstate affordability.
+    let per_1k = kv_mib_per_1k as u128 * 1024 * 1024;
+    let tokens = kv_bytes as u128 * 1000 / per_1k;
+    if tokens > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        tokens as u64
+    }
 }
 
 /// Bytes the KV cache needs for `context_length` tokens at
 /// `kv_mib_per_1k` MiB per 1K tokens (S-36), rounded up so a
 /// partial 1K block still charges its proportional share.
 #[must_use]
+#[allow(clippy::cast_possible_truncation)] // guarded by the > u64::MAX check above the cast
 pub const fn kv_bytes_for(context_length: u64, kv_mib_per_1k: u64) -> u64 {
     if kv_mib_per_1k == 0 {
         return 0;
     }
-    let per_1k = kv_mib_per_1k.saturating_mul(1024 * 1024);
-    // ceil(context_length * per_1k / 1000) without overflow on
-    // the final division (split whole blocks + remainder).
-    let whole = (context_length / 1000).saturating_mul(per_1k);
-    let rem_tokens = context_length % 1000;
-    let rem = rem_tokens.saturating_mul(per_1k).div_ceil(1000);
-    whole.saturating_add(rem)
+    // u128: saturating u64 products would understate the need
+    // for absurd rates; saturate only at the final narrowing.
+    let per_1k = kv_mib_per_1k as u128 * 1024 * 1024;
+    let total = context_length as u128 * per_1k;
+    let needed = total.div_ceil(1000);
+    if needed > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        needed as u64
+    }
 }
 
 /// Advisory context-envelope verdict for one (Recipe, Tune)
@@ -2656,6 +2668,11 @@ mod tests {
         assert_eq!(affordable_context(8 * 1024 * MIB, 8 * 1024 * MIB, 8), 0);
         // Zero rate selects no division (assessor substitutes).
         assert_eq!(affordable_context(16 * 1024 * MIB, 0, 0), 0);
+        // Absurd rate: u128 intermediates keep it exact — a
+        // saturating u64 divisor would overstate affordability
+        // (review regression): max envelope affords 0 tokens.
+        assert_eq!(affordable_context(u64::MAX, 8 * 1024 * MIB, u64::MAX), 0);
+        assert_eq!(kv_bytes_for(1, u64::MAX), u64::MAX);
         // Saturating: huge rate, tiny headroom -> 0, no wrap.
         assert_eq!(affordable_context(MIB, 0, u64::MAX), 0);
     }

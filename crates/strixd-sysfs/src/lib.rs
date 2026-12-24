@@ -620,16 +620,17 @@ impl DoctorCheck {
     /// are `Warn` (the load proceeds; see core
     /// `assess_context_envelope`). `worst` is the most severe
     /// finding across pairings, pre-rendered by the caller
-    /// (sysfs stays dependency-free of core types); `None`
-    /// (no catalog configured, unreadable, or every pairing
-    /// within envelope) passes with the reason as evidence.
+    /// (sysfs stays dependency-free of core types). An
+    /// unchecked catalog (not configured, or unreadable) is a
+    /// distinct `Pass` with low confidence — it must not claim
+    /// pairings were assessed when none were.
     #[must_use]
-    pub fn context_envelope(worst: Option<String>, envelope_bytes: u64) -> Self {
+    pub fn context_envelope(worst: Option<String>, checked: bool, envelope_bytes: u64) -> Self {
         let evidence = vec![format!(
             "memory budget envelope {envelope_bytes} bytes (allocatable)"
         )];
-        match worst {
-            Some(detail) => diagnosed(
+        match (worst, checked) {
+            (Some(detail), _) => diagnosed(
                 "context_envelope",
                 DoctorStatus::Warn,
                 DoctorConfidence::Medium,
@@ -647,11 +648,21 @@ impl DoctorCheck {
                     None,
                 )],
             ),
-            None => diagnosed(
+            (None, true) => diagnosed(
                 "context_envelope",
                 DoctorStatus::Pass,
                 DoctorConfidence::High,
                 "catalog context assumptions fit the memory budget envelope".to_string(),
+                evidence,
+                Vec::new(),
+            ),
+            (None, false) => diagnosed(
+                "context_envelope",
+                DoctorStatus::Pass,
+                DoctorConfidence::Low,
+                "no catalog checked (not configured or unreadable); \
+                 context-envelope fit not assessed"
+                    .to_string(),
                 evidence,
                 Vec::new(),
             ),
@@ -2285,7 +2296,7 @@ mod tests {
 
     #[test]
     fn context_envelope_check_warns_never_fails() {
-        let clean = DoctorCheck::context_envelope(None, 1024);
+        let clean = DoctorCheck::context_envelope(None, true, 1024);
         assert_eq!(clean.id, "context_envelope");
         assert_eq!(clean.status, DoctorStatus::Pass);
         assert_eq!(clean.severity, DoctorSeverity::Ok);
@@ -2294,6 +2305,7 @@ mod tests {
 
         let warned = DoctorCheck::context_envelope(
             Some("llama/q: context_length 262144 exceeds affordable 128000".to_string()),
+            true,
             1024,
         );
         assert_eq!(warned.id, "context_envelope");
@@ -2302,6 +2314,12 @@ mod tests {
         assert!(warned.detail.contains("262144"));
         assert_eq!(warned.next_steps.len(), 1);
         assert!(!warned.fixable);
+
+        // Unchecked catalog: Pass but low confidence, honest detail.
+        let unchecked = DoctorCheck::context_envelope(None, false, 1024);
+        assert_eq!(unchecked.status, DoctorStatus::Pass);
+        assert_eq!(unchecked.confidence, DoctorConfidence::Low);
+        assert!(unchecked.detail.contains("not assessed"));
     }
 
     #[test]

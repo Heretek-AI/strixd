@@ -1841,23 +1841,31 @@ async fn run_doctor(json: bool, write_report: bool) -> Result<()> {
     report.checks.push(schema_check);
     // S-36: context/KV envelope join over the configured
     // catalog (advisory Warn only; never fails the report).
-    // No catalog configured (or unreadable) passes with the
-    // envelope as evidence — doctor stays read-only.
-    let envelope = cfg.memory_budget.allocatable_bytes();
-    let worst_detail = match &cfg.catalog_path {
+    // The envelope is the live-capped ceiling the scheduler
+    // enforces: allocatable capped by the host live pool from
+    // the same counters the host_memory check read. No
+    // catalog configured (or unreadable) is reported as
+    // unchecked, never as assessed-fit.
+    let live_pool = strixd_sysfs::HostMemoryReader::live()
+        .read()
+        .live_pool_bytes();
+    let envelope = cfg.memory_budget.allocatable_capped(live_pool);
+    let (worst_detail, checked) = match &cfg.catalog_path {
         Some(path) => match RecipeCatalog::load_from_path(path) {
-            Ok(catalog) => {
+            Ok(catalog) => (
                 strixd_core::worst_context_advisory(&catalog.recipes, &catalog.tunes, envelope)
-                    .map(|(recipe_id, advisory)| format!("{recipe_id}: {}", advisory.reason()))
-            }
-            Err(_) => None,
+                    .map(|(recipe_id, advisory)| format!("{recipe_id}: {}", advisory.reason())),
+                true,
+            ),
+            Err(_) => (None, false),
         },
-        None => None,
+        None => (None, false),
     };
     report
         .checks
         .push(strixd_sysfs::DoctorCheck::context_envelope(
             worst_detail,
+            checked,
             envelope,
         ));
     if write_report {
