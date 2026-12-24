@@ -118,12 +118,12 @@ export function RoutesView() {
   return (
     <section aria-label="Routes and API">
       <h2 className="text-xl font-semibold">Routes &amp; API</h2>
-      <p className="mt-1 text-sm text-zinc-400">
+      <p className="mt-1 text-sm text-mute">
         A Route is a stable model alias on the gateway that names one Assignment — the persistent
         binding to the Recipe it runs.
       </p>
 
-      {routesQuery.isPending ? <p className="mt-6 text-sm text-zinc-400">Loading Routes…</p> : null}
+      {routesQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Routes…</p> : null}
       {routesQuery.isError ? (
         <div className="mt-6">
           <QueryError
@@ -140,9 +140,9 @@ export function RoutesView() {
         />
       ) : null}
       {routesQuery.data !== undefined && routesQuery.data.length > 0 ? (
-        <div className="mt-6 overflow-x-auto rounded-lg border border-zinc-800">
+        <div className="mt-6 overflow-x-auto rounded-lg border border-line">
           <table className="w-full text-left text-sm">
-            <thead className="bg-zinc-900 text-zinc-400">
+            <thead className="bg-surface text-mute">
               <tr>
                 <th scope="col" className="px-4 py-2 font-medium">
                   Alias
@@ -157,10 +157,10 @@ export function RoutesView() {
             </thead>
             <tbody>
               {routesQuery.data.map((route) => (
-                <tr key={route.alias} className="border-t border-zinc-800">
-                  <td className="px-4 py-2 font-medium text-zinc-100">{route.alias}</td>
-                  <td className="px-4 py-2 text-zinc-300">{route.assignment_name}</td>
-                  <td className="px-4 py-2 text-zinc-300">{route.recipe_id ?? "—"}</td>
+                <tr key={route.alias} className="border-t border-line">
+                  <td className="px-4 py-2 font-medium text-fg">{route.alias}</td>
+                  <td className="px-4 py-2 text-fg-3">{route.assignment_name}</td>
+                  <td className="px-4 py-2 text-fg-3">{route.recipe_id ?? "—"}</td>
                 </tr>
               ))}
             </tbody>
@@ -168,47 +168,44 @@ export function RoutesView() {
         </div>
       ) : null}
 
-      <form
-        onSubmit={onCreateRoute}
-        className="mt-8 rounded-lg border border-zinc-800 bg-zinc-900 p-4"
-      >
+      <form onSubmit={onCreateRoute} className="mt-8 rounded-lg border border-line bg-surface p-4">
         <h3 className="font-medium">Create a Route</h3>
         <div className="mt-3 grid gap-3 md:grid-cols-2">
           <label className="block text-sm">
-            <span className="text-zinc-400">Alias</span>
+            <span className="text-mute">Alias</span>
             <input
               value={alias}
               onChange={(event) => setAlias(event.target.value)}
               placeholder="fast-chat"
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
           <label className="block text-sm">
-            <span className="text-zinc-400">Recipe ids (comma-separated)</span>
+            <span className="text-mute">Recipe ids (comma-separated)</span>
             <input
               value={recipeIdsInput}
               onChange={(event) => setRecipeIdsInput(event.target.value)}
               placeholder="recipe-a, recipe-b"
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
           <label className="block text-sm">
-            <span className="text-zinc-400">Tune id (optional)</span>
+            <span className="text-mute">Tune id (optional)</span>
             <input
               value={tuneRefInput}
               onChange={(event) => setTuneRefInput(event.target.value)}
               placeholder="recipe-derived-tune"
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
         </div>
         {formError !== null ? (
-          <p className="mt-3 text-sm text-red-300" role="alert">
+          <p className="mt-3 text-sm text-err" role="alert">
             {formError}
           </p>
         ) : null}
         {mutationError !== null ? (
-          <p className="mt-3 text-sm text-red-300" role="alert">
+          <p className="mt-3 text-sm text-err" role="alert">
             {mutationError}
           </p>
         ) : null}
@@ -220,26 +217,26 @@ export function RoutesView() {
             disabled={createRouteMutation.isPending}
             variant="primary"
             submitWhenArmed={routeFormValid}
-            className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
-            cancelClassName="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+            className="rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg disabled:opacity-50"
+            cancelClassName="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
           />
         </div>
       </form>
 
-      <div className="mt-8 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+      <div className="mt-8 rounded-lg border border-line bg-surface p-4">
         <h3 className="font-medium">API keys</h3>
-        <p className="mt-1 text-sm text-zinc-400">
+        <p className="mt-1 text-sm text-mute">
           On a loopback bind no key is needed. When the gateway requires one, paste your bearer
           token here: it is stored only in this browser (`localStorage` key `strixd-token`) and sent
           as an `Authorization: Bearer` header on management requests — including the Dashboard
           telemetry stream, which is fetched with the same header.
         </p>
         {tokenError !== null ? (
-          <p className="mt-2 text-sm text-red-300" role="alert">
+          <p className="mt-2 text-sm text-err" role="alert">
             {tokenError}
           </p>
         ) : null}
-        <p className="mt-2 text-sm text-zinc-300">
+        <p className="mt-2 text-sm text-fg-3">
           {tokenStored
             ? "A bearer token is stored in this browser."
             : "No bearer token is stored in this browser."}
@@ -253,13 +250,13 @@ export function RoutesView() {
               onChange={(event) => setTokenInput(event.target.value)}
               placeholder="Bearer token"
               autoComplete="off"
-              className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
           <button
             type="button"
             onClick={onSaveToken}
-            className="rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900"
+            className="rounded-md bg-inverse px-3 py-2 text-sm font-medium text-inverse-fg"
           >
             Save token
           </button>
@@ -268,25 +265,25 @@ export function RoutesView() {
             confirmLabel="Clear the UI token?"
             consequence="Removes the bearer token from this browser (localStorage key strixd-token); you will need it again to manage a gateway that requires one."
             onConfirm={() => void onClearToken()}
-            className="rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700"
+            className="rounded-md bg-raised px-3 py-2 text-sm text-fg-2 hover:bg-hover"
           />
         </div>
       </div>
 
       <div className="mt-8 grid gap-4 lg:grid-cols-2">
         {snippetCopies(origin).map((snippet) => (
-          <div key={snippet.label} className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+          <div key={snippet.label} className="rounded-lg border border-line bg-surface p-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-medium">{snippet.label} snippet</h3>
               <button
                 type="button"
                 onClick={() => onCopy(snippet.text, snippet.label)}
-                className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+                className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
               >
                 {copiedLabel === snippet.label ? "Copied" : "Copy"}
               </button>
             </div>
-            <pre className="mt-3 overflow-x-auto rounded-md bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+            <pre className="mt-3 overflow-x-auto rounded-md bg-bg p-3 font-mono text-xs text-fg-3">
               {snippet.text}
             </pre>
           </div>

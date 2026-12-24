@@ -51,7 +51,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     if (this.state.hasError) {
       return (
         <div
-          className="rounded-lg border border-red-900 bg-red-950/40 p-4 text-sm text-red-200"
+          className="rounded-lg border border-err-line bg-err-subtle/40 p-4 text-sm text-err-2"
           role="alert"
         >
           <p className="font-medium">This view ran into a problem.</p>
@@ -59,7 +59,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <button
             type="button"
             onClick={this.reset}
-            className="mt-3 rounded-md bg-red-900 px-3 py-1.5 text-sm font-medium text-red-100 hover:bg-red-800"
+            className="mt-3 rounded-md bg-err-deep px-3 py-1.5 text-sm font-medium text-err-3 hover:bg-err-hover"
           >
             Retry
           </button>

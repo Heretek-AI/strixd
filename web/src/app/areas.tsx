@@ -37,9 +37,9 @@ export const AREAS = [
 // by areas.test.ts, and NavList below consumes the route type.
 
 const ACTIVE_LINK_CLASS =
-  "rounded-md bg-zinc-100 px-3 py-2 text-left text-sm font-medium text-zinc-900";
+  "rounded-md bg-inverse px-3 py-2 text-left text-sm font-medium text-inverse-fg";
 const IDLE_LINK_CLASS =
-  "rounded-md px-3 py-2 text-left text-sm text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100";
+  "rounded-md px-3 py-2 text-left text-sm text-fg-3 hover:bg-surface hover:text-fg";
 
 /// The one nav markup generator for both shell navs: anchors via
 /// links.viewHref (hash navigation, not buttons), `aria-current`

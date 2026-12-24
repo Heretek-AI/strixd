@@ -14,19 +14,19 @@ import { ChatView } from "./views";
 
 function statusDotClass(report: DoctorReport | undefined, isError: boolean): string {
   if (isError) {
-    return "bg-red-500";
+    return "bg-err-fill";
   }
   if (report === undefined) {
-    return "bg-zinc-600";
+    return "bg-hover-strong";
   }
   const severity = doctorSeverity(report);
   if (severity === "fail") {
-    return "bg-red-500";
+    return "bg-err-fill";
   }
   if (severity === "warn") {
-    return "bg-amber-500";
+    return "bg-warn-fill";
   }
-  return "bg-emerald-500";
+  return "bg-ok-fill";
 }
 
 export function App() {
@@ -48,22 +48,22 @@ export function App() {
   const ActiveView = activeArea?.View as unknown as ComponentType | undefined;
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+    <div className="min-h-screen bg-bg text-fg">
       <div className="flex min-h-screen">
-        <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-zinc-800 p-4 md:flex">
+        <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-line p-4 md:flex">
           <p className="text-lg font-semibold tracking-tight">strixd</p>
-          <p className="mt-1 text-xs text-zinc-500">Strix Halo control plane</p>
+          <p className="mt-1 text-xs text-faint">Strix Halo control plane</p>
           <NavList label="Primary" currentView={route.view} className="mt-6 flex flex-col gap-1" />
         </aside>
 
         <div className="min-w-0 flex-1">
-          <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/95 px-4 py-3 md:px-8">
+          <header className="sticky top-0 z-10 border-b border-line bg-bg/95 px-4 py-3 md:px-8">
             <div className="flex items-center justify-between gap-4">
               <p className="text-base font-semibold md:hidden">strixd</p>
-              <p className="hidden text-sm text-zinc-400 md:block">
+              <p className="hidden text-sm text-mute md:block">
                 AMD Strix Halo (`gfx1151`) inference control plane
               </p>
-              <p className="flex items-center gap-2 text-sm text-zinc-300">
+              <p className="flex items-center gap-2 text-sm text-fg-3">
                 <span
                   className={`inline-block h-2.5 w-2.5 rounded-full ${statusDotClass(doctorQuery.data, doctorQuery.isError)}`}
                   aria-hidden="true"

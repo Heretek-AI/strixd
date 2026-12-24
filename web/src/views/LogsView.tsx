@@ -39,11 +39,9 @@ export function LogsView() {
   return (
     <section aria-label="Logs">
       <h2 className="text-xl font-semibold">Logs</h2>
-      <p className="mt-1 text-sm text-zinc-400">
-        Per-Slot Engine output, refreshed every 2 seconds.
-      </p>
+      <p className="mt-1 text-sm text-mute">Per-Slot Engine output, refreshed every 2 seconds.</p>
 
-      {slotsQuery.isPending ? <p className="mt-6 text-sm text-zinc-400">Loading Slots…</p> : null}
+      {slotsQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Slots…</p> : null}
       {slotsQuery.isError ? (
         <div className="mt-6">
           <QueryError
@@ -59,7 +57,7 @@ export function LogsView() {
           action={
             <a
               href={viewHref("dashboard")}
-              className="inline-block rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
+              className="inline-block rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg"
             >
               Go to Dashboard
             </a>
@@ -107,12 +105,12 @@ function SlotLogsPanel({
     <>
       <div className="mt-4 flex flex-wrap items-center gap-4">
         <label className="flex items-center gap-2 text-sm">
-          <span className="text-zinc-400">Slot</span>
+          <span className="text-mute">Slot</span>
           <select
             aria-label="Slot"
             value={selectedSlotId}
             onChange={(event) => onSelectSlot(event.target.value)}
-            className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+            className="rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
           >
             {slots.map((slot) => (
               <option key={slot.id} value={slot.id}>
@@ -121,7 +119,7 @@ function SlotLogsPanel({
             ))}
           </select>
         </label>
-        <label className="flex items-center gap-2 text-sm text-zinc-300">
+        <label className="flex items-center gap-2 text-sm text-fg-3">
           <input
             type="checkbox"
             checked={autoScroll}
@@ -130,7 +128,7 @@ function SlotLogsPanel({
           />
           Auto-scroll
         </label>
-        <span className="text-sm text-zinc-500">
+        <span className="text-sm text-faint">
           {lines.length} {lines.length === 1 ? "line" : "lines"}
         </span>
       </div>
@@ -148,7 +146,7 @@ function SlotLogsPanel({
         <div className="mt-4 h-[32rem]">
           {logsQuery.isPending ? (
             <SkeletonRegion label="Loading logs…" className="h-full">
-              <SkeletonBlock className="h-full w-full rounded-lg border border-zinc-800" />
+              <SkeletonBlock className="h-full w-full rounded-lg border border-line" />
             </SkeletonRegion>
           ) : null}
           {!logsQuery.isPending && lines.length > 0 ? (
@@ -159,7 +157,7 @@ function SlotLogsPanel({
                   element.scrollTop = element.scrollHeight;
                 }
               }}
-              className="h-full overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-mono text-xs whitespace-pre-wrap text-zinc-200"
+              className="h-full overflow-auto rounded-lg border border-line bg-surface p-4 font-mono text-xs whitespace-pre-wrap text-fg-2"
             >
               {lines.join("\n")}
             </pre>
