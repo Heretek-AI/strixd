@@ -79,7 +79,7 @@ export function ModelsView() {
           <QueryError error={recipesQuery.error} onRetry={() => recipesQuery.refetch()} />
         </div>
       ) : null}
-      {recipes !== undefined && recipes.length === 0 ? (
+      {recipes?.length === 0 ? (
         <EmptyState
           title="No Recipes are available yet."
           detail="Recipes appear here when the gateway catalog has entries; the download form below adds artifacts to the Tier Store."

@@ -976,7 +976,7 @@ fn build_scheduler_backend(
             );
         }
     }
-    SchedulerBackend::with_tune_resolver_and_kits(
+    SchedulerBackend::with_tune_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
