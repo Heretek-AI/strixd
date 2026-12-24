@@ -550,6 +550,34 @@ export function ChatStarters({
   );
 }
 
+/// Wrapper deciding whether the empty-chat starter cards are shown
+/// (messages settled with none, not sending, prompt library loaded).
+function ChatStartersPane({
+  messagesPending,
+  sending,
+  hasMessages,
+  prompts,
+  onPickBody,
+}: {
+  messagesPending: boolean;
+  sending: boolean;
+  hasMessages: boolean;
+  prompts: PromptRecord[];
+  onPickBody: (body: string) => void;
+}) {
+  if (messagesPending || sending || hasMessages || prompts.length === 0) {
+    return null;
+  }
+  return (
+    <ChatStarters
+      prompts={prompts}
+      onPick={(prompt) => {
+        onPickBody(prompt.body);
+      }}
+    />
+  );
+}
+
 /// System-prompt record for a send: the fetched handoff record
 /// wins over the independently loaded prompts list while it is
 /// the selected prompt (the list may be pending, failed, or
@@ -1110,15 +1138,16 @@ export function ChatView({
             onRetryMessages={() => messagesQuery.refetch()}
           />
 
-          {messages.length === 0 && !messagesQuery.isPending && !sending ? (
-            <ChatStarters
-              prompts={prompts}
-              onPick={(prompt) => {
-                setDraft(prompt.body);
-                textareaRef.current?.focus();
-              }}
-            />
-          ) : null}
+          <ChatStartersPane
+            messagesPending={messagesQuery.isPending}
+            sending={sending}
+            hasMessages={messages.length > 0}
+            prompts={prompts}
+            onPickBody={(body) => {
+              setDraft(body);
+              textareaRef.current?.focus();
+            }}
+          />
 
           {chatError !== null ? (
             <p className="mt-3 text-sm text-err" role="alert">
