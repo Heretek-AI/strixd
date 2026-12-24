@@ -1667,20 +1667,23 @@ async fn list_recipes(State(state): State<GatewayState>) -> Response {
     // a URL with userinfo) under innocent key names — text-scan
     // string values in addition to key-name projection.
     let kits = state.backend.kits().await;
-    let mut value =
+    let recipes_value =
         serde_json::to_value(state.backend.recipes().await).unwrap_or(Value::Array(Vec::new()));
+    // S-60: build the envelope BEFORE redaction so kit id
+    // strings pass the same text scan as recipe rows; wrap
+    // only when kits exist so pre-kits consumers keep the
+    // bare-array shape untouched.
+    let mut value = if kits.is_empty() {
+        recipes_value
+    } else {
+        json!({
+            "recipes": recipes_value,
+            "kits": serde_json::to_value(&kits).unwrap_or(Value::Array(Vec::new())),
+        })
+    };
     redact_text_tree(&mut value);
     redact_config(&mut value);
     redact_secret_argv(&mut value);
-    // S-60: first-run kits ride along additively (bare array
-    // preserved for existing consumers).
-    if !kits.is_empty()
-        && let Ok(kits_value) = serde_json::to_value(&kits)
-    {
-        // Wrap only when kits exist so pre-kits consumers keep
-        // the bare-array shape untouched.
-        value = json!({ "recipes": value, "kits": kits_value });
-    }
     Json(value).into_response()
 }
 

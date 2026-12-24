@@ -2139,7 +2139,14 @@ impl RecipeCatalog {
             }
             previous_floor = Some(kit.min_ram_gb);
             for field in [&kit.recipes, &kit.eligible] {
+                let mut seen: HashSet<&str> = HashSet::new();
                 for recipe_id in field {
+                    if !seen.insert(recipe_id.as_str()) {
+                        return Err(validation(format!(
+                            "catalog kit {} GiB repeats recipe id: {recipe_id}",
+                            kit.min_ram_gb
+                        )));
+                    }
                     match by_id.get(recipe_id.as_str()) {
                         None => {
                             return Err(validation(format!(
@@ -2155,6 +2162,17 @@ impl RecipeCatalog {
                         }
                         Some(_) => {}
                     }
+                }
+            }
+            // Curated members are a subset of eligible by
+            // definition (both lists are floor-checked above).
+            let eligible: HashSet<&str> = kit.eligible.iter().map(String::as_str).collect();
+            for recipe_id in &kit.recipes {
+                if !eligible.contains(recipe_id.as_str()) {
+                    return Err(validation(format!(
+                        "catalog kit {} GiB curated member {recipe_id} is not in eligible",
+                        kit.min_ram_gb
+                    )));
                 }
             }
         }
