@@ -41,6 +41,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Canonical generated recipe JSON Schema SHA-256 (S-39):
+# crates/strixd-core/schemas/recipe.schema.json is generator
+# output (see generate-recipe-schema); strixd-recipes carries
+# the byte-identical mirror at schemas/recipe.schema.json.
+# Regenerate + update this pin in the same change window.
+PINNED_RECIPE_SCHEMA_SHA256 = (
+    "a6cf19c1691ce01bf39375f66b4eaf6ceaca1bc03e8a85790f6115a4b54ac1ce"
+)
+
 # Canonical GLOSSARY.md SHA-256 (all three repos carry the same
 # pinned value; update in lockstep on any glossary change).
 PINNED_GLOSSARY_SHA256 = (
@@ -237,7 +246,9 @@ def tracked_files(root: Path) -> list[Path]:
 # data (the allowlist key itself, the regex, fixture strings
 # for orphan tests). Excluded by path in check_adr_refs;
 # every other tracked file is scanned.
-SELF_SCAN_EXEMPT = frozenset({"scripts/check-drift.py", "scripts/tests/test_check_drift.py"})
+SELF_SCAN_EXEMPT = frozenset(
+    {"scripts/check-drift.py", "scripts/tests/test_check_drift.py"}
+)
 
 
 def check_adr_refs(root: Path) -> list[str]:
@@ -287,9 +298,41 @@ def check_adr_refs(root: Path) -> list[str]:
     return errors
 
 
+def check_recipe_schema(root: Path, ci_mode: bool) -> list[str]:
+    rel = "crates/strixd-core/schemas/recipe.schema.json"
+    local = root / rel
+    if not local.is_file():
+        return [f"{rel}: missing at {local}"]
+    errors: list[str] = []
+    digest = sha256_of(local)
+    if digest != PINNED_RECIPE_SCHEMA_SHA256:
+        errors.append(
+            f"{rel}: sha256 {digest} != pinned "
+            f"{PINNED_RECIPE_SCHEMA_SHA256} (regenerate with "
+            "generate-recipe-schema, mirror to strixd-recipes, "
+            "update the pin in scripts/check-drift.py)"
+        )
+    candidate = root.parent / "strixd-recipes" / "schemas" / "recipe.schema.json"
+    if candidate.is_file():
+        sib_digest = sha256_of(candidate)
+        if sib_digest != digest:
+            errors.append(
+                f"{candidate}: sha256 {sib_digest} != {rel} sha256 "
+                f"{digest} (recipe schema drift between repos)"
+            )
+    elif not ci_mode:
+        errors.append(
+            f"{candidate}: sibling recipe schema not found "
+            "(expected a sibling checkout next to this repo; "
+            "use --ci outside the three-repo layout)"
+        )
+    return errors
+
+
 CHECKS = {
     "glossary": check_glossary,
     "engines": check_engines,
+    "recipe-schema": check_recipe_schema,
 }
 
 
@@ -307,12 +350,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--glossary", action="store_true")
     parser.add_argument("--engines", action="store_true")
     parser.add_argument("--adr-refs", action="store_true")
+    parser.add_argument("--recipe-schema", action="store_true")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args(argv)
     root: Path = args.root
     selected: list[str] = []
-    if args.all or not (args.glossary or args.engines or args.adr_refs):
-        selected = ["glossary", "engines", "adr-refs"]
+    if args.all or not (
+        args.glossary or args.engines or args.adr_refs or args.recipe_schema
+    ):
+        selected = ["glossary", "engines", "adr-refs", "recipe-schema"]
     else:
         if args.glossary:
             selected.append("glossary")
@@ -320,6 +366,8 @@ def main(argv: list[str] | None = None) -> int:
             selected.append("engines")
         if args.adr_refs:
             selected.append("adr-refs")
+        if args.recipe_schema:
+            selected.append("recipe-schema")
     failed = False
     for name in selected:
         if name == "adr-refs":
