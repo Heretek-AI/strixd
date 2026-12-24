@@ -5195,3 +5195,22 @@ Commands run locally (trimmed):
   has no status-injection seam yet) — the 503 path is covered
   by unit rendering above; per-view copy modules beyond
   nav/actions/states remain future seam work per the issue.
+
+## S-49 (#68) — web DOM render test harness (happy-dom spike)
+
+- Spike PASSED under the one `bun test` runner: `happy-dom`
+  (devDep) + React `act` + `settle()` bounded-drain helper in
+  `web/src/test/mount.tsx` (no fixed sleeps). Pure+DOM suites
+  run together: 121 tests green.
+- Specs landed: QueryError retry click (DOM), DoctorBanner
+  pass/warn/fail severities, SlotCard pin pending-disabled and
+  pin-failure error rendering (fetch-stubbed). `DoctorBanner`
+  and `SlotCard` gained named exports for the specs.
+- Known gap (verified by isolation repro, spec dropped):
+  dispatched `input` events on controlled textareas do not
+  drive React `onChange` under happy-dom (event reaches the
+  root listener, value tracker never fires), so a Chat
+  send-type-append DOM spec is not yet possible; the send
+  guards remain covered by `ChatView.test.ts` pure tests.
+  Revisit when happy-dom/React change-event handling improves
+  or via the Vitest fallback the issue reserves.
