@@ -576,6 +576,7 @@ fn bench_report_body(
     peak_gtt: Option<u64>,
     peak_vram: Option<u64>,
     contended: bool,
+    correctness: &Value,
 ) -> (Value, Value) {
     let workload = json!({
         "kind": "chat-stream",
@@ -623,6 +624,7 @@ fn bench_report_body(
         "heuristic": true,
         "workload": workload,
         "host": host,
+        "correctness": correctness,
     });
     (report, body)
 }
@@ -653,7 +655,7 @@ async fn run_bench(
         .is_some_and(|slots| slots.iter().any(|s| s["users"].as_u64().unwrap_or(0) > 0));
     let (rep_results, peak_gtt, peak_vram, failed) =
         bench_reps(api, alias, &payload, sys_root, reps).await;
-    let outcome = if failed {
+    let mut outcome = if failed {
         "failed"
     } else if contended {
         "skipped-contended"
@@ -691,6 +693,32 @@ async fn run_bench(
             "WARNING: other slots were serving concurrently; outcome recorded as skipped-contended (not gate evidence)"
         );
     }
+    // S-38 correctness probe: one short sanity completion with a
+    // fixed token budget. Passes iff the engine returns
+    // non-empty content within budget. Recorded in the row so
+    // the promoter can bind evidence to this run.
+    let correctness = match correctness_probe(api, alias).await {
+        Ok(passed) => json!({
+            "prompt": CORRECTNESS_PROMPT,
+            "passed": passed,
+            "budget_tokens": CORRECTNESS_BUDGET_TOKENS,
+        }),
+        Err(error) => {
+            if outcome == "ok" {
+                outcome = "failed";
+            }
+            eprintln!("correctness probe failed: {error}");
+            json!({
+                "prompt": CORRECTNESS_PROMPT,
+                "passed": false,
+                "budget_tokens": CORRECTNESS_BUDGET_TOKENS,
+                "error": error.to_string(),
+            })
+        }
+    };
+    if correctness["passed"] != true && outcome == "ok" {
+        outcome = "failed";
+    }
     let (report, body) = bench_report_body(
         alias,
         &engine.unwrap_or_else(|| "unknown".to_string()),
@@ -704,6 +732,7 @@ async fn run_bench(
         peak_gtt,
         peak_vram,
         contended,
+        &correctness,
     );
     let _ = report;
     let posted = api.post_json("/api/v1/benchmarks", &body).await?;
@@ -711,6 +740,36 @@ async fn run_bench(
         println!("posted benchmark {id} (outcome={outcome})");
     }
     Ok(())
+}
+
+/// Fixed sanity prompt for the S-38 correctness probe.
+const CORRECTNESS_PROMPT: &str = "Reply with exactly: ok";
+/// Token budget for the correctness probe completion.
+const CORRECTNESS_BUDGET_TOKENS: u32 = 8;
+
+/// One short non-streaming sanity completion (S-38): passes iff
+/// the engine returns non-empty content for the fixed prompt
+/// within the token budget.
+async fn correctness_probe(api: &ApiClient, alias: &str) -> Result<bool> {
+    let payload = json!({
+        "model": alias,
+        "stream": false,
+        "max_tokens": CORRECTNESS_BUDGET_TOKENS,
+        "messages": [{ "role": "user", "content": CORRECTNESS_PROMPT }],
+    });
+    let response = api
+        .request(reqwest::Method::POST, "/v1/chat/completions")
+        .json(&payload)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        bail!("correctness probe HTTP {}", response.status());
+    }
+    let value: Value = response.json().await?;
+    let content = value["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    Ok(!content.trim().is_empty())
 }
 
 fn kernel_release() -> String {
