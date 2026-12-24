@@ -25,7 +25,8 @@ pub use error::RuntimeError;
 pub use registry::RunnerRegistryClient;
 pub use scheduler::{
     AdapterFactory, AdmissionPlan, BeginLoad, DEFAULT_SLOT_PRIORITY, EvictionCandidate,
-    FitAssessment, FitVerdict, LiveFootprint, LiveProbe, SlotScheduler, estimated_bytes,
+    FitAssessment, FitVerdict, LiveFootprint, LiveProbe, PendingUnloadEvent, PendingUnloadSchedule,
+    SlotScheduler, estimated_bytes,
 };
 pub use supervisor::{SlotLaunch, SlotSupervisor};
 pub use tier_store::{TierStoreManager, final_path, part_path};

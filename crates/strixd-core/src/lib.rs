@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub mod budget;
 pub mod config_store;
+pub mod lineup;
 pub mod redaction;
 
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
@@ -111,7 +112,9 @@ pub enum Channel {
 }
 
 /// Execution mode for a supervised `Slot`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionMode {
     #[default]
@@ -540,6 +543,10 @@ pub enum CoreError {
         message: String,
         hint: Option<String>,
     },
+    /// A portable lineup bundle failed envelope validation (S-59):
+    /// malformed JSON/schema, checksum mismatch, or host-path leak.
+    #[error("invalid lineup bundle: {0}")]
+    LineupInvalid(String),
 }
 
 fn validation(message: String) -> CoreError {
@@ -1559,7 +1566,7 @@ impl TuneSources {
 /// means "inherit from the bound `Tune`". `launch.extra_args` is
 /// replace-whole-vector, never token-merge. Unknown keys are
 /// refused naming `strixd.tune.v1` as the owner.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TuneOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1575,7 +1582,7 @@ pub struct TuneOverrides {
 }
 
 /// Sparse override of `Tune.launch` fields.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TuneLaunchOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2421,10 +2428,12 @@ impl Slot {
 /// `Assignment` name leaves every `Route` alias and client model
 /// name untouched. Identity derives from `name`, so a rename is
 /// delete+create, never a relabel under a live `Slot`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
+    #[schemars(length(min = 1, max = 128))]
     pub name: String,
+    #[schemars(length(min = 1))]
     pub recipe_id: String,
     /// `Tune` id bound at this site (S-26/S-27, ADR-0005 Q3):
     /// shape-only here (`^[a-z0-9][a-z0-9._-]*$`); resolution and
@@ -2433,6 +2442,7 @@ pub struct Assignment {
     /// synthesize the legacy tune); a slim v2 recipe requires a
     /// bound `strixd.tune.v1` Tune.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9._-]*$"))]
     pub tune_ref: Option<String>,
     /// Per-`Assignment` launch mode override; `None` = the
     /// backend's configured default mode.

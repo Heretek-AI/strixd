@@ -21,6 +21,7 @@
 //! `actor`, best-effort sink) and readable at
 //! `GET /api/v1/audit`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
 use strixd_core::config_store::{ConfigStore, ConfigWriteError, compute_changeset};
+use strixd_core::lineup::{
+    LineupBundle, LineupPlan, build_lineup_bundle, compute_lineup_plan_with_protected_pins,
+};
 use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
 use strixd_core::{
     ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, now_rfc3339_utc,
@@ -135,6 +139,9 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/keys/{id}/rotate", post(rotate_key))
         .route("/api/v1/config/preview", post(config_preview))
         .route("/api/v1/config", put(update_config))
+        .route("/api/v1/lineups/export", get(export_lineup))
+        .route("/api/v1/lineups/plan", post(plan_lineup))
+        .route("/api/v1/lineups/converge", post(converge_lineup))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -381,6 +388,15 @@ fn store_failure(error: &StoreError) -> Response {
             &format!("invalid benchmark measurement: {field} must not be NaN"),
             "invalid_request_error",
             "invalid_benchmark_measurement",
+        ),
+        StoreError::LineupPinnedConflict { name } => api_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "assignment {} is pinned; lineup converge aborted without applying changes",
+                redact_log_line(name)
+            ),
+            "invalid_request_error",
+            "lineup_conflict",
         ),
         StoreError::Sqlite(inner) if inner.to_string().contains("FOREIGN KEY") => {
             let message = redact_log_line(&format!("foreign key violation: {error}"));
@@ -944,6 +960,221 @@ fn update_config_inner(state: &GatewayState, body: &Bytes) -> Response {
     }
 }
 
+fn lineup_invalid_response(message: &str) -> Response {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        &redact_log_line(message),
+        "invalid_request_error",
+        "lineup_invalid",
+    )
+}
+
+fn binding_error_message(error: &GatewayError) -> String {
+    match error {
+        GatewayError::Backend(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `GET /api/v1/lineups/export` (S-59): builds the checksummed
+/// portable lineup envelope from the active Assignments + Routes.
+/// Host-path-bearing overrides refuse to export; the envelope
+/// carries no host path fields.
+async fn export_lineup(State(state): State<GatewayState>) -> Response {
+    let _guard = state.lineup_lock.lock().await;
+    let assignments = match state.backend.list_assignments().await {
+        Ok(assignments) => assignments,
+        Err(error) => return backend_error(&error),
+    };
+    match build_lineup_bundle(assignments, state.routes_snapshot()) {
+        Ok(bundle) => Json(bundle).into_response(),
+        Err(error) => lineup_invalid_response(&error.to_string()),
+    }
+}
+
+/// `POST /api/v1/lineups/plan` (S-59): dry-run plan — parses and
+/// verifies the envelope, validates every row, computes the shared
+/// plan, and returns the per-row diff WITHOUT touching store,
+/// backend or routes. Compute-only, not audited (classified
+/// `Management` despite POST, like `config/preview`).
+async fn plan_lineup(State(state): State<GatewayState>, body: Bytes) -> Response {
+    lineup_request(state, body, false).await
+}
+
+/// `POST /api/v1/lineups/converge` (S-59): same plan as dry-run,
+/// then persists atomically and converges store/backend/routes.
+/// Audited (`lineup.converge`) like every management mutation.
+async fn converge_lineup(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "lineup.converge",
+        "lineup".to_string(),
+        None,
+        |_| {},
+        lineup_request(state, body, true),
+    )
+    .await
+}
+
+async fn lineup_request(state: GatewayState, body: Bytes, apply: bool) -> Response {
+    let Ok(raw) = std::str::from_utf8(&body) else {
+        return lineup_invalid_response("envelope body must be UTF-8 JSON");
+    };
+    let bundle = match LineupBundle::from_json(raw) {
+        Ok(bundle) => bundle,
+        Err(error) => return lineup_invalid_response(&error.to_string()),
+    };
+    let _guard = if apply {
+        Some(state.lineup_lock.lock().await)
+    } else {
+        None
+    };
+    let current_assignments = match state.backend.list_assignments().await {
+        Ok(assignments) => assignments,
+        Err(error) => return backend_error(&error),
+    };
+    let current_assignments: BTreeMap<String, Assignment> = current_assignments
+        .into_iter()
+        .map(|assignment| (assignment.name.clone(), assignment))
+        .collect();
+    // Stored pinned assignments (including quarantined rows absent
+    // from the active map) are planning-protected; reportable only,
+    // never added to the active target.
+    let mut stored_pinned: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    if let Some(store) = &state.store {
+        let records = match store.list_assignments().await {
+            Ok(records) => records,
+            Err(error) => return store_failure(&error),
+        };
+        for record in records {
+            if !record.pinned {
+                continue;
+            }
+            let before = crate::assignment_from_record(&record)
+                .ok()
+                .and_then(|assignment| serde_json::to_value(assignment).ok())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "name": record.name,
+                        "recipe_id": record.recipe_id,
+                        "pinned": true,
+                    })
+                });
+            stored_pinned.insert(record.name, before);
+        }
+    }
+    let current_routes: BTreeMap<String, Route> = state
+        .routes_snapshot()
+        .into_iter()
+        .map(|route| (route.alias.clone(), route))
+        .collect();
+    let mut row_validation = Vec::with_capacity(bundle.assignments.len());
+    for assignment in &bundle.assignments {
+        let result = match assignment.validate() {
+            Err(error) => Err(error.to_string()),
+            Ok(()) => match state.backend.validate_assignment(assignment.clone()).await {
+                Ok(validated) => Ok(validated),
+                Err(error) => Err(binding_error_message(&error)),
+            },
+        };
+        row_validation.push(result);
+    }
+    let plan = compute_lineup_plan_with_protected_pins(
+        &current_assignments,
+        &current_routes,
+        &bundle,
+        &row_validation,
+        &stored_pinned,
+    );
+    if apply
+        && plan.has_changes()
+        && let Err(response) = apply_lineup_plan(&state, &plan).await
+    {
+        return response;
+    }
+    let Ok(mut value) = serde_json::to_value(&plan) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lineup plan could not be serialized",
+            "server_error",
+            "lineup_serialize",
+        );
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("dry_run".to_string(), json!(!apply));
+    }
+    redact_config(&mut value);
+    redact_text_tree(&mut value);
+    redact_secret_argv(&mut value);
+    Json(value).into_response()
+}
+
+async fn apply_lineup_plan(state: &GatewayState, plan: &LineupPlan) -> Result<(), Response> {
+    let now = now_ms();
+    let assignments_upsert: Vec<_> = plan
+        .upsert_assignments
+        .iter()
+        .map(|assignment| crate::assignment_record_from_core(assignment, now))
+        .collect();
+    let recipe_by_name: HashMap<&str, &str> = plan
+        .target_assignments
+        .iter()
+        .map(|assignment| (assignment.name.as_str(), assignment.recipe_id.as_str()))
+        .collect();
+    let mut routes_upsert = Vec::with_capacity(plan.upsert_routes.len());
+    for route in &plan.upsert_routes {
+        let Some(recipe_id) = recipe_by_name.get(route.assignment_name.as_str()) else {
+            return Err(backend_error(&GatewayError::Backend(format!(
+                "lineup target is missing the assignment for route {}",
+                route.alias
+            ))));
+        };
+        let Ok(recipe_ids_json) = serde_json::to_string(&vec![*recipe_id]) else {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lineup route could not be serialized",
+                "server_error",
+                "lineup_serialize",
+            ));
+        };
+        routes_upsert.push(RouteRecord {
+            alias: route.alias.clone(),
+            recipe_ids_json,
+            assignment_name: Some(route.assignment_name.clone()),
+            legacy_recipe_ids_json: None,
+            created_at: now,
+            updated_at: now,
+        });
+    }
+    if let Some(store) = &state.store
+        && let Err(error) = store
+            .apply_lineup(
+                &assignments_upsert,
+                &plan.delete_assignments,
+                &routes_upsert,
+                &plan.delete_routes,
+            )
+            .await
+    {
+        return Err(store_failure(&error));
+    }
+    if let Err(error) = state
+        .backend
+        .replace_lineup(plan.target_assignments.clone(), plan.target_routes.clone())
+        .await
+    {
+        return Err(backend_error(&error));
+    }
+    state.set_routes(plan.target_routes.clone());
+    Ok(())
+}
+
 /// `GET /api/v1/auth/status` (S-08): bind/auth posture for the
 /// `WebUI` (which otherwise renders a LAN `401` as a dead page).
 ///
@@ -1486,6 +1717,9 @@ async fn pin_slot_inner(state: GatewayState, id: String, body: Bytes) -> Respons
         Ok(request) => request,
         Err(response) => return response,
     };
+    // Serialize with lineup converge (shared lineup-mutation boundary):
+    // a pin writes both the Slot and its Assignment's persistent intent.
+    let _guard = state.lineup_lock.lock().await;
     match state.backend.pin_slot(&id, request.pinned).await {
         Ok(true) => Json(json!({ "id": id, "pinned": request.pinned })).into_response(),
         Ok(false) => not_found(&format!("slot {id} not found")),
@@ -2314,11 +2548,19 @@ struct RouteClaimGuard {
     /// store-less states).
     own_created_at: Option<i64>,
     armed: bool,
+    /// Shared lineup-mutation boundary held from claim through
+    /// registration/rollback (moved into the detached cleanup on
+    /// cancellation so a converge can never interleave).
+    mutation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl RouteClaimGuard {
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    fn take_mutation_guard(&mut self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.mutation_guard.take()
     }
 }
 
@@ -2336,7 +2578,9 @@ impl Drop for RouteClaimGuard {
         let alias = self.alias.clone();
         let own_created_at = self.own_created_at;
         let store = self.store.clone();
+        let mutation_guard = self.mutation_guard.take();
         tokio::spawn(async move {
+            let _mutation_guard = mutation_guard;
             if let Some(store) = store {
                 let delete_result = match own_created_at {
                     Some(created_at) => match store.get_route(&alias).await {
@@ -2574,6 +2818,10 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
         Ok(request) => request,
         Err(response) => return response,
     };
+    // Hold the shared lineup-mutation boundary from validation/claim
+    // through backend registration or rollback settlement, so lineup
+    // converge snapshots/applies a coherent state.
+    let mutation_guard = state.lineup_lock.clone().lock_owned().await;
     let normalized = match normalize_route_request(&state, request).await {
         Ok(normalized) => normalized,
         Err(response) => return response,
@@ -2615,6 +2863,7 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
         store: state.store.clone(),
         own_created_at: None,
         armed: true,
+        mutation_guard: Some(mutation_guard),
     };
     if let Err(response) = persist_new_route(
         &state,
@@ -2660,17 +2909,19 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
     // `Ok` (201 path), settlement owns nothing further.
     let expected = route.clone();
     let (confirm_tx, confirm_rx) = tokio::sync::oneshot::channel::<Result<(), GatewayError>>();
+    let lifecycle_guard = guard.take_mutation_guard();
+    // Registration phase started: the lifecycle task owns any
+    // rollback from here; the guard must not also clean up.
+    guard.disarm();
     let lifecycle = RouteLifecycle {
         state: state.clone(),
         backend: std::sync::Arc::clone(&state.backend),
         expected,
         own_created_at: guard.own_created_at,
         store: state.store.clone(),
+        mutation_guard: lifecycle_guard,
     };
     tokio::spawn(run_route_lifecycle(lifecycle, confirm_tx));
-    // Registration phase started: the lifecycle task owns any
-    // rollback from here; the guard must not also clean up.
-    guard.disarm();
     match confirm_rx.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -2707,6 +2958,9 @@ struct RouteLifecycle {
     /// Intended `created_at` of this operation's row.
     own_created_at: Option<i64>,
     store: Option<Store>,
+    /// Shared lineup-mutation boundary held through confirmation or
+    /// rollback settlement.
+    mutation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Lifecycle task (finding 20): the SINGLE cancellation-safe
@@ -2730,6 +2984,7 @@ async fn run_route_lifecycle(
         expected,
         own_created_at,
         store,
+        mutation_guard: _mutation_guard,
     } = lifecycle;
     let enqueue = backend.add_route(expected.clone()).await;
     // Handler still waiting? `send` failing means the handler
@@ -4400,6 +4655,7 @@ mod tests {
                 store: None,
                 own_created_at: None,
                 armed: true,
+                mutation_guard: None,
             };
         }
         // Detached cleanup releases the claim shortly after drop.
@@ -4422,6 +4678,7 @@ mod tests {
                 store: None,
                 own_created_at: None,
                 armed: true,
+                mutation_guard: None,
             };
             guard.disarm();
         }
@@ -4471,6 +4728,7 @@ mod tests {
                 store: Some(store.clone()),
                 own_created_at: Some(persisted.created_at),
                 armed: true,
+                mutation_guard: None,
             };
         }
         // Claim held until detached cleanup settles (finding 14).
@@ -4559,6 +4817,7 @@ mod tests {
                 store: Some(store.clone()),
                 own_created_at: Some(1_700_000_000_000),
                 armed: true,
+                mutation_guard: None,
             };
         }
         // Let the detached cleanup settle.

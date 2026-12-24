@@ -50,6 +50,15 @@ PINNED_RECIPE_SCHEMA_SHA256 = (
     "a6cf19c1691ce01bf39375f66b4eaf6ceaca1bc03e8a85790f6115a4b54ac1ce"
 )
 
+# Canonical generated lineup envelope JSON Schema SHA-256 (S-59):
+# crates/strixd-core/schemas/lineup.schema.json is generator output
+# (see generate-lineup-schema); strixd-recipes carries the
+# byte-identical mirror at schemas/lineup.schema.json. Regenerate +
+# update this pin in the same change window.
+PINNED_LINEUP_SCHEMA_SHA256 = (
+    "c12a22a257c18b4e8cc8a35f6355e8eacf98f02da27b989f16330ae9d9c39821"
+)
+
 # Canonical GLOSSARY.md SHA-256 (all three repos carry the same
 # pinned value; update in lockstep on any glossary change).
 PINNED_GLOSSARY_SHA256 = (
@@ -329,10 +338,42 @@ def check_recipe_schema(root: Path, ci_mode: bool) -> list[str]:
     return errors
 
 
+def check_lineup_schema(root: Path, ci_mode: bool) -> list[str]:
+    rel = "crates/strixd-core/schemas/lineup.schema.json"
+    local = root / rel
+    if not local.is_file():
+        return [f"{rel}: missing at {local}"]
+    errors: list[str] = []
+    digest = sha256_of(local)
+    if digest != PINNED_LINEUP_SCHEMA_SHA256:
+        errors.append(
+            f"{rel}: sha256 {digest} != pinned "
+            f"{PINNED_LINEUP_SCHEMA_SHA256} (regenerate with "
+            "generate-lineup-schema, mirror to strixd-recipes, "
+            "update the pin in scripts/check-drift.py)"
+        )
+    candidate = root.parent / "strixd-recipes" / "schemas" / "lineup.schema.json"
+    if candidate.is_file():
+        sib_digest = sha256_of(candidate)
+        if sib_digest != digest:
+            errors.append(
+                f"{candidate}: sha256 {sib_digest} != {rel} sha256 "
+                f"{digest} (lineup schema drift between repos)"
+            )
+    elif not ci_mode:
+        errors.append(
+            f"{candidate}: sibling lineup schema not found "
+            "(expected a sibling checkout next to this repo; "
+            "use --ci outside the three-repo layout)"
+        )
+    return errors
+
+
 CHECKS = {
     "glossary": check_glossary,
     "engines": check_engines,
     "recipe-schema": check_recipe_schema,
+    "lineup-schema": check_lineup_schema,
 }
 
 
@@ -351,14 +392,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engines", action="store_true")
     parser.add_argument("--adr-refs", action="store_true")
     parser.add_argument("--recipe-schema", action="store_true")
+    parser.add_argument("--lineup-schema", action="store_true")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args(argv)
     root: Path = args.root
     selected: list[str] = []
     if args.all or not (
-        args.glossary or args.engines or args.adr_refs or args.recipe_schema
+        args.glossary
+        or args.engines
+        or args.adr_refs
+        or args.recipe_schema
+        or args.lineup_schema
     ):
-        selected = ["glossary", "engines", "adr-refs", "recipe-schema"]
+        selected = [
+            "glossary",
+            "engines",
+            "adr-refs",
+            "recipe-schema",
+            "lineup-schema",
+        ]
     else:
         if args.glossary:
             selected.append("glossary")
@@ -368,6 +420,8 @@ def main(argv: list[str] | None = None) -> int:
             selected.append("adr-refs")
         if args.recipe_schema:
             selected.append("recipe-schema")
+        if args.lineup_schema:
+            selected.append("lineup-schema")
     failed = False
     for name in selected:
         if name == "adr-refs":

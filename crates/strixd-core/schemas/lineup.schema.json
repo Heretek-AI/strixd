@@ -1,0 +1,210 @@
+{
+  "$defs": {
+    "Assignment": {
+      "additionalProperties": false,
+      "description": "One persistent `Assignment` (S-25, ADR-0005 Q3): the durable\nbinding of a stable operator-chosen name to the `Recipe` file it\nruns (plus reserved `Tune`/`priority` seams). Distinct from a\nlive `Slot`: a `Slot` is spawned *from* an `Assignment` and stays\nderivable/disposable; swapping `recipe_id` behind the same\n`Assignment` name leaves every `Route` alias and client model\nname untouched. Identity derives from `name`, so a rename is\ndelete+create, never a relabel under a live `Slot`.",
+      "properties": {
+        "execution_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-`Assignment` launch mode override; `None` = the\nbackend's configured default mode."
+        },
+        "max_inflight": {
+          "description": "Per-Slot request admission cap (S-30): maximum concurrent\nin-flight inference requests for this Assignment's Slot;\n`None` (absent) = unlimited. Requests beyond the cap wait\nFIFO in the gateway (never in the worker command lane) and\nshed with 503 + `Retry-After` on timeout. `Some(0)` is\ninvalid (see `validate`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "overrides": {
+          "$ref": "#/$defs/TuneOverrides",
+          "description": "Sparse per-`Assignment` `Tune` overrides (S-27, ADR-0005\nQ4): closed `Tune`-field key set, replace-whole-vector for\n`launch.extra_args`. Empty = inherit the bound `Tune`."
+        },
+        "pinned": {
+          "default": false,
+          "description": "Persistent pin intent mirroring live `Slot.pinned`: a pinned\n`Assignment`'s `Slot` is re-pinned on (re)load and exempt\nfrom LRU eviction.",
+          "type": "boolean"
+        },
+        "priority": {
+          "description": "Eviction priority tier (S-31): valid range 0..=255\n(strict in `validate`; the API clamps into range);\nlower evicts first. `None` = default tier 50 at load.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "recipe_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "tune_ref": {
+          "description": "`Tune` id bound at this site (S-26/S-27, ADR-0005 Q3):\nshape-only here (`^[a-z0-9][a-z0-9._-]*$`); resolution and\nexistence are the file catalog's job (S-26). `None` is only\nvalid for a normalized legacy v1 recipe (its own fields\nsynthesize the legacy tune); a slim v2 recipe requires a\nbound `strixd.tune.v1` Tune.",
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "recipe_id"
+      ],
+      "type": "object"
+    },
+    "ExecutionMode": {
+      "description": "Execution mode for a supervised `Slot`.",
+      "enum": [
+        "native",
+        "container"
+      ],
+      "type": "string"
+    },
+    "LineupChecksum": {
+      "additionalProperties": false,
+      "description": "Envelope checksum: `algorithm` is `\"sha256\"` and `value` is the\n64 lowercase hexadecimal digest of the canonical payload.",
+      "properties": {
+        "algorithm": {
+          "pattern": "^sha256$",
+          "type": "string"
+        },
+        "value": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "algorithm",
+        "value"
+      ],
+      "type": "object"
+    },
+    "LineupRoute": {
+      "additionalProperties": false,
+      "description": "One portable `Route` row (alias -> Assignment name).",
+      "properties": {
+        "alias": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "assignment_name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "alias",
+        "assignment_name"
+      ],
+      "type": "object"
+    },
+    "TuneLaunchOverrides": {
+      "additionalProperties": false,
+      "description": "Sparse override of `Tune.launch` fields.",
+      "properties": {
+        "extra_args": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sentinel": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TuneOverrides": {
+      "additionalProperties": false,
+      "description": "Closed override key set for an `Assignment` (S-27, ADR-0005 Q4):\n`Tune` fields only. Every field is optional (sparse); absent\nmeans \"inherit from the bound `Tune`\". `launch.extra_args` is\nreplace-whole-vector, never token-merge. Unknown keys are\nrefused naming `strixd.tune.v1` as the owner.",
+      "properties": {
+        "context_length": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "enable_thinking": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "launch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TuneLaunchOverrides"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "speculation": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "vision": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "strixd.lineup.v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Portable lineup envelope (`strixd.lineup.v1`).",
+  "properties": {
+    "assignments": {
+      "items": {
+        "$ref": "#/$defs/Assignment"
+      },
+      "type": "array"
+    },
+    "checksum": {
+      "$ref": "#/$defs/LineupChecksum"
+    },
+    "routes": {
+      "items": {
+        "$ref": "#/$defs/LineupRoute"
+      },
+      "type": "array"
+    },
+    "schema": {
+      "const": "strixd.lineup.v1"
+    }
+  },
+  "required": [
+    "schema",
+    "checksum"
+  ],
+  "title": "strixd.lineup.v1 Lineup Bundle",
+  "type": "object"
+}
