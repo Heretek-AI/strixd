@@ -5272,3 +5272,20 @@ Commands run locally (trimmed):
   lines). Also fixed `test/mount.tsx` settle() to always drain
   its tick budget (disabled-button heuristic misfired).
 - Gates: bun 131 pass; tsc/Biome/fallow/build green.
+
+## S-56 (#75) — diagnostics bundle download
+
+- `lib/diagnostics.ts`: `buildDiagnosticsBundle` assembles
+  exactly three sections (doctor, slots, logs); log lines pass
+  `redactBundleLine` (Bearer/JWT/`token=` shapes → MASK) as
+  defense in depth over the gateway's upstream S-11 redaction.
+- `ui/DiagnosticsButton.tsx`: button + always-visible "May
+  contain paths — review before sharing." note; pending while
+  lines are fetched, inline failure text on error.
+- Wired in Logs (visible/filtered lines, doctor from its own
+  query) and Dashboard (doctor+slots queries; first Slot's
+  logs fetched on click).
+- Tests: bundle section-exactness + fixture-secret absence
+  (`lib/diagnostics.test.ts`), DOM spec (note visible
+  pre-click; downloaded JSON parses to the 3 sections).
+  Bun 135 pass; tsc/Biome/fallow/build green.
