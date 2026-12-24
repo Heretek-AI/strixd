@@ -237,7 +237,10 @@ impl EventBus {
     pub fn replay_since(&self, since: u64, filters: &BusFilters) -> Option<Vec<BusEvent>> {
         let inner = self.lock();
         let oldest = inner.history.front().map_or(0, |e| e.id);
-        if since > 0 && since + 1 < oldest {
+        // Zero is a real cursor (replay from the beginning):
+        // it is stale exactly when retained history no longer
+        // starts at id 1.
+        if since + 1 < oldest {
             return None;
         }
         Some(
@@ -268,9 +271,10 @@ impl EventBus {
 /// `type`/`severity` merged into the payload object.
 pub(crate) fn format_event(event: &BusEvent) -> Bytes {
     if event.kind == "events.gap" {
+        // Synthetic control frame: no `id:` line, so client
+        // cursors never regress to 0 mid-stream.
         return Bytes::from(format!(
-            "id: {}\nevent: events.gap\ndata: {}\n\n",
-            event.id,
+            "event: events.gap\ndata: {}\n\n",
             serde_json::json!({"dropped": event.payload["dropped"]})
         ));
     }

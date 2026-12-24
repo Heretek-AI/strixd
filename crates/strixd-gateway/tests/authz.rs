@@ -480,7 +480,12 @@ async fn events_stream_epoch_replay_and_live_delivery() {
         ($stream:expr, $needle:expr) => {{
             let mut text = String::new();
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !text.contains($needle) {
+                // Stop only after the matching frame's blank-line
+                // terminator, so field assertions never race a
+                // chunk boundary inside the frame.
+                while !(text.contains($needle)
+                    && text[text.find($needle).expect("needle")..].contains("\n\n"))
+                {
                     let chunk = $stream.next().await.expect("sse chunk")?;
                     text.push_str(&String::from_utf8_lossy(&chunk));
                 }
