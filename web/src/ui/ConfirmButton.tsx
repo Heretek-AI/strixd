@@ -131,9 +131,9 @@ export function ConfirmButton({
           {consequence}
         </span>
       ) : null}
-      {onConfirm !== undefined ? (
+      {onConfirm !== undefined && dialogOpen ? (
         <ConfirmDialog
-          open={dialogOpen}
+          open
           title={confirmLabel}
           purpose={consequence}
           confirmLabel={confirmLabel}

@@ -46,6 +46,11 @@ export function ConfirmDialog({
     if (!open && dialog.open) {
       dialog.close();
     }
+    return () => {
+      if (dialog.open) {
+        dialog.close();
+      }
+    };
   }, [open]);
 
   return (
