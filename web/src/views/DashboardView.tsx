@@ -67,7 +67,7 @@ function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | n
 
   return { snapshot, error };
 }
-function DoctorBanner({ report }: { report: DoctorReport }) {
+export function DoctorBanner({ report }: { report: DoctorReport }) {
   const severity = doctorSeverity(report);
   const failed = failingChecks(report);
   const warned = report.checks
@@ -258,7 +258,7 @@ function stateBadgeClass(state: string): string {
   }
   return "bg-raised text-fg-3";
 }
-function SlotCard({ slot }: { slot: Slot }) {
+export function SlotCard({ slot }: { slot: Slot }) {
   const queryClient = useQueryClient();
   const pinMutation = useMutation({
     mutationFn: (pinned: boolean) => pinSlot(slot.id, pinned),
