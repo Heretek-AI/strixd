@@ -5124,3 +5124,23 @@ Commands run locally (trimmed):
 - Tests (`scripts/tests/test_hw_smoke.py`): fake doctor binary
   + loopback stub API — healthy path all-pass with unload
   DELETE asserted; doctor failure short-circuits smoke.
+
+## S-51 (#70) — extract `lib/` pure logic out of `api.ts`
+
+- Verbatim moves (behaviour-identical; test diffs are
+  import-path-only, no assertion edits): `lib/token.ts`
+  (bearer-token storage + chars/4 `estimateTokens`),
+  `lib/format.ts` (bytes/temp/digest/percent formatting +
+  doctor/runner/slot/download pure filters; type-only imports
+  from `api.ts`), `lib/sse.ts` (`SseDeltaParser` +
+  `deltaFromSseLine` + shared `isRecord`), `lib/benchmark.ts`
+  (`summarizeBenchmark`, gate-report payload validation),
+  `lib/chatStream.ts` (`buildSystemMessage`, chat exports,
+  JSON completion content extraction).
+- `api.ts` (1250 → 890 lines) keeps types, the closed-kind
+  transport dispatch, endpoint wrappers, and the streaming
+  fetch transports (`streamTelemetry`,
+  `streamChatCompletion`), which import the moved pure helpers.
+  No re-export shim: import sites moved to the `lib/` paths.
+- Gates: `tsc --noEmit`, `bun test` (96 pass), Biome,
+  fallow dead-code, and `vite build` all green.

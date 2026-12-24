@@ -10,13 +10,10 @@ import {
   useState,
 } from "react";
 import {
-  buildSystemMessage,
   type ChatMessageRecord,
   type ChatRecord,
   createChat,
   deleteChat,
-  exportChatJson,
-  exportChatMarkdown,
   getChat,
   getPrompt,
   getRoutes,
@@ -28,6 +25,7 @@ import {
   streamChatCompletion,
   updateChat,
 } from "../api";
+import { buildSystemMessage, exportChatJson, exportChatMarkdown } from "../lib/chatStream";
 import { errorMessage } from "../lib/errors";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";

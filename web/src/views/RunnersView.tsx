@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { type ChannelName, filterRunnersByChannel, getRunners, shortDigest } from "../api";
+import { type ChannelName, getRunners } from "../api";
 import { errorMessage } from "../lib/errors";
+import { filterRunnersByChannel, shortDigest } from "../lib/format";
 import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";
 

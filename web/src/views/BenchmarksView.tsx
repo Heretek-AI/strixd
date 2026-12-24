@@ -4,18 +4,17 @@ import {
   type BenchmarkRecord,
   createBenchmark,
   createGateReport,
-  formatBytes,
   type GateReport,
   getRoutes,
   getRunners,
   listBenchmarks,
   streamChatCompletion,
   streamTelemetry,
-  summarizeBenchmark,
   type TelemetrySnapshot,
-  validateGateReportPayload,
 } from "../api";
+import { summarizeBenchmark, validateGateReportPayload } from "../lib/benchmark";
 import { errorMessage } from "../lib/errors";
+import { formatBytes } from "../lib/format";
 import { EmptyState } from "../ui/EmptyState";
 import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
