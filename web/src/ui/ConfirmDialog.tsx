@@ -2,12 +2,13 @@ import { useEffect, useRef } from "react";
 import { Button } from "./Button";
 
 /// Focus-trapped confirmation modal (S-53, issue #72): native
-/// `<dialog>` with `showModal()` focus confinement. Escape /
-/// backdrop dismissal is ignored while `pending` (the action is
-/// in flight); closing returns focus to the opener (native
-/// dialog behavior). Type-to-confirm is deliberately NOT used:
-/// current destructive actions (unload, delete) are not
-/// highest-blast, so a plain confirm suffices.
+/// `<dialog>` with `showModal()` focus confinement. Escape is
+/// ignored while `pending` (the action is in flight); closing
+/// returns focus to the opener (native dialog behavior).
+/// Backdrop click does not dismiss (destructive confirmations
+/// require an explicit button). Type-to-confirm is deliberately
+/// NOT used: current destructive actions (unload, delete) are
+/// not highest-blast, so a plain confirm suffices.
 export function ConfirmDialog({
   open,
   title,
@@ -18,7 +19,7 @@ export function ConfirmDialog({
   danger = true,
   onConfirm,
   onCancel,
-}: {
+}: Readonly<{
   open: boolean;
   title: string;
   purpose?: string;
@@ -28,7 +29,7 @@ export function ConfirmDialog({
   danger?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
-}) {
+}>) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -54,7 +55,6 @@ export function ConfirmDialog({
   }, [open]);
 
   return (
-    // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop dismissal only; keyboard path is Escape / Cancel button
     <dialog
       ref={dialogRef}
       aria-labelledby="confirm-dialog-title"
@@ -69,13 +69,6 @@ export function ConfirmDialog({
       }}
       onClose={() => {
         if (open) {
-          onCancel();
-        }
-      }}
-      onClick={(event) => {
-        // Backdrop click (the dialog element itself is the
-        // backdrop hit area outside the panel box).
-        if (event.target === dialogRef.current && !pending) {
           onCancel();
         }
       }}

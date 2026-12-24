@@ -105,6 +105,11 @@ export function ConfirmButton({
       ? "bg-err-deep text-err-3 hover:bg-err-hover"
       : "bg-inverse text-inverse-fg";
 
+  let triggerLabel = label;
+  if (onConfirm === undefined && armed) {
+    triggerLabel = confirmLabel;
+  }
+
   return (
     <span className="inline-flex flex-col gap-1">
       <span className="flex flex-wrap gap-2">
@@ -118,7 +123,7 @@ export function ConfirmButton({
               : `${className}`
           }
         >
-          {onConfirm !== undefined ? label : armed ? confirmLabel : label}
+          {triggerLabel}
         </button>
         {armed && submitWhenArmed && onConfirm === undefined ? (
           <button type="button" onClick={() => setArmed(false)} className={cancelClassName}>
