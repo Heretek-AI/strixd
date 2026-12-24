@@ -160,10 +160,14 @@ hidden) — 16 committed PNGs under
 loosening: a token change fails exactly the views whose
 rendered output changed.
 
-Screenshots are font-rendering dependent, so the baselines are
-generated and verified against the **Playwright 1.66.1 noble
-container** (Ubuntu 24.04, the CI runner's OS), not the local
-desktop:
+Screenshots are font-rendering dependent. The S-69 `--font-sans` /
+`--font-mono` stacks lead with **Liberation Sans / Liberation Mono**
+(installed on the Ubuntu 24.04 CI runner by `playwright
+install-deps` and in the Playwright container below), so Linux
+fontconfig never substitutes an arbitrary system default and CI
+renders identically to the container. Baselines are generated and
+verified in the **Playwright 1.66.1 noble container** (Ubuntu
+24.04, the CI runner's OS):
 
 ```sh
 # host preview of the production build (webServer reuses it locally)

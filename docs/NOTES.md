@@ -5425,3 +5425,9 @@ Commands run locally (trimmed):
 - Acceptance verified in-container: 16/16 pass; a prompts-only
   heading class change failed exactly the 2 prompts snapshots
   (14 passed).
+- CI parity: the first CI run failed all 16 shots because the
+  generic stack resolved to the host's fontconfig default (a CJK
+  font in the container vs the runner default) — `--font-sans` /
+  `--font-mono` now lead with `"Liberation Sans"` / `"Liberation
+  Mono"` (installed on ubuntu-24.04 by playwright install-deps and
+  in the container), making rendering identical across both.
