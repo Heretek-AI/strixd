@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { getSlotLogs, getSlots } from "../api";
+import { type DoctorReport, getDoctor, getSlotLogs, getSlots, type Slot } from "../api";
 import { viewHref } from "../app/links";
 
 import { Button } from "../ui/Button";
+import { DiagnosticsButton } from "../ui/DiagnosticsButton";
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
 import { downloadText } from "./ChatView";
@@ -15,6 +16,7 @@ export function LogsView() {
     queryFn: getSlots,
     refetchInterval: 5000,
   });
+  const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
   const [selectedSlotId, setSelectedSlotId] = useState("");
   // Owned here (not in SlotLogsPanel) so the setting survives the
   // panel unmounting while the Slot list is temporarily empty.
@@ -67,6 +69,7 @@ export function LogsView() {
 
       {slots.length > 0 ? (
         <SlotLogsPanel
+          doctor={doctorQuery.data ?? null}
           slots={slots}
           selectedSlotId={selectedSlotId}
           onSelectSlot={setSelectedSlotId}
@@ -184,13 +187,15 @@ function LogsToolbar({
 }
 
 function SlotLogsPanel({
+  doctor,
   slots,
   selectedSlotId,
   onSelectSlot,
   autoScroll,
   onAutoScrollChange,
 }: {
-  slots: Array<{ id: string; recipe_id: string }>;
+  doctor: DoctorReport | null;
+  slots: Slot[];
   selectedSlotId: string;
   onSelectSlot: (slotId: string) => void;
   autoScroll: boolean;
@@ -239,6 +244,13 @@ function SlotLogsPanel({
           downloadText(`strixd-logs-${selectedSlotId}.log`, visibleLines.join("\n"), "text/plain")
         }
       />
+      <div className="mt-3">
+        <DiagnosticsButton
+          doctor={doctor}
+          slots={slots}
+          getLines={async () => ({ slotId: selectedSlotId, lines: visibleLines })}
+        />
+      </div>
 
       {logsQuery.isError ? (
         <div className="mt-4">

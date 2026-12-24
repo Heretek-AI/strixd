@@ -3,6 +3,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import {
   type DoctorReport,
   getDoctor,
+  getSlotLogs,
   getSlots,
   pinSlot,
   type Slot,
@@ -21,6 +22,7 @@ import {
   totalEstimatedBytes,
 } from "../lib/format";
 import { ConfirmButton } from "../ui/ConfirmButton";
+import { DiagnosticsButton } from "../ui/DiagnosticsButton";
 import { EmptyState } from "../ui/EmptyState";
 import { Progress } from "../ui/Progress";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
@@ -488,6 +490,21 @@ export function DashboardView() {
           </div>
         ) : null}
         {doctorQuery.data !== undefined ? <DoctorBanner report={doctorQuery.data} /> : null}
+      </div>
+
+      <div className="mt-3">
+        <DiagnosticsButton
+          doctor={doctorQuery.data ?? null}
+          slots={slots}
+          getLines={async () => {
+            const first = slots[0];
+            if (first === undefined) {
+              return { slotId: "", lines: [] };
+            }
+            const logs = await getSlotLogs(first.id);
+            return { slotId: first.id, lines: logs.lines };
+          }}
+        />
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
