@@ -505,6 +505,51 @@ function applyManualPromptChange(params: {
   }
 }
 
+/// Preview text for one starter card: prompt body truncated to a
+/// short, deterministic excerpt (never HTML).
+export function starterPreview(body: string): string {
+  const compact = body.replace(/\s+/g, " ").trim();
+  return compact.length > 140 ? `${compact.slice(0, 140)}…` : compact;
+}
+
+/// S-72: chat starter cards sourced from the Prompt Library. Picking a
+/// card fills the composer with the prompt body and focuses the
+/// textarea; it NEVER sends. Hidden when the library is empty or the
+/// current chat already has history.
+export function ChatStarters({
+  prompts,
+  onPick,
+}: {
+  prompts: PromptRecord[];
+  onPick: (prompt: PromptRecord) => void;
+}) {
+  if (prompts.length === 0) {
+    return null;
+  }
+  return (
+    <section aria-label="Chat starters" className="mt-4">
+      <h3 className="text-sm font-medium text-fg-2">Starters from the Prompt Library</h3>
+      <p className="mt-1 text-xs text-faint">
+        Picking a starter fills the composer without sending; review or edit it before you send.
+      </p>
+      <ul className="mt-2 grid gap-2 sm:grid-cols-2">
+        {prompts.map((prompt) => (
+          <li key={prompt.id}>
+            <button
+              type="button"
+              onClick={() => onPick(prompt)}
+              className="block h-full w-full rounded-lg border border-line bg-surface p-3 text-left hover:border-line-strong hover:bg-raised"
+            >
+              <span className="block text-sm font-medium text-fg">{prompt.title}</span>
+              <span className="mt-1 block text-xs text-mute">{starterPreview(prompt.body)}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /// System-prompt record for a send: the fetched handoff record
 /// wins over the independently loaded prompts list while it is
 /// the selected prompt (the list may be pending, failed, or
@@ -619,6 +664,7 @@ export function ChatView({
   const [routeAlias, setRouteAlias] = useState("");
   const [promptId, setPromptId] = useState("");
   const [draft, setDraft] = useState("");
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
@@ -1064,6 +1110,16 @@ export function ChatView({
             onRetryMessages={() => messagesQuery.refetch()}
           />
 
+          {messages.length === 0 && !messagesQuery.isPending && !sending ? (
+            <ChatStarters
+              prompts={prompts}
+              onPick={(prompt) => {
+                setDraft(prompt.body);
+                textareaRef.current?.focus();
+              }}
+            />
+          ) : null}
+
           {chatError !== null ? (
             <p className="mt-3 text-sm text-err" role="alert">
               {chatError}
@@ -1074,6 +1130,7 @@ export function ChatView({
             <label className="block text-sm">
               <span className="text-mute">Message</span>
               <textarea
+                ref={textareaRef}
                 disabled={sending}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
