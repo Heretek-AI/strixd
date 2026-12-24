@@ -37,7 +37,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
 use strixd_core::config_store::{ConfigStore, ConfigWriteError, compute_changeset};
-use strixd_core::lineup::{LineupBundle, LineupPlan, build_lineup_bundle, compute_lineup_plan};
+use strixd_core::lineup::{
+    LineupBundle, LineupPlan, build_lineup_bundle, compute_lineup_plan_with_protected_pins,
+};
 use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
 use strixd_core::{
     ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, now_rfc3339_utc,
@@ -386,6 +388,15 @@ fn store_failure(error: &StoreError) -> Response {
             &format!("invalid benchmark measurement: {field} must not be NaN"),
             "invalid_request_error",
             "invalid_benchmark_measurement",
+        ),
+        StoreError::LineupPinnedConflict { name } => api_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "assignment {} is pinned; lineup converge aborted without applying changes",
+                redact_log_line(name)
+            ),
+            "invalid_request_error",
+            "lineup_conflict",
         ),
         StoreError::Sqlite(inner) if inner.to_string().contains("FOREIGN KEY") => {
             let message = redact_log_line(&format!("foreign key violation: {error}"));
@@ -949,11 +960,6 @@ fn update_config_inner(state: &GatewayState, body: &Bytes) -> Response {
     }
 }
 
-/// Serializes lineup converge runs in this process (S-59, S-28 seam
-/// pattern: one pure plan shared by dry-run and converge; atomic
-/// locked apply). Dry-run planning is read-only and unlocked.
-static LINEUP_CONVERGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn lineup_invalid_response(message: &str) -> Response {
     api_error(
         StatusCode::BAD_REQUEST,
@@ -975,6 +981,7 @@ fn binding_error_message(error: &GatewayError) -> String {
 /// Host-path-bearing overrides refuse to export; the envelope
 /// carries no host path fields.
 async fn export_lineup(State(state): State<GatewayState>) -> Response {
+    let _guard = state.lineup_lock.lock().await;
     let assignments = match state.backend.list_assignments().await {
         Ok(assignments) => assignments,
         Err(error) => return backend_error(&error),
@@ -1024,7 +1031,7 @@ async fn lineup_request(state: GatewayState, body: Bytes, apply: bool) -> Respon
         Err(error) => return lineup_invalid_response(&error.to_string()),
     };
     let _guard = if apply {
-        Some(LINEUP_CONVERGE_LOCK.lock().await)
+        Some(state.lineup_lock.lock().await)
     } else {
         None
     };
@@ -1036,6 +1043,32 @@ async fn lineup_request(state: GatewayState, body: Bytes, apply: bool) -> Respon
         .into_iter()
         .map(|assignment| (assignment.name.clone(), assignment))
         .collect();
+    // Stored pinned assignments (including quarantined rows absent
+    // from the active map) are planning-protected; reportable only,
+    // never added to the active target.
+    let mut stored_pinned: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    if let Some(store) = &state.store {
+        let records = match store.list_assignments().await {
+            Ok(records) => records,
+            Err(error) => return store_failure(&error),
+        };
+        for record in records {
+            if !record.pinned {
+                continue;
+            }
+            let before = crate::assignment_from_record(&record)
+                .ok()
+                .and_then(|assignment| serde_json::to_value(assignment).ok())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "name": record.name,
+                        "recipe_id": record.recipe_id,
+                        "pinned": true,
+                    })
+                });
+            stored_pinned.insert(record.name, before);
+        }
+    }
     let current_routes: BTreeMap<String, Route> = state
         .routes_snapshot()
         .into_iter()
@@ -1052,11 +1085,12 @@ async fn lineup_request(state: GatewayState, body: Bytes, apply: bool) -> Respon
         };
         row_validation.push(result);
     }
-    let plan = compute_lineup_plan(
+    let plan = compute_lineup_plan_with_protected_pins(
         &current_assignments,
         &current_routes,
         &bundle,
         &row_validation,
+        &stored_pinned,
     );
     if apply
         && plan.has_changes()
@@ -1077,6 +1111,7 @@ async fn lineup_request(state: GatewayState, body: Bytes, apply: bool) -> Respon
     }
     redact_config(&mut value);
     redact_text_tree(&mut value);
+    redact_secret_argv(&mut value);
     Json(value).into_response()
 }
 
@@ -1682,6 +1717,9 @@ async fn pin_slot_inner(state: GatewayState, id: String, body: Bytes) -> Respons
         Ok(request) => request,
         Err(response) => return response,
     };
+    // Serialize with lineup converge (shared lineup-mutation boundary):
+    // a pin writes both the Slot and its Assignment's persistent intent.
+    let _guard = state.lineup_lock.lock().await;
     match state.backend.pin_slot(&id, request.pinned).await {
         Ok(true) => Json(json!({ "id": id, "pinned": request.pinned })).into_response(),
         Ok(false) => not_found(&format!("slot {id} not found")),
@@ -2510,11 +2548,19 @@ struct RouteClaimGuard {
     /// store-less states).
     own_created_at: Option<i64>,
     armed: bool,
+    /// Shared lineup-mutation boundary held from claim through
+    /// registration/rollback (moved into the detached cleanup on
+    /// cancellation so a converge can never interleave).
+    mutation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl RouteClaimGuard {
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    fn take_mutation_guard(&mut self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.mutation_guard.take()
     }
 }
 
@@ -2532,7 +2578,9 @@ impl Drop for RouteClaimGuard {
         let alias = self.alias.clone();
         let own_created_at = self.own_created_at;
         let store = self.store.clone();
+        let mutation_guard = self.mutation_guard.take();
         tokio::spawn(async move {
+            let _mutation_guard = mutation_guard;
             if let Some(store) = store {
                 let delete_result = match own_created_at {
                     Some(created_at) => match store.get_route(&alias).await {
@@ -2770,6 +2818,10 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
         Ok(request) => request,
         Err(response) => return response,
     };
+    // Hold the shared lineup-mutation boundary from validation/claim
+    // through backend registration or rollback settlement, so lineup
+    // converge snapshots/applies a coherent state.
+    let mutation_guard = state.lineup_lock.clone().lock_owned().await;
     let normalized = match normalize_route_request(&state, request).await {
         Ok(normalized) => normalized,
         Err(response) => return response,
@@ -2811,6 +2863,7 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
         store: state.store.clone(),
         own_created_at: None,
         armed: true,
+        mutation_guard: Some(mutation_guard),
     };
     if let Err(response) = persist_new_route(
         &state,
@@ -2856,17 +2909,19 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
     // `Ok` (201 path), settlement owns nothing further.
     let expected = route.clone();
     let (confirm_tx, confirm_rx) = tokio::sync::oneshot::channel::<Result<(), GatewayError>>();
+    let lifecycle_guard = guard.take_mutation_guard();
+    // Registration phase started: the lifecycle task owns any
+    // rollback from here; the guard must not also clean up.
+    guard.disarm();
     let lifecycle = RouteLifecycle {
         state: state.clone(),
         backend: std::sync::Arc::clone(&state.backend),
         expected,
         own_created_at: guard.own_created_at,
         store: state.store.clone(),
+        mutation_guard: lifecycle_guard,
     };
     tokio::spawn(run_route_lifecycle(lifecycle, confirm_tx));
-    // Registration phase started: the lifecycle task owns any
-    // rollback from here; the guard must not also clean up.
-    guard.disarm();
     match confirm_rx.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -2903,6 +2958,9 @@ struct RouteLifecycle {
     /// Intended `created_at` of this operation's row.
     own_created_at: Option<i64>,
     store: Option<Store>,
+    /// Shared lineup-mutation boundary held through confirmation or
+    /// rollback settlement.
+    mutation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Lifecycle task (finding 20): the SINGLE cancellation-safe
@@ -2926,6 +2984,7 @@ async fn run_route_lifecycle(
         expected,
         own_created_at,
         store,
+        mutation_guard: _mutation_guard,
     } = lifecycle;
     let enqueue = backend.add_route(expected.clone()).await;
     // Handler still waiting? `send` failing means the handler
@@ -4596,6 +4655,7 @@ mod tests {
                 store: None,
                 own_created_at: None,
                 armed: true,
+                mutation_guard: None,
             };
         }
         // Detached cleanup releases the claim shortly after drop.
@@ -4618,6 +4678,7 @@ mod tests {
                 store: None,
                 own_created_at: None,
                 armed: true,
+                mutation_guard: None,
             };
             guard.disarm();
         }
@@ -4667,6 +4728,7 @@ mod tests {
                 store: Some(store.clone()),
                 own_created_at: Some(persisted.created_at),
                 armed: true,
+                mutation_guard: None,
             };
         }
         // Claim held until detached cleanup settles (finding 14).
@@ -4755,6 +4817,7 @@ mod tests {
                 store: Some(store.clone()),
                 own_created_at: Some(1_700_000_000_000),
                 armed: true,
+                mutation_guard: None,
             };
         }
         // Let the detached cleanup settle.

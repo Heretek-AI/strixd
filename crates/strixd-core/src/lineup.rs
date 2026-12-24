@@ -189,16 +189,26 @@ pub fn lineup_digest(
 
 /// Whether one string contains a host-path-like token. Tokens are
 /// split on whitespace, `=` and `,`; absolute POSIX paths (`/x`),
-/// home paths (`~` / `~/x`), `file://` URLs and Windows drive paths
-/// (`C:\x` / `C:/x`) are rejected. Logical ids with `/` separators
-/// (e.g. `llama-cpp/qwen`) are unaffected.
+/// home paths (`~` / `~/x`), explicit relative paths (`./x` / `../x`
+/// and Windows `.\\x` / `..\\x`), `file://` URLs and Windows drive
+/// paths (`C:\x` / `C:/x`) are rejected. Logical ids with `/`
+/// separators (e.g. `llama-cpp/qwen`) are unaffected.
 fn string_has_host_path(text: &str) -> bool {
     if text.contains("file://") {
         return true;
     }
     for raw in text.split(|ch: char| ch.is_whitespace() || ch == '=' || ch == ',') {
         let token = raw.trim_matches(|ch| ch == '"' || ch == '\'' || ch == '`');
-        if token.starts_with('/') || token == "~" || token.starts_with("~/") {
+        if token.starts_with('/')
+            || token == "~"
+            || token.starts_with("~/")
+            || token == "."
+            || token == ".."
+            || token.starts_with("./")
+            || token.starts_with("../")
+            || token.starts_with(".\\")
+            || token.starts_with("..\\")
+        {
             return true;
         }
         let bytes = token.as_bytes();
@@ -311,6 +321,65 @@ impl LineupBundle {
     }
 }
 
+/// Whether an argv token names a secret-bearing option (mirrors
+/// the gateway's `is_secret_argv_flag` so export refuses the same
+/// split `["--api-key", "value"]` and inline `--flag=value` shapes).
+fn is_secret_argv_flag(flag: &str) -> bool {
+    let name = flag.split('=').next().unwrap_or(flag);
+    name.starts_with("--")
+        && [
+            "secret",
+            "token",
+            "password",
+            "pass",
+            "api-key",
+            "apikey",
+            "private-key",
+        ]
+        .iter()
+        .any(|word| name.to_ascii_lowercase().replace('_', "-").contains(word))
+}
+
+/// Returns the location of the first secret-bearing `extra_args`
+/// flag inside a serialized lineup payload, if any.
+fn find_secret_extra_arg(value: &Value, location: &str) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let child_location = if location.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{location}.{key}")
+                };
+                if key == "extra_args"
+                    && let Value::Array(args) = child
+                {
+                    for (index, arg) in args.iter().enumerate() {
+                        if let Value::String(flag) = arg
+                            && is_secret_argv_flag(flag)
+                        {
+                            return Some(format!("{child_location}[{index}]"));
+                        }
+                    }
+                }
+                if let Some(found) = find_secret_extra_arg(child, &child_location) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                if let Some(found) = find_secret_extra_arg(item, &format!("{location}[{index}]")) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Builds a checksummed portable envelope from host lineup state:
 /// assignments and routes are sorted deterministically, rows are
 /// validated, and the envelope is host-path-checked before signing.
@@ -345,6 +414,12 @@ pub fn build_lineup_bundle(
         assignments,
         routes,
     };
+    let payload = payload_value(&bundle.schema, &bundle.assignments, &bundle.routes);
+    if let Some(location) = find_secret_extra_arg(&payload, "") {
+        return Err(CoreError::LineupInvalid(format!(
+            "{location} contains a secret-bearing argument; remove secrets before exporting a lineup"
+        )));
+    }
     bundle.sign();
     bundle.validate_envelope()?;
     Ok(bundle)
@@ -468,6 +543,7 @@ impl PlanAccumulator {
         bundle: &LineupBundle,
         row_validation: &[Result<Assignment, String>],
         protected: &mut BTreeSet<String>,
+        extra_pinned: &BTreeMap<String, Value>,
     ) {
         for (name, assignment) in current {
             if assignment.pinned {
@@ -475,12 +551,41 @@ impl PlanAccumulator {
                     .insert(name.clone(), assignment.clone());
             }
         }
-        let mut seen = BTreeSet::new();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for row in &bundle.assignments {
+            *counts.entry(row.name.clone()).or_default() += 1;
+        }
+        let duplicates: BTreeSet<String> = counts
+            .into_iter()
+            .filter_map(|(name, count)| (count > 1).then_some(name))
+            .collect();
+        let mut bundle_names = BTreeSet::new();
         for (index, row) in bundle.assignments.iter().enumerate() {
             let name = row.name.clone();
             protected.insert(name.clone());
-            if !seen.insert(name.clone()) {
+            bundle_names.insert(name.clone());
+            if duplicates.contains(&name) {
                 self.reject_assignment_row(current, &name, "duplicate assignment name in bundle");
+                continue;
+            }
+            if let Some(extra_before) = extra_pinned.get(&name) {
+                let before = current
+                    .get(&name)
+                    .and_then(value_of)
+                    .or_else(|| Some(extra_before.clone()));
+                if let Some(existing) = current.get(&name) {
+                    let mut preserved = existing.clone();
+                    preserved.pinned = true;
+                    self.target_assignments.insert(name.clone(), preserved);
+                }
+                self.rows.push(report(
+                    LineupRowKind::Assignment,
+                    &name,
+                    LineupAction::SkipPinned,
+                    Some("pinned locally; preserved".to_string()),
+                    before,
+                    None,
+                ));
                 continue;
             }
             if let Some(existing) = current.get(&name).filter(|assignment| assignment.pinned) {
@@ -503,19 +608,27 @@ impl PlanAccumulator {
             };
             self.apply_assignment_row(&name, current.get(&name), desired);
         }
+        self.plan_absent_assignments(current, protected, &bundle_names, extra_pinned);
+    }
+
+    fn plan_absent_assignments(
+        &mut self,
+        current: &BTreeMap<String, Assignment>,
+        protected: &BTreeSet<String>,
+        bundle_names: &BTreeSet<String>,
+        extra_pinned: &BTreeMap<String, Value>,
+    ) {
         for (name, existing) in current {
             if protected.contains(name) {
                 continue;
             }
-            if existing.pinned {
-                self.rows.push(report(
-                    LineupRowKind::Assignment,
-                    name,
-                    LineupAction::SkipPinned,
-                    Some("pinned locally; preserved".to_string()),
-                    value_of(existing),
-                    None,
-                ));
+            if extra_pinned.contains_key(name) {
+                let mut preserved = existing.clone();
+                preserved.pinned = true;
+                self.target_assignments.insert(name.clone(), preserved);
+                self.skip_pinned_row(name, value_of(existing));
+            } else if existing.pinned {
+                self.skip_pinned_row(name, value_of(existing));
             } else {
                 self.rows.push(report(
                     LineupRowKind::Assignment,
@@ -528,6 +641,22 @@ impl PlanAccumulator {
                 self.delete_assignments.push(name.clone());
             }
         }
+        for (name, before) in extra_pinned {
+            if !current.contains_key(name) && !bundle_names.contains(name) {
+                self.skip_pinned_row(name, Some(before.clone()));
+            }
+        }
+    }
+
+    fn skip_pinned_row(&mut self, name: &str, before: Option<Value>) {
+        self.rows.push(report(
+            LineupRowKind::Assignment,
+            name,
+            LineupAction::SkipPinned,
+            Some("pinned locally; preserved".to_string()),
+            before,
+            None,
+        ));
     }
 
     fn reject_assignment_row(
@@ -757,6 +886,30 @@ pub fn compute_lineup_plan(
     bundle: &LineupBundle,
     row_validation: &[Result<Assignment, String>],
 ) -> LineupPlan {
+    compute_lineup_plan_with_protected_pins(
+        current_assignments,
+        current_routes,
+        bundle,
+        row_validation,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`compute_lineup_plan`] plus stored-but-inactive (e.g.
+/// quarantined) pinned assignments: `extra_pinned` maps each
+/// protected name to a reportable `before` value. Such rows are
+/// never updated or deleted by a bundle and are reported as
+/// `skip-pinned`; because they are not in `current_assignments`
+/// they are not added to the active target either (they stay in
+/// the store untouched, preserving their quarantine status).
+#[must_use]
+pub fn compute_lineup_plan_with_protected_pins(
+    current_assignments: &BTreeMap<String, Assignment>,
+    current_routes: &BTreeMap<String, Route>,
+    bundle: &LineupBundle,
+    row_validation: &[Result<Assignment, String>],
+    extra_pinned: &BTreeMap<String, Value>,
+) -> LineupPlan {
     let mut acc = PlanAccumulator::default();
     let mut protected_assignments = BTreeSet::new();
     acc.plan_assignments(
@@ -764,9 +917,35 @@ pub fn compute_lineup_plan(
         bundle,
         row_validation,
         &mut protected_assignments,
+        extra_pinned,
     );
     let mut protected_routes = BTreeSet::new();
     acc.plan_routes(current_routes, bundle, &mut protected_routes);
+    // A route rejected by a bundle row is preserved, so any existing
+    // assignment it names must survive too: remove its pending
+    // deletion/report and keep it in the active target.
+    let preserved_targets: Vec<(String, String)> = acc
+        .target_routes
+        .iter()
+        .map(|(alias, route)| (alias.clone(), route.assignment_name.clone()))
+        .collect();
+    for (_alias, assignment_name) in preserved_targets {
+        if acc.target_assignments.contains_key(&assignment_name) {
+            continue;
+        }
+        let Some(existing) = current_assignments.get(&assignment_name) else {
+            continue;
+        };
+        acc.target_assignments
+            .insert(assignment_name.clone(), existing.clone());
+        acc.delete_assignments
+            .retain(|name| name != &assignment_name);
+        acc.rows.retain(|row| {
+            !(row.kind == LineupRowKind::Assignment
+                && row.name == assignment_name
+                && row.action == LineupAction::Delete)
+        });
+    }
     acc.rows.sort_by(|left, right| {
         (left.kind, left.name.as_str()).cmp(&(right.kind, right.name.as_str()))
     });
@@ -1048,6 +1227,192 @@ mod tests {
                 .is_some_and(|r| r.contains("missing"))
         );
         assert_eq!(plan.upsert_routes.len(), 0);
+    }
+
+    #[test]
+    fn relative_host_paths_and_secret_args_are_rejected() {
+        // Explicit relative host paths in override args are refused.
+        let mut relative = assignment("relative", "llama-cpp/qwen");
+        relative.overrides.launch = Some(crate::TuneLaunchOverrides {
+            extra_args: Some(vec!["--custom=../models/private.gguf".to_string()]),
+            sentinel: None,
+        });
+        let error = build_lineup_bundle(vec![relative], Vec::<Route>::new())
+            .expect_err("relative host path refused");
+        assert!(error.to_string().contains("host path"), "{error}");
+
+        let mut dot = assignment("dot", "llama-cpp/qwen");
+        dot.overrides.launch = Some(crate::TuneLaunchOverrides {
+            extra_args: Some(vec!["./local.gguf".to_string()]),
+            sentinel: None,
+        });
+        assert!(
+            build_lineup_bundle(vec![dot], Vec::<Route>::new())
+                .expect_err("dot-relative host path refused")
+                .to_string()
+                .contains("host path")
+        );
+
+        // Secret-bearing override args are refused at export (split and
+        // inline forms), without echoing the secret value.
+        for args in [
+            vec!["--api-key".to_string(), "example-value".to_string()],
+            vec!["--api-key=example-value".to_string()],
+        ] {
+            let mut secret = assignment("secret", "llama-cpp/qwen");
+            secret.overrides.launch = Some(crate::TuneLaunchOverrides {
+                extra_args: Some(args),
+                sentinel: None,
+            });
+            let error = build_lineup_bundle(vec![secret], Vec::<Route>::new())
+                .expect_err("secret-bearing args refused at export");
+            assert!(error.to_string().contains("secret-bearing"), "{error}");
+            assert!(!error.to_string().contains("example-value"), "{error}");
+        }
+    }
+
+    #[test]
+    fn duplicate_assignment_names_are_all_rejected_without_upsert() {
+        let (current_assignments, current_routes) = maps(
+            vec![assignment("a", "llama-cpp/old")],
+            vec![route("r", "a")],
+        );
+        let mut bundle = build_lineup_bundle(
+            vec![
+                assignment("a", "llama-cpp/new1"),
+                assignment("a", "llama-cpp/new2"),
+                assignment("b", "llama-cpp/b"),
+            ],
+            vec![route("r", "a"), route("b", "b")],
+        )
+        .expect("bundle structurally valid");
+        bundle.sign();
+        let validation: Vec<Result<Assignment, String>> = bundle
+            .assignments
+            .iter()
+            .map(|row| Ok(row.clone()))
+            .collect();
+        let plan = compute_lineup_plan(&current_assignments, &current_routes, &bundle, &validation);
+        assert!(
+            plan.upsert_assignments.iter().all(|row| row.name != "a"),
+            "duplicate name must not be upserted: {:?}",
+            plan.upsert_assignments
+        );
+        assert_eq!(
+            plan.rows
+                .iter()
+                .filter(|row| row.kind == LineupRowKind::Assignment
+                    && row.name == "a"
+                    && row.action == LineupAction::Rejected)
+                .count(),
+            2
+        );
+        let target_a = plan
+            .target_assignments
+            .iter()
+            .find(|row| row.name == "a")
+            .expect("existing a preserved");
+        assert_eq!(target_a.recipe_id, "llama-cpp/old");
+        assert!(plan.upsert_assignments.iter().any(|row| row.name == "b"));
+    }
+
+    #[test]
+    fn rejected_route_preserves_its_existing_assignment() {
+        let (current_assignments, current_routes) =
+            maps(vec![assignment("a", "llama-cpp/a")], vec![route("r", "a")]);
+        let bundle = build_lineup_bundle(
+            vec![assignment("other", "llama-cpp/other")],
+            vec![route("r", "missing")],
+        )
+        .expect("bundle structurally valid");
+        let validation: Vec<Result<Assignment, String>> = bundle
+            .assignments
+            .iter()
+            .map(|row| Ok(row.clone()))
+            .collect();
+        let plan = compute_lineup_plan(&current_assignments, &current_routes, &bundle, &validation);
+        let route_row = plan
+            .rows
+            .iter()
+            .find(|row| row.kind == LineupRowKind::Route && row.name == "r")
+            .expect("route row");
+        assert_eq!(route_row.action, LineupAction::Rejected);
+        assert!(
+            plan.rows
+                .iter()
+                .all(|row| !(row.kind == LineupRowKind::Assignment
+                    && row.name == "a"
+                    && row.action == LineupAction::Delete)),
+            "assignment required by preserved route must not be reported deleted"
+        );
+        assert!(plan.delete_assignments.iter().all(|name| name != "a"));
+        assert!(plan.target_assignments.iter().any(|row| row.name == "a"));
+        assert!(
+            plan.target_routes
+                .iter()
+                .any(|r| r.alias == "r" && r.assignment_name == "a")
+        );
+        assert!(
+            plan.rows
+                .iter()
+                .any(|row| row.kind == LineupRowKind::Assignment
+                    && row.name == "a"
+                    && row.action == LineupAction::Unchanged
+                    || row.action != LineupAction::Delete)
+        );
+    }
+
+    #[test]
+    fn extra_stored_pins_protect_quarantined_names_in_planning() {
+        let (current_assignments, current_routes) = maps(Vec::new(), Vec::new());
+        let extra = BTreeMap::from([(
+            "quarantined".to_string(),
+            json!({"name": "quarantined", "recipe_id": "llama-cpp/old", "pinned": true}),
+        )]);
+        let bundle = build_lineup_bundle(
+            vec![assignment("quarantined", "llama-cpp/new")],
+            Vec::<Route>::new(),
+        )
+        .expect("bundle");
+        let validation: Vec<Result<Assignment, String>> = bundle
+            .assignments
+            .iter()
+            .map(|row| Ok(row.clone()))
+            .collect();
+        let plan = compute_lineup_plan_with_protected_pins(
+            &current_assignments,
+            &current_routes,
+            &bundle,
+            &validation,
+            &extra,
+        );
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| row.name == "quarantined")
+            .expect("protected row report");
+        assert_eq!(row.action, LineupAction::SkipPinned);
+        assert_eq!(plan.summary.create, 0);
+        assert_eq!(plan.summary.skipped_pinned, 1);
+        assert_eq!(plan.upsert_assignments.len(), 0);
+        assert_eq!(plan.target_assignments.len(), 0);
+
+        // Absent from the bundle: still reported protected.
+        let empty =
+            build_lineup_bundle(Vec::<Assignment>::new(), Vec::<Route>::new()).expect("empty");
+        let plan = compute_lineup_plan_with_protected_pins(
+            &current_assignments,
+            &current_routes,
+            &empty,
+            &[],
+            &extra,
+        );
+        assert_eq!(plan.summary.skipped_pinned, 1);
+        assert!(
+            plan.rows
+                .iter()
+                .any(|row| row.name == "quarantined" && row.action == LineupAction::SkipPinned)
+        );
     }
 
     #[test]

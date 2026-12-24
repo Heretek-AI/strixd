@@ -224,6 +224,11 @@ struct ManagedSlot {
     /// Startup in flight (watermark): the detached starter task owns
     /// the real supervisor until it finalizes this record.
     pending: bool,
+    /// Deferred stop acknowledgement for a pending starter whose
+    /// cleanup was scheduled off the worker's blocking path (S-59
+    /// lineup converge). The reservation stays owned until the ack
+    /// confirms termination (or the starter confirms cleanup).
+    deferred_unload: Option<std::sync::mpsc::Receiver<bool>>,
     /// Completion of the detached starter task (Some while pending):
     /// yields `(start result, finalized supervisor-backing outcome)`.
     /// Draining it (see `reconcile_pending`) installs the real
@@ -560,6 +565,28 @@ pub struct FitAssessment {
     /// `None` when no assumption is declared (the doctor/load
     /// warn paths carry the missing-assumption warning).
     pub context_advisory: Option<ContextEnvelope>,
+}
+
+/// Result of [`SlotScheduler::schedule_pending_unload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingUnloadSchedule {
+    /// Stop queued; poll [`SlotScheduler::poll_pending_unloads`].
+    Scheduled,
+    /// Cleanup was already scheduled for this pending starter.
+    AlreadyScheduled,
+    /// The slot exists but is not pending (use the normal unload).
+    NotPending,
+    /// No slot with this id.
+    NotLoaded,
+}
+
+/// One completion event from [`SlotScheduler::poll_pending_unloads`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingUnloadEvent {
+    /// Termination confirmed and the reservation removed.
+    Confirmed { slot_id: String },
+    /// Stop could not be confirmed; the reservation is retained.
+    Failed { slot_id: String, detail: String },
 }
 
 pub struct SlotScheduler {
@@ -1150,6 +1177,11 @@ impl SlotScheduler {
                 )))
             }
             Some(index) if self.slots[index].pending => {
+                if self.slots[index].deferred_unload.is_some() {
+                    return Err(RuntimeError::InvalidLaunch(format!(
+                        "slot {slot_id} is stopping after a lineup change; retry"
+                    )));
+                }
                 let compatible = !tune.requires_restart_from(&self.slots[index].tune)
                     || self.slots[index]
                         .rejected_tune
@@ -1276,7 +1308,10 @@ impl SlotScheduler {
                 .rejected_tune
                 .as_ref()
                 .is_some_and(|rejected| !tune.requires_restart_from(rejected));
-            if tune.requires_restart_from(&self.slots[index].tune) && !rejected_compatible {
+            if (tune.requires_restart_from(&self.slots[index].tune)
+                || self.slots[index].slot.recipe_id != recipe.id)
+                && !rejected_compatible
+            {
                 replacing = true;
                 rollback_bytes = self.slots[index].slot.estimated_ram_bytes;
                 old_pinned = self.slots[index].slot.pinned;
@@ -1772,6 +1807,7 @@ impl SlotScheduler {
             priority: launch_spec.priority,
             supervisor: None,
             pending: true,
+            deferred_unload: None,
             completion: Some(done_rx),
             control: Some(control_tx),
             users: 0,
@@ -1834,7 +1870,8 @@ impl SlotScheduler {
                         // until a Stop control confirms exit; the
                         // scheduler keeps the reservation and routes
                         // unload() here. Loop until Stop acked.
-                        serve_slot_controls(&mut supervisor, control_rx).await;
+                        serve_slot_controls(&mut supervisor, control_rx, completion_wake.as_ref())
+                            .await;
                     }
                     // Confirmed-cleanup failure: supervisor dropped
                     // here (child already stopped/reaped).
@@ -2121,6 +2158,9 @@ impl SlotScheduler {
         if !self.slots[index].pending {
             return None;
         }
+        if self.slots[index].deferred_unload.is_some() {
+            return None;
+        }
         self.drain_state_snapshots(index);
         match self.slots[index].completion.as_mut() {
             Some(receiver) => match receiver.try_recv() {
@@ -2142,6 +2182,160 @@ impl SlotScheduler {
             .iter()
             .find(|managed| managed.slot.id == slot_id)
             .is_some_and(|managed| managed.pending)
+    }
+
+    /// Schedules cleanup of a pending starter without awaiting its
+    /// stop acknowledgement: queues a `Stop` control to the starter
+    /// (processed once its startup finishes; the control channel is
+    /// unbounded so this never blocks) and remembers the ack for
+    /// non-blocking polling via [`Self::poll_pending_unloads`]. The
+    /// reservation stays owned until termination is confirmed.
+    pub fn schedule_pending_unload(&mut self, slot_id: &str) -> PendingUnloadSchedule {
+        let Some(managed) = self
+            .slots
+            .iter_mut()
+            .find(|managed| managed.slot.id == slot_id)
+        else {
+            return PendingUnloadSchedule::NotLoaded;
+        };
+        if !managed.pending {
+            return PendingUnloadSchedule::NotPending;
+        }
+        if managed.deferred_unload.is_some() {
+            return PendingUnloadSchedule::AlreadyScheduled;
+        }
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<bool>();
+        if let Some(control) = &managed.control {
+            // If the starter thread already exited, the failed Send
+            // drops `ack_tx`, so the receiver below is disconnected
+            // and poll_pending_unloads finalizes it immediately.
+            let _ = control.send(SlotControl::Stop { ack: ack_tx });
+        }
+        managed.deferred_unload = Some(ack_rx);
+        PendingUnloadSchedule::Scheduled
+    }
+
+    /// Non-blocking poll of deferred pending-starter cleanups:
+    /// removes records whose stop was confirmed (or whose starter
+    /// already confirmed cleanup) and reports failures, keeping
+    /// unconfirmed reservations owned.
+    pub fn poll_pending_unloads(&mut self) -> Vec<PendingUnloadEvent> {
+        let mut events = Vec::new();
+        let mut index = 0;
+        while index < self.slots.len() {
+            if self.slots[index].deferred_unload.is_none() {
+                index += 1;
+                continue;
+            }
+            let ack = self.slots[index]
+                .deferred_unload
+                .as_ref()
+                .map(std::sync::mpsc::Receiver::try_recv);
+            match ack {
+                Some(Ok(true)) => {
+                    let removed = self.slots.remove(index);
+                    let slot_id = removed.slot.id;
+                    self.crash_loops.remove(&slot_id);
+                    self.flap_counts.remove(&slot_id);
+                    events.push(PendingUnloadEvent::Confirmed { slot_id });
+                }
+                Some(Ok(false)) => {
+                    let slot_id = self.slots[index].slot.id.clone();
+                    self.slots[index].deferred_unload = None;
+                    events.push(PendingUnloadEvent::Failed {
+                        slot_id,
+                        detail: "starter-thread stop did not confirm exit".to_string(),
+                    });
+                    index += 1;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                    index += 1;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
+                    // Starter exited without acking Stop. If its
+                    // parked outcome already confirmed cleanup (an
+                    // error other than retained-child
+                    // TerminationUnconfirmed), the record is safe to
+                    // drop; otherwise keep the reservation and
+                    // report the failure.
+                    let completion = self.slots[index]
+                        .completion
+                        .as_mut()
+                        .map(tokio::sync::oneshot::Receiver::try_recv);
+                    let completion = match completion {
+                        Some(Ok(outcome)) => outcome,
+                        Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
+                            // Starter gone without an outcome: no child
+                            // handle survived.
+                            let removed = self.slots.remove(index);
+                            let slot_id = removed.slot.id;
+                            self.crash_loops.remove(&slot_id);
+                            self.flap_counts.remove(&slot_id);
+                            events.push(PendingUnloadEvent::Confirmed { slot_id });
+                            continue;
+                        }
+                        Some(Err(tokio::sync::oneshot::error::TryRecvError::Empty)) => {
+                            // Outcome not parked yet: wait for the
+                            // completion wake; reservation stays owned.
+                            index += 1;
+                            continue;
+                        }
+                        None => {
+                            if self.slots[index].control.is_none() {
+                                // Synthetic ownerless record: nothing to
+                                // terminate.
+                                let removed = self.slots.remove(index);
+                                let slot_id = removed.slot.id;
+                                self.crash_loops.remove(&slot_id);
+                                self.flap_counts.remove(&slot_id);
+                                events.push(PendingUnloadEvent::Confirmed { slot_id });
+                                continue;
+                            }
+                            let slot_id = self.slots[index].slot.id.clone();
+                            self.slots[index].deferred_unload = None;
+                            events.push(PendingUnloadEvent::Failed {
+                                slot_id,
+                                detail: "slot starter control channel closed without completion"
+                                    .to_string(),
+                            });
+                            index += 1;
+                            continue;
+                        }
+                    };
+                    if matches!(
+                        &completion.result,
+                        Err(error) if !matches!(error, RuntimeError::TerminationUnconfirmed { .. })
+                    ) {
+                        // Confirmed-cleanup failure: the starter already
+                        // stopped/reaped its child. Drop the reservation
+                        // without a rollback respawn (the converged lineup
+                        // no longer wants this binding).
+                        let removed = self.slots.remove(index);
+                        let slot_id = removed.slot.id;
+                        self.crash_loops.remove(&slot_id);
+                        self.flap_counts.remove(&slot_id);
+                        events.push(PendingUnloadEvent::Confirmed { slot_id });
+                    } else {
+                        // Starter exited without acking Stop while its
+                        // outcome still claims a retained/live child.
+                        // Apply the parked outcome normally (no rollback
+                        // for a retained failure is added here beyond the
+                        // existing outcome semantics) and retain the
+                        // reservation; report the cleanup failure.
+                        let slot_id = self.slots[index].slot.id.clone();
+                        self.slots[index].deferred_unload = None;
+                        let _ = self.apply_start_outcome(index, completion, None);
+                        events.push(PendingUnloadEvent::Failed {
+                            slot_id,
+                            detail: "slot starter control channel closed without stop confirmation"
+                                .to_string(),
+                        });
+                        index += 1;
+                    }
+                }
+            }
+        }
+        events
     }
 
     /// Non-mutating snapshot of one retained `Slot` (S-29 waiter
@@ -2516,6 +2710,12 @@ impl SlotScheduler {
             }
             return Ok(cleared);
         };
+        if self.slots[index].deferred_unload.is_some() {
+            return Err(RuntimeError::TerminationUnconfirmed {
+                slot_id: slot_id.to_string(),
+                detail: "pending-start cleanup already in progress".to_string(),
+            });
+        }
         self.stop_managed(index).await?;
         self.slots.remove(index);
         // Confirmed stop: clear the breaker (S-03). A failed stop
@@ -2619,7 +2819,7 @@ impl SlotScheduler {
     /// eviction). Runs at scheduler entry points; sync via `try_recv`.
     pub fn reconcile_pending(&mut self) {
         for index in (0..self.slots.len()).rev() {
-            if !self.slots[index].pending {
+            if !self.slots[index].pending || self.slots[index].deferred_unload.is_some() {
                 continue;
             }
             // Drain live supervisor snapshots (S-04) so `Starting`/
@@ -3224,6 +3424,7 @@ pub fn estimated_bytes(ram_gib: f64) -> Result<u64, RuntimeError> {
 async fn serve_slot_controls(
     supervisor: &mut SlotSupervisor,
     control_rx: std::sync::mpsc::Receiver<SlotControl>,
+    wake: Option<&tokio::sync::mpsc::Sender<()>>,
 ) {
     let shared = Arc::new(std::sync::Mutex::new(control_rx));
     loop {
@@ -3238,6 +3439,11 @@ async fn serve_slot_controls(
             SlotControl::Stop { ack } => {
                 let stopped = supervisor.stop().await.is_ok() && supervisor.exit_confirmed();
                 let _ = ack.send(stopped);
+                // Wake the scheduler worker so a deferred pending
+                // unload is polled promptly without blocking it.
+                if let Some(wake) = wake {
+                    let _ = wake.try_send(());
+                }
                 if stopped {
                     break;
                 }
@@ -4638,6 +4844,7 @@ mod tests {
             priority: DEFAULT_SLOT_PRIORITY,
             supervisor: None,
             pending: true,
+            deferred_unload: None,
             completion: None,
             control: None,
             users: 0,
@@ -6961,6 +7168,139 @@ mod tests {
         .expect("replacement fits when old slot excluded");
         assert_ne!(restarted.pid, first.pid);
         assert_eq!(recorded.lock().expect("builds").len(), 2);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_pending_unload_keeps_reservation_until_confirmed() {
+        let gate = Arc::new(GateLatch::default());
+        let (port, server) = spawn_fake_upstream(
+            MODELS_OK_BODY.to_string(),
+            MODELS_OK_BODY.to_string(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let recipe = recipe("slow", 10.0);
+        let tune = tune();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200),
+            scheduler.ensure_loaded(
+                "slow",
+                &recipe,
+                &tune,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                2000,
+                Duration::from_secs(10),
+                Duration::from_millis(25),
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "caller times out while startup gated");
+        assert!(scheduler.load_pending("slow"));
+        assert_eq!(scheduler.used_bytes(), 10 * GIB);
+        assert_eq!(
+            scheduler.schedule_pending_unload("slow"),
+            PendingUnloadSchedule::Scheduled
+        );
+        assert_eq!(
+            scheduler.schedule_pending_unload("slow"),
+            PendingUnloadSchedule::AlreadyScheduled
+        );
+        assert!(
+            scheduler.poll_pending_unloads().is_empty(),
+            "still starting: reservation must stay owned"
+        );
+        assert_eq!(scheduler.used_bytes(), 10 * GIB);
+        // New loads against the id are refused while cleanup is pending.
+        let retry = scheduler
+            .ensure_loaded(
+                "slow",
+                &recipe,
+                &tune,
+                PathBuf::from("/models/model.gguf"),
+                "127.0.0.1".to_string(),
+                port,
+                ExecutionMode::Native,
+                None,
+                2500,
+                Duration::from_secs(1),
+                Duration::from_millis(25),
+            )
+            .await
+            .expect_err("stopping pending slot must not join");
+        assert!(
+            matches!(retry, RuntimeError::InvalidLaunch(_)),
+            "got {retry:?}"
+        );
+        // Other scheduler operations stay responsive while starting.
+        assert_eq!(scheduler.list_slots().len(), 1);
+        gate.release();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut confirmed = false;
+        while tokio::time::Instant::now() < deadline {
+            if scheduler
+                .poll_pending_unloads()
+                .iter()
+                .any(|event| matches!(event, PendingUnloadEvent::Confirmed { slot_id } if slot_id == "slow"))
+            {
+                confirmed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(confirmed, "deferred cleanup must confirm termination");
+        assert!(!scheduler.load_pending("slow"));
+        assert_eq!(scheduler.used_bytes(), 0);
+        assert_eq!(scheduler.list_slots().len(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_tune_recipe_change_replaces_slot_instead_of_reusing() {
+        let (port, server) = spawn_health_server().await;
+        let (factory, recorded) = recording_factory();
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), factory);
+        let base_tune = tune();
+        let t0 = 1_700_000_000_000_i64;
+        let first_recipe = recipe("same", 10.0);
+        let first = load_recipe_result_with_tune(
+            &mut scheduler,
+            "same",
+            &first_recipe,
+            &base_tune,
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("first recipe loads");
+        assert_eq!(first.recipe_id, "test/same");
+        let mut second_recipe = recipe("same", 10.0);
+        second_recipe.id = "test/other".to_string();
+        let second = load_recipe_result_with_tune(
+            &mut scheduler,
+            "same",
+            &second_recipe,
+            &base_tune,
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("different recipe replaces the slot");
+        assert_ne!(second.pid, first.pid, "slot must be replaced, not reused");
+        assert_eq!(second.recipe_id, "test/other");
+        assert_eq!(
+            recorded.lock().expect("builds").len(),
+            2,
+            "replacement must build the new recipe launch"
+        );
         unload_all(&mut scheduler).await;
         server.abort();
     }

@@ -38,6 +38,13 @@ pub enum StoreError {
     Probe(String),
     #[error("invalid benchmark measurement: {0} must not be NaN")]
     InvalidBenchmarkMeasurement(&'static str),
+    /// A lineup converge upsert targeted an assignment that is pinned
+    /// in the store (a concurrent operator pin or a pin hidden from
+    /// the active map by quarantine). The transaction aborts so the
+    /// stored pin is never overwritten and the worker never installs
+    /// a target that was not persisted.
+    #[error("assignment {name} is pinned; lineup converge aborted")]
+    LineupPinnedConflict { name: String },
 }
 
 #[must_use]
@@ -1216,7 +1223,14 @@ impl Store {
                 .await?;
         }
         for record in assignments_upsert {
-            sqlx::query(
+            // Protect a stored pin inside the same statement: a pin
+            // applied after the planner snapshot (or a pinned row
+            // hidden from the active map by quarantine) must never be
+            // overwritten/reset by an upsert. `WHERE assignments.pinned
+            // = 0` makes SQLite skip the conflicting update (0 rows
+            // affected), which we surface as a conflict so the caller
+            // never installs a target that disagrees with the store.
+            let result = sqlx::query(
                 "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
                  pinned, priority, max_inflight, overrides_json, created_at, updated_at) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -1228,7 +1242,8 @@ impl Store {
                  priority = excluded.priority, \
                  max_inflight = excluded.max_inflight, \
                  overrides_json = excluded.overrides_json, \
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at \
+                 WHERE assignments.pinned = 0",
             )
             .bind(&record.name)
             .bind(&record.recipe_id)
@@ -1242,6 +1257,11 @@ impl Store {
             .bind(record.updated_at)
             .execute(&mut *tx)
             .await?;
+            if result.rows_affected() == 0 {
+                return Err(StoreError::LineupPinnedConflict {
+                    name: record.name.clone(),
+                });
+            }
         }
         for alias in routes_delete {
             sqlx::query("DELETE FROM routes WHERE alias = ?")
@@ -3388,6 +3408,32 @@ mod tests {
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
         }
+    }
+
+    #[tokio::test]
+    async fn apply_lineup_aborts_when_upsert_targets_a_pinned_row() {
+        let store = Store::connect_memory().await.expect("memory store");
+        store
+            .upsert_assignment(&lineup_assignment("pinned", true))
+            .await
+            .expect("seed pinned");
+        let mut replacement = lineup_assignment("pinned", false);
+        replacement.recipe_id = "recipes/other".to_string();
+        let error = store
+            .apply_lineup(&[replacement], &[], &[], &[])
+            .await
+            .expect_err("pinned upsert conflict aborts");
+        assert!(
+            matches!(error, StoreError::LineupPinnedConflict { ref name } if name == "pinned"),
+            "{error}"
+        );
+        let stored = store
+            .get_assignment("pinned")
+            .await
+            .expect("get")
+            .expect("pinned row kept");
+        assert_eq!(stored.recipe_id, "recipes/test");
+        assert!(stored.pinned, "stored pin preserved");
     }
 
     #[tokio::test]

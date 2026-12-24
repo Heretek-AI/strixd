@@ -81,7 +81,8 @@ use strixd_core::{
     SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
 use strixd_runtime::{
-    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, RuntimeError, SlotScheduler,
+    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, PendingUnloadEvent,
+    PendingUnloadSchedule, RuntimeError, SlotScheduler,
 };
 use strixd_store::{AssignmentRecord, SlotRecord, Store};
 use thiserror::Error;
@@ -235,6 +236,22 @@ pub trait SlotBackend: Send + Sync {
 
     /// Releases one in-flight mark from [`Self::mark_in_use`].
     fn unmark_in_use(&self, _alias: &str) -> BackendFuture<()> {
+        Box::pin(async {})
+    }
+
+    /// Marks `alias`'s Slot in-use and returns the immutable Slot
+    /// identity that [`Self::unmark_in_use_slot`] must release.
+    /// Used by [`SlotGuard`] so alias rewrites during a request
+    /// never redirect the release to another Slot. Default mirrors
+    /// the no-op mock backend (alias itself is the identity).
+    fn mark_in_use_slot(&self, alias: &str) -> BackendFuture<Option<String>> {
+        let alias = alias.to_string();
+        Box::pin(async move { Some(alias) })
+    }
+
+    /// Releases one in-flight mark by the immutable Slot identity
+    /// returned from [`Self::mark_in_use_slot`].
+    fn unmark_in_use_slot(&self, _slot_id: &str) -> BackendFuture<()> {
         Box::pin(async {})
     }
 
@@ -475,10 +492,13 @@ enum BackendCommand {
     /// as `Ensure`.
     MarkInUse {
         model: String,
-        reply: tokio::sync::oneshot::Sender<bool>,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
     },
     UnmarkInUse {
         model: String,
+    },
+    UnmarkInUseSlot {
+        slot_id: String,
     },
     /// Record one completed request outcome (S-37 counters).
     RecordOutcome {
@@ -1865,10 +1885,12 @@ impl SchedulerWorker {
                         break;
                     }
                     self.resolve_settled_ensures().await;
+                    self.poll_deferred_unloads().await;
                     self.handle(command).await;
                 }
                 _ = wake_rx.recv() => {
                     self.resolve_settled_ensures().await;
+                    self.poll_deferred_unloads().await;
                 }
                 _ = tick.tick() => {
                     self.watchdog_tick().await;
@@ -1895,6 +1917,7 @@ impl SchedulerWorker {
         // outcome parked since the last wake is applied through
         // the waiter path (preserving its starter error).
         self.resolve_settled_ensures().await;
+        self.poll_deferred_unloads().await;
         let _recorded_this_tick = self.scheduler.watchdog_tick(now_unix_ms()).await;
         let unacked = self.scheduler.unacked_tombstone_count();
         if unacked > 0 {
@@ -1969,9 +1992,10 @@ impl SchedulerWorker {
         }
     }
 
-    fn mark_for_model(&mut self, model: &str) -> bool {
-        self.resolve_assignment_name(model)
-            .is_some_and(|name| self.scheduler.mark_in_use(&slot_id_for_assignment(&name)))
+    fn mark_for_model(&mut self, model: &str) -> Option<String> {
+        let name = self.resolve_assignment_name(model)?;
+        let slot_id = slot_id_for_assignment(&name);
+        self.scheduler.mark_in_use(&slot_id).then_some(slot_id)
     }
 
     fn unmark_for_model(&mut self, model: &str) {
@@ -2041,7 +2065,11 @@ impl SchedulerWorker {
     /// S-59 lineup converge: replaces the active assignment and route
     /// maps, unloading Slots whose assignment was removed or whose
     /// binding changed (best-effort; a retained child is logged and
-    /// the maps still converge). Repaired names leave quarantine.
+    /// the maps still converge). Pin-only changes are applied to live
+    /// Slots without a restart. Pending starters are stopped through
+    /// the non-blocking deferred-cleanup path so the worker thread is
+    /// never held behind a long startup. Repaired names leave
+    /// quarantine.
     async fn apply_lineup(
         &mut self,
         assignments: Vec<Assignment>,
@@ -2052,13 +2080,52 @@ impl SchedulerWorker {
             .map(|assignment| (assignment.name.clone(), assignment))
             .collect();
         let mut unload_slots: Vec<String> = Vec::new();
+        let mut pin_updates: Vec<(String, bool)> = Vec::new();
         for (name, old) in &self.assignments {
             match new_assignments.get(name) {
-                Some(new) if same_assignment_binding(old, new) => {}
+                Some(new) if same_assignment_binding(old, new) => {
+                    if old.pinned != new.pinned {
+                        pin_updates.push((slot_id_for_assignment(name), new.pinned));
+                    }
+                }
                 _ => unload_slots.push(slot_id_for_assignment(name)),
             }
         }
+        for (slot_id, pinned) in pin_updates {
+            match self.scheduler.pin_for_state_restore(&slot_id, pinned) {
+                Ok(()) => {
+                    self.persist_pin_best_effort(&slot_id, pinned).await;
+                }
+                Err(RuntimeError::SlotNotFound { .. }) => {
+                    // No live Slot: the Assignment intent is already
+                    // persisted; sync an existing slot row if any.
+                    self.persist_pin_best_effort(&slot_id, pinned).await;
+                }
+                Err(error) => warn!(
+                    slot_id = %slot_id,
+                    error = %error,
+                    "lineup converge could not apply pin-only change to Slot"
+                ),
+            }
+        }
         for slot_id in unload_slots {
+            match self.scheduler.schedule_pending_unload(&slot_id) {
+                PendingUnloadSchedule::Scheduled | PendingUnloadSchedule::AlreadyScheduled => {
+                    // A pending starter cannot process Stop until its
+                    // startup settles; the reservation stays owned
+                    // and poll_deferred_unloads reaps it. Fail any
+                    // request waiting on the old lineup immediately.
+                    if let Some(entry) = self.waiters.remove(&slot_id) {
+                        let result = Err(GatewayError::Backend(format!(
+                            "slot {slot_id} changed by lineup converge while starting; retry"
+                        )));
+                        reply_to_all(entry.replies, &result);
+                    }
+                    continue;
+                }
+                PendingUnloadSchedule::NotLoaded => continue,
+                PendingUnloadSchedule::NotPending => {}
+            }
             match self.scheduler.unload(&slot_id).await {
                 Ok(true) => delete_slot_best_effort(self.store.as_ref(), &slot_id).await,
                 Ok(false) => {}
@@ -2080,12 +2147,36 @@ impl SchedulerWorker {
         Ok(())
     }
 
+    /// Reaps confirmed deferred pending-starter cleanups without
+    /// blocking the worker thread (S-59): confirmed slots have their
+    /// persisted row removed; failed stops retain the reservation and
+    /// log loudly for a later retry.
+    async fn poll_deferred_unloads(&mut self) {
+        for event in self.scheduler.poll_pending_unloads() {
+            match event {
+                PendingUnloadEvent::Confirmed { slot_id } => {
+                    delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                }
+                PendingUnloadEvent::Failed { slot_id, detail } => {
+                    warn!(
+                        slot_id = %slot_id,
+                        detail = %detail,
+                        "lineup converge pending-start cleanup did not confirm termination; reservation retained"
+                    );
+                }
+            }
+        }
+    }
+
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::MarkInUse { model, reply } => {
                 let _ = reply.send(self.mark_for_model(&model));
             }
             BackendCommand::UnmarkInUse { model } => self.unmark_for_model(&model),
+            BackendCommand::UnmarkInUseSlot { slot_id } => {
+                self.scheduler.unmark_in_use(&slot_id);
+            }
             BackendCommand::RecordOutcome {
                 model,
                 success,
@@ -3154,7 +3245,21 @@ impl SlotBackend for SchedulerBackend {
             {
                 return false;
             }
-            response.await.unwrap_or(false)
+            response.await.ok().flatten().is_some()
+        })
+    }
+
+    fn mark_in_use_slot(&self, alias: &str) -> BackendFuture<Option<String>> {
+        let sender = self.sender.clone();
+        let model = alias.to_string();
+        Box::pin(async move {
+            let sender = sender?;
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::MarkInUse { model, reply })
+                .await
+                .ok()?;
+            response.await.ok().flatten()
         })
     }
 
@@ -3184,6 +3289,18 @@ impl SlotBackend for SchedulerBackend {
         Box::pin(async move {
             if let Some(sender) = sender {
                 let _ = sender.send(BackendCommand::UnmarkInUse { model }).await;
+            }
+        })
+    }
+
+    fn unmark_in_use_slot(&self, slot_id: &str) -> BackendFuture<()> {
+        let sender = self.sender.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender
+                    .send(BackendCommand::UnmarkInUseSlot { slot_id })
+                    .await;
             }
         })
     }
@@ -3737,6 +3854,11 @@ pub struct GatewayState {
     /// first chunk, and optional total stream lifetime.
     stream_idle_timeout: Duration,
     stream_total_timeout: Duration,
+    /// Shared lineup-mutation boundary (S-59): serializes lineup
+    /// converge/export with every other writer of assignments/routes
+    /// (operator pin changes, route creation and its detached
+    /// settlement/rollback).
+    lineup_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GatewayState {
@@ -3832,6 +3954,7 @@ impl GatewayState {
             event_bus,
             stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
             stream_total_timeout: Duration::ZERO,
+            lineup_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -3882,6 +4005,7 @@ impl GatewayState {
             event_bus: Arc::clone(&self.event_bus),
             stream_idle_timeout: self.stream_idle_timeout,
             stream_total_timeout: self.stream_total_timeout,
+            lineup_lock: Arc::clone(&self.lineup_lock),
         }
     }
 
@@ -4324,11 +4448,15 @@ async fn proxy_responses(
 /// cannot await.
 pub(crate) struct SlotGuard {
     backend: Arc<dyn SlotBackend>,
-    alias: String,
-    /// Whether `mark_in_use` actually recorded a mark. Release must
-    /// only unmark marks this guard recorded — an unrecorded release
-    /// would decrement a LATER request's mark on the same Slot and
-    /// make it evictable mid-flight.
+    /// Immutable Slot identity captured when the mark was recorded.
+    /// Release uses this identity directly, so a Route alias rewritten
+    /// mid-request (e.g. lineup converge changing `r -> A` to `r -> B`)
+    /// can never decrement a different Slot's mark.
+    slot_identity: Option<String>,
+    /// Whether a mark was actually recorded. Release must only unmark
+    /// marks this guard recorded — an unrecorded release would
+    /// decrement a LATER request's mark on the same Slot and make it
+    /// evictable mid-flight.
     marked: bool,
     released: bool,
 }
@@ -4336,10 +4464,11 @@ pub(crate) struct SlotGuard {
 impl SlotGuard {
     pub(crate) async fn acquire(backend: Arc<dyn SlotBackend>, alias: &str) -> Self {
         backend.touch(alias).await;
-        let marked = backend.mark_in_use(alias).await;
+        let slot_identity = backend.mark_in_use_slot(alias).await;
+        let marked = slot_identity.is_some();
         Self {
             backend,
-            alias: alias.to_string(),
+            slot_identity,
             marked,
             released: false,
         }
@@ -4352,9 +4481,11 @@ impl SlotGuard {
         }
         self.released = true;
         let backend = Arc::clone(&self.backend);
-        let alias = self.alias.clone();
+        let Some(slot_id) = self.slot_identity.take() else {
+            return;
+        };
         tokio::spawn(async move {
-            backend.unmark_in_use(&alias).await;
+            backend.unmark_in_use_slot(&slot_id).await;
         });
     }
 }
@@ -5572,5 +5703,61 @@ mod tests {
             Some(r#"{"prompt_tokens":99}"#),
         );
         assert_ne!(a, c, "distinct workloads must be distinct cells");
+    }
+
+    struct CapturingIdentityBackend {
+        unmarked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SlotBackend for CapturingIdentityBackend {
+        fn ensure_loaded(
+            &self,
+            _alias: &str,
+        ) -> BackendFuture<Result<UpstreamTarget, GatewayError>> {
+            Box::pin(async {
+                Err(GatewayError::Backend(
+                    "identity test backend does not load".to_string(),
+                ))
+            })
+        }
+
+        fn touch(&self, _alias: &str) -> BackendFuture<()> {
+            Box::pin(async {})
+        }
+
+        fn mark_in_use_slot(&self, _alias: &str) -> BackendFuture<Option<String>> {
+            Box::pin(async { Some("slot-A".to_string()) })
+        }
+
+        fn unmark_in_use_slot(&self, slot_id: &str) -> BackendFuture<()> {
+            let unmarked = Arc::clone(&self.unmarked);
+            let slot_id = slot_id.to_string();
+            Box::pin(async move {
+                unmarked.lock().expect("unmarked lock").push(slot_id);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_guard_releases_captured_slot_identity_not_alias() {
+        let unmarked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn SlotBackend> = Arc::new(CapturingIdentityBackend {
+            unmarked: Arc::clone(&unmarked),
+        });
+        {
+            let guard = SlotGuard::acquire(Arc::clone(&backend), "alias-that-may-change").await;
+            assert!(guard.marked, "identity returned means marked");
+        }
+        for _ in 0..100 {
+            if !unmarked.lock().expect("unmarked lock").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            unmarked.lock().expect("unmarked lock").as_slice(),
+            &["slot-A".to_string()],
+            "release must use the captured immutable slot identity, not re-resolve the alias"
+        );
     }
 }

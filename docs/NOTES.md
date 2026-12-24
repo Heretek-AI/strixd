@@ -5532,6 +5532,37 @@ Commands run locally (trimmed):
   tamper 400 + converge per-row/pinned/export checksum + invalid rows
   applied-rest + idempotent re-converge; recipes schema mirror test.
 
+- Review hardening (PR #155 threads): relative host paths (`./`,
+  `../`, Windows forms) rejected alongside absolute/home forms;
+  duplicate assignment names reject every row for that name before
+  any upsert; a rejected route also preserves its existing
+  assignment (cancelling the pending delete/report); export refuses
+  secret-bearing `extra_args` (split and `--flag=value` forms)
+  while plan/converge responses and audit snapshots redact them;
+  `GET /api/v1/lineups/export` shares the converge mutation lock.
+  `GatewayState.lineup_lock` serializes converge/export with
+  operator pin changes and route creation (including detached
+  route lifecycle/rollback settlement). Worker converge applies
+  pin-only changes via `pin_for_state_restore` (no restart, slot
+  row synced), stops pending starters through non-blocking
+  `schedule_pending_unload`/`poll_pending_unloads` (reservation
+  owned until confirmed; old waiters failed promptly), and
+  `begin_load` now replaces a Slot whose Recipe changed even when
+  the Tune is compatible. `SlotGuard` captures the immutable Slot
+  identity at mark time and releases by that identity (`SlotBackend::
+  mark_in_use_slot`/`unmark_in_use_slot`). Planning includes stored
+  pinned rows (including quarantined names, reported `skip-pinned`);
+  `Store::apply_lineup` atomically rejects an upsert targeting a
+  stored pinned row with `LineupPinnedConflict` (409
+  `lineup_conflict`) before any backend change. Regression tests:
+  core (relative paths/secret export/duplicates/rejected-route
+  assignment/extra stored pins), store (pin upsert conflict),
+  runtime (deferred pending unload + same-tune Recipe replacement),
+  gateway (quarantine pin protected + redaction/audit + export
+  refusal, export/pin/route mutation lock serialization, pin-only
+  live Slot update, deferred pending cleanup + nonblocking worker,
+  SlotGuard identity release). Full workspace: 547 tests passed.
+
 ## S-68 (#84) — ownership/permissions table + drift audit
 
 - `strixd-sysfs::perms` owns the single `PERMISSION_TABLE`:

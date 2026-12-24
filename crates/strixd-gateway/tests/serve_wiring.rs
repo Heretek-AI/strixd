@@ -4319,3 +4319,591 @@ async fn lineup_converge_rejects_invalid_rows_but_applies_rest() {
     drop(client);
     drop(backend);
 }
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn lineup_protects_stored_pinned_quarantined_rows_and_redacts_secrets() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let existing = test_assignment("existing", "recipes/test");
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(&existing, 1))
+        .await
+        .expect("seed existing");
+    let mut quarantined_pin = test_assignment("quar", "recipes/test");
+    quarantined_pin.pinned = true;
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(
+            &quarantined_pin,
+            2,
+        ))
+        .await
+        .expect("seed quarantined pinned row");
+    let assignment_map = HashMap::from([("existing".to_string(), existing.clone())]);
+    let backend = Arc::new(lineup_backend(
+        Vec::new(),
+        assignment_map,
+        Some(store.clone()),
+    ));
+    let state = GatewayState::with_store(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let mut secret = test_assignment("fresh", "recipes/other");
+    secret.overrides.launch = Some(TuneLaunchOverrides {
+        extra_args: Some(vec!["--api-key".to_string(), "example-value".to_string()]),
+        sentinel: None,
+    });
+    let quar_row = test_assignment("quar", "recipes/other");
+    // Built manually (with a valid checksum) because the export helper
+    // deliberately refuses secret-bearing args; converge must accept
+    // the input and redact it in every response/audit output.
+    let mut bundle = strixd_core::lineup::LineupBundle {
+        schema: strixd_core::lineup::LINEUP_SCHEMA.to_string(),
+        checksum: strixd_core::lineup::LineupChecksum {
+            algorithm: strixd_core::lineup::LINEUP_CHECKSUM_ALGORITHM.to_string(),
+            value: String::new(),
+        },
+        assignments: vec![existing, secret, quar_row],
+        routes: vec![strixd_core::lineup::LineupRoute::from_route(
+            &assignment_route("fresh", "fresh"),
+        )],
+    };
+    bundle.sign();
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/converge", &bundle).await;
+    assert_eq!(status, 200, "{body}");
+    let text = body.to_string();
+    assert!(
+        !text.contains("example-value"),
+        "plan response must redact split secret argv: {text}"
+    );
+    let rows = body["rows"].as_array().expect("rows");
+    let quar_row = rows
+        .iter()
+        .find(|row| row["kind"] == "assignment" && row["name"] == "quar")
+        .expect("quarantine row report");
+    assert_eq!(quar_row["action"], "skip-pinned", "{quar_row}");
+    let fresh_row = rows
+        .iter()
+        .find(|row| row["kind"] == "assignment" && row["name"] == "fresh")
+        .expect("fresh row report");
+    assert_eq!(fresh_row["action"], "create");
+    let after_args = &fresh_row["after"]["overrides"]["launch"]["extra_args"];
+    assert_eq!(after_args[0], "--api-key");
+    assert_ne!(after_args[1], "example-value", "arg value masked");
+
+    // The quarantined pinned store row is untouched (same recipe, pinned).
+    let stored_quar = store
+        .get_assignment("quar")
+        .await
+        .expect("get")
+        .expect("quar kept");
+    assert_eq!(stored_quar.recipe_id, "recipes/test");
+    assert!(stored_quar.pinned);
+    // Persistence kept the real secret value; only responses redact.
+    let stored_fresh = store
+        .get_assignment("fresh")
+        .await
+        .expect("get")
+        .expect("fresh created");
+    assert!(
+        stored_fresh
+            .overrides_json
+            .as_deref()
+            .is_some_and(|raw| raw.contains("example-value"))
+    );
+    // The converge audit snapshot is redacted too.
+    let audits = store
+        .list_audit(None, Some("lineup.converge"), None, 10)
+        .await
+        .expect("audit rows");
+    assert_ne!(audits.len(), 0);
+    let after = audits
+        .last()
+        .and_then(|record| record.after_json.clone())
+        .unwrap_or_default();
+    assert!(
+        !after.contains("example-value"),
+        "audit snapshot must not retain secret argv: {after}"
+    );
+
+    // Export refuses secret-bearing overrides without echoing the value.
+    let (status, export_body) = get_json(&client, &format!("{base}/api/v1/lineups/export")).await;
+    assert_eq!(status, 400, "{export_body}");
+    assert_eq!(export_body["error"]["code"], "lineup_invalid");
+    assert!(
+        export_body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("secret-bearing")),
+        "{export_body}"
+    );
+    assert!(!export_body.to_string().contains("example-value"));
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+struct BlockingLineupBackend {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    gate: Arc<tokio::sync::Semaphore>,
+    concurrent: Arc<std::sync::atomic::AtomicUsize>,
+    max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
+    pin_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SlotBackend for BlockingLineupBackend {
+    fn ensure_loaded(
+        &self,
+        _alias: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_gateway::UpstreamTarget, strixd_gateway::GatewayError>,
+                > + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(async {
+            Err(strixd_gateway::GatewayError::Backend(
+                "not used".to_string(),
+            ))
+        })
+    }
+
+    fn touch(
+        &self,
+        _alias: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        Box::pin(async {})
+    }
+
+    fn list_assignments(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<Assignment>, strixd_gateway::GatewayError>>
+                + Send
+                + 'static,
+        >,
+    > {
+        let entered = self.entered.clone();
+        let gate = Arc::clone(&self.gate);
+        let concurrent = Arc::clone(&self.concurrent);
+        let max_concurrent = Arc::clone(&self.max_concurrent);
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            let active = concurrent.fetch_add(1, Ordering::SeqCst) + 1;
+            max_concurrent.fetch_max(active, Ordering::SeqCst);
+            let _ = entered.send(());
+            let _permit = gate.acquire().await;
+            concurrent.fetch_sub(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        })
+    }
+
+    fn pin_slot(
+        &self,
+        _slot_id: &str,
+        _pinned: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<bool, strixd_gateway::GatewayError>>
+                + Send
+                + 'static,
+        >,
+    > {
+        let pin_calls = Arc::clone(&self.pin_calls);
+        Box::pin(async move {
+            pin_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(false)
+        })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn lineup_export_pin_and_route_create_share_mutation_boundary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(BlockingLineupBackend {
+        entered: entered_tx,
+        gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        concurrent: Arc::new(AtomicUsize::new(0)),
+        max_concurrent: Arc::new(AtomicUsize::new(0)),
+        pin_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let state = GatewayState::with_store(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        None,
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Export enters list_assignments and blocks holding the boundary.
+    let export_client = client.clone();
+    let base_export = base.clone();
+    let export_task = tokio::spawn(async move {
+        export_client
+            .get(format!("{base_export}/api/v1/lineups/export"))
+            .send()
+            .await
+            .expect("export")
+            .status()
+            .as_u16()
+    });
+    entered_rx.recv().await.expect("export entered backend");
+
+    // Converge, pin, and route creation all wait for the boundary.
+    let bundle =
+        strixd_core::lineup::build_lineup_bundle(Vec::<Assignment>::new(), Vec::<Route>::new())
+            .expect("empty bundle");
+    let converge_client = client.clone();
+    let base_converge = base.clone();
+    let converge_task = tokio::spawn(async move {
+        let response = converge_client
+            .post(format!("{base_converge}/api/v1/lineups/converge"))
+            .header("content-type", "application/json")
+            .body(bundle.to_json().expect("bundle json"))
+            .send()
+            .await
+            .expect("converge");
+        response.status().as_u16()
+    });
+    let pin_client = client.clone();
+    let base_pin = base.clone();
+    let pin_task = tokio::spawn(async move {
+        pin_client
+            .post(format!("{base_pin}/api/v1/slots/some-slot/pin"))
+            .json(&json!({"pinned": true}))
+            .send()
+            .await
+            .expect("pin")
+            .status()
+            .as_u16()
+    });
+    let route_client = client.clone();
+    let base_route = base.clone();
+    let route_task = tokio::spawn(async move {
+        route_client
+            .post(format!("{base_route}/api/v1/routes"))
+            .json(&json!({"alias": "new-route", "assignment_name": "existing"}))
+            .send()
+            .await
+            .expect("create route")
+            .status()
+            .as_u16()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        backend.max_concurrent.load(Ordering::SeqCst),
+        1,
+        "export and converge must not read assignments concurrently"
+    );
+    assert_eq!(
+        backend.pin_calls.load(Ordering::SeqCst),
+        0,
+        "pin must wait for the lineup boundary"
+    );
+    let (_, routes_body) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    assert_eq!(
+        routes_body.as_array().expect("routes").len(),
+        0,
+        "route create must wait for the lineup boundary"
+    );
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "converge must not enter list_assignments while export holds the boundary"
+    );
+
+    backend.gate.add_permits(1);
+    assert_eq!(export_task.await.expect("export task"), 200);
+    assert_eq!(converge_task.await.expect("converge task"), 200);
+    assert_eq!(pin_task.await.expect("pin task"), 404);
+    assert_eq!(route_task.await.expect("route task"), 201);
+    assert_eq!(
+        backend.max_concurrent.load(Ordering::SeqCst),
+        1,
+        "lineup readers serialized throughout"
+    );
+    assert_eq!(backend.pin_calls.load(Ordering::SeqCst), 1);
+    let (_, routes_body) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    assert!(
+        routes_body
+            .as_array()
+            .expect("routes")
+            .iter()
+            .any(|route| route["alias"] == "new-route"),
+        "{routes_body}"
+    );
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+#[tokio::test]
+async fn lineup_pin_only_converge_updates_live_slot_without_restart() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lineup-pin-only");
+    let store = Store::connect(&dir.join("strixd.db"))
+        .await
+        .expect("file store");
+    let routes = vec![assignment_route("pin-model", "pin-model")];
+    let assignment = test_assignment("pin-model", "recipes/test");
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(&assignment, 1))
+        .await
+        .expect("seed assignment");
+    store
+        .upsert_route(&strixd_store::RouteRecord {
+            alias: "pin-model".to_string(),
+            recipe_ids_json: "[\"recipes/test\"]".to_string(),
+            assignment_name: Some("pin-model".to_string()),
+            legacy_recipe_ids_json: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .await
+        .expect("seed route");
+    let backend = Arc::new(fake_backend_with(
+        routes.clone(),
+        4 * 1024 * 1024 * 1024,
+        Some(store.clone()),
+    ));
+    backend.ensure_loaded("pin-model").await.expect("load slot");
+    let before = backend
+        .list_slots()
+        .await
+        .into_iter()
+        .find(|slot| slot.id == "pin-model")
+        .expect("loaded slot");
+    assert!(!before.pinned);
+    let state = GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let mut pinned = assignment.clone();
+    pinned.pinned = true;
+    let bundle = strixd_core::lineup::build_lineup_bundle(
+        vec![pinned.clone()],
+        vec![assignment_route("pin-model", "pin-model")],
+    )
+    .expect("pinned bundle");
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/converge", &bundle).await;
+    assert_eq!(status, 200, "{body}");
+    let after = backend
+        .list_slots()
+        .await
+        .into_iter()
+        .find(|slot| slot.id == "pin-model")
+        .expect("slot still live");
+    assert_eq!(
+        after.pid, before.pid,
+        "pin-only change must not restart slot"
+    );
+    assert!(after.pinned, "live slot pin applied: {after:?}");
+    let row = store
+        .get_slot("pin-model")
+        .await
+        .expect("get slot row")
+        .expect("slot row");
+    assert!(row.pinned, "persisted slot row pin synced");
+    let stored = store
+        .get_assignment("pin-model")
+        .await
+        .expect("get assignment")
+        .expect("assignment");
+    assert!(stored.pinned);
+
+    handle.abort();
+    let _ = backend.unload_slot("pin-model").await;
+    drop(client);
+    drop(backend);
+    store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct HangingStartAdapter {
+    engine: Engine,
+}
+
+impl EngineAdapter for HangingStartAdapter {
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "sleep"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        format!("http://{host}:{port}/health")
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        Ok(LaunchCommand {
+            program: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            env: Vec::new(),
+            mode: req.mode,
+            container_image: req.container_image.clone(),
+            container_name: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
+    let routes = vec![assignment_route("hang-model", "hang-model")];
+    let recipe = fake_recipe();
+    let recipes = HashMap::from([(recipe.id.clone(), recipe)]);
+    let model_paths = HashMap::from([("recipes/test".to_string(), PathBuf::from("model.gguf"))]);
+    let assignments = HashMap::from([(
+        "hang-model".to_string(),
+        test_assignment("hang-model", "recipes/test"),
+    )]);
+    let factory: strixd_runtime::AdapterFactory =
+        Arc::new(|engine| Box::new(HangingStartAdapter { engine }) as Box<dyn EngineAdapter>);
+    let backend = Arc::new(SchedulerBackend::with_tune_resolver(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        factory,
+        routes.clone(),
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(1200),
+        std::time::Duration::from_millis(25),
+        assignments,
+        test_resolver(),
+        std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
+    ));
+    let state = GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        None,
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Start a request whose load hangs on health; it registers a waiter
+    // and leaves the starter pending.
+    let chat_client = client.clone();
+    let chat_base = base.clone();
+    let chat_task = tokio::spawn(async move {
+        chat_client
+            .post(format!("{chat_base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "hang-model",
+                "messages": [{ "role": "user", "content": "hello" }],
+            }))
+            .send()
+            .await
+            .expect("chat request")
+            .status()
+            .as_u16()
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut pending = false;
+    while tokio::time::Instant::now() < deadline {
+        if backend
+            .list_slots()
+            .await
+            .iter()
+            .any(|slot| slot.id == "hang-model")
+        {
+            pending = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(pending, "hanging slot must be pending");
+
+    // Converge removes the assignment+route: must return promptly rather
+    // than waiting for the pending starter's health timeout.
+    let bundle =
+        strixd_core::lineup::build_lineup_bundle(Vec::<Assignment>::new(), Vec::<Route>::new())
+            .expect("empty bundle");
+    let started = std::time::Instant::now();
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/converge", &bundle).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "converge must not block on pending starter; took {elapsed:?}"
+    );
+
+    // The worker stays responsive for unrelated operations while the
+    // pending cleanup is still unconfirmed.
+    let started = std::time::Instant::now();
+    let slots = backend.list_slots().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "worker must remain responsive after deferred cleanup scheduling"
+    );
+    assert!(
+        slots.iter().any(|slot| slot.id == "hang-model"),
+        "reservation stays owned until termination is confirmed"
+    );
+    // The waiter on the old lineup is failed promptly.
+    let waiter_status = tokio::time::timeout(std::time::Duration::from_millis(500), chat_task)
+        .await
+        .expect("waiter must be released promptly")
+        .expect("chat task join");
+    assert!(
+        waiter_status >= 500,
+        "old lineup waiter should fail, got {waiter_status}"
+    );
+
+    // After the health timeout the queued Stop is processed and the
+    // reservation is reaped without blocking the worker.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut cleaned = false;
+    while tokio::time::Instant::now() < deadline {
+        if backend.list_slots().await.is_empty() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(cleaned, "deferred pending cleanup must remove the slot");
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
