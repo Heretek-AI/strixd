@@ -5214,3 +5214,25 @@ Commands run locally (trimmed):
   guards remain covered by `ChatView.test.ts` pure tests.
   Revisit when happy-dom/React change-event handling improves
   or via the Vitest fallback the issue reserves.
+
+## S-50 (#69) — web contract doc + shape-drift fixture test
+
+- `web/CONTRACTS.md`: route inventory (35 paths: 29
+  `/api/v1` + 4 `/v1` + `/healthz` + `/api/v1/auth/status`),
+  client fn per route (`—` = gateway-only so far: keys,
+  config, audit, events, assignments effective-tune, recipes
+  fit, routes/{alias}, benchmarks/{id}), envelopes, and 503
+  conditions (`store_not_configured`, `backend_unavailable`,
+  `slot_not_ready`, `slot_crash_looping`).
+- `web/src/api/shapes.json`: keys-only response shapes
+  generated from the TS interfaces in `api.ts` (which mirror
+  the Rust serde structs), nested by type reference.
+- `web/src/api/shapes.test.ts`: recursive `diffShape` —
+  planted wrapped-vs-bare drift (SlotsListResponse unwrapped)
+  and planted missing nested keys both fail; shapes'
+  top-level keys audited against the parsed TS interfaces;
+  CONTRACTS.md route set audited equal to the gateway router
+  paths grepped from `api.rs`+`lib.rs`; every documented
+  client fn verified present in `api.ts`. Not codegen.
+- Gates: bun 127 pass (incl. 6 shape/audit tests); tsc,
+  Biome, fallow, build green; gateway cargo tests green.

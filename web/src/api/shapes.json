@@ -1,0 +1,200 @@
+{
+  "ErrorEnvelope": {
+    "error": {
+      "message": "",
+      "type": "",
+      "code": ""
+    }
+  },
+  "DoctorReport": {
+    "checks": [
+      {
+        "name": "",
+        "id": "",
+        "status": "",
+        "severity": "",
+        "confidence": "",
+        "detail": "",
+        "evidence": [""],
+        "next_steps": [
+          {
+            "id": "",
+            "label": "",
+            "command": null,
+            "stdin": ""
+          }
+        ],
+        "fixable": false
+      }
+    ],
+    "ok": false,
+    "amd_card": null
+  },
+  "TelemetrySnapshot": {
+    "gpu_busy_percent": null,
+    "vram_used_bytes": null,
+    "gtt_used_bytes": null,
+    "edge_temp_millicelsius": null,
+    "vram_total_bytes": null,
+    "gtt_total_bytes": null,
+    "junction_temp_millicelsius": null,
+    "sclk_mhz": null
+  },
+  "SlotsListResponse": {
+    "slots": [
+      {
+        "id": "",
+        "recipe_id": "",
+        "engine": "",
+        "state": "",
+        "pinned": false,
+        "estimated_ram_bytes": 0,
+        "pid": 0,
+        "last_used_at_unix_ms": 0,
+        "stalled": false
+      }
+    ],
+    "tombstones": [
+      {
+        "slot_id": "",
+        "recipe_id": "",
+        "pid": 0,
+        "last_error": "",
+        "died_at_ms": 0,
+        "exit_code": 0,
+        "exit_signal": 0,
+        "exit_status": "",
+        "flap_count": 0
+      }
+    ]
+  },
+  "SlotLogs": {
+    "slot_id": "",
+    "lines": [""]
+  },
+  "Recipe": {
+    "schema": "",
+    "id": "",
+    "name": "",
+    "engine": "",
+    "revision": "",
+    "sha256": "",
+    "memory": {
+      "estimated_ram_gib": 0,
+      "min_host_ram_gib": 0,
+      "context_assumption": 0,
+      "source": "",
+      "measured_on": ""
+    },
+    "artifacts": [
+      {
+        "kind": "",
+        "tier": "",
+        "source": "",
+        "revision": "",
+        "sha256": ""
+      }
+    ]
+  },
+  "Route": {
+    "alias": "",
+    "assignment_name": "",
+    "recipe_id": "",
+    "legacy_recipe_ids_json": ""
+  },
+  "RunnerManifest": {
+    "schema": "",
+    "rocm_base": {
+      "target": "",
+      "source_index": "",
+      "channels": {
+        "nightly": null,
+        "verified": null
+      }
+    },
+    "runners": [
+      {
+        "id": "",
+        "engine": "",
+        "upstream_repo": "",
+        "configuration": "",
+        "recipe_dir": "",
+        "channels": {
+          "nightly": null,
+          "verified": null
+        }
+      }
+    ]
+  },
+  "RunnerEntry": {
+    "id": "",
+    "engine": "",
+    "upstream_repo": "",
+    "configuration": "",
+    "recipe_dir": "",
+    "channels": {
+      "nightly": null,
+      "verified": null
+    }
+  },
+  "DownloadRecord": {
+    "id": "",
+    "recipe_id": null,
+    "source": "",
+    "dest_path": "",
+    "total_bytes": null,
+    "downloaded_bytes": 0,
+    "sha256": null,
+    "state": "",
+    "created_at": 0,
+    "updated_at": 0
+  },
+  "ChatRecord": {
+    "id": "",
+    "title": "",
+    "route_alias": null,
+    "recipe_id": null,
+    "created_at": 0,
+    "updated_at": 0
+  },
+  "ChatMessageRecord": {
+    "id": "",
+    "chat_id": "",
+    "role": "",
+    "content": "",
+    "created_at": 0
+  },
+  "PromptRecord": {
+    "id": "",
+    "title": "",
+    "body": "",
+    "system_prompt": null,
+    "created_at": 0,
+    "updated_at": 0
+  },
+  "BenchmarkRecord": {
+    "id": "",
+    "recipe_id": null,
+    "route": null,
+    "engine": "",
+    "ttft_ms": null,
+    "prefill_tok_s": null,
+    "decode_tok_s": null,
+    "peak_gtt_bytes": null,
+    "peak_vram_bytes": null,
+    "created_at": 0,
+    "notes": null,
+    "report_json": null
+  },
+  "GateReport": {
+    "schema": "",
+    "runner_id": "",
+    "result": "",
+    "sha256": "",
+    "version": "",
+    "url": "",
+    "hardware": {},
+    "evaluated_at": "",
+    "metrics": {}
+  }
+}
