@@ -213,6 +213,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/benchmarks",
             "/api/v1/benchmarks/{id}",
             "/api/v1/audit",
+            "/api/v1/lineups/export",
         ],
     },
     // S-28: config preview is compute-only (no mutation), so
@@ -220,7 +221,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Post,
         class: RouteClass::Management,
-        patterns: &["/api/v1/config/preview"],
+        patterns: &["/api/v1/config/preview", "/api/v1/lineups/plan"],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -241,6 +242,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/chats",
             "/api/v1/keys",
             "/api/v1/keys/{id}/rotate",
+            "/api/v1/lineups/converge",
         ],
     },
     RouteRun {
@@ -587,8 +589,10 @@ mod tests {
             (Method::GET, "/api/v1/benchmarks"),
             (Method::GET, "/api/v1/benchmarks/bench-1"),
             (Method::GET, "/api/v1/audit"),
+            (Method::GET, "/api/v1/lineups/export"),
             // S-28: compute-only preview classifies as read.
             (Method::POST, "/api/v1/config/preview"),
+            (Method::POST, "/api/v1/lineups/plan"),
         ];
         for (method, path) in management {
             assert_eq!(

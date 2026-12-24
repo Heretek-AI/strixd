@@ -5479,3 +5479,55 @@ Commands run locally (trimmed):
   builds in the foreground, backgrounds preview, and waits for
   HTTP 200 before Docker (the container has no Bun, so Playwright's
   webServer fallback must not be triggered).
+
+## S-59 (#12) — portable lineup bundle with plan -> converge dry-run
+
+- Core (`crates/strixd-core/src/lineup.rs`): `LineupBundle`
+  (`strixd.lineup.v1`) = closed schema (`assignments: Vec<Assignment>`
+  + `routes: [{alias, assignment_name}]`), `checksum {algorithm:
+  "sha256", value: 64 lowercase hex}` over the canonical JSON of
+  `{schema, assignments, routes}` (sorted keys; deterministic sorted
+  rows on export), and host-path rejection (no absolute POSIX, `~`,
+  `file://`, or drive paths anywhere in any string field — checked on
+  export and again at parse even with a recomputed checksum; logical
+  slash ids like `llama-cpp/qwen` pass). `build_lineup_bundle`
+  exports active assignments/routes (deprecated legacy route tails
+  dropped) and signs; `LineupBundle::from_json` strictly parses,
+  verifies schema/algorithm/checksum, and rejects host paths.
+- Envelope schema: `schemas/lineup.schema.json` generated from core
+  via `generate-lineup-schema` (S-39 single owner), mirrored
+  byte-identically to `strixd-recipes/schemas/lineup.schema.json`,
+  pinned in `scripts/check-drift.py` (`lineup-schema`).
+- Pure plan (`compute_lineup_plan`, shared by dry-run and converge —
+  S-28 seam pattern: one computation serves preview and apply, and
+  converge applies through one process lock + one SQLite transaction):
+  declarative replace — valid rows create/update/keep; unpinned
+  assignments and routes absent from the bundle are deleted; locally
+  `pinned` Assignments are never updated or deleted (bundle row ->
+  `skip-pinned`, omitted pinned row survives); invalid rows
+  (structural, binding validation against the backend catalog, route
+  to an assignment absent from the target lineup, duplicate names)
+  are `rejected` with a reason while the rest applies, and a rejected
+  row's existing name is protected from deletion; per-row report
+  carries `kind/name/action/reason/before/after` plus `LineupSummary`
+  counts, `before_checksum`, `after_checksum`, `bundle_checksum`, and
+  `dry_run`.
+- Store: `Store::apply_lineup` upserts/deletes all assignment and
+  route rows in one SQLite transaction (failure rolls back; delete
+  carries `pinned = 0` guard at the storage boundary).
+- Gateway: `POST /api/v1/lineups/plan` (dry-run compute-only,
+  `Management`, not audited; touches no store/backend/route state),
+  `POST /api/v1/lineups/converge` (`ManagementWrite`, audited
+  `lineup.converge`; persists then calls `SlotBackend::replace_lineup`
+  which replaces worker maps and best-effort unloads Slots for
+  removed/changed bindings, clears quarantine for target names, and
+  syncs gateway routes), `GET /api/v1/lineups/export` (`Management`;
+  returns the checksummed envelope; refuses host-path-bearing
+  overrides). Authz table + `web/CONTRACTS.md` updated (no web
+  client fn yet).
+- Tests: core checksum round-trip/tamper/schema/algorithm/unknown
+  field, host-path refusal export+parse, plan purity/diff/rejected+
+  rest/pinned survival/route-to-missing; store transactional batch +
+  rollback + pinned delete guard; gateway dry-run touches nothing +
+  tamper 400 + converge per-row/pinned/export checksum + invalid rows
+  applied-rest + idempotent re-converge; recipes schema mirror test.

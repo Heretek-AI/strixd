@@ -67,6 +67,9 @@ not codegen — the TS interfaces remain hand-owned).
 | POST | `/api/v1/keys/{id}/rotate` | — |
 | POST | `/api/v1/config/preview` | — |
 | PUT | `/api/v1/config` | — |
+| GET | `/api/v1/lineups/export` | — |
+| POST | `/api/v1/lineups/plan` | — |
+| POST | `/api/v1/lineups/converge` | — |
 
 Routes marked `—` exist on the gateway with no web client fn
 yet (keys/config/audit/events landed server-side first); add

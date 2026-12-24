@@ -344,6 +344,19 @@ pub trait SlotBackend: Send + Sync {
         Box::pin(async move { Ok(()) })
     }
 
+    /// Atomically replaces the backend's active `Assignment` and
+    /// `Route` maps with a converged lineup target (S-59): Slots
+    /// for removed assignments or changed bindings are unloaded
+    /// best-effort so the next request loads the new binding.
+    /// Default: no-op `Ok` (mock backends keep no maps).
+    fn replace_lineup(
+        &self,
+        _assignments: Vec<Assignment>,
+        _routes: Vec<Route>,
+    ) -> BackendFuture<Result<(), GatewayError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
     /// Resolved effective tune for `assignment_name` (S-27 read
     /// contract): `Ok(None)` when no such `Assignment` is known.
     /// Default: `Ok(None)` (mock backends resolve no assignments).
@@ -536,6 +549,14 @@ enum BackendCommand {
     },
     AddRoute {
         route: Route,
+    },
+    /// Replaces the active assignments + routes maps with the
+    /// converged lineup target (S-59), unloading Slots for removed
+    /// or changed bindings best-effort.
+    ReplaceLineup {
+        assignments: Vec<Assignment>,
+        routes: Vec<Route>,
+        reply: tokio::sync::oneshot::Sender<Result<(), GatewayError>>,
     },
     /// Conditional removal (finding 20): remove the entry for
     /// `expected.alias` only when it still equals `expected`
@@ -2017,6 +2038,48 @@ impl SchedulerWorker {
         let _ = reply.send(Ok(self.quarantined_assignments_sorted()));
     }
 
+    /// S-59 lineup converge: replaces the active assignment and route
+    /// maps, unloading Slots whose assignment was removed or whose
+    /// binding changed (best-effort; a retained child is logged and
+    /// the maps still converge). Repaired names leave quarantine.
+    async fn apply_lineup(
+        &mut self,
+        assignments: Vec<Assignment>,
+        routes: Vec<Route>,
+    ) -> Result<(), GatewayError> {
+        let new_assignments: HashMap<String, Assignment> = assignments
+            .into_iter()
+            .map(|assignment| (assignment.name.clone(), assignment))
+            .collect();
+        let mut unload_slots: Vec<String> = Vec::new();
+        for (name, old) in &self.assignments {
+            match new_assignments.get(name) {
+                Some(new) if same_assignment_binding(old, new) => {}
+                _ => unload_slots.push(slot_id_for_assignment(name)),
+            }
+        }
+        for slot_id in unload_slots {
+            match self.scheduler.unload(&slot_id).await {
+                Ok(true) => delete_slot_best_effort(self.store.as_ref(), &slot_id).await,
+                Ok(false) => {}
+                Err(error) => warn!(
+                    slot_id = %slot_id,
+                    error = %error,
+                    "lineup converge could not unload Slot with a changed/removed assignment; keeping it live"
+                ),
+            }
+        }
+        for name in new_assignments.keys() {
+            self.quarantined.remove(name);
+        }
+        self.assignments = new_assignments;
+        self.routes = routes
+            .into_iter()
+            .map(|route| (route.alias.clone(), route))
+            .collect();
+        Ok(())
+    }
+
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::MarkInUse { model, reply } => {
@@ -2039,7 +2102,6 @@ impl SchedulerWorker {
             BackendCommand::SetQuarantinedAssignments { entries, reply } => {
                 self.replace_quarantine(entries, reply);
             }
-
             BackendCommand::ListAssignments { reply } => self.reply_assignments(reply),
             BackendCommand::ListQuarantinedAssignments { reply } => self.reply_quarantined(reply),
             BackendCommand::ResolveTune {
@@ -2071,45 +2133,21 @@ impl SchedulerWorker {
                 self.handle_pin_slot(&slot_id, pinned, reply).await;
             }
             BackendCommand::UnloadSlot { slot_id, reply } => {
-                let result = self
-                    .scheduler
-                    .unload(&slot_id)
-                    .await
-                    .map_err(GatewayError::from);
-                // Delete the row when the live Slot was removed
-                // (`Ok(true)`, unchanged). For `Ok(false)` (the
-                // scheduler holds no such Slot — already pruned,
-                // or a boot-reconciled historical `failed` row the
-                // API just 404'd), delete ONLY when the stored row
-                // still claims `running` (finding 10): a `failed`
-                // row is history carrying the operator's saved
-                // pin, and an unload attempt must not erase it.
-                // `Err` (retained child) keeps the row either way.
-                match &result {
-                    Ok(true) => {
-                        delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
-                    }
-                    Ok(false) => {
-                        let stored_state = match self.store.as_ref() {
-                            Some(store) => match store.get_slot(&slot_id).await {
-                                Ok(Some(stored)) => Some(stored.state),
-                                Ok(None) | Err(_) => None,
-                            },
-                            None => None,
-                        };
-                        if stored_state.as_deref() == Some("running") {
-                            delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
-                        }
-                    }
-                    Err(_) => {}
-                }
-                let _ = reply.send(result);
+                self.handle_unload_slot(slot_id, reply).await;
             }
             BackendCommand::SlotLogs { slot_id, reply } => {
                 let _ = reply.send(self.slot_logs_result(&slot_id));
             }
             BackendCommand::AddRoute { route } => {
                 self.routes.insert(route.alias.clone(), route);
+            }
+            BackendCommand::ReplaceLineup {
+                assignments,
+                routes,
+                reply,
+            } => {
+                let result = self.apply_lineup(assignments, routes).await;
+                let _ = reply.send(result);
             }
             BackendCommand::RemoveRoute { expected, reply } => {
                 // Conditional on exact equality (finding 20): a
@@ -2126,6 +2164,41 @@ impl SchedulerWorker {
                 let _ = reply.send(removed);
             }
         }
+    }
+
+    /// Handles one `UnloadSlot` command: stops the Slot, then deletes
+    /// its persisted row per the finding-10 retention rule (a removed
+    /// Slot or a still-`running` row; historical `failed` rows keep
+    /// the operator's saved pin).
+    async fn handle_unload_slot(
+        &mut self,
+        slot_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<bool, GatewayError>>,
+    ) {
+        let result = self
+            .scheduler
+            .unload(&slot_id)
+            .await
+            .map_err(GatewayError::from);
+        match &result {
+            Ok(true) => {
+                delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+            }
+            Ok(false) => {
+                let stored_state = match self.store.as_ref() {
+                    Some(store) => match store.get_slot(&slot_id).await {
+                        Ok(Some(stored)) => Some(stored.state),
+                        Ok(None) | Err(_) => None,
+                    },
+                    None => None,
+                };
+                if stored_state.as_deref() == Some("running") {
+                    delete_slot_best_effort(self.store.as_ref(), &slot_id).await;
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = reply.send(result);
     }
 
     /// Handles one `Ensure` command without blocking the worker
@@ -2713,6 +2786,18 @@ fn slot_id_for_assignment(name: &str) -> String {
     out
 }
 
+/// Whether two Assignments share the same launch binding (pinned
+/// intent excluded: flipping pinned never requires a Slot reload).
+fn same_assignment_binding(left: &Assignment, right: &Assignment) -> bool {
+    left.name == right.name
+        && left.recipe_id == right.recipe_id
+        && left.tune_ref == right.tune_ref
+        && left.execution_mode == right.execution_mode
+        && left.priority == right.priority
+        && left.overrides == right.overrides
+        && left.max_inflight == right.max_inflight
+}
+
 /// Live-stream credential revocation registry (S-40): SSE
 /// streams register their API-key fingerprint at connect;
 /// rotating or deleting that key revokes every live stream
@@ -3250,6 +3335,33 @@ impl SlotBackend for SchedulerBackend {
     fn kits(&self) -> BackendFuture<Vec<strixd_core::CatalogKit>> {
         let kits = self.kits_snapshot.clone();
         Box::pin(async move { kits })
+    }
+
+    fn replace_lineup(
+        &self,
+        assignments: Vec<Assignment>,
+        routes: Vec<Route>,
+    ) -> BackendFuture<Result<(), GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::ReplaceLineup {
+                    assignments,
+                    routes,
+                    reply,
+                })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
     }
 
     fn add_route(&self, route: Route) -> BackendFuture<Result<(), GatewayError>> {
@@ -3927,6 +4039,12 @@ impl GatewayState {
         }
         routes.push(route);
         true
+    }
+
+    /// Replaces the gateway's in-memory Route registry (S-59 lineup
+    /// converge; the backend worker applies the same target map).
+    fn set_routes(&self, routes: Vec<Route>) {
+        *lock_routes(&self.routes) = routes;
     }
 }
 

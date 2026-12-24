@@ -3931,3 +3931,391 @@ async fn add_assignment_clears_quarantine_for_repaired_name() {
     assert_eq!(active[0].name, "bad");
     assert_eq!(active[0].tune_ref.as_deref(), Some("test-tune"));
 }
+
+// ---------------------------------------------------------------------------
+// S-59 portable lineup bundle: export, dry-run plan, converge, per-row report,
+// pinned survival, host-path-free envelope.
+
+fn lineup_backend(
+    routes: Vec<Route>,
+    assignments: HashMap<String, Assignment>,
+    store: Option<Store>,
+) -> SchedulerBackend {
+    let mut recipes = HashMap::new();
+    recipes.insert("recipes/test".to_string(), fake_recipe());
+    let mut other = fake_recipe();
+    other.id = "recipes/other".to_string();
+    recipes.insert(other.id.clone(), other);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    model_paths.insert("recipes/other".to_string(), PathBuf::from("other.gguf"));
+    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+        MemoryBudget {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        fake_factory(),
+        routes,
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        store,
+        None,
+        assignments,
+        test_resolver(),
+        std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+    )
+}
+
+async fn lineup_fixture() -> (
+    Store,
+    Vec<Route>,
+    Vec<Assignment>,
+    strixd_core::lineup::LineupBundle,
+) {
+    let store = Store::connect_memory().await.expect("memory store");
+    let mut existing = test_assignment("existing", "recipes/test");
+    existing.max_inflight = None;
+    let mut pinned = test_assignment("pinned", "recipes/test");
+    pinned.pinned = true;
+    let stale = test_assignment("stale", "recipes/test");
+    let assignments = vec![existing.clone(), pinned.clone(), stale];
+    for assignment in &assignments {
+        store
+            .upsert_assignment(&strixd_gateway::assignment_record_from_core(assignment, 1))
+            .await
+            .expect("seed assignment");
+    }
+    let routes = vec![
+        assignment_route("existing", "existing"),
+        assignment_route("pinned", "pinned"),
+        assignment_route("stale", "stale"),
+    ];
+    for route in &routes {
+        store
+            .upsert_route(&strixd_store::RouteRecord {
+                alias: route.alias.clone(),
+                recipe_ids_json: "[\"recipes/test\"]".to_string(),
+                assignment_name: Some(route.assignment_name.clone()),
+                legacy_recipe_ids_json: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .expect("seed route");
+    }
+    let mut updated = existing.clone();
+    updated.max_inflight = Some(2);
+    let fresh = test_assignment("fresh", "recipes/other");
+    let mut pinned_change = pinned.clone();
+    pinned_change.recipe_id = "recipes/other".to_string();
+    let bundle = strixd_core::lineup::build_lineup_bundle(
+        vec![updated, fresh, pinned_change],
+        vec![
+            assignment_route("existing", "existing"),
+            assignment_route("pinned", "pinned"),
+            assignment_route("fresh", "fresh"),
+        ],
+    )
+    .expect("lineup bundle");
+    (store, routes, assignments, bundle)
+}
+
+async fn post_lineup(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    bundle: &strixd_core::lineup::LineupBundle,
+) -> (u16, Value) {
+    let response = client
+        .post(format!("{base}{path}"))
+        .header("content-type", "application/json")
+        .body(bundle.to_json().expect("bundle json"))
+        .send()
+        .await
+        .expect("lineup request");
+    let status = response.status().as_u16();
+    let body = response.json().await.expect("lineup json");
+    (status, body)
+}
+
+fn row_action<'a>(body: &'a Value, kind: &str, name: &str) -> &'a str {
+    body["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["kind"] == kind && row["name"] == name)
+        .unwrap_or_else(|| panic!("missing row {kind}/{name}: {body}"))["action"]
+        .as_str()
+        .expect("action")
+}
+
+#[tokio::test]
+async fn lineup_plan_dry_run_touches_nothing_and_rejects_tamper() {
+    let (store, routes, assignments, bundle) = lineup_fixture().await;
+    let assignment_map: HashMap<String, Assignment> = assignments
+        .iter()
+        .map(|assignment| (assignment.name.clone(), assignment.clone()))
+        .collect();
+    let backend = Arc::new(lineup_backend(
+        routes.clone(),
+        assignment_map,
+        Some(store.clone()),
+    ));
+    let state = GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/plan", &bundle).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["summary"]["create"], 2);
+    assert_eq!(body["summary"]["update"], 1);
+    assert_eq!(body["summary"]["delete"], 2);
+    assert_eq!(body["summary"]["skipped_pinned"], 1);
+    assert_eq!(body["summary"]["unchanged"], 2);
+    assert_eq!(body["summary"]["rejected"], 0);
+    assert_eq!(row_action(&body, "assignment", "existing"), "update");
+    assert_eq!(row_action(&body, "assignment", "fresh"), "create");
+    assert_eq!(row_action(&body, "assignment", "stale"), "delete");
+    assert_eq!(row_action(&body, "assignment", "pinned"), "skip-pinned");
+    assert_eq!(row_action(&body, "route", "fresh"), "create");
+    assert_eq!(row_action(&body, "route", "stale"), "delete");
+    assert_eq!(
+        body["bundle_checksum"].as_str().expect("bundle checksum"),
+        bundle.checksum.value
+    );
+
+    // Dry-run touched nothing: store, worker maps and gateway routes stand.
+    assert_eq!(store.list_assignments().await.expect("list").len(), 3);
+    let stored_existing = store
+        .get_assignment("existing")
+        .await
+        .expect("get")
+        .expect("existing");
+    assert_eq!(stored_existing.max_inflight, None);
+    assert_eq!(backend.list_assignments().await.expect("list").len(), 3);
+    let (_, routes_body) = get_json(&client, &format!("{base}/api/v1/routes")).await;
+    assert_eq!(routes_body.as_array().expect("routes").len(), 3);
+
+    // A tampered envelope is refused at the envelope boundary.
+    let mut tampered = bundle.clone();
+    tampered.checksum.value = "0".repeat(64);
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/plan", &tampered).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "lineup_invalid");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("msg")
+            .contains("checksum mismatch")
+    );
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+#[tokio::test]
+async fn lineup_converge_applies_per_row_and_pinned_survives_export_is_clean() {
+    let (store, routes, assignments, bundle) = lineup_fixture().await;
+    let assignment_map: HashMap<String, Assignment> = assignments
+        .iter()
+        .map(|assignment| (assignment.name.clone(), assignment.clone()))
+        .collect();
+    let backend = Arc::new(lineup_backend(
+        routes.clone(),
+        assignment_map,
+        Some(store.clone()),
+    ));
+    let state = GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/converge", &bundle).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["dry_run"], false);
+    assert_eq!(body["summary"]["create"], 2);
+    assert_eq!(body["summary"]["update"], 1);
+    assert_eq!(body["summary"]["delete"], 2);
+    assert_eq!(row_action(&body, "assignment", "pinned"), "skip-pinned");
+
+    // Store converged: fresh created, existing updated, stale deleted, pinned
+    // kept its original recipe (bundle tried to overwrite it).
+    let stored: HashMap<String, strixd_store::AssignmentRecord> = store
+        .list_assignments()
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|record| (record.name.clone(), record))
+        .collect();
+    assert_eq!(stored.len(), 3, "{:?}", stored.keys());
+    assert!(stored.contains_key("fresh"));
+    assert!(!stored.contains_key("stale"));
+    assert_eq!(stored["existing"].max_inflight, Some(2));
+    assert_eq!(stored["pinned"].recipe_id, "recipes/test");
+    assert!(stored["pinned"].pinned);
+    let route_aliases: Vec<String> = store
+        .list_routes()
+        .await
+        .expect("routes")
+        .into_iter()
+        .map(|route| route.alias)
+        .collect();
+    assert_eq!(route_aliases, vec!["existing", "pinned", "fresh"]);
+
+    // Worker maps converged; pinned route/assignment still resolve.
+    let active = backend.list_assignments().await.expect("active");
+    let fresh = active
+        .iter()
+        .find(|assignment| assignment.name == "fresh")
+        .expect("fresh active");
+    assert_eq!(fresh.recipe_id, "recipes/other");
+    assert!(active.iter().any(|assignment| assignment.name == "pinned"));
+
+    // Export returns a checksum-valid host-path-free envelope of the state.
+    let response = client
+        .get(format!("{base}/api/v1/lineups/export"))
+        .send()
+        .await
+        .expect("export");
+    assert_eq!(response.status().as_u16(), 200);
+    let text = response.text().await.expect("export text");
+    let exported =
+        strixd_core::lineup::LineupBundle::from_json(&text).expect("export checksum verifies");
+    let names: Vec<&str> = exported
+        .assignments
+        .iter()
+        .map(|assignment| assignment.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["existing", "fresh", "pinned"]);
+    assert!(!names.contains(&"stale"));
+    assert_eq!(exported.routes.len(), 3);
+    assert!(
+        !text.contains("/tmp/") && !text.contains("/home/"),
+        "{text}"
+    );
+
+    // Re-converging the same bundle is a no-op.
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/converge", &bundle).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["summary"]["create"], 0);
+    assert_eq!(body["summary"]["update"], 0);
+    assert_eq!(body["summary"]["delete"], 0);
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
+
+#[tokio::test]
+async fn lineup_converge_rejects_invalid_rows_but_applies_rest() {
+    let store = Store::connect_memory().await.expect("memory store");
+    let keep = test_assignment("keep", "recipes/test");
+    store
+        .upsert_assignment(&strixd_gateway::assignment_record_from_core(&keep, 1))
+        .await
+        .expect("seed keep");
+    let routes = vec![assignment_route("keep", "keep")];
+    store
+        .upsert_route(&strixd_store::RouteRecord {
+            alias: "keep".to_string(),
+            recipe_ids_json: "[\"recipes/test\"]".to_string(),
+            assignment_name: Some("keep".to_string()),
+            legacy_recipe_ids_json: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .await
+        .expect("seed route");
+    let assignment_map = HashMap::from([("keep".to_string(), keep)]);
+    let backend = Arc::new(lineup_backend(
+        routes.clone(),
+        assignment_map,
+        Some(store.clone()),
+    ));
+    let state = GatewayState::with_store(
+        routes,
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+        Some(store.clone()),
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let fresh = test_assignment("fresh", "recipes/other");
+    let broken = test_assignment("keep", "recipes/missing");
+    let bundle = strixd_core::lineup::build_lineup_bundle(
+        vec![fresh, broken],
+        vec![
+            assignment_route("fresh", "fresh"),
+            assignment_route("orphan", "nope"),
+        ],
+    )
+    .expect("bundle structurally valid");
+    let (status, body) = post_lineup(&client, &base, "/api/v1/lineups/converge", &bundle).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["summary"]["create"], 2, "{body}");
+    assert_eq!(body["summary"]["rejected"], 2, "{body}");
+    let rejected = body["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter(|row| row["action"] == "rejected")
+        .map(|row| row["name"].as_str().expect("name"))
+        .collect::<Vec<_>>();
+    assert_eq!(rejected, vec!["keep", "orphan"]);
+    let store_assignments = store.list_assignments().await.expect("list");
+    assert_eq!(store_assignments.len(), 2, "{store_assignments:?}");
+    let kept = store_assignments
+        .iter()
+        .find(|record| record.name == "keep")
+        .expect("existing protected");
+    assert_eq!(
+        kept.recipe_id, "recipes/test",
+        "invalid row left existing intact"
+    );
+    assert!(
+        store_assignments
+            .iter()
+            .any(|record| record.name == "fresh"),
+        "valid row still applied"
+    );
+    let store_routes = store.list_routes().await.expect("routes");
+    assert_eq!(store_routes.len(), 1);
+    assert_eq!(store_routes[0].alias, "fresh");
+    assert!(
+        backend
+            .list_assignments()
+            .await
+            .expect("active")
+            .iter()
+            .any(|assignment| assignment.name == "fresh")
+    );
+
+    handle.abort();
+    drop(client);
+    drop(backend);
+}
