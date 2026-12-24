@@ -1955,12 +1955,15 @@ async fn run_doctor(json: bool, write_report: bool, fix: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { bind } => run_serve(bind.as_deref()).await?,
