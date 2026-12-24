@@ -119,6 +119,7 @@ pub(crate) async fn handle_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let dispatch_started = std::time::Instant::now();
     let (model, stream, parsed) = match anthropic_meta(&body) {
         Ok(meta) => meta,
         Err(response) => return response,
@@ -170,7 +171,19 @@ pub(crate) async fn handle_messages(
     } else {
         proxy_translated(&state, &target, &headers, &parsed, stream).await
     };
-    crate::attach_guard_to_response(&mut response, guard, admission_permit);
+    crate::attach_guard_to_response(
+        &mut response,
+        guard,
+        admission_permit,
+        crate::OutcomeRecorder {
+            backend: std::sync::Arc::clone(&state.backend),
+            model: model.clone(),
+            started: dispatch_started,
+            first_content_at: None,
+            saw_error: false,
+            done: false,
+        },
+    );
     response
 }
 

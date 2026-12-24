@@ -194,13 +194,6 @@ pub trait EngineAdapter {
     /// `launch.extra_args` sets a flag from [`Self::managed_flags`]
     /// (S-07).
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError>;
-    /// Extracts a throughput value (tokens/second) from a metrics
-    /// sample. The default returns `None`; adapters whose upstream
-    /// exposes a verified Prometheus `/metrics` format override it.
-    fn parse_metrics(&self, sample: &str) -> Option<f64> {
-        let _ = sample;
-        None
-    }
 }
 
 fn health_url_for(host: &str, port: u16, path: &str) -> String {
@@ -494,68 +487,12 @@ fn model_arg(req: &LaunchRequest) -> Result<String, RuntimeError> {
     }
 }
 
-/// Extracts the last whitespace-separated token of the first line
-/// starting with `name` (Prometheus exposition format).
-fn prometheus_first(sample: &str, name: &str) -> Option<f64> {
-    sample.lines().find_map(|line| {
-        let line = line.trim();
-        let rest = line.strip_prefix(name)?;
-        if !(rest.is_empty() || rest.starts_with([' ', '\t', '{'])) {
-            return None;
-        }
-        line.split_whitespace().last()?.parse::<f64>().ok()
-    })
-}
-
-fn prometheus_sum(sample: &str, name: &str) -> Option<f64> {
-    let mut total = 0.0_f64;
-    let mut found = false;
-    for line in sample.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix(name) else {
-            continue;
-        };
-        if !(rest.is_empty() || rest.starts_with([' ', '\t', '{'])) {
-            continue;
-        }
-        if let Some(value) = line
-            .split_whitespace()
-            .last()
-            .and_then(|tok| tok.parse::<f64>().ok())
-        {
-            total += value;
-            found = true;
-        }
-    }
-    found.then_some(total)
-}
-
-fn throughput_ratio(sample: &str, tokens_name: &str, seconds_name: &str) -> Option<f64> {
-    let tokens = prometheus_sum(sample, tokens_name)?;
-    let seconds = prometheus_sum(sample, seconds_name)?;
-    (seconds > 0.0 && tokens.is_finite() && seconds.is_finite()).then(|| tokens / seconds)
-}
-
-/// `llama.cpp` generation throughput: the `llamacpp:predicted_tokens_seconds`
-/// gauge when present, else predicted tokens / predicted seconds.
-fn llamacpp_throughput(sample: &str) -> Option<f64> {
-    prometheus_first(sample, "llamacpp:predicted_tokens_seconds")
-        .filter(|value| value.is_finite())
-        .or_else(|| {
-            throughput_ratio(
-                sample,
-                "llamacpp:tokens_predicted_total",
-                "llamacpp:tokens_predicted_seconds_total",
-            )
-        })
-}
-
 /// One concrete `Engine` adapter parameterization.
 ///
 /// All five Engines share the trait plumbing (host/port flags,
 /// model argument, container wrapping in `finish`); only the binary
-/// name, health path, metrics parser, and the engine-specific argv
-/// shape differ. Each adapter is a thin struct delegating to the
+/// name, health path, and the engine-specific argv shape differ.
+/// Each adapter is a thin struct delegating to the
 /// `build_*_args` free function for its Engine (see `docs/NOTES.md`
 /// M5 for the verified upstream flags behind each shape).
 #[derive(Debug, Clone, Copy)]
@@ -571,7 +508,6 @@ pub struct EngineSpec {
     /// single source behind `managed_flags()` screening.
     owned_flags: &'static [&'static str],
     build_args: fn(&LaunchRequest, &str) -> Result<Vec<String>, RuntimeError>,
-    parse_metrics: fn(&str) -> Option<f64>,
 }
 
 impl EngineAdapter for EngineSpec {
@@ -607,22 +543,6 @@ impl EngineAdapter for EngineSpec {
         let args = dedupe_owned_flags_last_wins(&args, managed);
         finish(self.binary, args, req)
     }
-
-    fn parse_metrics(&self, sample: &str) -> Option<f64> {
-        (self.parse_metrics)(sample)
-    }
-}
-
-fn no_metrics(_sample: &str) -> Option<f64> {
-    None
-}
-
-fn libosmos_metrics(sample: &str) -> Option<f64> {
-    throughput_ratio(
-        sample,
-        "vllm:request_generation_tokens_sum",
-        "vllm:request_decode_time_seconds_sum",
-    )
 }
 
 /// `libosmos`: `osmos-api --config <pack> --host --port --ctx`.
@@ -783,7 +703,6 @@ pub const fn libosmos_adapter() -> LibosmosAdapter {
         models_verified: false,
         owned_flags: LIBOSMOS_MANAGED_FLAGS,
         build_args: build_libosmos_args,
-        parse_metrics: libosmos_metrics,
     }
 }
 
@@ -797,7 +716,6 @@ pub const fn project_maya_adapter() -> ProjectMayaAdapter {
         models_verified: false,
         owned_flags: PROJECT_MAYA_MANAGED_FLAGS,
         build_args: build_project_maya_args,
-        parse_metrics: no_metrics,
     }
 }
 
@@ -811,7 +729,6 @@ pub const fn gufo_adapter() -> GufoAdapter {
         models_verified: true,
         owned_flags: GUFO_MANAGED_FLAGS,
         build_args: build_gufo_args,
-        parse_metrics: llamacpp_throughput,
     }
 }
 
@@ -825,7 +742,6 @@ pub const fn crucible_adapter() -> CrucibleAdapter {
         models_verified: false,
         owned_flags: CRUCIBLE_MANAGED_FLAGS,
         build_args: build_crucible_args,
-        parse_metrics: no_metrics,
     }
 }
 
@@ -839,7 +755,6 @@ pub const fn llama_cpp_adapter() -> LlamaCppAdapter {
         models_verified: true,
         owned_flags: LLAMA_CPP_MANAGED_FLAGS,
         build_args: build_llama_cpp_args,
-        parse_metrics: llamacpp_throughput,
     }
 }
 
@@ -1522,34 +1437,6 @@ mod tests {
         // No duplicates: argv unchanged.
         let clean = strings(&["serve", "--host", "127.0.0.1", "--port", "8080"]);
         assert_eq!(dedupe_owned_flags_last_wins(&clean, managed), clean);
-    }
-
-    #[test]
-    fn parse_metrics_uses_verified_prometheus_formats() {
-        let llama_sample = "# TYPE llamacpp:predicted_tokens_seconds gauge\n\
-            llamacpp:predicted_tokens_seconds 42.5\n";
-        assert_eq!(llama_cpp_adapter().parse_metrics(llama_sample), Some(42.5));
-        assert_eq!(gufo_adapter().parse_metrics(llama_sample), Some(42.5));
-
-        let llama_ratio = "llamacpp:tokens_predicted_total 1000\n\
-            llamacpp:tokens_predicted_seconds_total 20\n";
-        assert_eq!(llama_cpp_adapter().parse_metrics(llama_ratio), Some(50.0));
-
-        let libosmos_sample = "vllm:request_generation_tokens_sum{model_name=\"m\"} 900\n\
-            vllm:request_decode_time_seconds_sum{model_name=\"m\"} 30.000000\n";
-        assert_eq!(
-            libosmos_adapter().parse_metrics(libosmos_sample),
-            Some(30.0)
-        );
-
-        // No verified /metrics format upstream for these two engines.
-        assert_eq!(project_maya_adapter().parse_metrics(llama_sample), None);
-        assert_eq!(crucible_adapter().parse_metrics(llama_sample), None);
-        assert_eq!(llama_cpp_adapter().parse_metrics("not metrics"), None);
-        assert_eq!(
-            llama_cpp_adapter().parse_metrics("llamacpp:predicted_tokens_seconds NaN\n"),
-            None
-        );
     }
 
     #[test]

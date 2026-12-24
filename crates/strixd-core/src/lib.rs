@@ -1910,7 +1910,7 @@ impl SlotState {
 
 /// A live, supervised `Engine` process or container serving a loaded
 /// `Recipe`. Timestamps are Unix epoch milliseconds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
     pub id: String,
     pub recipe_id: String,
@@ -1932,6 +1932,21 @@ pub struct Slot {
     /// `docs/NOTES.md`, S-05).
     #[serde(default, skip_serializing_if = "is_false")]
     pub stalled: bool,
+    /// Cumulative completed inference requests served by this
+    /// Slot process (S-37 live counters; scheduler-owned,
+    /// serde-additive, skipped at zero).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub requests_served: u64,
+    /// Cumulative failed inference requests served by this Slot
+    /// process (S-37 live counters).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub requests_failed: u64,
+    /// Last observed time-to-first-token in ms (S-37 live
+    /// counters, CLI bench TTFT definition: first complete SSE
+    /// line carrying content delta). `None` until a request
+    /// streams successfully.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ttft_ms: Option<f64>,
 }
 
 /// `false` predicate for `skip_serializing_if` on additive bool
@@ -2591,6 +2606,9 @@ revision = "art/1.0"
             pid: None,
             last_used_at_unix_ms: 1_700_000_000_000,
             stalled: false,
+            requests_served: 0,
+            requests_failed: 0,
+            last_ttft_ms: None,
         };
         assert!(slot.transition(SlotState::Running, false).is_err());
         assert_eq!(slot.state, SlotState::Pending);
@@ -3599,10 +3617,12 @@ sha256 = "{sha}"
             pid: Some(4242),
             last_used_at_unix_ms: 1_700_000_000_000,
             stalled: false,
+            requests_served: 0,
+            requests_failed: 0,
+            last_ttft_ms: None,
         };
         assert!(slot.validate().is_ok());
-        // S-05 additive serde: absent `stalled` defaults false and
-        // healthy slots serialize byte-identically (key skipped).
+        // S-05 additive serde (also covers the S-37 counter skips).
         let healthy = serde_json::to_string(&slot).expect("slot json");
         assert!(!healthy.contains("stalled"), "healthy json: {healthy}");
         let mut stalled_slot = slot.clone();
@@ -3679,7 +3699,7 @@ sha256 = "{sha}"
         for priority in [256, -1] {
             bad = assignment.clone();
             bad.priority = Some(priority);
-            assert!(bad.validate().is_err(), "priority {priority} rejected");
+            assert!(bad.validate().is_err(), "{priority} rejected");
         }
         bad = assignment.clone();
         bad.tune_ref = Some("Bad Tune".to_string());
@@ -3687,7 +3707,10 @@ sha256 = "{sha}"
         bad = assignment.clone();
         bad.tune_ref = Some("-leading-dash".to_string());
         assert!(bad.validate().is_err());
+    }
 
+    #[test]
+    fn api_key_validate() {
         let mut api_key = ApiKeyConfig {
             id: "laptop".to_string(),
             label: "Laptop".to_string(),

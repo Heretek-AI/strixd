@@ -42,7 +42,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    6
+    7
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -200,6 +200,27 @@ pub struct BenchmarkRecord {
     pub created_at: i64,
     pub notes: Option<String>,
     pub report_json: Option<String>,
+    /// Classified outcome (S-37, migration 0007): `ok`,
+    /// `failed`, `oom`, `hang`, `skipped-contended`, or
+    /// `unknown` (pre-S-37 rows).
+    pub outcome: String,
+    /// Token figures came from the chars/4 heuristic (S-37);
+    /// flagged in the row, not only in `report_json`.
+    pub heuristic: bool,
+    /// Workload block JSON (S-37): kind, prompt/gen tokens,
+    /// depth, sampler, concurrency, reps, per-rep raw + medians.
+    pub workload_json: Option<String>,
+    /// Host snapshot JSON (S-37): kernel, `ROCm` version,
+    /// total memory, exclusivity, concurrent users.
+    pub host_json: Option<String>,
+    pub engine_digest: Option<String>,
+    pub engine_build: Option<String>,
+    pub lane: Option<String>,
+    pub device: Option<String>,
+    pub argv_hash: Option<String>,
+    /// Identity-only bench cell key (S-37, Hal0 `cell_key`):
+    /// workload+engine+lane identity, host excluded.
+    pub cell_key: Option<String>,
 }
 
 /// Default audit retention age bound at boot (S-12): rows older
@@ -1619,8 +1640,10 @@ impl Store {
         sqlx::query(
             "INSERT INTO benchmarks (id, recipe_id, route, engine, ttft_ms, \
              prefill_tok_s, decode_tok_s, peak_gtt_bytes, peak_vram_bytes, \
-             created_at, notes, report_json) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_at, notes, report_json, outcome, heuristic, \
+             workload_json, host_json, engine_digest, engine_build, lane, \
+             device, argv_hash, cell_key) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.recipe_id)
@@ -1634,6 +1657,16 @@ impl Store {
         .bind(record.created_at)
         .bind(&record.notes)
         .bind(&record.report_json)
+        .bind(&record.outcome)
+        .bind(record.heuristic)
+        .bind(&record.workload_json)
+        .bind(&record.host_json)
+        .bind(&record.engine_digest)
+        .bind(&record.engine_build)
+        .bind(&record.lane)
+        .bind(&record.device)
+        .bind(&record.argv_hash)
+        .bind(&record.cell_key)
         .execute(&self.pool)
         .await?;
         Ok(record.clone())
@@ -1644,7 +1677,9 @@ impl Store {
         let record = sqlx::query_as::<_, BenchmarkRecord>(
             "SELECT id, recipe_id, route, engine, ttft_ms, prefill_tok_s, \
              decode_tok_s, peak_gtt_bytes, peak_vram_bytes, created_at, \
-             notes, report_json FROM benchmarks WHERE id = ?",
+             notes, report_json, outcome, heuristic, workload_json, \
+             host_json, engine_digest, engine_build, lane, device, \
+             argv_hash, cell_key FROM benchmarks WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1657,7 +1692,9 @@ impl Store {
         let records = sqlx::query_as::<_, BenchmarkRecord>(
             "SELECT id, recipe_id, route, engine, ttft_ms, prefill_tok_s, \
              decode_tok_s, peak_gtt_bytes, peak_vram_bytes, created_at, \
-             notes, report_json FROM benchmarks \
+             notes, report_json, outcome, heuristic, workload_json, \
+             host_json, engine_digest, engine_build, lane, device, \
+             argv_hash, cell_key FROM benchmarks \
              ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -1672,7 +1709,10 @@ impl Store {
             "UPDATE benchmarks SET recipe_id = ?, route = ?, engine = ?, \
              ttft_ms = ?, prefill_tok_s = ?, decode_tok_s = ?, \
              peak_gtt_bytes = ?, peak_vram_bytes = ?, created_at = ?, \
-             notes = ?, report_json = ? WHERE id = ?",
+             notes = ?, report_json = ?, outcome = ?, heuristic = ?, \
+             workload_json = ?, host_json = ?, engine_digest = ?, \
+             engine_build = ?, lane = ?, device = ?, argv_hash = ?, \
+             cell_key = ? WHERE id = ?",
         )
         .bind(&record.recipe_id)
         .bind(&record.route)
@@ -1685,6 +1725,16 @@ impl Store {
         .bind(record.created_at)
         .bind(&record.notes)
         .bind(&record.report_json)
+        .bind(&record.outcome)
+        .bind(record.heuristic)
+        .bind(&record.workload_json)
+        .bind(&record.host_json)
+        .bind(&record.engine_digest)
+        .bind(&record.engine_build)
+        .bind(&record.lane)
+        .bind(&record.device)
+        .bind(&record.argv_hash)
+        .bind(&record.cell_key)
         .bind(&record.id)
         .execute(&self.pool)
         .await?;
@@ -1821,7 +1871,19 @@ fn is_memory_url(url: &str) -> bool {
     })
 }
 
+pub const BENCHMARK_OUTCOMES: [&str; 6] = [
+    "ok",
+    "failed",
+    "oom",
+    "hang",
+    "skipped-contended",
+    "unknown",
+];
+
 fn validate_benchmark_measurements(record: &BenchmarkRecord) -> Result<(), StoreError> {
+    if !BENCHMARK_OUTCOMES.contains(&record.outcome.as_str()) {
+        return Err(StoreError::InvalidBenchmarkMeasurement("outcome"));
+    }
     for (field, value) in [
         ("ttft_ms", record.ttft_ms),
         ("prefill_tok_s", record.prefill_tok_s),
@@ -1955,14 +2017,24 @@ mod tests {
             created_at: 1_700_000_000_000,
             notes: Some("first run".to_string()),
             report_json: Some(r#"{"ttft_ms":125.5}"#.to_string()),
+            outcome: "ok".to_string(),
+            heuristic: false,
+            workload_json: None,
+            host_json: None,
+            engine_digest: None,
+            engine_build: None,
+            lane: None,
+            device: None,
+            argv_hash: None,
+            cell_key: None,
         }
     }
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0006 (api key scopes, S-40) is the latest
+        // Migration 0007 (benchmark provenance, S-37) is the latest
         // embedded migration.
-        assert_eq!(schema_version(), 6);
+        assert_eq!(schema_version(), 7);
     }
 
     #[test]
@@ -2290,6 +2362,11 @@ mod tests {
         let mut updated = benchmark;
         updated.notes = Some("second run".to_string());
         updated.decode_tok_s = Some(43.5);
+        // S-37 provenance fields round-trip verbatim.
+        updated.outcome = "skipped-contended".to_string();
+        updated.heuristic = true;
+        updated.workload_json = Some(r#"{"kind":"chat-stream","reps":3}"#.to_string());
+        updated.cell_key = Some("cell-abc".to_string());
         assert!(
             store
                 .update_benchmark(&updated)
@@ -2313,6 +2390,29 @@ mod tests {
             store.get_benchmark("bench-1").await.expect("get deleted"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn benchmark_outcome_allowlist_enforced() {
+        // S-37: only classified outcomes persist; anything else
+        // is rejected before reaching the store.
+        let store = Store::connect_memory().await.expect("memory store");
+        let mut bad = sample_benchmark();
+        bad.id = "bench-bad".to_string();
+        bad.outcome = "passed-ish".to_string();
+        assert!(
+            store.insert_benchmark(&bad).await.is_err(),
+            "unclassified outcome must be refused"
+        );
+        for ok in BENCHMARK_OUTCOMES {
+            let mut good = sample_benchmark();
+            good.id = format!("bench-{ok}");
+            good.outcome = ok.to_string();
+            store
+                .insert_benchmark(&good)
+                .await
+                .unwrap_or_else(|e| panic!("outcome {ok} must persist: {e}"));
+        }
     }
 
     #[tokio::test]

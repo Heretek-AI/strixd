@@ -1573,6 +1573,9 @@ impl SlotScheduler {
             pid: None,
             last_used_at_unix_ms: now_ms,
             stalled: false,
+            requests_served: 0,
+            requests_failed: 0,
+            last_ttft_ms: None,
         };
         provisional.validate().map_err(|error| {
             RuntimeError::InvalidLaunch(format!("invalid slot {slot_id}: {error}"))
@@ -2352,6 +2355,40 @@ impl SlotScheduler {
         {
             Some(managed) => {
                 managed.users = managed.users.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records one completed inference request's outcome on the
+    /// live `Slot` (S-37 live counters): success increments
+    /// `requests_served`, failure `requests_failed`; `ttft_ms`
+    /// (when measured) becomes the last-TTFT stamp. Returns
+    /// `false` for unknown slots (already evicted/unloaded).
+    pub fn record_request_outcome(
+        &mut self,
+        slot_id: &str,
+        success: bool,
+        ttft_ms: Option<f64>,
+    ) -> bool {
+        match self
+            .slots
+            .iter_mut()
+            .find(|managed| managed.slot.id == slot_id)
+        {
+            Some(managed) => {
+                if success {
+                    managed.slot.requests_served = managed.slot.requests_served.saturating_add(1);
+                } else {
+                    managed.slot.requests_failed = managed.slot.requests_failed.saturating_add(1);
+                }
+                if let Some(ttft) = ttft_ms
+                    && ttft.is_finite()
+                    && ttft >= 0.0
+                {
+                    managed.slot.last_ttft_ms = Some(ttft);
+                }
                 true
             }
             None => false,
@@ -3709,6 +3746,9 @@ mod tests {
                 pid: None,
                 last_used_at_unix_ms: 0,
                 stalled: false,
+                requests_served: 0,
+                requests_failed: 0,
+                last_ttft_ms: None,
             };
             assert!(
                 !SlotScheduler::is_ready_for_dispatch(&slot),
@@ -3727,6 +3767,9 @@ mod tests {
                 pid: None,
                 last_used_at_unix_ms: 0,
                 stalled: false,
+                requests_served: 0,
+                requests_failed: 0,
+                last_ttft_ms: None,
             }
         };
         assert!(SlotScheduler::is_ready_for_dispatch(&running));
@@ -4488,6 +4531,9 @@ mod tests {
                 pid: None,
                 last_used_at_unix_ms: 500,
                 stalled: false,
+                requests_served: 0,
+                requests_failed: 0,
+                last_ttft_ms: None,
             },
             tune: tune(),
             priority: DEFAULT_SLOT_PRIORITY,
@@ -7323,6 +7369,27 @@ mod tests {
             ids.iter().any(|id| id == "fresh"),
             "fresh survives: {ids:?}"
         );
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn request_outcome_counters_stamp_slot_view() {
+        // S-37: completed requests increment served/failed and
+        // stamp last TTFT on the live slot view; unknown slots
+        // report false.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        load_ok(&mut scheduler, "a", 10.0, 1000, port).await;
+        assert!(scheduler.record_request_outcome("a", true, Some(12.5)));
+        assert!(scheduler.record_request_outcome("a", true, None));
+        assert!(scheduler.record_request_outcome("a", false, None));
+        assert!(!scheduler.record_request_outcome("ghost", true, None));
+        let slots = scheduler.list_slots();
+        let slot = slots.iter().find(|s| s.id == "a").expect("slot a");
+        assert_eq!(slot.requests_served, 2);
+        assert_eq!(slot.requests_failed, 1);
+        assert_eq!(slot.last_ttft_ms, Some(12.5));
         unload_all(&mut scheduler).await;
         server.abort();
     }

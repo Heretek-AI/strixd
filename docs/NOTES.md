@@ -5034,3 +5034,46 @@ Commands run locally (trimmed):
   subscribe-first dedup, gap synthesis, stale cursor, filters,
   frame formats) and an events end-to-end test (epoch-first,
   exact replay, typed live frame, epoch-mismatch reset).
+
+## S-37 (#59) — benchmark identity/outcome/provenance (+ S-57 slot DTO)
+
+- Schema (migration 0007, schema v7; release-policy floor pin
+  bumped in step): benchmarks gain `outcome`
+  (`ok|failed|oom|hang|skipped-contended|unknown`, validated at
+  store + API edges), `heuristic` flag in the row itself (not
+  only `report_json`), `workload_json` (kind, prompt/gen tokens,
+  depth, sampler, concurrency, reps, per-rep raw TTFT and
+  medians), `host_json` (kernel, `ROCm` version, total memory,
+  exclusivity, concurrent users), `engine_digest`,
+  `engine_build`, `lane`, `device`, `argv_hash`, and an
+  identity-only `cell_key` (sha256 over engine|digest|lane|
+  workload — host deliberately excluded, Hal0 `cell_key`
+  precedent). Pre-S-37 rows keep NULLs/`unknown`.
+- CLI bench: `--reps N` runs N streaming repetitions and posts
+  medians; peak GTT/VRAM are sampled from sysfs telemetry
+  during each rep (maxima merged); contended runs (other slots
+  serving, checked via `/api/v1/slots` users) record
+  `skipped-contended` and print a warning — recorded, never
+  posted as measurement evidence; failures classify `failed`.
+  Token figures stay chars/4-estimated but are now flagged
+  `heuristic=true` on the row.
+- Gate-report rows carry outcome from `result`, digest/build
+  from the gated artifact, and metrics/hardware as
+  workload/host JSON, with the same cell keying.
+- Live slot counters (S-57 DTO slice): `Slot` gains serde-
+  additive `requests_served`, `requests_failed`, `last_ttft_ms`;
+  the scheduler stamps them via `record_request_outcome`
+  (worker `RecordOutcome` command, fired by the dispatch
+  outcome recorder on stream completion/error/cancel — success
+  records TTFT from first content chunk). `GET /api/v1/slots`
+  enriches each entry with `users` (in-use count; `null` =
+  degraded/unknown from backends that cannot answer, never a
+  fabricated zero). The full snapshot-join DTO (store record,
+  log-ring length) remains future work.
+- `parse_metrics` deleted (trait method, fn-pointer plumbing,
+  Prometheus parsers, and their test): no engine exposes a
+  verified `/metrics` endpoint we scrape, bench throughput is
+  measured from timed streams, and dead-code policy applies.
+  Reintroduce only alongside a real scrape consumer.
+- Deferred to S-38: gate-side refusal of non-`ok`/stale/
+  digest-mismatched evidence at promotion time.
