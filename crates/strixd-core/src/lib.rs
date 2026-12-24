@@ -77,7 +77,7 @@ pub fn now_rfc3339_utc() -> String {
 }
 
 /// Canonical upstream inference runtime supervised by `strixd`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Engine {
     Libosmos,
@@ -728,7 +728,7 @@ impl RunnerManifest {
 }
 
 /// Which half of the `Tier Store` a `Recipe` artifact lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactTier {
     ModelDir,
@@ -736,7 +736,7 @@ pub enum ArtifactTier {
 }
 
 /// One weights, overlay, drafter, encoder, or offload artifact of a `Recipe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeArtifact {
     pub kind: String,
@@ -745,11 +745,12 @@ pub struct RecipeArtifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = "^[0-9a-fA-F]{64}$"))]
     pub sha256: Option<String>,
 }
 
 /// Optional overlay, drafter, or vision encoder component of a `Recipe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeComponent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -758,6 +759,7 @@ pub struct RecipeComponent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = "^[0-9a-fA-F]{64}$"))]
     pub sha256: Option<String>,
 }
 
@@ -790,7 +792,9 @@ impl RecipeComponent {
 /// Provenance of a `Recipe`'s `estimated_ram_gib` footprint:
 /// measured on hardware, vendor-declared, or estimated (the default
 /// when absent).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FootprintSource {
     Measured,
@@ -852,7 +856,7 @@ fn is_valid_measured_on(value: &str) -> bool {
 }
 
 /// Expected unified-RAM footprint of a `Recipe`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeMemory {
     pub estimated_ram_gib: f64,
@@ -1139,6 +1143,36 @@ fn reject_tune_keys_at_recipe_top_level(context: &str, keys: &[&str]) -> Result<
     Ok(())
 }
 
+/// The generated `strixd.recipe.v2` JSON Schema (S-39):
+/// schemars output for [`Recipe`] stamped with the canonical
+/// `$id`/`title`. Single source of truth — the
+/// `generate-recipe-schema` binary prints it, the committed
+/// copy lives at `crates/strixd-core/schemas/recipe.schema.json`
+/// (mirrored to `strixd-recipes`), and tests assert all three
+/// agree byte-for-byte.
+#[must_use]
+pub fn recipe_json_schema() -> serde_json::Value {
+    let schema = schemars::schema_for!(Recipe);
+    let mut value = serde_json::to_value(&schema).expect("recipe schema serializes to JSON value");
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert(
+            "$id".to_string(),
+            serde_json::Value::String(RECIPE_SCHEMA.to_string()),
+        );
+        map.insert(
+            "title".to_string(),
+            serde_json::Value::String(format!("{RECIPE_SCHEMA} Recipe")),
+        );
+    }
+    value
+}
+
+/// `#[schemars(schema_with)]` for `Recipe::schema`: the schema
+/// id is a literal const in the generated JSON Schema (S-39).
+fn recipe_schema_const(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "const": RECIPE_SCHEMA })
+}
+
 /// Declarative model definition binding weights to an `Engine`
 /// (`strixd.recipe.v2`, S-26 slim break).
 ///
@@ -1147,16 +1181,20 @@ fn reject_tune_keys_at_recipe_top_level(context: &str, keys: &[&str]) -> Result<
 /// `memory` footprint provenance. How it runs (`context_length`,
 /// launch flags, toggles) lives on a `Tune` bound by an
 /// `Assignment` (ADR-0005 Q2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[schemars(schema_with = "recipe_schema_const")]
     pub schema: String,
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$"))]
     pub id: String,
+    #[schemars(length(min = 1))]
     pub name: String,
     pub engine: Engine,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = "^[0-9a-fA-F]{64}$"))]
     pub sha256: Option<String>,
     pub memory: RecipeMemory,
     pub artifacts: Vec<RecipeArtifact>,
@@ -2400,6 +2438,20 @@ impl ApiKeyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_recipe_schema_matches_committed_copy() {
+        // S-39: the committed schema is generator output,
+        // byte-for-byte (regenerate with
+        // `cargo run -p strixd-core --bin generate-recipe-schema`
+        // and mirror to strixd-recipes when it changes).
+        let committed = include_str!("../schemas/recipe.schema.json");
+        let generated = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&recipe_json_schema()).expect("schema serializes")
+        );
+        assert_eq!(generated, committed);
+    }
 
     const VALID_CONFIG_TOML: &str = r#"
 bind_addr = "127.0.0.1:9090"

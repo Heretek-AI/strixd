@@ -1,0 +1,221 @@
+{
+  "$defs": {
+    "ArtifactTier": {
+      "description": "Which half of the `Tier Store` a `Recipe` artifact lives in.",
+      "enum": [
+        "model_dir",
+        "nvme_tier_dir"
+      ],
+      "type": "string"
+    },
+    "Engine": {
+      "description": "Canonical upstream inference runtime supervised by `strixd`.",
+      "enum": [
+        "libosmos",
+        "project-maya",
+        "gufo",
+        "crucible-strix-halo",
+        "llama-cpp"
+      ],
+      "type": "string"
+    },
+    "FootprintSource": {
+      "description": "Provenance of a `Recipe`'s `estimated_ram_gib` footprint:\nmeasured on hardware, vendor-declared, or estimated (the default\nwhen absent).",
+      "enum": [
+        "measured",
+        "vendor",
+        "estimated"
+      ],
+      "type": "string"
+    },
+    "RecipeArtifact": {
+      "additionalProperties": false,
+      "description": "One weights, overlay, drafter, encoder, or offload artifact of a `Recipe`.",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/ArtifactTier"
+        }
+      },
+      "required": [
+        "kind",
+        "tier",
+        "source"
+      ],
+      "type": "object"
+    },
+    "RecipeComponent": {
+      "additionalProperties": false,
+      "description": "Optional overlay, drafter, or vision encoder component of a `Recipe`.",
+      "properties": {
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactTier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "RecipeMemory": {
+      "additionalProperties": false,
+      "description": "Expected unified-RAM footprint of a `Recipe`.",
+      "properties": {
+        "context_assumption": {
+          "description": "Optional context length in tokens the `estimated_ram_gib`\nfootprint was budgeted at (KV headroom included). Advisory\nonly: never clamps `context_length`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "estimated_ram_gib": {
+          "format": "double",
+          "type": "number"
+        },
+        "measured_on": {
+          "description": "ISO calendar date (`YYYY-MM-DD`) the footprint was measured\nat. Required when `source` is `measured`; validated whenever\npresent. A valid date alongside a non-`measured` source is\nallowed (mirroring the sibling validator).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_host_ram_gib": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/FootprintSource",
+          "default": "estimated",
+          "description": "Provenance of `estimated_ram_gib`; `estimated` when absent."
+        }
+      },
+      "required": [
+        "estimated_ram_gib",
+        "min_host_ram_gib"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "strixd.recipe.v2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Declarative model definition binding weights to an `Engine`\n(`strixd.recipe.v2`, S-26 slim break).\n\nA slim `Recipe` carries file facts only: identity, `engine`,\nwhich bytes (`revision`/`sha256`/`artifacts`/components), and\n`memory` footprint provenance. How it runs (`context_length`,\nlaunch flags, toggles) lives on a `Tune` bound by an\n`Assignment` (ADR-0005 Q2).",
+  "properties": {
+    "artifacts": {
+      "items": {
+        "$ref": "#/$defs/RecipeArtifact"
+      },
+      "type": "array"
+    },
+    "drafter": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecipeComponent"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "engine": {
+      "$ref": "#/$defs/Engine"
+    },
+    "id": {
+      "pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$",
+      "type": "string"
+    },
+    "memory": {
+      "$ref": "#/$defs/RecipeMemory"
+    },
+    "name": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "overlays": {
+      "items": {
+        "$ref": "#/$defs/RecipeComponent"
+      },
+      "type": "array"
+    },
+    "revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema": {
+      "const": "strixd.recipe.v2"
+    },
+    "sha256": {
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "vision": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecipeComponent"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "name",
+    "engine",
+    "memory",
+    "artifacts"
+  ],
+  "title": "strixd.recipe.v2 Recipe",
+  "type": "object"
+}
