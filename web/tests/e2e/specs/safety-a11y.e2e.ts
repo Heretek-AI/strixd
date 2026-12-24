@@ -7,6 +7,7 @@ import {
   type MockApiOverrides,
 } from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
+import { openNavView } from "../helpers/nav";
 
 // S-23 (issue #48): keyboard focus ring, reduced-motion kill,
 // skeleton CLS reservation, and inline second-click confirms.
@@ -90,10 +91,10 @@ function longLogLines(): string[] {
   return Array.from({ length: 60 }, (_, index) => `log line ${index + 1}`);
 }
 
-/// Open a view via its (visible) nav link — desktop aside or
-/// mobile bar, whichever the viewport renders.
+/// Open a view via its nav entry — desktop aside, phone bottom
+/// bar primary, or phone More drawer (S-52), whichever applies.
 async function openView(page: Page, name: string): Promise<void> {
-  await page.getByRole("link", { name, exact: true }).filter({ visible: true }).click();
+  await openNavView(page, name);
 }
 
 function armedDownloadButton(page: Page) {
@@ -153,10 +154,7 @@ test("keyboard walk shows a visible focus outline on Dashboard controls and form
   expect(unloadOutline.style).toBe("solid");
   expect(unloadOutline.width).toBe("2px");
 
-  await page
-    .getByRole("link", { name: "Routes & API", exact: true })
-    .filter({ visible: true })
-    .click();
+  await openNavView(page, "Routes & API");
   await expect(page.getByPlaceholder("fast-chat")).toBeVisible();
   await tabUntil(page, (info) => info.placeholder === "fast-chat");
   const inputOutline = await activeElementOutline(page);
@@ -502,10 +500,7 @@ test("Clear token confirm: Cancel keeps the stored token, confirm clears it", as
     localStorage.setItem("strixd-token", "test-token");
   });
   await page.goto("/");
-  await page
-    .getByRole("link", { name: "Routes & API", exact: true })
-    .filter({ visible: true })
-    .click();
+  await openNavView(page, "Routes & API");
   await expect(page.getByText("A bearer token is stored in this browser.")).toBeVisible();
 
   await page.getByRole("button", { name: "Clear token", exact: true }).click();
@@ -526,10 +521,7 @@ test("Clear token confirm: Cancel keeps the stored token, confirm clears it", as
 
 test("route-create and download-create submits arm before firing", async ({ page, mockApi }) => {
   await page.goto("/");
-  await page
-    .getByRole("link", { name: "Routes & API", exact: true })
-    .filter({ visible: true })
-    .click();
+  await openNavView(page, "Routes & API");
   await expect(page.getByPlaceholder("fast-chat")).toBeVisible();
 
   await page.getByPlaceholder("fast-chat").fill("fast2");
