@@ -1964,7 +1964,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { bind } => run_serve(bind.as_deref()).await?,
-        Command::Doctor { json, write_report, fix } => run_doctor(json, write_report, fix).await?,
+        Command::Doctor {
+            json,
+            write_report,
+            fix,
+        } => run_doctor(json, write_report, fix).await?,
         Command::VerifyChannel {
             manifest,
             bundle,
