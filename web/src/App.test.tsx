@@ -8,6 +8,7 @@ import {
   type PromptRecord,
   type RunnerEntry,
   type Slot,
+  unpackRecipes,
 } from "./api";
 import { summarizeBenchmark, validateGateReportPayload } from "./lib/benchmark";
 import { buildSystemMessage, exportChatJson, exportChatMarkdown } from "./lib/chatStream";
@@ -26,6 +27,29 @@ import {
 import { SseDeltaParser } from "./lib/sse";
 import { estimateTokens, isValidToken } from "./lib/token";
 import { formatMemoryGiB } from "./views/DashboardView";
+
+describe("unpackRecipes (S-60 kits envelope)", () => {
+  const recipe = {
+    schema: "strixd.recipe.v2",
+    id: "llama-cpp/x",
+    name: "X",
+    engine: "llama-cpp",
+    memory: { estimated_ram_gib: 1, min_host_ram_gib: 32 },
+    artifacts: [],
+  } as never;
+
+  test("bare array (pre-kits gateway) yields empty kits", () => {
+    expect(unpackRecipes([recipe])).toEqual({ recipes: [recipe], kits: [] });
+  });
+
+  test("envelope yields recipes and kits", () => {
+    const kits = [{ min_ram_gb: 32, recipes: ["llama-cpp/x"], eligible: ["llama-cpp/x"] }];
+    expect(unpackRecipes({ recipes: [recipe], kits })).toEqual({
+      recipes: [recipe],
+      kits,
+    });
+  });
+});
 
 describe("isValidToken", () => {
   test("accepts printable ASCII tokens, rejects whitespace/control/oversize", () => {

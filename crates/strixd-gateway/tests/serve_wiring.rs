@@ -514,6 +514,7 @@ fn fake_backend_with_watchdog_interval(
         test_resolver(),
         std::time::Duration::ZERO,
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
     )
 }
 
@@ -2195,6 +2196,7 @@ fn gated_backend(
         test_resolver(),
         std::time::Duration::ZERO,
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
     ))
 }
 

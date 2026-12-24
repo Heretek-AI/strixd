@@ -5386,3 +5386,25 @@ Commands run locally (trimmed):
 - Tests: core envelope math (incl. the 262144-on-small-envelope
   acceptance fixture), scheduler assess_context + assessment
   advisory, sysfs constructor. Workspace gates green.
+
+## S-60 (#13) — first-run kits (catalog + gateway + web)
+
+- Core: `CatalogKit { min_ram_gb, recipes, eligible }` on
+  `RecipeCatalog.kits` (additive; absent parses empty for
+  pre-kits catalogs). `validate()` re-checks builder
+  invariants: strictly ascending floors, every listed id
+  exists, every member's `min_host_ram_gib` ≤ its tier floor.
+- Gateway: `SlotBackend::kits()` (default empty) +
+  `SchedulerBackend::with_tune_resolver_and_kits` (existing
+  constructors delegate with empty kits);
+  `GET /api/v1/recipes` wraps as `{recipes, kits}` only when
+  kits exist — bare-array shape preserved otherwise.
+- CLI: boot threads `catalog.kits` into the backend;
+  `run_serve` bind migration extracted to
+  `bind_unbound_at_boot` (complexity budget).
+- Web: `RecipesResponse`/`CatalogKit` types + `unpackRecipes`
+  normalizer; ModelsView renders a "First-run kits" section
+  (per-tier curated picks + eligible counts) above the recipe
+  grid when kits are present.
+- Builder side lands in strixd-recipes (kits derived from
+  distinct min_host_ram_gib floors; curated 32 GiB members).

@@ -7,6 +7,7 @@ import {
   getDownloads,
   getRecipes,
   type Recipe,
+  unpackRecipes,
 } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatBytes, hasActiveDownloads, percentUsed, shortDigest } from "../lib/format";
@@ -59,6 +60,10 @@ export function ModelsView() {
     },
   });
 
+  const unpacked = recipesQuery.data !== undefined ? unpackRecipes(recipesQuery.data) : undefined;
+  const recipes = unpacked?.recipes;
+  const kits = unpacked?.kits ?? [];
+
   return (
     <section aria-label="Models and Recipes">
       <h2 className="text-xl font-semibold">Models &amp; Recipes</h2>
@@ -74,7 +79,7 @@ export function ModelsView() {
           <QueryError error={recipesQuery.error} onRetry={() => recipesQuery.refetch()} />
         </div>
       ) : null}
-      {recipesQuery.data !== undefined && recipesQuery.data.length === 0 ? (
+      {recipes?.length === 0 ? (
         <EmptyState
           title="No Recipes are available yet."
           detail="Recipes appear here when the gateway catalog has entries; the download form below adds artifacts to the Tier Store."
@@ -82,8 +87,24 @@ export function ModelsView() {
         />
       ) : null}
 
+      {kits.length > 0 ? (
+        <section className="mt-6 grid gap-3" aria-label="First-run kits">
+          {kits.map((kit) => (
+            <article key={kit.min_ram_gb} className="rounded-lg border border-line bg-surface p-4">
+              <h3 className="font-medium text-fg">{kit.min_ram_gb} GiB kit</h3>
+              <p className="mt-1 text-sm text-mute">
+                {kit.recipes.length > 0
+                  ? `Curated first-run picks: ${kit.recipes.join(", ")}.`
+                  : "No curated picks at this tier yet."}{" "}
+                {kit.eligible.length} eligible on a {kit.min_ram_gb} GiB host.
+              </p>
+            </article>
+          ))}
+        </section>
+      ) : null}
+
       <div className="mt-6 grid gap-4 md:grid-cols-2">
-        {recipesQuery.data?.map((recipe) => (
+        {recipes?.map((recipe) => (
           <article key={recipe.id} className="rounded-lg border border-line bg-surface p-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="font-medium text-fg">{recipe.name}</h3>
@@ -150,7 +171,7 @@ export function ModelsView() {
       </ul>
 
       <DownloadCreateForm
-        recipes={recipesQuery.data ?? []}
+        recipes={recipes ?? []}
         onCreated={async () => {
           await queryClient.invalidateQueries({ queryKey: ["downloads"] });
         }}

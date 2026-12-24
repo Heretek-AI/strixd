@@ -295,6 +295,12 @@ pub trait SlotBackend: Send + Sync {
         Box::pin(async move { Vec::new() })
     }
 
+    /// First-run kits from the catalog (S-60), tiers ascending.
+    /// Default: empty (no catalog).
+    fn kits(&self) -> BackendFuture<Vec<strixd_core::CatalogKit>> {
+        Box::pin(async move { Vec::new() })
+    }
+
     /// Registers a runtime-created `Route` so later proxy requests
     /// can resolve it. Resolves once the route is ENQUEUED to the
     /// backend worker (finding 15: callers confirming before
@@ -403,6 +409,9 @@ pub struct SchedulerBackend {
     /// Recipe snapshot (id-sorted) for the management API; the
     /// worker owns the lookup map used for loading.
     recipes_snapshot: Vec<Recipe>,
+    /// First-run kits from the catalog (S-60); empty for
+    /// backends constructed without a catalog.
+    kits_snapshot: Vec<strixd_core::CatalogKit>,
     /// Configured execution mode every worker launch uses.
     mode: ExecutionMode,
     /// Configured default `Channel` for `Runner` selection,
@@ -779,6 +788,7 @@ impl SchedulerBackend {
             TuneResolver::default(),
             Duration::ZERO,
             PathBuf::from("/sys"),
+            Vec::new(),
         )
     }
 
@@ -827,11 +837,14 @@ impl SchedulerBackend {
             resolver,
             idle_ttl,
             sysfs_root,
+            Vec::new(),
         )
     }
 
     /// Longest constructor: every tunable plus the S-27 tune
-    /// resolver the worker uses to resolve effective tunes.
+    /// resolver the worker uses to resolve effective tunes and
+    /// the catalog's first-run kits (S-60, surfaced by
+    /// `GET /api/v1/recipes`).
     ///
     /// # Panics
     ///
@@ -856,6 +869,7 @@ impl SchedulerBackend {
         resolver: TuneResolver,
         idle_ttl: Duration,
         sysfs_root: PathBuf,
+        kits: Vec<strixd_core::CatalogKit>,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -934,6 +948,7 @@ impl SchedulerBackend {
             sender: Some(sender),
             handle: Some(handle),
             recipes_snapshot,
+            kits_snapshot: kits,
             mode,
             default_channel,
             container_image,
@@ -2986,6 +3001,11 @@ impl SlotBackend for SchedulerBackend {
     fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
         let recipes = self.recipes_snapshot.clone();
         Box::pin(async move { recipes })
+    }
+
+    fn kits(&self) -> BackendFuture<Vec<strixd_core::CatalogKit>> {
+        let kits = self.kits_snapshot.clone();
+        Box::pin(async move { kits })
     }
 
     fn add_route(&self, route: Route) -> BackendFuture<Result<(), GatewayError>> {

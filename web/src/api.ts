@@ -524,8 +524,32 @@ export function getSlotLogs(id: string): Promise<SlotLogs> {
   return request<SlotLogs>("slotLogs", [id]);
 }
 
-export function getRecipes(): Promise<Recipe[]> {
-  return request<Recipe[]>("recipes", []);
+/// First-run kit tier (S-60): RAM floor plus curated and
+/// eligible recipe ids. Present only when the catalog carries
+/// kits; pre-kits gateways return the bare array below.
+interface CatalogKit {
+  min_ram_gb: number;
+  recipes: string[];
+  eligible: string[];
+}
+
+type RecipesResponse = Recipe[] | { recipes: Recipe[]; kits: CatalogKit[] };
+
+export function getRecipes(): Promise<RecipesResponse> {
+  return request<RecipesResponse>("recipes", []);
+}
+
+/// Normalize a `GET /api/v1/recipes` response (bare array or
+/// kits envelope, S-60) into recipes + kits (empty when the
+/// gateway predates kits).
+export function unpackRecipes(response: RecipesResponse): {
+  recipes: Recipe[];
+  kits: CatalogKit[];
+} {
+  if (Array.isArray(response)) {
+    return { recipes: response, kits: [] };
+  }
+  return { recipes: response.recipes, kits: response.kits };
 }
 
 export function getRunners(channel?: ChannelName, engine?: string): Promise<RunnerManifest> {

@@ -1846,6 +1846,16 @@ impl TuneResolver {
 /// The S-26 slim break retired `strixd.catalog.v1` and
 /// `strixd.recipe.v1`: both are rejected naming the migration
 /// (ADR-0005 Q7 step 4).
+/// One first-run kit tier (S-60): RAM floor plus curated
+/// membership and the full eligible set at/below the floor.
+/// Advisory catalog metadata only — never gates loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogKit {
+    pub min_ram_gb: u64,
+    pub recipes: Vec<String>,
+    pub eligible: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecipeCatalog {
     pub schema: String,
@@ -1853,6 +1863,9 @@ pub struct RecipeCatalog {
     pub recipes: Vec<Recipe>,
     #[serde(default)]
     pub tunes: Vec<Tune>,
+    /// First-run kits (S-60); empty for pre-kits catalogs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kits: Vec<CatalogKit>,
 }
 
 impl RecipeCatalog {
@@ -1874,9 +1887,9 @@ impl RecipeCatalog {
             .as_object()
             .ok_or_else(|| parse_error("catalog must be a JSON object".to_string()))?;
         for key in object.keys() {
-            if !matches!(key.as_str(), "schema" | "recipes" | "tunes") {
+            if !matches!(key.as_str(), "schema" | "recipes" | "tunes" | "kits") {
                 return Err(parse_error(format!(
-                    "unknown field `{key}`, expected one of `schema`, `recipes`, `tunes`"
+                    "unknown field `{key}`, expected one of `schema`, `recipes`, `tunes`, `kits`"
                 )));
             }
         }
@@ -1933,10 +1946,19 @@ impl RecipeCatalog {
             Some(value) => serde_json::from_value(value.clone())
                 .map_err(|error| parse_error(error.to_string()))?,
         };
+        // S-60 kits: advisory metadata. Absent = pre-kits catalog
+        // (tolerated); malformed = parse error; membership
+        // consistency is validated in `validate()`.
+        let kits: Vec<CatalogKit> = match object.get("kits") {
+            None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| parse_error(format!("catalog `kits`: {error}")))?,
+        };
         Ok(Self {
             schema,
             recipes,
             tunes,
+            kits,
         })
     }
 
@@ -2096,6 +2118,62 @@ impl RecipeCatalog {
                     "duplicate recipe id in catalog: {}",
                     recipe.id
                 )));
+            }
+        }
+        // S-60 kits: every listed id must exist, fit its tier
+        // floor, and tiers must be strictly ascending (builder
+        // invariants, re-checked so a hand-edited catalog
+        // cannot promise a recipe the host cannot run).
+        let by_id: std::collections::HashMap<&str, &Recipe> = self
+            .recipes
+            .iter()
+            .map(|recipe| (recipe.id.as_str(), recipe))
+            .collect();
+        let mut previous_floor: Option<u64> = None;
+        for kit in &self.kits {
+            if previous_floor.is_some_and(|floor| kit.min_ram_gb <= floor) {
+                return Err(validation(format!(
+                    "catalog kits must be strictly ascending by min_ram_gb: {}",
+                    kit.min_ram_gb
+                )));
+            }
+            previous_floor = Some(kit.min_ram_gb);
+            for field in [&kit.recipes, &kit.eligible] {
+                let mut seen: HashSet<&str> = HashSet::new();
+                for recipe_id in field {
+                    if !seen.insert(recipe_id.as_str()) {
+                        return Err(validation(format!(
+                            "catalog kit {} GiB repeats recipe id: {recipe_id}",
+                            kit.min_ram_gb
+                        )));
+                    }
+                    match by_id.get(recipe_id.as_str()) {
+                        None => {
+                            return Err(validation(format!(
+                                "catalog kit {} GiB names unknown recipe id: {recipe_id}",
+                                kit.min_ram_gb
+                            )));
+                        }
+                        Some(recipe) if recipe.memory.min_host_ram_gib > kit.min_ram_gb => {
+                            return Err(validation(format!(
+                                "catalog kit {} GiB member {recipe_id} requires {} GiB host RAM",
+                                kit.min_ram_gb, recipe.memory.min_host_ram_gib
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            // Curated members are a subset of eligible by
+            // definition (both lists are floor-checked above).
+            let eligible: HashSet<&str> = kit.eligible.iter().map(String::as_str).collect();
+            for recipe_id in &kit.recipes {
+                if !eligible.contains(recipe_id.as_str()) {
+                    return Err(validation(format!(
+                        "catalog kit {} GiB curated member {recipe_id} is not in eligible",
+                        kit.min_ram_gb
+                    )));
+                }
             }
         }
         Ok(())
@@ -4216,6 +4294,40 @@ sha256 = "{sha}"
     }
 
     #[test]
+    fn catalog_kits_parse_validate_and_round_trip() {
+        const KITS_JSON: &str = r#""kits": [{"min_ram_gb": 128, "recipes": ["crucible-strix-halo/flash-next-exl3-4.05bpw"], "eligible": ["crucible-strix-halo/flash-next-exl3-4.05bpw"]}], "#;
+        // S-60: kits are additive — absent parses as empty;
+        // present validates membership/floors and round-trips.
+        let bare = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("pre-kits catalog parses");
+        assert_eq!(bare.kits.len(), 0);
+
+        let with_kits =
+            CATALOG_V2_SLIM_JSON.replacen("\"tunes\": [", &format!("{KITS_JSON}\"tunes\": ["), 1);
+        let catalog = RecipeCatalog::from_json(&with_kits).expect("kits catalog parses");
+        assert_eq!(catalog.kits.len(), 1);
+        assert_eq!(catalog.kits[0].min_ram_gb, 128);
+        assert_eq!(
+            catalog.kits[0].recipes,
+            vec!["crucible-strix-halo/flash-next-exl3-4.05bpw"]
+        );
+        let serialized = serde_json::to_string(&catalog).expect("catalog serializes");
+        assert!(serialized.contains("\"kits\""), "{serialized}");
+
+        // Unknown member id refused; over-floor member refused.
+        let unknown = with_kits.replacen(
+            "\"recipes\": [\"crucible-strix-halo/flash-next-exl3-4.05bpw\"]",
+            "\"recipes\": [\"crucible-strix-halo/nope\"]",
+            1,
+        );
+        let err = RecipeCatalog::from_json(&unknown).expect_err("unknown kit id must fail");
+        assert!(err.to_string().contains("unknown recipe id"), "{err}");
+
+        let over_floor = with_kits.replacen("\"min_ram_gb\": 128", "\"min_ram_gb\": 64", 1);
+        let err = RecipeCatalog::from_json(&over_floor).expect_err("over-floor kit must fail");
+        assert!(err.to_string().contains("requires 128 GiB"), "{err}");
+    }
+
+    #[test]
     fn catalog_parses_fixture_and_loads_from_file_and_dir() {
         let catalog = RecipeCatalog::from_json(CATALOG_V2_SLIM_JSON).expect("valid catalog");
         assert_eq!(catalog.schema, CATALOG_V2_SCHEMA);
@@ -4280,6 +4392,7 @@ sha256 = "{sha}"
             schema: CATALOG_V2_SCHEMA.to_string(),
             recipes: vec![one.recipes[0].clone(), one.recipes[0].clone()],
             tunes: one.tunes.clone(),
+            kits: Vec::new(),
         };
         assert!(duplicated.validate().is_err(), "duplicate ids must fail");
 

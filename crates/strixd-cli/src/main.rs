@@ -939,6 +939,7 @@ fn catalog_maps(
 /// host RAM warns: with a known live pool (finite `cgroup`
 /// limit) the ceiling is still capped by it; with no pool at
 /// all the configured ceiling stands unchanged.
+#[allow(clippy::too_many_arguments)] // boot wiring bundle, mirrors backend constructors
 fn build_scheduler_backend(
     config: &StrixdConfig,
     routes: Vec<Route>,
@@ -946,6 +947,7 @@ fn build_scheduler_backend(
     model_paths: HashMap<String, PathBuf>,
     assignments: HashMap<String, strixd_core::Assignment>,
     resolver: TuneResolver,
+    kits: Vec<strixd_core::CatalogKit>,
     store: Option<Store>,
 ) -> SchedulerBackend {
     let host_memory = strixd_sysfs::HostMemoryReader::live().read();
@@ -974,7 +976,7 @@ fn build_scheduler_backend(
             );
         }
     }
-    SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
+    SchedulerBackend::with_tune_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
@@ -985,10 +987,14 @@ fn build_scheduler_backend(
         config.default_channel,
         store,
         Some(host_memory),
+        strixd_gateway::DEFAULT_WATCHDOG_INTERVAL,
+        strixd_core::budget::HEALTH_TIMEOUT,
+        strixd_core::budget::HEALTH_INTERVAL,
         assignments,
         resolver,
         std::time::Duration::from_secs(config.idle_ttl_secs),
         std::path::PathBuf::from("/sys"),
+        kits,
     )
 }
 
@@ -1160,16 +1166,33 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
+/// S-26 slim-break migration at boot: bind unbound Assignments
+/// to derived catalog tunes (persisted best-effort) so pre-slim
+/// routes keep resolving against a slim catalog.
+async fn bind_unbound_at_boot(
+    assignments: &mut HashMap<String, strixd_core::Assignment>,
+    recipes: &HashMap<String, Recipe>,
+    resolver: &TuneResolver,
+    store: &Store,
+) {
+    let bound =
+        strixd_gateway::bind_unbound_assignments(assignments, recipes, resolver, Some(store)).await;
+    if bound > 0 {
+        info!(
+            bound,
+            "bound unbound assignments to derived catalog tunes (S-26)"
+        );
+    }
+}
+
 async fn run_serve(bind: Option<&str>) -> Result<()> {
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
     // store under the data dir, boot reconciliation of stale
     // persisted Slots, catalog recipes + derived model paths,
     // persisted Routes, and a scheduler-backed gateway honoring
-    // the configured execution mode. Auth still comes from the
-    // env bootstrap (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN` /
-    // `STRIXD_ALLOWED_ORIGINS`), and the runners registry URL
-    // from `STRIXD_RUNNERS_URL`.
+    // the configured execution mode. Auth from the env bootstrap
+    // (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN` / `STRIXD_ALLOWED_ORIGINS`).
     let loaded_config = load_config()
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
     // S-17 system service model: an unset Tier Store model_dir
@@ -1232,23 +1255,7 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     let resolver = catalog
         .as_ref()
         .map_or_else(TuneResolver::default, RecipeCatalog::tune_resolver);
-    // S-26 slim-break migration: an existing Assignment with no
-    // tune_ref is bound to the recipe's derived catalog tune when
-    // one exists (persisted best-effort) so pre-slim routes keep
-    // resolving against a slim catalog.
-    let bound = strixd_gateway::bind_unbound_assignments(
-        &mut assignments,
-        &recipes,
-        &resolver,
-        Some(&store),
-    )
-    .await;
-    if bound > 0 {
-        info!(
-            bound,
-            "bound unbound assignments to derived catalog tunes (S-26)"
-        );
-    }
+    bind_unbound_at_boot(&mut assignments, &recipes, &resolver, &store).await;
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
@@ -1256,6 +1263,7 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         model_paths,
         assignments,
         resolver,
+        catalog.as_ref().map_or_else(Vec::new, |c| c.kits.clone()),
         Some(store.clone()),
     ));
     // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
@@ -2380,6 +2388,7 @@ mod tests {
             model_paths,
             HashMap::new(),
             TuneResolver::default(),
+            Vec::new(),
             None,
         );
         assert_eq!(
