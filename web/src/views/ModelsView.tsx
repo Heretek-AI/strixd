@@ -71,10 +71,7 @@ export function ModelsView() {
       {recipesQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Recipes…</p> : null}
       {recipesQuery.isError ? (
         <div className="mt-6">
-          <QueryError
-            message={errorMessage(recipesQuery.error)}
-            onRetry={() => recipesQuery.refetch()}
-          />
+          <QueryError error={recipesQuery.error} onRetry={() => recipesQuery.refetch()} />
         </div>
       ) : null}
       {recipesQuery.data !== undefined && recipesQuery.data.length === 0 ? (
@@ -136,10 +133,7 @@ export function ModelsView() {
       ) : null}
       {downloadsQuery.isError ? (
         <div className="mt-3">
-          <QueryError
-            message={errorMessage(downloadsQuery.error)}
-            onRetry={() => downloadsQuery.refetch()}
-          />
+          <QueryError error={downloadsQuery.error} onRetry={() => downloadsQuery.refetch()} />
         </div>
       ) : null}
       {downloadsQuery.data !== undefined && downloadsQuery.data.length === 0 ? (

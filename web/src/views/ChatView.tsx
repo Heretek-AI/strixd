@@ -1047,10 +1047,7 @@ export function ChatView({
           </div>
           {routesQuery.isError ? (
             <div className="mt-3">
-              <QueryError
-                message={errorMessage(routesQuery.error)}
-                onRetry={() => routesQuery.refetch()}
-              />
+              <QueryError error={routesQuery.error} onRetry={() => routesQuery.refetch()} />
             </div>
           ) : null}
 

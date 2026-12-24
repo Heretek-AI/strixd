@@ -1,3 +1,4 @@
+import { COPY } from "../copy";
 import {
   BenchmarksView,
   ChatView,
@@ -22,14 +23,14 @@ import type { ViewName } from "./route";
 // accessible names, so the desktop nav keeps aria-label="Primary"
 // and the mobile nav is aria-label="Primary mobile".
 export const AREAS = [
-  { name: "dashboard", label: "Dashboard", View: DashboardView },
-  { name: "models", label: "Models & Recipes", View: ModelsView },
-  { name: "runners", label: "Runners", View: RunnersView },
-  { name: "routes", label: "Routes & API", View: RoutesView },
-  { name: "logs", label: "Logs", View: LogsView },
-  { name: "chat", label: "Chat", View: ChatView },
-  { name: "prompts", label: "Prompts", View: PromptsView },
-  { name: "benchmarks", label: "Benchmarks", View: BenchmarksView },
+  { name: "dashboard", label: COPY.nav.dashboard, View: DashboardView },
+  { name: "models", label: COPY.nav.models, View: ModelsView },
+  { name: "runners", label: COPY.nav.runners, View: RunnersView },
+  { name: "routes", label: COPY.nav.routes, View: RoutesView },
+  { name: "logs", label: COPY.nav.logs, View: LogsView },
+  { name: "chat", label: COPY.nav.chat, View: ChatView },
+  { name: "prompts", label: COPY.nav.prompts, View: PromptsView },
+  { name: "benchmarks", label: COPY.nav.benchmarks, View: BenchmarksView },
 ] as const;
 
 // ViewName itself is defined once in route.ts (derived from its

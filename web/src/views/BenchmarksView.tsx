@@ -534,10 +534,7 @@ function PastBenchmarksPanel() {
       ) : null}
       {benchmarksQuery.isError ? (
         <div className="mt-3">
-          <QueryError
-            message={errorMessage(benchmarksQuery.error)}
-            onRetry={() => benchmarksQuery.refetch()}
-          />
+          <QueryError error={benchmarksQuery.error} onRetry={() => benchmarksQuery.refetch()} />
         </div>
       ) : null}
       {benchmarksQuery.data !== undefined && benchmarks.length === 0 ? (

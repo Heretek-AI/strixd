@@ -94,10 +94,7 @@ export function PromptsView() {
       {promptsQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading prompts…</p> : null}
       {promptsQuery.isError ? (
         <div className="mt-6">
-          <QueryError
-            message={errorMessage(promptsQuery.error)}
-            onRetry={() => promptsQuery.refetch()}
-          />
+          <QueryError error={promptsQuery.error} onRetry={() => promptsQuery.refetch()} />
         </div>
       ) : null}
       {promptsQuery.data !== undefined && prompts.length === 0 ? (

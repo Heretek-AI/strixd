@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { type ChannelName, getRunners } from "../api";
-import { errorMessage } from "../lib/errors";
+
 import { filterRunnersByChannel, shortDigest } from "../lib/format";
 import { EmptyState } from "../ui/EmptyState";
 import { QueryError } from "./QueryError";
@@ -52,10 +52,7 @@ export function RunnersView() {
       {runnersQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Runners…</p> : null}
       {runnersQuery.isError ? (
         <div className="mt-6">
-          <QueryError
-            message={errorMessage(runnersQuery.error)}
-            onRetry={() => runnersQuery.refetch()}
-          />
+          <QueryError error={runnersQuery.error} onRetry={() => runnersQuery.refetch()} />
         </div>
       ) : null}
       {runnersQuery.data !== undefined && entries.length === 0 ? (
