@@ -3,8 +3,10 @@ import { useEffect, useRef, useState } from "react";
 import { getSlotLogs, getSlots } from "../api";
 import { viewHref } from "../app/links";
 
+import { Button } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
+import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
 export function LogsView() {
@@ -76,6 +78,111 @@ export function LogsView() {
   );
 }
 
+/// Client-side line filter for the Logs search box (S-54):
+/// case-insensitive substring over already-fetched lines;
+/// an empty query returns every line. The query cache is
+/// never mutated — filtering is render-only.
+export function filterLogLines(lines: string[], query: string): string[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) {
+    return lines;
+  }
+  return lines.filter((line) => line.toLowerCase().includes(needle));
+}
+
+function LogsToolbar({
+  slots,
+  selectedSlotId,
+  onSelectSlot,
+  search,
+  onSearch,
+  paused,
+  onTogglePause,
+  wrap,
+  onToggleWrap,
+  autoScroll,
+  onAutoScrollChange,
+  visibleCount,
+  totalCount,
+  onDownload,
+}: {
+  slots: Array<{ id: string; recipe_id: string }>;
+  selectedSlotId: string;
+  onSelectSlot: (slotId: string) => void;
+  search: string;
+  onSearch: (value: string) => void;
+  paused: boolean;
+  onTogglePause: () => void;
+  wrap: boolean;
+  onToggleWrap: (enabled: boolean) => void;
+  autoScroll: boolean;
+  onAutoScrollChange: (enabled: boolean) => void;
+  visibleCount: number;
+  totalCount: number;
+  onDownload: () => void;
+}) {
+  const filtering = search.trim().length > 0;
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-4">
+      <label className="flex items-center gap-2 text-sm">
+        <span className="text-mute">Slot</span>
+        <select
+          aria-label="Slot"
+          value={selectedSlotId}
+          onChange={(event) => onSelectSlot(event.target.value)}
+          className="rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+        >
+          {slots.map((slot) => (
+            <option key={slot.id} value={slot.id}>
+              {slot.id} ({slot.recipe_id})
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="flex items-center gap-2 text-sm">
+        <span className="text-mute">Search</span>
+        <input
+          type="search"
+          aria-label="Search log lines"
+          value={search}
+          onChange={(event) => onSearch(event.target.value)}
+          placeholder="Filter lines…"
+          className="w-44 rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+        />
+      </label>
+      <Button variant="ghost" onClick={onTogglePause}>
+        {paused ? "Resume" : "Pause"}
+      </Button>
+      <label className="flex items-center gap-2 text-sm text-fg-3">
+        <input
+          type="checkbox"
+          checked={wrap}
+          onChange={(event) => onToggleWrap(event.target.checked)}
+          className="h-4 w-4"
+        />
+        Wrap
+      </label>
+      <label className="flex items-center gap-2 text-sm text-fg-3">
+        <input
+          type="checkbox"
+          checked={autoScroll}
+          onChange={(event) => onAutoScrollChange(event.target.checked)}
+          className="h-4 w-4"
+        />
+        Auto-scroll
+      </label>
+      <Button variant="ghost" disabled={visibleCount === 0} onClick={onDownload}>
+        Download
+      </Button>
+      <span className="text-sm text-faint">
+        {filtering
+          ? `${visibleCount} of ${totalCount} lines`
+          : `${totalCount} ${totalCount === 1 ? "line" : "lines"}`}
+      </span>
+    </div>
+  );
+}
+
 function SlotLogsPanel({
   slots,
   selectedSlotId,
@@ -90,45 +197,48 @@ function SlotLogsPanel({
   onAutoScrollChange: (enabled: boolean) => void;
 }) {
   const logRef = useRef<HTMLPreElement>(null);
+  // S-54 toolbar state: search text + pause + wrap. Pause stops
+  // the 2s refetch (and with it autoscroll churn) so scroll-up
+  // reading is not fought; both reset when the Slot changes
+  // (render-phase adjustment, React's documented pattern).
+  const [search, setSearch] = useState("");
+  const [paused, setPaused] = useState(false);
+  const [wrap, setWrap] = useState(true);
+  const [prevSlotId, setPrevSlotId] = useState(selectedSlotId);
+  if (prevSlotId !== selectedSlotId) {
+    setPrevSlotId(selectedSlotId);
+    setPaused(false);
+    setSearch("");
+  }
   const logsQuery = useQuery({
     queryKey: ["slot-logs", selectedSlotId],
     queryFn: () => getSlotLogs(selectedSlotId),
     enabled: selectedSlotId.length > 0,
-    refetchInterval: 2000,
+    refetchInterval: paused ? false : 2000,
   });
   const lines = logsQuery.data?.lines ?? [];
+  const visibleLines = filterLogLines(lines, search);
 
   return (
     <>
-      <div className="mt-4 flex flex-wrap items-center gap-4">
-        <label className="flex items-center gap-2 text-sm">
-          <span className="text-mute">Slot</span>
-          <select
-            aria-label="Slot"
-            value={selectedSlotId}
-            onChange={(event) => onSelectSlot(event.target.value)}
-            className="rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
-          >
-            {slots.map((slot) => (
-              <option key={slot.id} value={slot.id}>
-                {slot.id} ({slot.recipe_id})
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="flex items-center gap-2 text-sm text-fg-3">
-          <input
-            type="checkbox"
-            checked={autoScroll}
-            onChange={(event) => onAutoScrollChange(event.target.checked)}
-            className="h-4 w-4"
-          />
-          Auto-scroll
-        </label>
-        <span className="text-sm text-faint">
-          {lines.length} {lines.length === 1 ? "line" : "lines"}
-        </span>
-      </div>
+      <LogsToolbar
+        slots={slots}
+        selectedSlotId={selectedSlotId}
+        onSelectSlot={onSelectSlot}
+        search={search}
+        onSearch={setSearch}
+        paused={paused}
+        onTogglePause={() => setPaused((value) => !value)}
+        wrap={wrap}
+        onToggleWrap={setWrap}
+        autoScroll={autoScroll}
+        onAutoScrollChange={onAutoScrollChange}
+        visibleCount={visibleLines.length}
+        totalCount={lines.length}
+        onDownload={() =>
+          downloadText(`strixd-logs-${selectedSlotId}.log`, visibleLines.join("\n"), "text/plain")
+        }
+      />
 
       {logsQuery.isError ? (
         <div className="mt-4">
@@ -139,34 +249,81 @@ function SlotLogsPanel({
           and populated logs alike, so pending -> loaded (including
           the empty response) never shifts the panel height. On an
           initial error there is no panel content to reserve for. */}
-      {!logsQuery.isError || lines.length > 0 ? (
-        <div className="mt-4 h-[32rem]">
-          {logsQuery.isPending ? (
-            <SkeletonRegion label="Loading logs…" className="h-full">
-              <SkeletonBlock className="h-full w-full rounded-lg border border-line" />
-            </SkeletonRegion>
-          ) : null}
-          {!logsQuery.isPending && lines.length > 0 ? (
-            <pre
-              ref={(element) => {
-                logRef.current = element;
-                if (element !== null && autoScroll) {
-                  element.scrollTop = element.scrollHeight;
-                }
-              }}
-              className="h-full overflow-auto rounded-lg border border-line bg-surface p-4 font-mono text-xs whitespace-pre-wrap text-fg-2"
-            >
-              {lines.join("\n")}
-            </pre>
-          ) : null}
-          {!logsQuery.isPending && !logsQuery.isError && lines.length === 0 ? (
-            <EmptyState
-              title="No log lines yet for this Slot."
-              className="flex h-full flex-col items-center justify-center"
-            />
-          ) : null}
-        </div>
-      ) : null}
+      <LogsPanelBody
+        isPending={logsQuery.isPending}
+        isError={logsQuery.isError}
+        lines={lines}
+        visibleLines={visibleLines}
+        search={search}
+        wrap={wrap}
+        autoScroll={autoScroll}
+        paused={paused}
+        logRef={logRef}
+      />
     </>
+  );
+}
+
+function LogsPanelBody({
+  isPending,
+  isError,
+  lines,
+  visibleLines,
+  search,
+  wrap,
+  autoScroll,
+  paused,
+  logRef,
+}: {
+  isPending: boolean;
+  isError: boolean;
+  lines: string[];
+  visibleLines: string[];
+  search: string;
+  wrap: boolean;
+  autoScroll: boolean;
+  paused: boolean;
+  logRef: React.RefObject<HTMLPreElement | null>;
+}) {
+  if (isError && lines.length === 0) {
+    return null;
+  }
+  return (
+    <div className="mt-4 h-[32rem]">
+      {isPending ? (
+        <SkeletonRegion label="Loading logs…" className="h-full">
+          <SkeletonBlock className="h-full w-full rounded-lg border border-line" />
+        </SkeletonRegion>
+      ) : null}
+      {!isPending && visibleLines.length > 0 ? (
+        <pre
+          ref={(element) => {
+            logRef.current = element;
+            if (element !== null && autoScroll && !paused) {
+              element.scrollTop = element.scrollHeight;
+            }
+          }}
+          className={`h-full overflow-auto rounded-lg border border-line bg-surface p-4 font-mono text-xs text-fg-2 ${
+            wrap ? "whitespace-pre-wrap" : "whitespace-pre"
+          }`}
+        >
+          {visibleLines.join("\n")}
+        </pre>
+      ) : null}
+      {!isPending && !isError && lines.length === 0 ? (
+        <EmptyState
+          title="No log lines yet for this Slot."
+          className="flex h-full flex-col items-center justify-center"
+        />
+      ) : null}
+      {!isPending && lines.length > 0 && visibleLines.length === 0 ? (
+        <EmptyState
+          filtered
+          title={`No log lines match "${search.trim()}".`}
+          detail="Clear the search to see all lines."
+          className="flex h-full flex-col items-center justify-center"
+        />
+      ) : null}
+    </div>
   );
 }
