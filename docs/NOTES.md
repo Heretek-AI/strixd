@@ -5529,3 +5529,23 @@ Commands run locally (trimmed):
   (`chat-chromium-1440-linux.png`, `chat-chromium-390-linux.png`)
   regenerated in the Playwright 1.66.1 noble container; full 16-shot
   screenshot suite passes.
+
+## S-74 (#90) — nightly-only coverage signal
+
+- `.github/workflows/nightly-coverage.yml`: schedule (`17 3 * * *`)
+  + `workflow_dispatch` only — no `pull_request`/`push` triggers, so
+  PR time is unchanged and coverage is never a PR gate. No
+  `fail-under` threshold anywhere.
+- `rust-coverage`: stable toolchain + `llvm-tools-preview`; pinned
+  `cargo-llvm-cov` 0.9.4 binary (SHA-256 verified release asset);
+  `cargo llvm-cov --workspace --lcov` produces `coverage/rust-lcov.info`
+  and `cargo llvm-cov report --summary-only` writes
+  `coverage/rust-summary.txt`; uploaded as `coverage-rust-<run_id>`
+  artifact (14-day retention).
+- `web-coverage`: pinned Bun setup; `bun test --coverage` with text +
+  lcov reporters writes `coverage/web-summary.txt` and
+  `coverage/web-lcov.info`; uploaded as `coverage-web-<run_id>`
+  artifact (14-day retention).
+- Deliverable is the artifact signal only (no UI/status badge, no
+  thresholds); nothing reads it automatically — matching the Hal0
+  "nothing read it" warning while keeping an opt-in nightly trail.

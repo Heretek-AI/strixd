@@ -1,0 +1,96 @@
+name: Nightly coverage
+
+# S-74 (issue #90): nightly-only coverage signal. This workflow has no
+# pull_request/push triggers, so PR time is unchanged; it never acts as
+# a PR gate and sets no fail-under threshold. Coverage reports are
+# uploaded as short-retention artifacts for review only. Hal0 removed
+# CI coverage because nothing read it; this signal is deliberately
+# opt-in via the Actions artifact page and the nightly schedule.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-coverage
+  cancel-in-progress: false
+
+jobs:
+  rust-coverage:
+    name: Rust coverage (nightly artifact)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain + llvm-tools
+        run: rustup update stable && rustup component add llvm-tools-preview
+
+      # Pinned cargo-llvm-cov 0.9.4, SHA-256 verified (release asset
+      # digest; see the release published at
+      # https://github.com/taiki-e/cargo-llvm-cov/releases/tag/v0.9.4).
+      - name: Install cargo-llvm-cov 0.9.4 (SHA-256 verified)
+        env:
+          CARGO_LLVM_COV_VERSION: "0.9.4"
+        run: |
+          set -euo pipefail
+          asset="cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          sum="d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482"
+          url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 180 \
+            -o "$tmp/cargo-llvm-cov.tar.gz" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/cargo-llvm-cov.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/cargo-llvm-cov.tar.gz" -C "$tmp"
+          sudo install -m 0755 "$tmp/cargo-llvm-cov" /usr/local/bin/cargo-llvm-cov
+          cargo llvm-cov --version
+
+      - name: Generate Rust coverage (no fail-under)
+        run: |
+          set -euo pipefail
+          mkdir -p coverage
+          cargo llvm-cov --workspace --lcov --output-path coverage/rust-lcov.info
+          cargo llvm-cov report --summary-only | tee coverage/rust-summary.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-rust-${{ github.run_id }}
+          path: coverage/
+          retention-days: 14
+
+  web-coverage:
+    name: Web coverage (nightly artifact)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.0.2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Generate web coverage (no fail-under)
+        run: |
+          set -euo pipefail
+          mkdir -p ../coverage
+          bun test --coverage --coverage-reporter=text --coverage-reporter=lcov \
+            --coverage-dir=../coverage 2>&1 | tee ../coverage/web-summary.txt
+          mv ../coverage/lcov.info ../coverage/web-lcov.info
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-web-${{ github.run_id }}
+          path: coverage/
+          retention-days: 14
