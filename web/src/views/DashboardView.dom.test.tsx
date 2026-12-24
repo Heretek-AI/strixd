@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { doctorHeaderWord } from "../App";
 import type { DoctorReport, Slot } from "../api";
 import { click, mount, settle } from "../test/mount";
-import { DoctorBanner, SlotCard } from "./DashboardView";
+import { DoctorBanner, MemoryBudgetPanel, SlotCard } from "./DashboardView";
 
 function check(name: string, status: "pass" | "warn" | "fail") {
   return {
@@ -41,9 +42,9 @@ describe("DoctorBanner severities", () => {
     const view = mount(<DoctorBanner report={reportWith(check("ttm", "warn"))} />);
     try {
       await settle();
-      expect(view.container.querySelector('[role="alert"]')?.textContent).toContain(
-        "Warning checks: ttm",
-      );
+      const alert = view.container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain("ttm");
+      expect(alert?.querySelector('a[href*="logs"]')).not.toBeNull();
     } finally {
       view.unmount();
     }
@@ -53,9 +54,9 @@ describe("DoctorBanner severities", () => {
     const view = mount(<DoctorBanner report={reportWith(check("kfd", "fail"))} />);
     try {
       await settle();
-      expect(view.container.querySelector('[role="alert"]')?.textContent).toContain(
-        "Failing checks: kfd",
-      );
+      const alert = view.container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain("kfd");
+      expect(alert?.querySelector('a[href*="logs"]')).not.toBeNull();
     } finally {
       view.unmount();
     }
@@ -120,6 +121,63 @@ describe("SlotCard pin mutation", () => {
       await settle();
       expect(view.container.textContent).toContain("pin broke");
       expect(pin.disabled).toBe(false);
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
+describe("doctorHeaderWord", () => {
+  test("maps query states to honest header words", () => {
+    expect(doctorHeaderWord({ isPending: true, isError: false, data: undefined })).toBe(
+      "Gateway · Checking…",
+    );
+    expect(doctorHeaderWord({ isPending: false, isError: true, data: undefined })).toBe(
+      "Gateway · Doctor unreachable",
+    );
+    expect(
+      doctorHeaderWord({
+        isPending: false,
+        isError: false,
+        data: reportWith(check("kfd", "fail")),
+      }),
+    ).toBe("Gateway · Doctor failing");
+    expect(
+      doctorHeaderWord({
+        isPending: false,
+        isError: false,
+        data: reportWith(check("ttm", "warn")),
+      }),
+    ).toBe("Gateway · Doctor warnings");
+    expect(
+      doctorHeaderWord({
+        isPending: false,
+        isError: false,
+        data: reportWith(check("kfd", "pass")),
+      }),
+    ).toBe("Gateway · checks pass");
+  });
+});
+
+describe("MemoryBudgetPanel segmented bar", () => {
+  test("renders per-Slot segments with named estimated legend", async () => {
+    const view = mount(
+      <MemoryBudgetPanel
+        slots={[SLOT, { ...SLOT, id: "slot-2", estimated_ram_bytes: 3_000_000 }]}
+        isPending={false}
+        isError={false}
+        error={null}
+        onRetry={() => {}}
+      />,
+    );
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("estimated across 2 Slots");
+      expect(view.container.textContent).toContain("slot-1");
+      expect(view.container.textContent).toContain("slot-2");
+      const bar = view.container.querySelector('[role="img"]');
+      expect(bar?.getAttribute("aria-label")).toContain("slot-1");
+      expect(bar?.children.length).toBe(2);
     } finally {
       view.unmount();
     }

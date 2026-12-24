@@ -27,7 +27,7 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
   await expect(page.getByRole("region", { name: "Memory Budget" })).toBeVisible();
   await expect(page.getByText(/estimated across 1 Slot\./)).toBeVisible();
   await expect(page.getByRole("heading", { name: "Slots", exact: true })).toBeVisible();
-  await expect(page.getByText("slot-smoke-1")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "slot-smoke-1" })).toBeVisible();
   // Telemetry panel fed by the mocked telemetry stream (12% GPU busy).
   await expect(page.getByRole("heading", { name: "Telemetry", exact: true })).toBeVisible();
   await expect(page.getByText("12%", { exact: true })).toBeVisible();

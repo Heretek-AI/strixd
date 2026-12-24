@@ -5310,3 +5310,28 @@ Commands run locally (trimmed):
   locked (dialog stays open, confirm disabled); Escape when
   idle closes via onCancel.
 - Gates: bun 138 pass; tsc/Biome/fallow/build green.
+
+## S-55 (#74) — dashboard triage pack
+
+- DoctorBanner: failing/warning checks render as rows (name +
+  detail + Logs jump link) instead of a name list; every
+  severity state gains a "Check again" action wired to the
+  doctor refetch. Summary lines retained in spirit (heading +
+  rows carry the names).
+- Honest header (App.tsx): `doctorHeaderWord` renders
+  "Gateway · Checking… / Doctor unreachable / Doctor failing /
+  Doctor warnings / Doctor checks pass" — text carries the
+  state, the dot stays decorative accompaniment.
+- MemoryBudgetPanel: segmented estimated-RAM bar per Slot
+  (proportional segments + named legend with GiB and %,
+  role="img" aria-label summary); the no-ceiling explainer is
+  retained — shares are of the estimated total, never a
+  fabricated host total.
+- Prompt editor: dirty-gated Save (`promptFormDirty`:
+  create = any text, edit = differs from loaded record) +
+  scope note "Changes apply to new messages; sent chats are
+  unchanged."; same hint under the Chat system-prompt select.
+  Form extracted to `PromptForm` (complexity budget).
+- Tests: promptFormDirty units, DoctorBanner row/Logs-link
+  assertions, doctorHeaderWord mapping, segmented-bar DOM
+  spec. Bun 145 pass; tsc/Biome/fallow/build green.

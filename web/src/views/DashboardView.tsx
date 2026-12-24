@@ -15,12 +15,12 @@ import { viewHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
 import {
   doctorSeverity,
-  failingChecks,
   formatBytes,
   formatTemp,
   percentUsed,
   totalEstimatedBytes,
 } from "../lib/format";
+import { Button } from "../ui/Button";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { DiagnosticsButton } from "../ui/DiagnosticsButton";
 import { EmptyState } from "../ui/EmptyState";
@@ -69,13 +69,36 @@ function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | n
 
   return { snapshot, error };
 }
-export function DoctorBanner({ report }: { report: DoctorReport }) {
+export function DoctorBanner({
+  report,
+  onRecheck,
+}: {
+  report: DoctorReport;
+  onRecheck?: () => void;
+}) {
   const severity = doctorSeverity(report);
-  const failed = failingChecks(report);
-  const warned = report.checks
-    .filter((check) => check.status === "warn")
-    .map((check) => check.name);
+  const failed = report.checks.filter((check) => check.status === "fail");
+  const warned = report.checks.filter((check) => check.status === "warn");
   const failedCard = report.amd_card ?? "none";
+  const recheckRow =
+    onRecheck !== undefined ? (
+      <div className="mt-2">
+        <Button variant="ghost" onClick={onRecheck}>
+          Check again
+        </Button>
+      </div>
+    ) : null;
+  const checkRow = (check: (typeof failed)[number]) => (
+    <li key={check.name} className="flex items-baseline justify-between gap-2">
+      <span>
+        {check.name}
+        {check.detail.length > 0 ? `: ${check.detail}` : ""}
+      </span>
+      <a href={viewHref("logs")} className="shrink-0 underline">
+        Logs
+      </a>
+    </li>
+  );
   if (severity === "fail") {
     return (
       <div
@@ -85,10 +108,12 @@ export function DoctorBanner({ report }: { report: DoctorReport }) {
         role="alert"
       >
         <p className="font-medium">Doctor checks are failing (AMD card: {failedCard}).</p>
-        {failed.length > 0 ? <p className="mt-1">Failing checks: {failed.join(", ")}</p> : null}
-        {!report.ok && failed.length === 0 ? (
+        {failed.length > 0 ? (
+          <ul className="mt-1 grid gap-1">{failed.map(checkRow)}</ul>
+        ) : (
           <p className="mt-1">The Doctor report is not ok.</p>
-        ) : null}
+        )}
+        {recheckRow}
       </div>
     );
   }
@@ -101,7 +126,8 @@ export function DoctorBanner({ report }: { report: DoctorReport }) {
         role="alert"
       >
         <p className="font-medium">Doctor checks have warnings (AMD card: {failedCard}).</p>
-        {warned.length > 0 ? <p className="mt-1">Warning checks: {warned.join(", ")}</p> : null}
+        {warned.length > 0 ? <ul className="mt-1 grid gap-1">{warned.map(checkRow)}</ul> : null}
+        {recheckRow}
       </div>
     );
   }
@@ -113,6 +139,7 @@ export function DoctorBanner({ report }: { report: DoctorReport }) {
       className="max-h-full overflow-auto rounded-lg border border-line bg-surface p-4 text-sm text-fg-3"
     >
       <p>Doctor checks pass (AMD card: {failedCard}).</p>
+      {recheckRow}
     </section>
   );
 }
@@ -385,7 +412,15 @@ function SlotCardSkeleton() {
     </article>
   );
 }
-function MemoryBudgetPanel({
+const SEGMENT_CLASSES = [
+  "bg-info-fill",
+  "bg-ok-fill",
+  "bg-warn-fill",
+  "bg-err-fill",
+  "bg-hover-strong",
+];
+
+export function MemoryBudgetPanel({
   slots,
   isPending,
   isError,
@@ -419,6 +454,15 @@ function MemoryBudgetPanel({
           <div className="mt-2 text-sm" aria-hidden="true">
             <SkeletonBlock className="h-5 w-56" />
           </div>
+          {/* Reserve the segmented bar + one legend row (S-55)
+              so pending -> loaded keeps the same panel height
+              for the common single-Slot case. */}
+          <div className="mt-3 h-3" aria-hidden="true">
+            <SkeletonBlock className="h-3 w-full rounded-full" />
+          </div>
+          <div className="mt-2" aria-hidden="true">
+            <SkeletonBlock className="h-4 w-40" />
+          </div>
         </SkeletonRegion>
         {explainer}
       </>
@@ -430,12 +474,46 @@ function MemoryBudgetPanel({
       </div>
     );
   } else {
+    const total = totalEstimatedBytes(slots);
     body = (
       <>
         <p className="mt-2 text-sm text-fg-3">
-          {formatMemoryGiB(totalEstimatedBytes(slots))} estimated across {slots.length}{" "}
+          {formatMemoryGiB(total)} estimated across {slots.length}{" "}
           {slots.length === 1 ? "Slot" : "Slots"}.
         </p>
+        {total > 0 ? (
+          <>
+            <div
+              className="mt-3 flex h-3 overflow-hidden rounded-full"
+              role="img"
+              aria-label={`Estimated memory by Slot: ${slots
+                .map((slot) => `${slot.id} ${formatMemoryGiB(slot.estimated_ram_bytes)}`)
+                .join(", ")}`}
+            >
+              {slots.map((slot, index) => (
+                <div
+                  key={slot.id}
+                  className={SEGMENT_CLASSES[index % SEGMENT_CLASSES.length]}
+                  style={{ width: `${(slot.estimated_ram_bytes / total) * 100}%` }}
+                />
+              ))}
+            </div>
+            <ul className="mt-2 grid gap-1 text-xs text-fg-3">
+              {slots.map((slot, index) => (
+                <li key={slot.id} className="flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className={`h-2 w-2 shrink-0 rounded-full ${SEGMENT_CLASSES[index % SEGMENT_CLASSES.length]}`}
+                  />
+                  <span>
+                    {slot.id} — {formatMemoryGiB(slot.estimated_ram_bytes)} estimated (
+                    {Math.round((slot.estimated_ram_bytes / total) * 100)}%)
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
         {explainer}
       </>
     );
@@ -489,7 +567,9 @@ export function DashboardView() {
             <QueryError error={doctorQuery.error} onRetry={() => doctorQuery.refetch()} />
           </div>
         ) : null}
-        {doctorQuery.data !== undefined ? <DoctorBanner report={doctorQuery.data} /> : null}
+        {doctorQuery.data !== undefined ? (
+          <DoctorBanner report={doctorQuery.data} onRecheck={() => void doctorQuery.refetch()} />
+        ) : null}
       </div>
 
       <div className="mt-3">

@@ -12,6 +12,32 @@ import { ChatView } from "./views";
 // (app/areas.tsx) via one NavList generator. No view state or
 // lifted prompt handoff remains here.
 
+/// Honest header state word (S-55): text carries the doctor
+/// state (the dot is decorative accompaniment, never the only
+/// signal).
+export function doctorHeaderWord(query: {
+  isPending: boolean;
+  isError: boolean;
+  data: DoctorReport | undefined;
+}): string {
+  if (query.isPending) {
+    return "Gateway · Checking…";
+  }
+  if (query.isError) {
+    return "Gateway · Doctor unreachable";
+  }
+  if (query.data !== undefined) {
+    const severity = doctorSeverity(query.data);
+    if (severity === "fail") {
+      return "Gateway · Doctor failing";
+    }
+    if (severity === "warn") {
+      return "Gateway · Doctor warnings";
+    }
+  }
+  return "Gateway · checks pass";
+}
+
 function statusDotClass(report: DoctorReport | undefined, isError: boolean): string {
   if (isError) {
     return "bg-err-fill";
@@ -68,7 +94,7 @@ export function App() {
                   className={`inline-block h-2.5 w-2.5 rounded-full ${statusDotClass(doctorQuery.data, doctorQuery.isError)}`}
                   aria-hidden="true"
                 />
-                <span>{doctorQuery.isPending ? "Checking gateway…" : "Gateway"}</span>
+                <span>{doctorHeaderWord(doctorQuery)}</span>
               </p>
             </div>
           </header>
