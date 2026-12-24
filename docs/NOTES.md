@@ -5294,9 +5294,9 @@ Commands run locally (trimmed):
 
 - New `ui/ConfirmDialog.tsx`: controlled native `<dialog>`
   (`showModal()` confinement), purpose line, pending lock
-  (Escape/backdrop ignored + buttons disabled/`aria-busy`
-  while pending), Cancel autofocused as the safe default,
-  backdrop-click dismissal, focus returns to the opener on
+  (Escape ignored + buttons disabled/`aria-busy` while
+  pending), Cancel autofocused as the safe default,
+  focus returns to the opener on
   close (native dialog behavior). Type-to-confirm rejected
   for current actions (unload/delete/clear-token are not
   highest-blast), per the issue's decide-per-action note.
