@@ -5254,3 +5254,21 @@ Commands run locally (trimmed):
 - Tests: `app/PhoneBar.dom.test.tsx` (slot order/labels,
   aria-current, More expand/collapse, secondary marking).
   Bun 130 pass; tsc/Biome/fallow/build green.
+## S-54 (#73) — Logs toolbar (search / pause / wrap / download)
+
+- `web/src/views/LogsView.tsx`: client-side search over
+  fetched lines (`filterLogLines`, case-insensitive substring,
+  render-only — query cache unmutated), Pause/Resume (stops
+  the 2s refetch and autoscroll; resets on Slot change),
+  Wrap toggle (`whitespace-pre-wrap` ↔ `whitespace-pre`),
+  Download of exactly the visible lines (`downloadText` Blob
+  pattern, `strixd-logs-<slot>.log`), visible/total count
+  while filtering, and a filtered-empty EmptyState.
+- Level tinting deliberately NOT implemented: the logs API
+  returns plain lines with no levels, and the issue forbids
+  heuristic parsing.
+- Tests: `filterLogLines` unit tests + DOM spec (pause toggle,
+  wrap class toggle, download captures exactly the fetched
+  lines). Also fixed `test/mount.tsx` settle() to always drain
+  its tick budget (disabled-button heuristic misfired).
+- Gates: bun 131 pass; tsc/Biome/fallow/build green.

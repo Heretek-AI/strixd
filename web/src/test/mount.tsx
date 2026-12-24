@@ -66,20 +66,14 @@ export function mount(element: ReactElement): Mounted {
 /// pending promises have settled (max `ticks` macrotasks), so
 /// specs never sleep fixed durations.
 export async function settle(ticks = 50): Promise<void> {
+  // Always drain the full tick budget: heuristics based on
+  // disabled buttons misfire (a legitimately disabled control
+  // looks like perpetual pending). Callers needing a specific
+  // state assert on text/attrs after settling.
   for (let i = 0; i < ticks; i++) {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    const pending =
-      document.querySelectorAll("[data-pending]").length > 0 ||
-      document.querySelector("button[disabled]") !== null;
-    if (!pending) {
-      // One extra drain for trailing microtasks after last render.
-      await act(async () => {
-        await Promise.resolve();
-      });
-      return;
-    }
   }
 }
 
