@@ -5408,3 +5408,20 @@ Commands run locally (trimmed):
   grid when kits are present.
 - Builder side lands in strixd-recipes (kits derived from
   distinct min_host_ram_gib floors; curated 32 GiB members).
+
+## S-69 (#85) — visual baselines `toHaveScreenshot`
+
+- `web/tests/e2e/specs/screenshots.e2e.ts`: every one of the 8
+  views captured in settled loaded state (canonical route-mock
+  data, fixed timestamps, static telemetry stream, animations
+  disabled, caret hidden) at both projects → 16 committed PNGs
+  in `screenshots.e2e.ts-snapshots/`. No masks, no threshold
+  loosening.
+- Baselines are generated and verified in the Playwright 1.66.1
+  noble container (Ubuntu 24.04 = CI runner OS) against the
+  production preview build; Fedora local rendering differs
+  (font packages), documented in tests/e2e/README.md with the
+  exact docker command.
+- Acceptance verified in-container: 16/16 pass; a prompts-only
+  heading class change failed exactly the 2 prompts snapshots
+  (14 passed).

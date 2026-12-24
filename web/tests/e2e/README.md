@@ -150,6 +150,39 @@ Screenshots and traces are kept **only on failure**
 gitignored (`web/.gitignore`) — delete them freely; they are
 regenerated per run.
 
+## Visual baselines (S-69, issue #85)
+
+`screenshots.e2e.ts` captures all 8 views at both viewports in
+their settled loaded state (canonical route-mock data, fixed
+timestamps, static telemetry stream, animations disabled, caret
+hidden) — 16 committed PNGs under
+`screenshots.e2e.ts-snapshots/`. No masks or threshold
+loosening: a token change fails exactly the views whose
+rendered output changed.
+
+Screenshots are font-rendering dependent, so the baselines are
+generated and verified against the **Playwright 1.66.1 noble
+container** (Ubuntu 24.04, the CI runner's OS), not the local
+desktop:
+
+```sh
+# host preview of the production build (webServer reuses it locally)
+bun run build && bunx vite preview --port 4173 --host 127.0.0.1 &
+
+# update / verify snapshots in the Ubuntu container
+docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/work:Z" -w /work \
+  mcr.microsoft.com/playwright:v1.66.1-noble \
+  node node_modules/@playwright/test/cli.js test \
+  tests/e2e/specs/screenshots.e2e.ts [--update-snapshots]
+```
+
+On a non-Ubuntu host the screenshot spec fails against these
+baselines (different font packages); run the other specs locally
+(`bun run test:e2e -- --grep-invert "visual baseline"`) or run
+the whole suite in the container as above. CI runs the suite on
+ubuntu-24.04, matching the baselines.
+
 ## CI
 
 The `web` job in `.github/workflows/ci.yml` installs Chromium
