@@ -1764,7 +1764,7 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
     }
     let payload = serde_json::json!({
         "schema": "strixd.install-report.v1",
-        "generated_at": now_rfc3339_utc_pub(),
+        "generated_at": strixd_core::now_rfc3339_utc(),
         "strixd_version": env!("CARGO_PKG_VERSION"),
         "schema_version": strixd_store::schema_version(),
         "min_schema_version": strixd_store::MIN_SCHEMA_VERSION,
@@ -1780,32 +1780,6 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
     std::fs::write(&path, text)?;
     println!("wrote install report {}", path.display());
     Ok(())
-}
-
-fn now_rfc3339_utc_pub() -> String {
-    // Local civil-from-days formatting (same algorithm as the
-    // gateway's gate-report timestamp; kept crate-local).
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let days = secs.div_euclid(86_400);
-    let secs_of_day = secs.rem_euclid(86_400);
-    let (hour, minute, second) = (
-        secs_of_day / 3_600,
-        (secs_of_day % 3_600) / 60,
-        secs_of_day % 60,
-    );
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
 }
 
 async fn run_doctor(json: bool, write_report: bool) -> Result<()> {

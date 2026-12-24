@@ -37,7 +37,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use strixd_core::config_store::{ConfigStore, ConfigWriteError, compute_changeset};
 use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
-use strixd_core::{ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route};
+use strixd_core::{
+    ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, now_rfc3339_utc,
+};
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
     ApiKeyRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord,
@@ -3705,40 +3707,6 @@ struct GateReportRequest {
     runner_image_digest: Option<String>,
 }
 
-/// Formats an `RFC 3339` UTC timestamp (`+00:00` offset) from
-/// seconds since the Unix epoch without a date/time dependency:
-/// civil-from-days (`Howard Hinnant` algorithm) over `euclid`
-/// division so pre-epoch values also format correctly.
-fn format_rfc3339_utc(epoch_secs: i64) -> String {
-    let days = epoch_secs.div_euclid(86_400);
-    let secs_of_day = epoch_secs.rem_euclid(86_400);
-    let (hour, minute, second) = (
-        secs_of_day / 3_600,
-        (secs_of_day % 3_600) / 60,
-        secs_of_day % 60,
-    );
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
-}
-
-fn now_rfc3339_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        });
-    format_rfc3339_utc(secs)
-}
-
 fn is_valid_https_url(value: &str) -> bool {
     // Mirrors `is_valid_https_url` in the sibling validator: no
     // whitespace, `https://` prefix, non-empty host (authority up
@@ -4271,11 +4239,12 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteClaimGuard, Store, format_rfc3339_utc, is_valid_https_url, tee_capture_body};
+    use super::{RouteClaimGuard, Store, is_valid_https_url, tee_capture_body};
     use crate::{GatewayState, UnavailableBackend};
     use axum::body::{Body, Bytes};
     use std::sync::Arc;
     use strixd_core::Route;
+    use strixd_core::format_rfc3339_utc;
     use strixd_store::RouteRecord;
 
     /// Review hardening (S-12): the audit tee-capture forwards

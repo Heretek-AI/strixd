@@ -38,6 +38,44 @@ pub const CATALOG_V2_SCHEMA: &str = "strixd.catalog.v2";
 /// Schema identifier stamped on every `Tune` (`TOML`) file.
 pub const TUNE_SCHEMA: &str = "strixd.tune.v1";
 
+/// Formats an `RFC 3339` UTC timestamp (`+00:00` offset) from
+/// seconds since the Unix epoch without a date/time dependency:
+/// civil-from-days (`Howard Hinnant` algorithm) over `euclid`
+/// division so pre-epoch values also format correctly.
+#[must_use]
+pub fn format_rfc3339_utc(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let (hour, minute, second) = (
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+        secs_of_day % 60,
+    );
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+}
+
+/// Current UTC time formatted as `RFC 3339` (see
+/// [`format_rfc3339_utc`]).
+#[must_use]
+pub fn now_rfc3339_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    format_rfc3339_utc(secs)
+}
+
 /// Canonical upstream inference runtime supervised by `strixd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
