@@ -18,8 +18,17 @@ const NAV_COPY = {
 
 export const COPY = {
   nav: NAV_COPY,
+  // Short labels for the phone bottom bar's four primary slots
+  // (S-52); the drawer/full navs keep the long labels above.
+  navShort: {
+    dashboard: "Dashboard",
+    models: "Models",
+    chat: "Chat",
+    logs: "Logs",
+  },
   actions: {
     retry: "Retry",
+    more: "More",
   },
   states: {
     loading: "Loading…",

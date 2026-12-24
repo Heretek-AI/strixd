@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { type ComponentType, useEffect } from "react";
 import { type DoctorReport, getDoctor } from "./api";
-import { AREAS, NavList } from "./app/areas";
+import { AREAS, NavList, PhoneBar } from "./app/areas";
 import { useRoute } from "./app/route";
 import { doctorSeverity } from "./lib/format";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
@@ -71,14 +71,12 @@ export function App() {
                 <span>{doctorQuery.isPending ? "Checking gateway…" : "Gateway"}</span>
               </p>
             </div>
-            <NavList
-              label="Primary mobile"
-              currentView={route.view}
-              className="mt-3 flex gap-1 overflow-x-auto md:hidden"
-            />
           </header>
 
-          <main className="mx-auto max-w-6xl p-4 md:p-8">
+          {/* pb-24 reserves space for the fixed phone bottom bar
+              (S-52) so page-end content (Logs <pre>, Chat composer)
+              is never hidden under it; md:p-8 restores desktop. */}
+          <main className="mx-auto max-w-6xl p-4 pb-24 md:p-8">
             {/* key=view (not view/id): ChatView replaces the route
                 with #/chat/<id> mid-send when a chat is created, and
                 an id-keyed boundary would remount it and lose the
@@ -100,6 +98,7 @@ export function App() {
           </main>
         </div>
       </div>
+      <PhoneBar currentView={route.view} />
     </div>
   );
 }
