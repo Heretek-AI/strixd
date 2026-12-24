@@ -56,7 +56,7 @@ PINNED_RECIPE_SCHEMA_SHA256 = (
 # byte-identical mirror at schemas/lineup.schema.json. Regenerate +
 # update this pin in the same change window.
 PINNED_LINEUP_SCHEMA_SHA256 = (
-    "b7949515adeed5f67cc6599bef6e894f0a88862e65c3d3f9b5518bcf6f3c2178"
+    "c12a22a257c18b4e8cc8a35f6355e8eacf98f02da27b989f16330ae9d9c39821"
 )
 
 # Canonical GLOSSARY.md SHA-256 (all three repos carry the same

@@ -75,7 +75,7 @@
     },
     "LineupChecksum": {
       "additionalProperties": false,
-      "description": "Envelope checksum (`sha256:<64 lowercase hex>` in value).",
+      "description": "Envelope checksum: `algorithm` is `\"sha256\"` and `value` is the\n64 lowercase hexadecimal digest of the canonical payload.",
       "properties": {
         "algorithm": {
           "pattern": "^sha256$",

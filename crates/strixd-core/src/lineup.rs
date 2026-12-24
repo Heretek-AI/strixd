@@ -40,7 +40,8 @@ pub const LINEUP_CHECKSUM_ALGORITHM: &str = "sha256";
 /// Plan response schema id.
 pub const LINEUP_PLAN_SCHEMA: &str = "strixd.lineup-plan.v1";
 
-/// Envelope checksum (`sha256:<64 lowercase hex>` in value).
+/// Envelope checksum: `algorithm` is `"sha256"` and `value` is the
+/// 64 lowercase hexadecimal digest of the canonical payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LineupChecksum {
