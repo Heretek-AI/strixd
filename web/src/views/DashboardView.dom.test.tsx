@@ -155,7 +155,7 @@ describe("doctorHeaderWord", () => {
         isError: false,
         data: reportWith(check("kfd", "pass")),
       }),
-    ).toBe("Gateway · Doctor checks pass");
+    ).toBe("Gateway · checks pass");
   });
 });
 

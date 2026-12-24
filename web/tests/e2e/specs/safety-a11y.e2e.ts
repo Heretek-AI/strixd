@@ -147,7 +147,7 @@ test("keyboard walk shows a visible focus outline on Dashboard controls and form
   page,
 }) => {
   await page.goto("/");
-  await expect(page.getByText("slot-smoke-1")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "slot-smoke-1" })).toBeVisible();
 
   await tabUntil(page, (info) => info.tag === "BUTTON" && info.text === "Unload");
   const unloadOutline = await activeElementOutline(page);
@@ -492,7 +492,7 @@ test("Unload confirm: Escape and Cancel are no-ops, second click unloads once", 
   await expect.poll(() => mockApi.unloadedSlots, { timeout: 10_000 }).toEqual(["slot-smoke-1"]);
   await expect(page.getByText("No Slots are loaded.")).toBeVisible();
   await expect(page.getByRole("link", { name: "Browse Recipes" })).toBeVisible();
-  await expect(page.getByText("slot-smoke-1")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "slot-smoke-1" })).toHaveCount(0);
 });
 
 test("Clear token confirm: Cancel keeps the stored token, confirm clears it", async ({ page }) => {

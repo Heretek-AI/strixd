@@ -35,7 +35,7 @@ export function doctorHeaderWord(query: {
       return "Gateway · Doctor warnings";
     }
   }
-  return "Gateway · Doctor checks pass";
+  return "Gateway · checks pass";
 }
 
 function statusDotClass(report: DoctorReport | undefined, isError: boolean): string {

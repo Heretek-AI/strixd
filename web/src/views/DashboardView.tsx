@@ -454,6 +454,15 @@ export function MemoryBudgetPanel({
           <div className="mt-2 text-sm" aria-hidden="true">
             <SkeletonBlock className="h-5 w-56" />
           </div>
+          {/* Reserve the segmented bar + one legend row (S-55)
+              so pending -> loaded keeps the same panel height
+              for the common single-Slot case. */}
+          <div className="mt-3 h-3" aria-hidden="true">
+            <SkeletonBlock className="h-3 w-full rounded-full" />
+          </div>
+          <div className="mt-2" aria-hidden="true">
+            <SkeletonBlock className="h-4 w-40" />
+          </div>
         </SkeletonRegion>
         {explainer}
       </>
