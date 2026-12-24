@@ -5289,3 +5289,24 @@ Commands run locally (trimmed):
   (`lib/diagnostics.test.ts`), DOM spec (note visible
   pre-click; downloaded JSON parses to the 3 sections).
   Bun 135 pass; tsc/Biome/fallow/build green.
+
+## S-53 (#72) — focus-trapped confirm modal
+
+- New `ui/ConfirmDialog.tsx`: controlled native `<dialog>`
+  (`showModal()` confinement), purpose line, pending lock
+  (Escape ignored + buttons disabled/`aria-busy` while
+  pending), Cancel autofocused as the safe default,
+  focus returns to the opener on
+  close (native dialog behavior). Type-to-confirm rejected
+  for current actions (unload/delete/clear-token are not
+  highest-blast), per the issue's decide-per-action note.
+- `ConfirmButton`'s `onConfirm` mode now delegates to the
+  dialog (Unload, delete chat/prompt, clear-token sites
+  upgraded with no call-site changes); the `submitWhenArmed`
+  inline-arm mode is preserved verbatim (form-submit safety
+  semantics unchanged).
+- Tests (`ui/ConfirmButton.dom.test.tsx`): open→confirm runs
+  once and closes; cancel is a no-op; Escape while pending
+  locked (dialog stays open, confirm disabled); Escape when
+  idle closes via onCancel.
+- Gates: bun 138 pass; tsc/Biome/fallow/build green.
