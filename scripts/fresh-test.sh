@@ -44,22 +44,22 @@ die_usage() {
   exit 2
 }
 
-while [ "$#" -gt 0 ]; do
+while [[ "$#" -gt 0 ]]; do
   case "$1" in
   --deb)
-    [ "$#" -ge 2 ] || die_usage "--deb needs a value"
+    [[ "$#" -ge 2 ]] || die_usage "--deb needs a value"
     DEB="$2"; shift 2
     ;;
   --prev-deb)
-    [ "$#" -ge 2 ] || die_usage "--prev-deb needs a value"
+    [[ "$#" -ge 2 ]] || die_usage "--prev-deb needs a value"
     PREV_DEB="$2"; shift 2
     ;;
   --state-dir)
-    [ "$#" -ge 2 ] || die_usage "--state-dir needs a value"
+    [[ "$#" -ge 2 ]] || die_usage "--state-dir needs a value"
     STATE_DIR="$2"; shift 2
     ;;
   --api)
-    [ "$#" -ge 2 ] || die_usage "--api needs a value"
+    [[ "$#" -ge 2 ]] || die_usage "--api needs a value"
     API="$2"; shift 2
     ;;
   -h | --help)
@@ -71,9 +71,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$DEB" ] || die_usage "--deb is required"
-[ -f "$DEB" ] || die_usage "--deb not found: $DEB"
-if [ -n "$PREV_DEB" ] && [ ! -f "$PREV_DEB" ]; then
+[[ -n "$DEB" ]] || die_usage "--deb is required"
+[[ -f "$DEB" ]] || die_usage "--deb not found: $DEB"
+if [[ -n "$PREV_DEB" && ! -f "$PREV_DEB" ]]; then
   die_usage "--prev-deb not found: $PREV_DEB"
 fi
 
@@ -103,23 +103,21 @@ emit_report() {
 RESIDUE=()
 
 # --- 1+2. install + doctor ---
-if dpkg -i "$DEB" >/dev/null 2>&1; then
-  if strixd doctor --json >/dev/null 2>&1; then
-    install_ok=true
-  fi
+if dpkg -i "$DEB" >/dev/null 2>&1 && strixd doctor --json >/dev/null 2>&1; then
+  install_ok=true
 fi
 
 # --- 3. smoke (service already started by postinstall when systemd
 # ---    is PID 1; otherwise start the binary briefly) ---
 SMOKE_PID=""
 cleanup_smoke() {
-  if [ -n "$SMOKE_PID" ]; then
+  if [[ -n "$SMOKE_PID" ]]; then
     kill "$SMOKE_PID" 2>/dev/null || true
     wait "$SMOKE_PID" 2>/dev/null || true
   fi
 }
 trap cleanup_smoke EXIT
-if [ "$install_ok" = true ]; then
+if [[ "$install_ok" == true ]]; then
   if ! curl -fsS --max-time 3 "$API/healthz" >/dev/null 2>&1; then
     strixd serve >/dev/null 2>&1 &
     SMOKE_PID=$!
@@ -143,7 +141,7 @@ if dpkg -i "$DEB" >/dev/null 2>&1; then
 fi
 
 # --- 5. rollback ---
-if [ -n "$PREV_DEB" ]; then
+if [[ -n "$PREV_DEB" ]]; then
   if dpkg -i "$PREV_DEB" >/dev/null 2>&1; then
     rollback_ok=true
   fi
@@ -155,15 +153,15 @@ fi
 dpkg -P strixd >/dev/null 2>&1 || apt-get purge -y strixd >/dev/null 2>&1 || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 for watched in "${WATCHED_PATHS[@]}"; do
-  if [ -e "$watched" ]; then
+  if [[ -e "$watched" ]]; then
     RESIDUE+=("$watched")
   fi
 done
 
 emit_report
-if [ "$install_ok" = true ] && [ "$smoke_ok" = true ] &&
-  [ "$upgrade_ok" = true ] && [ "$rollback_ok" = true ] &&
-  [ "${#RESIDUE[@]}" -eq 0 ]; then
+if [[ "$install_ok" == true && "$smoke_ok" == true &&
+  "$upgrade_ok" == true && "$rollback_ok" == true &&
+  "${#RESIDUE[@]}" -eq 0 ]]; then
   exit 0
 fi
 exit 1
