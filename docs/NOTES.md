@@ -5077,3 +5077,26 @@ Commands run locally (trimmed):
   Reintroduce only alongside a real scrape consumer.
 - Deferred to S-38: gate-side refusal of non-`ok`/stale/
   digest-mismatched evidence at promotion time.
+
+## S-38 (#60) — verified-gate evidence requirements
+
+- Producer (`create_gate_report`, additive on
+  `strixd.verified-gate.v1`): optional `outcome` (allowlist-
+  validated), `lane`, `device`, `workload`, `correctness`,
+  `runner_image_digest` evidence fields are shape-validated
+  when present and echoed into the document (redacted with the
+  rest). The persisted benchmark row carries them as S-37
+  provenance (outcome defaults from `result` for legacy
+  producers; digest defaults to the gated sha256).
+- CLI bench now runs a correctness probe per invocation (one
+  short non-streaming completion, fixed prompt/budget):
+  `passed` iff content returns within budget; failure flips a
+  would-be `ok` outcome to `failed` and is recorded on the row.
+- Promoter (`strixd-runners:validate-gate-report.py`, PR
+  there): `pass` additionally requires `outcome == "ok"`,
+  `runner_image_digest` equal to the gated sha256, non-empty
+  `lane`/`device`, a `workload` object echo, a `correctness`
+  block (`prompt` non-empty, `passed: true`, `budget_tokens`
+  positive int), and `evaluated_at` freshness (24h default,
+  5m future skew; `--max-age-hours`/`--now` seams). Legacy
+  pass reports without evidence no longer promote.

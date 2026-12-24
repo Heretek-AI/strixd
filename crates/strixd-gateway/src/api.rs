@@ -3686,6 +3686,23 @@ struct GateReportRequest {
     hardware: Option<Value>,
     metrics: Option<Value>,
     engine: Option<String>,
+    /// S-38 evidence block (additive on v1): classified bench
+    /// outcome, lane/device, workload echo, correctness probe.
+    /// `result: "pass"` without it validates shape-only here;
+    /// the promoter's validator enforces evidence before any
+    /// promotion.
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    workload: Option<Value>,
+    #[serde(default)]
+    correctness: Option<Value>,
+    #[serde(default)]
+    runner_image_digest: Option<String>,
 }
 
 /// Formats an `RFC 3339` UTC timestamp (`+00:00` offset) from
@@ -3808,13 +3825,24 @@ fn gate_report_record(
     document_json: String,
 ) -> BenchmarkRecord {
     let workload_json = request
-        .metrics
+        .workload
         .as_ref()
-        .map(std::string::ToString::to_string);
+        .map(std::string::ToString::to_string)
+        .or_else(|| {
+            request
+                .metrics
+                .as_ref()
+                .map(std::string::ToString::to_string)
+        });
     let cell_key = bench_cell_key(
         &engine,
-        Some(&request.sha256),
-        None,
+        Some(
+            request
+                .runner_image_digest
+                .as_deref()
+                .unwrap_or(&request.sha256),
+        ),
+        request.lane.as_deref(),
         workload_json.as_deref(),
     );
     BenchmarkRecord {
@@ -3832,21 +3860,28 @@ fn gate_report_record(
         decode_tok_s: metric_f64(request.metrics.as_ref(), "decode_tok_s"),
         peak_gtt_bytes: metric_bytes(request.metrics.as_ref(), "peak_gtt_bytes"),
         peak_vram_bytes: metric_bytes(request.metrics.as_ref(), "peak_vram_bytes"),
-        outcome: if request.result == "pass" {
-            "ok".to_string()
-        } else {
-            "failed".to_string()
-        },
+        outcome: request.outcome.clone().unwrap_or_else(|| {
+            if request.result == "pass" {
+                "ok".to_string()
+            } else {
+                "failed".to_string()
+            }
+        }),
         heuristic: false,
         workload_json,
         host_json: request
             .hardware
             .as_ref()
             .map(std::string::ToString::to_string),
-        engine_digest: Some(request.sha256.clone()),
+        engine_digest: Some(
+            request
+                .runner_image_digest
+                .clone()
+                .unwrap_or_else(|| request.sha256.clone()),
+        ),
         engine_build: Some(request.version.clone()),
-        lane: None,
-        device: None,
+        lane: request.lane.clone(),
+        device: request.device.clone(),
         argv_hash: None,
         cell_key: Some(cell_key),
         created_at: now_ms(),
@@ -3856,6 +3891,66 @@ fn gate_report_record(
         )),
         report_json: Some(document_json),
     }
+}
+
+/// S-38 evidence shape validation for gate reports: shapes
+/// validate when present; the promoter enforces presence for
+/// `pass` before any promotion.
+fn validate_gate_evidence(request: &GateReportRequest) -> Result<(), Response> {
+    // S-38: evidence shapes validate when present (the promoter
+    // enforces presence for `pass` before any promotion).
+    if let Some(outcome) = &request.outcome
+        && !strixd_store::BENCHMARK_OUTCOMES.contains(&outcome.as_str())
+    {
+        return Err(bad_request_field(
+            "outcome",
+            "outcome must be one of ok|failed|oom|hang|skipped-contended|unknown",
+        ));
+    }
+    if let Some(lane) = &request.lane
+        && lane.trim().is_empty()
+    {
+        return Err(bad_request_field(
+            "lane",
+            "lane must be non-empty when present",
+        ));
+    }
+    if let Some(device) = &request.device
+        && device.trim().is_empty()
+    {
+        return Err(bad_request_field(
+            "device",
+            "device must be non-empty when present",
+        ));
+    }
+    if let Some(workload) = &request.workload
+        && !workload.is_object()
+    {
+        return Err(bad_request_field(
+            "workload",
+            "workload must be an object when present",
+        ));
+    }
+    if let Some(correctness) = &request.correctness
+        && !correctness.is_object()
+    {
+        return Err(bad_request_field(
+            "correctness",
+            "correctness must be an object when present",
+        ));
+    }
+    if let Some(digest) = &request.runner_image_digest
+        && !(digest.len() == 64
+            && digest
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()))
+    {
+        return Err(bad_request_field(
+            "runner_image_digest",
+            "runner_image_digest must be 64 lowercase hex characters",
+        ));
+    }
+    Ok(())
 }
 
 async fn create_gate_report_inner(state: GatewayState, body: Bytes) -> Response {
@@ -3898,6 +3993,9 @@ async fn create_gate_report_inner(state: GatewayState, body: Bytes) -> Response 
     {
         return bad_request_field("metrics", "metrics must be an object when present");
     }
+    if let Err(response) = validate_gate_evidence(&request) {
+        return response;
+    }
 
     let mut document = json!({
         "schema": "strixd.verified-gate.v1",
@@ -3915,6 +4013,26 @@ async fn create_gate_report_inner(state: GatewayState, body: Bytes) -> Response 
     }
     if let Some(metrics) = &request.metrics {
         document["metrics"] = metrics.clone();
+    }
+    // S-38 additive evidence fields (unknown keys stay ignored
+    // by older validators; the promoter requires them for pass).
+    if let Some(outcome) = &request.outcome {
+        document["outcome"] = Value::String(outcome.clone());
+    }
+    if let Some(lane) = &request.lane {
+        document["lane"] = Value::String(lane.clone());
+    }
+    if let Some(device) = &request.device {
+        document["device"] = Value::String(device.clone());
+    }
+    if let Some(workload) = &request.workload {
+        document["workload"] = workload.clone();
+    }
+    if let Some(correctness) = &request.correctness {
+        document["correctness"] = correctness.clone();
+    }
+    if let Some(digest) = &request.runner_image_digest {
+        document["runner_image_digest"] = Value::String(digest.clone());
     }
     // S-11 (LOW4): the document echoes caller-supplied `url` (may
     // carry userinfo — text scan), `hardware` and `metrics`
