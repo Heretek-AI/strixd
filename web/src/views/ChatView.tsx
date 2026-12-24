@@ -507,7 +507,7 @@ function applyManualPromptChange(params: {
 
 /// Preview text for one starter card: prompt body truncated to a
 /// short, deterministic excerpt (never HTML).
-export function starterPreview(body: string): string {
+function starterPreview(body: string): string {
   const compact = body.replace(/\s+/g, " ").trim();
   return compact.length > 140 ? `${compact.slice(0, 140)}…` : compact;
 }
@@ -516,7 +516,7 @@ export function starterPreview(body: string): string {
 /// card fills the composer with the prompt body and focuses the
 /// textarea; it NEVER sends. Hidden when the library is empty or the
 /// current chat already has history.
-export function ChatStarters({
+function ChatStarters({
   prompts,
   onPick,
 }: {
