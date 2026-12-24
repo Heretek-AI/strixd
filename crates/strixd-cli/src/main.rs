@@ -1778,7 +1778,9 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
         anyhow::bail!("install report refused: payload contains secret-shaped content");
     }
     std::fs::write(&path, text)?;
-    println!("wrote install report {}", path.display());
+    // stderr, not stdout: `doctor --json --write-report` must
+    // keep stdout a single parseable JSON document.
+    eprintln!("wrote install report {}", path.display());
     Ok(())
 }
 

@@ -45,10 +45,15 @@ fi
 
 # S-46 install/upgrade failure evidence: write the doctor
 # diagnosis (which names failed checks such as a missing
-# /dev/kfd) beside the store DB. Fail-soft like everything
-# above: a report-write failure must never fail the install.
+# /dev/kfd) beside the store DB. Run with the packaged
+# service's directory settings (strixd.service), not the
+# installer's env (HOME=/root would probe/write the wrong
+# tree and miss /etc/strixd/config.toml). Fail-soft like
+# everything above: a report-write failure must never fail
+# the install.
 if command -v strixd >/dev/null 2>&1; then
-  strixd doctor --write-report >/dev/null 2>&1 || true
+  STATE_DIRECTORY=/var/lib/strixd CONFIGURATION_DIRECTORY=/etc/strixd \
+    strixd doctor --write-report >/dev/null 2>&1 || true
 fi
 
 exit 0
