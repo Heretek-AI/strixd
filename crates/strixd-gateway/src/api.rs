@@ -1931,6 +1931,12 @@ async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String
             "need_bytes": assessment.need_bytes,
             "free_bytes": assessment.free_bytes,
             "allocatable_bytes": assessment.allocatable_bytes,
+            // S-36 advisory (additive): context-envelope verdict
+            // + reason when the recipe declares an assumption.
+            "context_advisory": assessment.context_advisory.as_ref().map(|advisory| json!({
+                "reason": advisory.reason(),
+                "over_envelope": matches!(advisory, strixd_core::ContextEnvelope::OverEnvelope { .. }),
+            })),
         }))
         .into_response(),
         Err(error) => backend_error(&error),

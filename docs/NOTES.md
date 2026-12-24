@@ -5358,3 +5358,31 @@ Commands run locally (trimmed):
   the Python validator. Footprint provenance, backfill, and
   validator rules were already landed (see S-39 mirror entry
   above); generation was the remaining piece.
+
+## S-36 (#10) — context/KV envelope guard (doctor + load slice)
+
+- Core (pure, advisory): `affordable_context(envelope,
+  weights, kv_mib_per_1k)` + `kv_bytes_for` + `assess_context_envelope`
+  returning `ContextEnvelope::{WithinEnvelope, OverEnvelope,
+  MissingAssumption}` with source+bytes reasons; default rate
+  `KV_MIB_PER_1K_TOKENS = 8` MiB/1K, labelled a coarse estimate
+  (0 selects it). `worst_context_advisory` joins catalog
+  recipes×tunes (engine-matched) for the doctor surface.
+- Runtime: `SlotScheduler::assess_context` + load-path
+  `warn_context_envelope` in `begin_load` preflight — warns,
+  never refuses/clamps. `FitAssessment` gains
+  `context_advisory` (assumption-declared recipes), surfaced
+  additively in `GET /api/v1/recipes/{id}/fit`.
+- Doctor: CLI-appended `context_envelope` check (sysfs
+  constructor + catalog join in `run_doctor`): Warn when the
+  worst pairing is over-envelope or missing-assumption, Pass
+  otherwise (incl. no/unreadable catalog); never Fail, so
+  `report.ok` is unaffected. The sysfs frozen-id snapshot is
+  unchanged (doctor()-embedded list only).
+- Recipes already carry `context_assumption` on all 19
+  (schema/Python/core landed earlier — the S-39 entry above);
+  no recipe-file changes needed. Generated schema already
+  includes the field via the Recipe derive.
+- Tests: core envelope math (incl. the 262144-on-small-envelope
+  acceptance fixture), scheduler assess_context + assessment
+  advisory, sysfs constructor. Workspace gates green.

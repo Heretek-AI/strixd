@@ -86,7 +86,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
 use strixd_core::{
-    Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotState, SlotTombstone, Tune,
+    ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotState, SlotTombstone,
+    Tune, assess_context_envelope,
 };
 use tracing::{info, warn};
 
@@ -552,6 +553,13 @@ pub struct FitAssessment {
     /// tightened when a probe is present); `None` when unknown.
     pub free_bytes: Option<u64>,
     pub allocatable_bytes: u64,
+    /// Context/KV-envelope advisory (S-36) for the recipe's
+    /// declared `context_assumption` (not any tune's context —
+    /// the load path warns on the effective tune via
+    /// `assess_context`, so the two can legitimately differ);
+    /// `None` when no assumption is declared (the doctor/load
+    /// warn paths carry the missing-assumption warning).
+    pub context_advisory: Option<ContextEnvelope>,
 }
 
 pub struct SlotScheduler {
@@ -860,9 +868,17 @@ impl SlotScheduler {
                     need_bytes: 0,
                     free_bytes: None,
                     allocatable_bytes: allocatable,
+                    context_advisory: None,
                 };
             }
         };
+        // Assumption-declared context only (not tune context):
+        // the load path warns on the full tune context via
+        // `assess_context`; this field answers "does the
+        // declared budget assumption itself fit?".
+        let context_advisory = recipe.memory.context_assumption.map(|assumption| {
+            assess_context_envelope(&recipe.memory, assumption, allocatable, need, 0)
+        });
         let base = |verdict: FitVerdict, reason: String, free_bytes: Option<u64>| FitAssessment {
             recipe_id: recipe.id.clone(),
             verdict,
@@ -870,6 +886,7 @@ impl SlotScheduler {
             need_bytes: need,
             free_bytes,
             allocatable_bytes: allocatable,
+            context_advisory: context_advisory.clone(),
         };
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
@@ -929,6 +946,40 @@ impl SlotScheduler {
                 Some(free),
             )
         }
+    }
+
+    /// S-36 load-path advisory: warn (never refuse, never
+    /// clamp) when the (Recipe, Tune) pair is over the
+    /// context/KV envelope or declares no assumption.
+    fn warn_context_envelope(&self, slot_id: &str, recipe: &Recipe, tune: &Tune) {
+        match self.assess_context(recipe, tune) {
+            ContextEnvelope::WithinEnvelope { .. } => {}
+            advisory => {
+                warn!(
+                    slot_id,
+                    recipe_id = recipe.id,
+                    "context envelope advisory: {}",
+                    advisory.reason()
+                );
+            }
+        }
+    }
+
+    /// Advisory context-envelope assessment for a (Recipe,
+    /// Tune) pair (S-36): pure read-only verdict against the
+    /// allocatable ceiling — never refuses a load. A missing
+    /// `context_assumption` yields [`ContextEnvelope::MissingAssumption`]
+    /// so the caller can warn while still loading.
+    #[must_use]
+    pub fn assess_context(&self, recipe: &Recipe, tune: &Tune) -> ContextEnvelope {
+        let weights = Self::estimated_bytes(recipe.memory.estimated_ram_gib).unwrap_or(u64::MAX);
+        assess_context_envelope(
+            &recipe.memory,
+            tune.context_length,
+            self.allocatable(),
+            weights,
+            0,
+        )
     }
 
     /// Returns the live `Slot` for `slot_id`, loading it if needed.
@@ -1261,6 +1312,7 @@ impl SlotScheduler {
         // A replacement excludes the old slot it will stop, so its
         // bytes do not count against the new launch.
         let evaluation = self.check_load_budget(recipe, slot_id, replacing, rollback_bytes)?;
+        self.warn_context_envelope(slot_id, recipe, tune);
         // Crash-loop gate (S-03): after the budget preflight (its
         // errors surface unchanged and never count) but before any
         // adapter build, so a refused retry costs zero builds and
@@ -3530,6 +3582,40 @@ mod tests {
             speculation: false,
             enable_thinking: false,
         }
+    }
+
+    #[test]
+    fn assess_context_missing_assumption_and_over_envelope() {
+        // Default scheduler allocatable is large; shrink the
+        // budget so the envelope verdict is exercised: budget
+        // 9 GiB, weights 8 GiB -> 1 GiB KV headroom.
+        let scheduler = SlotScheduler::new(budget(9 * 1024 * 1024 * 1024), fake_factory());
+        let mut with_assumption = recipe("ctx", 8.0);
+        with_assumption.memory.context_assumption = Some(131_072);
+        let mut big_ctx = tune();
+        big_ctx.context_length = 262_144;
+        match scheduler.assess_context(&with_assumption, &big_ctx) {
+            ContextEnvelope::OverEnvelope { affordable, .. } => {
+                assert_eq!(affordable, 128_000);
+            }
+            other => panic!("expected OverEnvelope, got {other:?}"),
+        }
+        // No assumption declared -> MissingAssumption (warn).
+        let no_assumption = recipe("ctx2", 8.0);
+        assert!(matches!(
+            scheduler.assess_context(&no_assumption, &big_ctx),
+            ContextEnvelope::MissingAssumption {
+                context_length: 262_144
+            }
+        ));
+        // Fit assessment carries the advisory when declared.
+        let assessment = scheduler.assess_recipe(&with_assumption);
+        assert!(matches!(
+            assessment.context_advisory,
+            Some(ContextEnvelope::OverEnvelope { .. })
+        ));
+        let bare = scheduler.assess_recipe(&no_assumption);
+        assert!(bare.context_advisory.is_none());
     }
 
     fn budget(allocatable_bytes: u64) -> MemoryBudget {
