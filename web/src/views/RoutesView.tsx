@@ -126,10 +126,7 @@ export function RoutesView() {
       {routesQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Routes…</p> : null}
       {routesQuery.isError ? (
         <div className="mt-6">
-          <QueryError
-            message={errorMessage(routesQuery.error)}
-            onRetry={() => routesQuery.refetch()}
-          />
+          <QueryError error={routesQuery.error} onRetry={() => routesQuery.refetch()} />
         </div>
       ) : null}
       {routesQuery.data !== undefined && routesQuery.data.length === 0 ? (

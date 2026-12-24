@@ -5167,3 +5167,31 @@ Commands run locally (trimmed):
 - Biome: `tailwindDirectives` enabled so `@theme` parses.
 - Gates: tsc, Biome, fallow, `vite build` green; bun 105 pass
   (96 + 9 primitive tests); scripts suite 127 pass.
+
+## S-48 (#67) — web copy seam + `reasonFor` unavailable-state mapping
+
+- New `web/src/copy.ts`: typed seam for shared strings
+  (`COPY.nav` keyed by area, `COPY.actions.retry`,
+  `COPY.states.*`). Nav labels in `app/areas.tsx` now resolve
+  from `COPY.nav` (values unchanged; `areas.test.ts` verbatim
+  pins hold). No i18n runtime — seam only, per issue.
+- New `web/src/lib/query.ts`: `reasonFor(ApiError)` maps
+  `store_not_configured` → store copy, 401 → token-required,
+  404 → not-available, else the gateway message.
+  `QueryError` gains an `error` prop rendered through
+  `reasonFor` (message prop kept for pre-derived strings);
+  all `message={errorMessage(x.error)}` call sites now pass
+  `error={x.error}`.
+- Mutation single-flight audit (the 6 `useMutation` sites):
+  Dashboard pin/unload, Models download, Prompts save/delete,
+  Routes create — every submit/action button already disables
+  on `isPending`; no wiring change needed. `Button pending`
+  coverage from S-47 tests stands.
+- Tests: `lib/query.test.ts` (all mappings), `copy.test.ts`
+  (every area resolves in COPY.nav; exact key coverage),
+  `views/QueryError.test.tsx` (503 store copy renders).
+  Bun 115 pass; tsc/Biome/fallow/build green.
+- Not done: Playwright 503-injection e2e (route-mock harness
+  has no status-injection seam yet) — the 503 path is covered
+  by unit rendering above; per-view copy modules beyond
+  nav/actions/states remain future seam work per the issue.

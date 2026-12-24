@@ -424,7 +424,7 @@ function MemoryBudgetPanel({
   } else if (isError) {
     body = (
       <div className="mt-3">
-        <QueryError message={errorMessage(error)} onRetry={onRetry} />
+        <QueryError error={error} onRetry={onRetry} />
       </div>
     );
   } else {
@@ -484,10 +484,7 @@ export function DashboardView() {
         ) : null}
         {doctorQuery.isError ? (
           <div className="max-h-full overflow-auto p-1">
-            <QueryError
-              message={errorMessage(doctorQuery.error)}
-              onRetry={() => doctorQuery.refetch()}
-            />
+            <QueryError error={doctorQuery.error} onRetry={() => doctorQuery.refetch()} />
           </div>
         ) : null}
         {doctorQuery.data !== undefined ? <DoctorBanner report={doctorQuery.data} /> : null}
@@ -518,10 +515,7 @@ export function DashboardView() {
       ) : null}
       {slotsQuery.isError ? (
         <div className="mt-3">
-          <QueryError
-            message={errorMessage(slotsQuery.error)}
-            onRetry={() => slotsQuery.refetch()}
-          />
+          <QueryError error={slotsQuery.error} onRetry={() => slotsQuery.refetch()} />
         </div>
       ) : null}
       {slotsQuery.data !== undefined && slots.length === 0 ? (

@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { getSlotLogs, getSlots } from "../api";
 import { viewHref } from "../app/links";
-import { errorMessage } from "../lib/errors";
+
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
 import { QueryError } from "./QueryError";
@@ -44,10 +44,7 @@ export function LogsView() {
       {slotsQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Slots…</p> : null}
       {slotsQuery.isError ? (
         <div className="mt-6">
-          <QueryError
-            message={errorMessage(slotsQuery.error)}
-            onRetry={() => slotsQuery.refetch()}
-          />
+          <QueryError error={slotsQuery.error} onRetry={() => slotsQuery.refetch()} />
         </div>
       ) : null}
       {slotsQuery.data !== undefined && slots.length === 0 ? (
@@ -135,7 +132,7 @@ function SlotLogsPanel({
 
       {logsQuery.isError ? (
         <div className="mt-4">
-          <QueryError message={errorMessage(logsQuery.error)} onRetry={() => logsQuery.refetch()} />
+          <QueryError error={logsQuery.error} onRetry={() => logsQuery.refetch()} />
         </div>
       ) : null}
       {/* Shared fixed-height container for skeleton, empty state,
