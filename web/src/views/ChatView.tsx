@@ -1025,6 +1025,9 @@ export function ChatView({
                   </option>
                 ))}
               </select>
+              <span className="mt-1 block text-xs text-faint">
+                Applies to new messages; sent chats are unchanged.
+              </span>
             </label>
             <div className="flex gap-2">
               <button
