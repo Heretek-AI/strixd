@@ -52,6 +52,10 @@ enum Command {
         /// Print the report as pretty JSON.
         #[arg(long)]
         json: bool,
+        /// Also write `strixd.install-report.v1` next to the
+        /// store database (postinstall failure evidence, S-46).
+        #[arg(long = "write-report")]
+        write_report: bool,
     },
     /// Authenticate a signed channel manifest (`stable.json` /
     /// `nightly.json`) against its cosign bundle BEFORE parsing it,
@@ -560,8 +564,8 @@ async fn bench_reps(
     (rep_results, peak_gtt, peak_vram, failed)
 }
 
-/// Builds the S-37 benchmark report + post body from rep
-/// medians, peaks, and the host snapshot.
+/// Builds the S-37/S-38 benchmark report + post body from rep
+/// medians, peaks, host snapshot, and correctness outcome.
 #[allow(clippy::too_many_arguments)]
 fn bench_report_body(
     alias: &str,
@@ -773,8 +777,10 @@ async fn correctness_probe(api: &ApiClient, alias: &str) -> Result<bool> {
 }
 
 fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_or_else(|_| "unknown".to_string(), |text| text.trim().to_string())
+    match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        Ok(text) => text.trim().to_string(),
+        Err(_) => "unknown".to_string(),
+    }
 }
 
 /// Human doctor rendering (S-18): the legacy
@@ -1733,7 +1739,52 @@ async fn run_setup(apply: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_doctor(json: bool) -> Result<()> {
+/// Well-known install-report path (S-46): beside the store
+/// database (`strixd.db` -> `install-report.json`).
+fn install_report_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    db_path.with_file_name("install-report.json")
+}
+
+/// Writes `strixd.install-report.v1` (S-46): versions + the full
+/// doctor diagnosis (which already names failed checks such as
+/// missing `/dev/kfd`) to the well-known path beside the DB.
+/// The payload is doctor output only — no env values, tokens,
+/// or key material — and the parent dir is created as needed.
+/// Write failures surface as errors (postinstall is fail-soft
+/// and ignores them; interactive doctor callers see them).
+fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
+    let Some(db_path) = data_db_path() else {
+        anyhow::bail!(
+            "cannot resolve data directory for install report              (STATE_DIRECTORY, XDG_DATA_HOME and HOME are unset)"
+        );
+    };
+    let path = install_report_path(&db_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::json!({
+        "schema": "strixd.install-report.v1",
+        "generated_at": strixd_core::now_rfc3339_utc(),
+        "strixd_version": env!("CARGO_PKG_VERSION"),
+        "schema_version": strixd_store::schema_version(),
+        "min_schema_version": strixd_store::MIN_SCHEMA_VERSION,
+        "doctor": report,
+    });
+    let text = serde_json::to_string_pretty(&payload)?;
+    // Best-effort secret-shape guard: doctor output is built
+    // from sysfs/config diagnostics and must never carry bearer
+    // material; refuse to write if a secret-shaped string slips in.
+    if text.contains("Bearer ") || text.contains("STRIXD_API_KEYS") {
+        anyhow::bail!("install report refused: payload contains secret-shaped content");
+    }
+    std::fs::write(&path, text)?;
+    // stderr, not stdout: `doctor --json --write-report` must
+    // keep stdout a single parseable JSON document.
+    eprintln!("wrote install report {}", path.display());
+    Ok(())
+}
+
+async fn run_doctor(json: bool, write_report: bool) -> Result<()> {
     // `doctor` command body (config-aware `O_DIRECT` probe).
     // Config load so the `O_DIRECT` probe sees the configured
     // `nvme_tier_dir`; a corrupt existing config becomes a
@@ -1788,6 +1839,9 @@ async fn run_doctor(json: bool) -> Result<()> {
         report.ok = false;
     }
     report.checks.push(schema_check);
+    if write_report {
+        write_install_report(&report)?;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1805,7 +1859,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { bind } => run_serve(bind.as_deref()).await?,
-        Command::Doctor { json } => run_doctor(json).await?,
+        Command::Doctor { json, write_report } => run_doctor(json, write_report).await?,
         Command::VerifyChannel {
             manifest,
             bundle,
@@ -1920,6 +1974,41 @@ mod tests {
         assert_eq!(resolve_token_from(None, Some(" , ,")), None);
         assert_eq!(resolve_token_from(None, None), None);
         assert_eq!(first_env_key(Some(",,second")), Some("second".to_string()));
+    }
+
+    #[test]
+    fn install_report_path_and_payload_are_secret_free() {
+        // S-46: report lives beside the DB; payload carries the
+        // doctor diagnosis (naming failed checks like /dev/kfd)
+        // and no bearer-shaped material.
+        let path = install_report_path(std::path::Path::new("/var/lib/strixd/strixd.db"));
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/var/lib/strixd/install-report.json")
+        );
+
+        let report = DoctorReport {
+            checks: vec![strixd_sysfs::DoctorCheck::config_error(
+                "missing /dev/kfd".to_owned(),
+            )],
+            ok: false,
+            amd_card: None,
+        };
+        let payload = serde_json::json!({
+            "schema": "strixd.install-report.v1",
+            "doctor": report,
+        });
+        let text = payload.to_string();
+        assert!(text.contains("strixd.install-report.v1"));
+        assert!(
+            text.contains("/dev/kfd"),
+            "failed check must be named: {text}"
+        );
+        assert!(!text.contains("Bearer "), "no bearer material: {text}");
+        assert!(
+            !text.contains("STRIXD_API_KEYS"),
+            "no env key material: {text}"
+        );
     }
 
     #[test]
