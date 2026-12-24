@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 /// in index.css freezes to a static block for motion-sensitive users.
 export function SkeletonBlock({ className }: { className?: string }) {
   return (
-    <div aria-hidden="true" className={`animate-pulse rounded-md bg-zinc-800 ${className ?? ""}`} />
+    <div aria-hidden="true" className={`animate-pulse rounded-md bg-raised ${className ?? ""}`} />
   );
 }
 

@@ -5144,3 +5144,26 @@ Commands run locally (trimmed):
   No re-export shim: import sites moved to the `lib/` paths.
 - Gates: `tsc --noEmit`, `bun test` (96 pass), Biome,
   fallow dead-code, and `vite build` all green.
+
+## S-47 (#66) — semantic tokens via Tailwind `@theme` + primitives
+
+- `web/src/index.css` gains an `@theme` block: semantic colors
+  (`bg/surface/raised/hover/line/fg/mute/faint/inverse`,
+  `info/ok/warn/err` tone sets), font and radius tokens. Every
+  value is the exact hex of the palette entry it replaces, so
+  the sweep is visually identical by construction (no pre-token
+  screenshot baselines exist yet; S-69 owns baselines).
+- All raw palette classes in `web/src` swept to tokens
+  (variant/opacity preserved); `ui/` primitives re-tokenized
+  too. New primitives in `web/src/ui/`: `Banner` (tones;
+  `QueryError` now renders through it), `Button`
+  (primary/ghost/danger, `pending` → `aria-busy`+disabled),
+  `Card`, `Field`, `Progress` — adopted at the repeated sites
+  (`QueryError`, Dashboard/Models progress bars, gate-report
+  preview card, prompt form fields) with unit tests in
+  `ui/primitives.test.tsx`.
+- Grep gate: `scripts/tests/test_web_tokens.py` fails CI on
+  raw palette classes or hex colors in `web/src` outside `ui/`.
+- Biome: `tailwindDirectives` enabled so `@theme` parses.
+- Gates: tsc, Biome, fallow, `vite build` green; bun 105 pass
+  (96 + 9 primitive tests); scripts suite 127 pass.

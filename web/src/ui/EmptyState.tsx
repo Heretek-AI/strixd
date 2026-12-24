@@ -21,10 +21,10 @@ export function EmptyState({
   return (
     <div
       data-empty-filtered={filtered ? "true" : undefined}
-      className={`rounded-lg border border-dashed border-zinc-800 bg-zinc-900/50 px-4 py-8 text-center ${className ?? ""}`}
+      className={`rounded-lg border border-dashed border-line bg-surface/50 px-4 py-8 text-center ${className ?? ""}`}
     >
-      <p className="text-sm font-medium text-zinc-200">{title}</p>
-      {detail !== undefined ? <p className="mt-1 text-sm text-zinc-400">{detail}</p> : null}
+      <p className="text-sm font-medium text-fg-2">{title}</p>
+      {detail !== undefined ? <p className="mt-1 text-sm text-mute">{detail}</p> : null}
       {action !== undefined ? <div className="mt-3">{action}</div> : null}
     </div>
   );

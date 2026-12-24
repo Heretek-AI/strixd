@@ -22,6 +22,7 @@ import {
 } from "../lib/format";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
+import { Progress } from "../ui/Progress";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
 import { QueryError } from "./QueryError";
 
@@ -78,7 +79,7 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
       <div
         // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable region must be keyboard-focusable (axe scrollable-region-focusable; Safari adds no tab stop)
         tabIndex={0}
-        className="max-h-full overflow-auto rounded-lg border border-red-900 bg-red-950/40 p-4 text-sm text-red-200"
+        className="max-h-full overflow-auto rounded-lg border border-err-line bg-err-subtle/40 p-4 text-sm text-err-2"
         role="alert"
       >
         <p className="font-medium">Doctor checks are failing (AMD card: {failedCard}).</p>
@@ -94,7 +95,7 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
       <div
         // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable region must be keyboard-focusable (axe scrollable-region-focusable; Safari adds no tab stop)
         tabIndex={0}
-        className="max-h-full overflow-auto rounded-lg border border-amber-900 bg-amber-950/40 p-4 text-sm text-amber-200"
+        className="max-h-full overflow-auto rounded-lg border border-warn-line bg-warn-subtle/40 p-4 text-sm text-warn-fg"
         role="alert"
       >
         <p className="font-medium">Doctor checks have warnings (AMD card: {failedCard}).</p>
@@ -107,7 +108,7 @@ function DoctorBanner({ report }: { report: DoctorReport }) {
       // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable region must be keyboard-focusable (axe scrollable-region-focusable; Safari adds no tab stop)
       tabIndex={0}
       aria-label="Doctor report"
-      className="max-h-full overflow-auto rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-300"
+      className="max-h-full overflow-auto rounded-lg border border-line bg-surface p-4 text-sm text-fg-3"
     >
       <p>Doctor checks pass (AMD card: {failedCard}).</p>
     </section>
@@ -128,22 +129,13 @@ function MetricBar({
   return (
     <div>
       <div className="flex items-baseline justify-between gap-2 text-sm">
-        <span className="text-zinc-400">{label}</span>
-        <span className="text-zinc-200">
+        <span className="text-mute">{label}</span>
+        <span className="text-fg-2">
           {usedLabel} / {totalLabel}
           {percent !== null ? ` (${percent}%)` : ""}
         </span>
       </div>
-      <div
-        className="mt-2 h-2 overflow-hidden rounded-full bg-zinc-800"
-        role="progressbar"
-        aria-label={`${label} used`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent ?? 0}
-      >
-        <div className="h-full bg-sky-500" style={{ width: `${percent ?? 0}%` }} />
-      </div>
+      <Progress className="mt-2" label={`${label} used`} percent={percent} />
     </div>
   );
 }
@@ -163,7 +155,7 @@ function TelemetryPanel({
     // shrink the panel; longer messages grow beyond it.
     content = (
       <div className="mt-4 min-h-[12.25rem] 2xl:min-h-[9rem]">
-        <p className="text-sm text-red-300" role="alert">
+        <p className="text-sm text-err" role="alert">
           Telemetry unavailable: {telemetryError}
         </p>
       </div>
@@ -214,7 +206,7 @@ function TelemetryPanel({
     content = (
       <>
         {telemetryError !== null ? (
-          <p className="mt-4 text-sm text-amber-300" role="alert">
+          <p className="mt-4 text-sm text-warn" role="alert">
             Telemetry stream failed — showing last readings ({telemetryError})
           </p>
         ) : null}
@@ -227,20 +219,20 @@ function TelemetryPanel({
           <MetricBar label="GTT" used={snapshot.gtt_used_bytes} total={snapshot.gtt_total_bytes} />
           <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm 2xl:grid-cols-4">
             <div>
-              <dt className="text-zinc-500">GPU busy</dt>
-              <dd className="text-zinc-200">{gpuBusy === null ? "—" : `${gpuBusy}%`}</dd>
+              <dt className="text-faint">GPU busy</dt>
+              <dd className="text-fg-2">{gpuBusy === null ? "—" : `${gpuBusy}%`}</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Edge temp</dt>
-              <dd className="text-zinc-200">{formatTemp(snapshot.edge_temp_millicelsius)}</dd>
+              <dt className="text-faint">Edge temp</dt>
+              <dd className="text-fg-2">{formatTemp(snapshot.edge_temp_millicelsius)}</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Junction temp</dt>
-              <dd className="text-zinc-200">{formatTemp(snapshot.junction_temp_millicelsius)}</dd>
+              <dt className="text-faint">Junction temp</dt>
+              <dd className="text-fg-2">{formatTemp(snapshot.junction_temp_millicelsius)}</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Core clock</dt>
-              <dd className="text-zinc-200">{sclk === null ? "—" : `${sclk} MHz`}</dd>
+              <dt className="text-faint">Core clock</dt>
+              <dd className="text-fg-2">{sclk === null ? "—" : `${sclk} MHz`}</dd>
             </div>
           </dl>
         </div>
@@ -248,7 +240,7 @@ function TelemetryPanel({
     );
   }
   return (
-    <section aria-label="Telemetry" className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+    <section aria-label="Telemetry" className="rounded-lg border border-line bg-surface p-4">
       <h3 className="font-medium">Telemetry</h3>
       {content}
     </section>
@@ -256,15 +248,15 @@ function TelemetryPanel({
 }
 function stateBadgeClass(state: string): string {
   if (state === "running") {
-    return "bg-emerald-900 text-emerald-200";
+    return "bg-ok-subtle text-ok";
   }
   if (state === "failed") {
-    return "bg-red-900 text-red-200";
+    return "bg-err-deep text-err-2";
   }
   if (state === "starting" || state === "pending") {
-    return "bg-amber-900 text-amber-200";
+    return "bg-warn-line text-warn-fg";
   }
-  return "bg-zinc-800 text-zinc-300";
+  return "bg-raised text-fg-3";
 }
 function SlotCard({ slot }: { slot: Slot }) {
   const queryClient = useQueryClient();
@@ -287,12 +279,12 @@ function SlotCard({ slot }: { slot: Slot }) {
       : null;
 
   return (
-    <article className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+    <article className="rounded-lg border border-line bg-surface p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4
           // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
           tabIndex={0}
-          className="min-w-0 flex-1 truncate font-medium text-zinc-100 focus:overflow-visible focus:whitespace-normal"
+          className="min-w-0 flex-1 truncate font-medium text-fg focus:overflow-visible focus:whitespace-normal"
           title={slot.id}
         >
           {slot.id}
@@ -303,38 +295,38 @@ function SlotCard({ slot }: { slot: Slot }) {
       </div>
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
         <div className="min-w-0">
-          <dt className="text-zinc-500">Engine</dt>
+          <dt className="text-faint">Engine</dt>
           <dd
             // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
             tabIndex={0}
-            className="truncate text-zinc-200 focus:overflow-visible focus:whitespace-normal"
+            className="truncate text-fg-2 focus:overflow-visible focus:whitespace-normal"
             title={slot.engine}
           >
             {slot.engine}
           </dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-zinc-500">Recipe</dt>
+          <dt className="text-faint">Recipe</dt>
           <dd
             // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
             tabIndex={0}
-            className="truncate text-zinc-200 focus:overflow-visible focus:whitespace-normal"
+            className="truncate text-fg-2 focus:overflow-visible focus:whitespace-normal"
             title={slot.recipe_id}
           >
             {slot.recipe_id}
           </dd>
         </div>
         <div>
-          <dt className="text-zinc-500">Estimated memory</dt>
-          <dd className="text-zinc-200">{formatMemoryGiB(slot.estimated_ram_bytes)}</dd>
+          <dt className="text-faint">Estimated memory</dt>
+          <dd className="text-fg-2">{formatMemoryGiB(slot.estimated_ram_bytes)}</dd>
         </div>
         <div>
-          <dt className="text-zinc-500">Pinned</dt>
-          <dd className="text-zinc-200">{slot.pinned ? "★ pinned" : "not pinned"}</dd>
+          <dt className="text-faint">Pinned</dt>
+          <dd className="text-fg-2">{slot.pinned ? "★ pinned" : "not pinned"}</dd>
         </div>
       </dl>
       {actionError !== null ? (
-        <p className="mt-3 text-sm text-red-300" role="alert">
+        <p className="mt-3 text-sm text-err" role="alert">
           {actionError}
         </p>
       ) : null}
@@ -343,7 +335,7 @@ function SlotCard({ slot }: { slot: Slot }) {
           type="button"
           disabled={pinMutation.isPending}
           onClick={() => pinMutation.mutate(!slot.pinned)}
-          className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
         >
           {slot.pinned ? "Unpin" : "Pin"}
         </button>
@@ -353,7 +345,7 @@ function SlotCard({ slot }: { slot: Slot }) {
           consequence="Stops the Engine process now; the Recipe stays in the catalog and can load again on the next request."
           disabled={unloadMutation.isPending}
           onConfirm={() => unloadMutation.mutate()}
-          className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
         />
       </div>
     </article>
@@ -361,7 +353,7 @@ function SlotCard({ slot }: { slot: Slot }) {
 }
 function SlotCardSkeleton() {
   return (
-    <article className="rounded-lg border border-zinc-800 bg-zinc-900 p-4" aria-hidden="true">
+    <article className="rounded-lg border border-line bg-surface p-4" aria-hidden="true">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SkeletonBlock className="h-6 w-32" />
         <SkeletonBlock className="h-5 w-16 rounded-full" />
@@ -408,7 +400,7 @@ function MemoryBudgetPanel({
   // states (hidden only on error), so the pending skeleton only
   // has to reserve the data-dependent total line.
   const explainer = (
-    <p className="mt-2 text-sm text-zinc-500">
+    <p className="mt-2 text-sm text-faint">
       The gateway API does not expose the configured Memory Budget ceiling, so a used-versus-total
       bar is unavailable here — only the estimated total from live Slots is shown.
     </p>
@@ -438,7 +430,7 @@ function MemoryBudgetPanel({
   } else {
     body = (
       <>
-        <p className="mt-2 text-sm text-zinc-300">
+        <p className="mt-2 text-sm text-fg-3">
           {formatMemoryGiB(totalEstimatedBytes(slots))} estimated across {slots.length}{" "}
           {slots.length === 1 ? "Slot" : "Slots"}.
         </p>
@@ -447,10 +439,7 @@ function MemoryBudgetPanel({
     );
   }
   return (
-    <section
-      aria-label="Memory Budget"
-      className="rounded-lg border border-zinc-800 bg-zinc-900 p-4"
-    >
+    <section aria-label="Memory Budget" className="rounded-lg border border-line bg-surface p-4">
       <h3 className="font-medium">Memory Budget</h3>
       {body}
     </section>
@@ -486,7 +475,7 @@ export function DashboardView() {
         {doctorQuery.isPending ? (
           <SkeletonRegion label="Loading Doctor report…">
             <div
-              className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm"
+              className="rounded-lg border border-line bg-surface p-4 text-sm"
               aria-hidden="true"
             >
               <SkeletonBlock className="h-5 w-64 max-w-full" />
@@ -542,7 +531,7 @@ export function DashboardView() {
           action={
             <a
               href={viewHref("models")}
-              className="inline-block rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
+              className="inline-block rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg"
             >
               Browse Recipes
             </a>

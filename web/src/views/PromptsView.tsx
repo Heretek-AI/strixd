@@ -5,6 +5,7 @@ import { promptHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
+import { Field } from "../ui/Field";
 import { previewText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
@@ -85,14 +86,12 @@ export function PromptsView() {
   return (
     <section aria-label="Prompt Library">
       <h2 className="text-xl font-semibold">Prompt Library</h2>
-      <p className="mt-1 text-sm text-zinc-400">
+      <p className="mt-1 text-sm text-mute">
         Reusable templates: the body is the prompt text, and the optional system prompt is applied
         as the system message when an entry is used in Chat.
       </p>
 
-      {promptsQuery.isPending ? (
-        <p className="mt-6 text-sm text-zinc-400">Loading prompts…</p>
-      ) : null}
+      {promptsQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading prompts…</p> : null}
       {promptsQuery.isError ? (
         <div className="mt-6">
           <QueryError
@@ -107,20 +106,20 @@ export function PromptsView() {
 
       <div className="mt-6 grid gap-4 md:grid-cols-2">
         {prompts.map((prompt) => (
-          <article key={prompt.id} className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
-            <h3 className="font-medium text-zinc-100">{prompt.title}</h3>
-            <p className="mt-2 text-sm whitespace-pre-wrap text-zinc-300">
+          <article key={prompt.id} className="rounded-lg border border-line bg-surface p-4">
+            <h3 className="font-medium text-fg">{prompt.title}</h3>
+            <p className="mt-2 text-sm whitespace-pre-wrap text-fg-3">
               {previewText(prompt.body, 160)}
             </p>
             {prompt.system_prompt !== null && prompt.system_prompt.length > 0 ? (
-              <p className="mt-2 text-xs whitespace-pre-wrap text-zinc-500">
+              <p className="mt-2 text-xs whitespace-pre-wrap text-faint">
                 System: {previewText(prompt.system_prompt, 120)}
               </p>
             ) : null}
             <div className="mt-3 flex flex-wrap gap-2">
               <a
                 href={promptHref(prompt.id)}
-                className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
+                className="rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg"
               >
                 Use in Chat
               </a>
@@ -128,7 +127,7 @@ export function PromptsView() {
                 type="button"
                 disabled={savingPrompt}
                 onClick={() => onEdit(prompt.id)}
-                className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+                className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
               >
                 Edit
               </button>
@@ -138,56 +137,53 @@ export function PromptsView() {
                 consequence="Deletes this Prompt Library entry permanently."
                 disabled={deleteMutation.isPending}
                 onConfirm={() => deleteMutation.mutate(prompt.id)}
-                className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
               />
             </div>
           </article>
         ))}
       </div>
 
-      <form onSubmit={onSubmit} className="mt-8 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+      <form onSubmit={onSubmit} className="mt-8 rounded-lg border border-line bg-surface p-4">
         <h3 className="font-medium">{editingId === null ? "Create a prompt" : "Edit prompt"}</h3>
         <div className="mt-3 grid gap-3">
-          <label className="block text-sm">
-            <span className="text-zinc-400">Title</span>
+          <Field label="Title">
             <input
               disabled={savingPrompt}
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder="Terse answers"
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
-          </label>
-          <label className="block text-sm">
-            <span className="text-zinc-400">Body</span>
+          </Field>
+          <Field label="Body">
             <textarea
               disabled={savingPrompt}
               value={body}
               onChange={(event) => setBody(event.target.value)}
               rows={3}
               placeholder="Answer briefly and plainly."
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
-          </label>
-          <label className="block text-sm">
-            <span className="text-zinc-400">System prompt (optional)</span>
+          </Field>
+          <Field label="System prompt (optional)">
             <textarea
               disabled={savingPrompt}
               value={systemPrompt}
               onChange={(event) => setSystemPrompt(event.target.value)}
               rows={2}
               placeholder="You are a concise assistant."
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
-          </label>
+          </Field>
         </div>
         {formError !== null ? (
-          <p className="mt-3 text-sm text-red-300" role="alert">
+          <p className="mt-3 text-sm text-err" role="alert">
             {formError}
           </p>
         ) : null}
         {mutationError !== null ? (
-          <p className="mt-3 text-sm text-red-300" role="alert">
+          <p className="mt-3 text-sm text-err" role="alert">
             {mutationError}
           </p>
         ) : null}
@@ -195,7 +191,7 @@ export function PromptsView() {
           <button
             type="submit"
             disabled={saveMutation.isPending}
-            className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
+            className="rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg disabled:opacity-50"
           >
             {saveMutation.isPending
               ? "Saving…"
@@ -208,7 +204,7 @@ export function PromptsView() {
               type="button"
               disabled={savingPrompt}
               onClick={resetForm}
-              className="rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+              className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
             >
               Cancel edit
             </button>

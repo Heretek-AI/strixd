@@ -71,19 +71,19 @@ function ChatSidebar({
   onRetryChats: () => void;
 }) {
   return (
-    <div className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+    <div className="rounded-lg border border-line bg-surface p-4">
       <div className="flex items-center justify-between gap-2">
         <h3 className="font-medium">Chats</h3>
         <button
           type="button"
           disabled={newChatDisabled || deletingChatId !== null}
           onClick={onNewChat}
-          className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 disabled:opacity-50"
+          className="rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg disabled:opacity-50"
         >
           New chat
         </button>
       </div>
-      {chatsPending ? <p className="mt-3 text-sm text-zinc-400">Loading chats…</p> : null}
+      {chatsPending ? <p className="mt-3 text-sm text-mute">Loading chats…</p> : null}
       {chatsErrorMessage !== null ? (
         <div className="mt-3">
           <QueryError message={chatsErrorMessage} onRetry={onRetryChats} />
@@ -98,15 +98,15 @@ function ChatSidebar({
       ) : null}
       <ul className="mt-3 grid gap-2">
         {chats.map((chat) => (
-          <li key={chat.id} className="rounded-md bg-zinc-950 p-3">
+          <li key={chat.id} className="rounded-md bg-bg p-3">
             <button
               type="button"
               aria-current={chat.id === selectedChatId ? "true" : undefined}
               onClick={() => onSelectChat(chat.id)}
               className="block w-full text-left"
             >
-              <span className="block truncate text-sm font-medium text-zinc-100">{chat.title}</span>
-              <span className="mt-1 block text-xs text-zinc-500">
+              <span className="block truncate text-sm font-medium text-fg">{chat.title}</span>
+              <span className="mt-1 block text-xs text-faint">
                 {chat.route_alias ?? "no Route"} · {new Date(chat.updated_at).toISOString()}
               </span>
             </button>
@@ -117,8 +117,8 @@ function ChatSidebar({
                 consequence="Deletes the chat and all its messages permanently."
                 disabled={deletingChatId !== null}
                 onConfirm={() => onDeleteChat(chat.id)}
-                className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
-                cancelClassName="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                className="rounded-md bg-raised px-2 py-1 text-xs text-fg-3 hover:bg-hover"
+                cancelClassName="rounded-md bg-raised px-2 py-1 text-xs text-fg-2 hover:bg-hover"
               />
             </div>
           </li>
@@ -147,16 +147,16 @@ function ChatThread({
 }) {
   return (
     <section
-      className="mt-4 grid gap-3 rounded-lg border border-zinc-800 bg-zinc-900 p-4"
+      className="mt-4 grid gap-3 rounded-lg border border-line bg-surface p-4"
       aria-label="Messages"
     >
       {selectedChatId.length === 0 ? (
-        <p className="text-sm text-zinc-400">
+        <p className="text-sm text-mute">
           Pick a chat on the left, or just send a message to start a new one.
         </p>
       ) : null}
       {messagesPending && selectedChatId.length > 0 ? (
-        <p className="text-sm text-zinc-400">Loading messages…</p>
+        <p className="text-sm text-mute">Loading messages…</p>
       ) : null}
       {messagesErrorMessage !== null ? (
         <QueryError message={messagesErrorMessage} onRetry={onRetryMessages} />
@@ -167,18 +167,16 @@ function ChatThread({
       {messages.map((message) => (
         <article
           key={message.id}
-          className={`rounded-md p-3 ${message.role === "user" ? "bg-sky-950/60" : "bg-zinc-950"}`}
+          className={`rounded-md p-3 ${message.role === "user" ? "bg-info-subtle/60" : "bg-bg"}`}
         >
-          <p className="text-xs font-medium tracking-wide text-zinc-400 uppercase">
-            {message.role}
-          </p>
-          <p className="mt-1 text-sm whitespace-pre-wrap text-zinc-100">{message.content}</p>
+          <p className="text-xs font-medium tracking-wide text-mute uppercase">{message.role}</p>
+          <p className="mt-1 text-sm whitespace-pre-wrap text-fg">{message.content}</p>
         </article>
       ))}
       {streamingText.length > 0 ? (
-        <article className="rounded-md bg-zinc-950 p-3" aria-label="Assistant reply streaming">
-          <p className="text-xs font-medium tracking-wide text-zinc-400 uppercase">assistant</p>
-          <p className="mt-1 text-sm whitespace-pre-wrap text-zinc-100">{streamingText}</p>
+        <article className="rounded-md bg-bg p-3" aria-label="Assistant reply streaming">
+          <p className="text-xs font-medium tracking-wide text-mute uppercase">assistant</p>
+          <p className="mt-1 text-sm whitespace-pre-wrap text-fg">{streamingText}</p>
         </article>
       ) : null}
     </section>
@@ -967,7 +965,7 @@ export function ChatView({
   return (
     <section aria-label="Chat">
       <h2 className="text-xl font-semibold">Chat</h2>
-      <p className="mt-1 text-sm text-zinc-400">
+      <p className="mt-1 text-sm text-mute">
         Multi-turn conversations persisted in SQLite, answered through the selected Route. The user
         message is saved before the Engine runs; an assistant reply is saved only on completion, so
         errors and stopped runs never appear as assistant messages.
@@ -997,12 +995,12 @@ export function ChatView({
         <div>
           <div className="flex flex-wrap items-end gap-4">
             <label className="block text-sm">
-              <span className="text-zinc-400">Route</span>
+              <span className="text-mute">Route</span>
               <select
                 aria-label="Route"
                 value={routeAlias}
                 onChange={(event) => void onRouteChange(event.target.value)}
-                className="mt-1 block rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+                className="mt-1 block rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
               >
                 {routes.length === 0 ? <option value="">No Routes available</option> : null}
                 {routes.map((route) => (
@@ -1013,12 +1011,12 @@ export function ChatView({
               </select>
             </label>
             <label className="block text-sm">
-              <span className="text-zinc-400">System prompt (Prompt Library)</span>
+              <span className="text-mute">System prompt (Prompt Library)</span>
               <select
                 aria-label="System prompt"
                 value={promptId}
                 onChange={(event) => onPromptSelectChange(event.target.value)}
-                className="mt-1 block rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+                className="mt-1 block rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
               >
                 <option value="">No system prompt</option>
                 {promptOptionsWithHandoff(prompts, handoffPrompt).map((prompt) => (
@@ -1033,7 +1031,7 @@ export function ChatView({
                 type="button"
                 disabled={currentChat === null || !historyReady}
                 onClick={onExportMarkdown}
-                className="rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                className="rounded-md bg-raised px-3 py-2 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
               >
                 Export Markdown
               </button>
@@ -1041,7 +1039,7 @@ export function ChatView({
                 type="button"
                 disabled={currentChat === null || !historyReady}
                 onClick={onExportJson}
-                className="rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                className="rounded-md bg-raised px-3 py-2 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
               >
                 Export JSON
               </button>
@@ -1067,21 +1065,21 @@ export function ChatView({
           />
 
           {chatError !== null ? (
-            <p className="mt-3 text-sm text-red-300" role="alert">
+            <p className="mt-3 text-sm text-err" role="alert">
               {chatError}
             </p>
           ) : null}
 
           <form onSubmit={onSend} className="mt-4">
             <label className="block text-sm">
-              <span className="text-zinc-400">Message</span>
+              <span className="text-mute">Message</span>
               <textarea
                 disabled={sending}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 rows={3}
                 placeholder="Message via the selected Route…"
-                className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+                className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
               />
             </label>
             <div className="mt-3 flex gap-2">
@@ -1097,7 +1095,7 @@ export function ChatView({
                     routeAlias,
                   }) !== null
                 }
-                className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
+                className="rounded-md bg-inverse px-4 py-2 text-sm font-medium text-inverse-fg disabled:opacity-50"
               >
                 {sending ? "Sending…" : "Send"}
               </button>
@@ -1105,7 +1103,7 @@ export function ChatView({
                 <button
                   type="button"
                   onClick={() => abortRef.current?.abort()}
-                  className="rounded-md bg-red-900 px-4 py-2 text-sm font-medium text-red-100 hover:bg-red-800"
+                  className="rounded-md bg-err-deep px-4 py-2 text-sm font-medium text-err-3 hover:bg-err-hover"
                 >
                   Stop
                 </button>

@@ -35,7 +35,7 @@ export function ConfirmButton({
   submitWhenArmed = false,
   variant = "destructive",
   className = "",
-  cancelClassName = "rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700",
+  cancelClassName = "rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover",
 }: {
   label: string;
   confirmLabel: string;
@@ -101,8 +101,8 @@ export function ConfirmButton({
 
   const armedClassName =
     variant === "destructive"
-      ? "bg-red-900 text-red-100 hover:bg-red-800"
-      : "bg-zinc-100 text-zinc-900";
+      ? "bg-err-deep text-err-3 hover:bg-err-hover"
+      : "bg-inverse text-inverse-fg";
 
   return (
     <span className="inline-flex flex-col gap-1">
@@ -122,7 +122,7 @@ export function ConfirmButton({
         ) : null}
       </span>
       {armed && consequence !== undefined ? (
-        <span aria-live="polite" className="text-xs text-zinc-400">
+        <span aria-live="polite" className="text-xs text-mute">
           {consequence}
         </span>
       ) : null}

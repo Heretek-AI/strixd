@@ -20,11 +20,11 @@ export function RunnersView() {
   return (
     <section aria-label="Runners">
       <h2 className="text-xl font-semibold">Runners</h2>
-      <p className="mt-1 text-sm text-zinc-400">
+      <p className="mt-1 text-sm text-mute">
         A Runner is a versioned, ROCm-pinned packaged build of an Engine. Pick a Channel to see
         which Runners have a release published to it.
       </p>
-      <p className="mt-1 text-sm text-zinc-500">
+      <p className="mt-1 text-sm text-faint">
         Execution mode (native vs container) and ROCm version pinning are gateway-global today
         (config `execution_mode` / the ROCm base above) — no per-Runner launch endpoint exists yet,
         so this view is read-only for them rather than showing inert toggles.
@@ -40,8 +40,8 @@ export function RunnersView() {
             onClick={() => setChannel(candidate)}
             className={
               channel === candidate
-                ? "rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900"
-                : "rounded-md bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+                ? "rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg"
+                : "rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
             }
           >
             {candidate}
@@ -49,9 +49,7 @@ export function RunnersView() {
         ))}
       </fieldset>
 
-      {runnersQuery.isPending ? (
-        <p className="mt-6 text-sm text-zinc-400">Loading Runners…</p>
-      ) : null}
+      {runnersQuery.isPending ? <p className="mt-6 text-sm text-mute">Loading Runners…</p> : null}
       {runnersQuery.isError ? (
         <div className="mt-6">
           <QueryError
@@ -73,33 +71,33 @@ export function RunnersView() {
         {entries.map((entry) => {
           const release = channel === "nightly" ? entry.channels.nightly : entry.channels.verified;
           return (
-            <article key={entry.id} className="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+            <article key={entry.id} className="rounded-lg border border-line bg-surface p-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h3 className="font-medium text-zinc-100">{entry.id}</h3>
-                <span className="text-xs text-zinc-500">{entry.engine}</span>
+                <h3 className="font-medium text-fg">{entry.id}</h3>
+                <span className="text-xs text-faint">{entry.engine}</span>
               </div>
               <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
                 <div>
-                  <dt className="text-zinc-500">Configuration</dt>
-                  <dd className="text-zinc-200">{entry.configuration}</dd>
+                  <dt className="text-faint">Configuration</dt>
+                  <dd className="text-fg-2">{entry.configuration}</dd>
                 </div>
                 <div>
-                  <dt className="text-zinc-500">Upstream</dt>
-                  <dd className="text-zinc-200">{entry.upstream_repo}</dd>
+                  <dt className="text-faint">Upstream</dt>
+                  <dd className="text-fg-2">{entry.upstream_repo}</dd>
                 </div>
                 <div>
-                  <dt className="text-zinc-500">Recipe dir</dt>
-                  <dd className="text-zinc-200">{entry.recipe_dir}</dd>
+                  <dt className="text-faint">Recipe dir</dt>
+                  <dd className="text-fg-2">{entry.recipe_dir}</dd>
                 </div>
                 <div>
-                  <dt className="text-zinc-500">Release ({channel})</dt>
-                  <dd className="text-zinc-200">{release?.version ?? "unpublished"}</dd>
+                  <dt className="text-faint">Release ({channel})</dt>
+                  <dd className="text-fg-2">{release?.version ?? "unpublished"}</dd>
                 </div>
                 <div className="col-span-2">
-                  <dt className="text-zinc-500">Artifact URL</dt>
-                  <dd className="break-all text-xs text-zinc-300">
+                  <dt className="text-faint">Artifact URL</dt>
+                  <dd className="break-all text-xs text-fg-3">
                     {release?.url !== undefined ? (
-                      <a href={release.url} className="break-all text-sky-400 hover:text-sky-300">
+                      <a href={release.url} className="break-all text-info hover:text-info-strong">
                         {shortDigest(release.url)}
                       </a>
                     ) : (
@@ -108,14 +106,12 @@ export function RunnersView() {
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-zinc-500">SHA-256</dt>
-                  <dd className="font-mono text-xs text-zinc-300">
-                    {shortDigest(release?.sha256)}
-                  </dd>
+                  <dt className="text-faint">SHA-256</dt>
+                  <dd className="font-mono text-xs text-fg-3">{shortDigest(release?.sha256)}</dd>
                 </div>
                 <div>
-                  <dt className="text-zinc-500">ROCm base target</dt>
-                  <dd className="text-zinc-200">{runnersQuery.data?.rocm_base.target ?? "—"}</dd>
+                  <dt className="text-faint">ROCm base target</dt>
+                  <dd className="text-fg-2">{runnersQuery.data?.rocm_base.target ?? "—"}</dd>
                 </div>
               </dl>
             </article>
@@ -123,7 +119,7 @@ export function RunnersView() {
         })}
       </div>
 
-      <p className="mt-6 text-sm text-zinc-500">
+      <p className="mt-6 text-sm text-faint">
         The Runner manifest does not carry a native/container execution mode, so this view makes no
         such claim: a Slot runs natively or in a container per its Engine launch at load time.
       </p>

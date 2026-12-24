@@ -15,6 +15,7 @@ import {
 import { summarizeBenchmark, validateGateReportPayload } from "../lib/benchmark";
 import { errorMessage } from "../lib/errors";
 import { formatBytes } from "../lib/format";
+import { Card } from "../ui/Card";
 import { EmptyState } from "../ui/EmptyState";
 import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
@@ -321,7 +322,7 @@ export function BenchmarksView() {
   return (
     <section aria-label="Benchmark Suite">
       <h2 className="text-xl font-semibold">Benchmark Suite</h2>
-      <p className="mt-1 text-sm text-zinc-400">
+      <p className="mt-1 text-sm text-mute">
         Runs a streamed request through a Route and records what was actually measured: TTFT
         (request start to the first token chunk) and total time are measured; output tok/s is an
         estimate from the documented chars/4 heuristic over the decode window (total minus TTFT).
@@ -379,19 +380,16 @@ function BenchmarkRunPanel({ benchRun }: { benchRun: BenchmarkRunState }) {
 
   return (
     <>
-      <form
-        onSubmit={onRunBenchmark}
-        className="mt-6 rounded-lg border border-zinc-800 bg-zinc-900 p-4"
-      >
+      <form onSubmit={onRunBenchmark} className="mt-6 rounded-lg border border-line bg-surface p-4">
         <h3 className="font-medium">Run a benchmark</h3>
         <div className="mt-3 grid gap-3 md:grid-cols-2">
           <label className="block text-sm">
-            <span className="text-zinc-400">Route</span>
+            <span className="text-mute">Route</span>
             <select
               aria-label="Benchmark Route"
               value={routeAlias}
               onChange={(event) => setRouteAlias(event.target.value)}
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             >
               {routes.length === 0 ? <option value="">No Routes available</option> : null}
               {routes.map((route) => (
@@ -402,54 +400,54 @@ function BenchmarkRunPanel({ benchRun }: { benchRun: BenchmarkRunState }) {
             </select>
           </label>
           <label className="block text-sm">
-            <span className="text-zinc-400">Max tokens</span>
+            <span className="text-mute">Max tokens</span>
             <input
               value={maxTokensText}
               onChange={(event) => setMaxTokensText(event.target.value)}
               inputMode="numeric"
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
           <label className="block text-sm md:col-span-2">
-            <span className="text-zinc-400">Prompt</span>
+            <span className="text-mute">Prompt</span>
             <textarea
               value={promptText}
               onChange={(event) => setPromptText(event.target.value)}
               rows={3}
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
           <label className="block text-sm md:col-span-2">
-            <span className="text-zinc-400">
+            <span className="text-mute">
               Engine (stored on the benchmark row; blank records “unknown”)
             </span>
             <input
               value={engineInput}
               onChange={(event) => setEngineInput(event.target.value)}
               placeholder="unknown"
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             />
           </label>
         </div>
         {runFormError !== null ? (
-          <p className="mt-3 text-sm text-red-300" role="alert">
+          <p className="mt-3 text-sm text-err" role="alert">
             {runFormError}
           </p>
         ) : null}
         {benchRun.runError !== null ? (
-          <p className="mt-3 text-sm text-red-300" role="alert">
+          <p className="mt-3 text-sm text-err" role="alert">
             {benchRun.runError}
           </p>
         ) : null}
         <button
           type="submit"
           disabled={benchRun.running}
-          className="mt-4 rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
+          className="mt-4 rounded-md bg-inverse px-4 py-2 text-sm font-medium text-inverse-fg disabled:opacity-50"
         >
           {benchRun.running ? "Running…" : "Run benchmark"}
         </button>
         {benchRun.running ? (
-          <p className="mt-3 text-sm text-zinc-400">
+          <p className="mt-3 text-sm text-mute">
             Sampling telemetry… peak GTT so far: {formatBytesOrDash(benchRun.livePeaks.gtt)} · peak
             VRAM so far: {formatBytesOrDash(benchRun.livePeaks.vram)}
           </p>
@@ -457,39 +455,39 @@ function BenchmarkRunPanel({ benchRun }: { benchRun: BenchmarkRunState }) {
       </form>
 
       {benchRun.summary !== null ? (
-        <div className="mt-6 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+        <div className="mt-6 rounded-lg border border-line bg-surface p-4">
           <h3 className="font-medium">Last run</h3>
           <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm md:grid-cols-3">
             <div>
-              <dt className="text-zinc-500">TTFT (measured)</dt>
-              <dd className="text-zinc-200">{formatMetric(benchRun.summary.ttftMs)} ms</dd>
+              <dt className="text-faint">TTFT (measured)</dt>
+              <dd className="text-fg-2">{formatMetric(benchRun.summary.ttftMs)} ms</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Total time (measured)</dt>
-              <dd className="text-zinc-200">{formatMetric(benchRun.summary.totalMs)} ms</dd>
+              <dt className="text-faint">Total time (measured)</dt>
+              <dd className="text-fg-2">{formatMetric(benchRun.summary.totalMs)} ms</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Decode window</dt>
-              <dd className="text-zinc-200">{formatMetric(benchRun.summary.decodeMs)} ms</dd>
+              <dt className="text-faint">Decode window</dt>
+              <dd className="text-fg-2">{formatMetric(benchRun.summary.decodeMs)} ms</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Est. output tokens (chars/4)</dt>
-              <dd className="text-zinc-200">{benchRun.summary.estTokens}</dd>
+              <dt className="text-faint">Est. output tokens (chars/4)</dt>
+              <dd className="text-fg-2">{benchRun.summary.estTokens}</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Decode tok/s (estimate)</dt>
-              <dd className="text-zinc-200">{formatMetric(benchRun.summary.decodeTokS)}</dd>
+              <dt className="text-faint">Decode tok/s (estimate)</dt>
+              <dd className="text-fg-2">{formatMetric(benchRun.summary.decodeTokS)}</dd>
             </div>
             <div>
-              <dt className="text-zinc-500">Peak GTT / VRAM (sampled)</dt>
-              <dd className="text-zinc-200">
+              <dt className="text-faint">Peak GTT / VRAM (sampled)</dt>
+              <dd className="text-fg-2">
                 {formatBytesOrDash(benchRun.livePeaks.gtt)} /{" "}
                 {formatBytesOrDash(benchRun.livePeaks.vram)}
               </dd>
             </div>
           </dl>
           {benchRun.outputText.length > 0 ? (
-            <pre className="mt-3 max-h-40 overflow-auto rounded-md bg-zinc-950 p-3 font-mono text-xs whitespace-pre-wrap text-zinc-300">
+            <pre className="mt-3 max-h-40 overflow-auto rounded-md bg-bg p-3 font-mono text-xs whitespace-pre-wrap text-fg-3">
               {benchRun.outputText}
             </pre>
           ) : null}
@@ -532,7 +530,7 @@ function PastBenchmarksPanel() {
     <>
       <h3 className="mt-10 text-lg font-medium">Past benchmarks</h3>
       {benchmarksQuery.isPending ? (
-        <p className="mt-3 text-sm text-zinc-400">Loading benchmarks…</p>
+        <p className="mt-3 text-sm text-mute">Loading benchmarks…</p>
       ) : null}
       {benchmarksQuery.isError ? (
         <div className="mt-3">
@@ -550,9 +548,9 @@ function PastBenchmarksPanel() {
         />
       ) : null}
       {benchmarks.length > 0 ? (
-        <div className="mt-4 overflow-x-auto rounded-lg border border-zinc-800">
+        <div className="mt-4 overflow-x-auto rounded-lg border border-line">
           <table className="w-full text-left text-sm">
-            <thead className="bg-zinc-900 text-zinc-400">
+            <thead className="bg-surface text-mute">
               <tr>
                 <th scope="col" className="px-4 py-2 font-medium">
                   Compare
@@ -585,7 +583,7 @@ function PastBenchmarksPanel() {
             </thead>
             <tbody>
               {benchmarks.map((benchmark) => (
-                <tr key={benchmark.id} className="border-t border-zinc-800">
+                <tr key={benchmark.id} className="border-t border-line">
                   <td className="px-4 py-2">
                     <input
                       type="checkbox"
@@ -596,22 +594,18 @@ function PastBenchmarksPanel() {
                       className="h-4 w-4"
                     />
                   </td>
-                  <td className="px-4 py-2 text-zinc-200">{benchmark.engine}</td>
-                  <td className="px-4 py-2 text-zinc-300">{benchmark.route ?? "—"}</td>
-                  <td className="px-4 py-2 text-zinc-300">{formatMetric(benchmark.ttft_ms)}</td>
-                  <td className="px-4 py-2 text-zinc-300">
-                    {formatMetric(benchmark.prefill_tok_s)}
-                  </td>
-                  <td className="px-4 py-2 text-zinc-300">
-                    {formatMetric(benchmark.decode_tok_s)}
-                  </td>
-                  <td className="px-4 py-2 text-zinc-300">
+                  <td className="px-4 py-2 text-fg-2">{benchmark.engine}</td>
+                  <td className="px-4 py-2 text-fg-3">{benchmark.route ?? "—"}</td>
+                  <td className="px-4 py-2 text-fg-3">{formatMetric(benchmark.ttft_ms)}</td>
+                  <td className="px-4 py-2 text-fg-3">{formatMetric(benchmark.prefill_tok_s)}</td>
+                  <td className="px-4 py-2 text-fg-3">{formatMetric(benchmark.decode_tok_s)}</td>
+                  <td className="px-4 py-2 text-fg-3">
                     {formatBytesOrDash(benchmark.peak_gtt_bytes)}
                   </td>
-                  <td className="px-4 py-2 text-zinc-300">
+                  <td className="px-4 py-2 text-fg-3">
                     {formatBytesOrDash(benchmark.peak_vram_bytes)}
                   </td>
-                  <td className="px-4 py-2 text-xs text-zinc-400">
+                  <td className="px-4 py-2 text-xs text-mute">
                     {new Date(benchmark.created_at).toISOString()}
                   </td>
                 </tr>
@@ -622,11 +616,11 @@ function PastBenchmarksPanel() {
       ) : null}
 
       {compared.length === 2 ? (
-        <div className="mt-6 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+        <div className="mt-6 rounded-lg border border-line bg-surface p-4">
           <h3 className="font-medium">Side-by-side comparison</h3>
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="text-zinc-400">
+              <thead className="text-mute">
                 <tr>
                   <th scope="col" className="px-4 py-2 font-medium">
                     Metric
@@ -644,19 +638,19 @@ function PastBenchmarksPanel() {
               </thead>
               <tbody>
                 {compareRows.map((row) => (
-                  <tr key={row.label} className="border-t border-zinc-800">
-                    <td className="px-4 py-2 text-zinc-300">{row.label}</td>
-                    <td className="px-4 py-2 text-zinc-200">
+                  <tr key={row.label} className="border-t border-line">
+                    <td className="px-4 py-2 text-fg-3">{row.label}</td>
+                    <td className="px-4 py-2 text-fg-2">
                       {row.bytes
                         ? formatBytesOrDash(row.pick(compared[0]))
                         : formatMetric(row.pick(compared[0]))}
                     </td>
-                    <td className="px-4 py-2 text-zinc-200">
+                    <td className="px-4 py-2 text-fg-2">
                       {row.bytes
                         ? formatBytesOrDash(row.pick(compared[1]))
                         : formatMetric(row.pick(compared[1]))}
                     </td>
-                    <td className="px-4 py-2 text-zinc-200">
+                    <td className="px-4 py-2 text-fg-2">
                       {formatDelta(row.pick(compared[0]), row.pick(compared[1]), row.bytes)}
                     </td>
                   </tr>
@@ -714,7 +708,7 @@ function GateRunnersStatus({
 }) {
   return (
     <>
-      {pending ? <p className="mt-3 text-sm text-zinc-400">Loading Runners…</p> : null}
+      {pending ? <p className="mt-3 text-sm text-mute">Loading Runners…</p> : null}
       {errorMessageText !== null ? (
         <div className="mt-3">
           <QueryError message={errorMessageText} onRetry={onRetry} />
@@ -739,20 +733,20 @@ function GateFormFeedback({
   return (
     <>
       {passSelected ? (
-        <p className="mt-3 text-sm text-amber-300" role="alert">
+        <p className="mt-3 text-sm text-warn" role="alert">
           You are about to export Pass. Only do this for a run you actually gate-verified on Strix
           Halo hardware against this exact nightly Runner.
         </p>
       ) : null}
       {errors.length > 0 ? (
-        <ul className="mt-3 grid gap-1 text-sm text-red-300" role="alert">
+        <ul className="mt-3 grid gap-1 text-sm text-err" role="alert">
           {errors.map((gateErrorItem) => (
             <li key={gateErrorItem}>{gateErrorItem}</li>
           ))}
         </ul>
       ) : null}
       {error !== null ? (
-        <p className="mt-3 text-sm text-red-300" role="alert">
+        <p className="mt-3 text-sm text-err" role="alert">
           {error}
         </p>
       ) : null}
@@ -765,12 +759,12 @@ function GateReportPreview({ report }: { report: GateReport | null }) {
     return null;
   }
   return (
-    <div className="mt-6 rounded-lg border border-zinc-800 bg-zinc-900 p-4">
+    <Card className="mt-6">
       <h3 className="font-medium">Gate report preview</h3>
-      <pre className="mt-3 overflow-x-auto rounded-md bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+      <pre className="mt-3 overflow-x-auto rounded-md bg-bg p-3 font-mono text-xs text-fg-3">
         {JSON.stringify(report, null, 2)}
       </pre>
-    </div>
+    </Card>
   );
 }
 
@@ -872,10 +866,10 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
     <>
       <form
         onSubmit={onExportGateReport}
-        className="mt-10 rounded-lg border border-zinc-800 bg-zinc-900 p-4"
+        className="mt-10 rounded-lg border border-line bg-surface p-4"
       >
         <h3 className="font-medium">Export verified gate report</h3>
-        <p className="mt-1 text-sm text-zinc-400">
+        <p className="mt-1 text-sm text-mute">
           Builds the canonical <code className="font-mono text-xs">strixd.verified-gate.v1</code>{" "}
           document for <code className="font-mono text-xs">Heretek-AI/strixd-runners</code>. Only
           Runners with a populated nightly release (version and SHA-256) are listed, and
@@ -892,12 +886,12 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
         />
         <div className="mt-3 grid gap-3 md:grid-cols-2">
           <label className="block text-sm">
-            <span className="text-zinc-400">Runner</span>
+            <span className="text-mute">Runner</span>
             <select
               aria-label="Gate Runner"
               value={gateRunnerId}
               onChange={(event) => setGateRunnerId(event.target.value)}
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
             >
               {gateOptions.map((option) => (
                 <option key={option.id} value={option.id}>
@@ -907,7 +901,7 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
             </select>
           </label>
           <fieldset className="block text-sm">
-            <legend className="text-zinc-400">Result (explicit choice required)</legend>
+            <legend className="text-mute">Result (explicit choice required)</legend>
             <div className="mt-1 flex gap-2">
               {(["pass", "fail"] as const).map((candidate) => (
                 <button
@@ -917,8 +911,8 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
                   onClick={() => setGateResult(candidate)}
                   className={
                     gateResult === candidate
-                      ? "rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900"
-                      : "rounded-md bg-zinc-800 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-700"
+                      ? "rounded-md bg-inverse px-3 py-2 text-sm font-medium text-inverse-fg"
+                      : "rounded-md bg-raised px-3 py-2 text-sm text-fg-2 hover:bg-hover"
                   }
                 >
                   {candidate === "pass" ? "Pass" : "Fail"}
@@ -927,27 +921,27 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
             </div>
           </fieldset>
           <label className="block text-sm">
-            <span className="text-zinc-400">Version (from nightly)</span>
+            <span className="text-mute">Version (from nightly)</span>
             <input
               readOnly
               value={selectedGateRunner?.version ?? "—"}
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-300"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 font-mono text-xs text-fg-3"
             />
           </label>
           <label className="block text-sm">
-            <span className="text-zinc-400">URL (from nightly)</span>
+            <span className="text-mute">URL (from nightly)</span>
             <input
               readOnly
               value={selectedGateRunner?.url ?? "—"}
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-300"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 font-mono text-xs text-fg-3"
             />
           </label>
           <label className="block text-sm md:col-span-2">
-            <span className="text-zinc-400">SHA-256 (from nightly)</span>
+            <span className="text-mute">SHA-256 (from nightly)</span>
             <input
               readOnly
               value={selectedGateRunner?.sha256 ?? "—"}
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs break-all text-zinc-300"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 font-mono text-xs break-all text-fg-3"
             />
           </label>
         </div>
@@ -959,12 +953,12 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
         <button
           type="submit"
           disabled={gateSubmitting || selectedGateRunner === null}
-          className="mt-4 rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 disabled:opacity-50"
+          className="mt-4 rounded-md bg-inverse px-4 py-2 text-sm font-medium text-inverse-fg disabled:opacity-50"
         >
           {gateSubmitting ? "Exporting…" : "Export gate report"}
         </button>
         {lastMetrics === null ? (
-          <p className="mt-2 text-xs text-zinc-500">
+          <p className="mt-2 text-xs text-faint">
             No successful benchmark run in this session, so the export carries no metrics object.
           </p>
         ) : null}
