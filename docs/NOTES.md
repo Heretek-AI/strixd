@@ -5445,3 +5445,37 @@ Commands run locally (trimmed):
   5 bad rows quarantined with reasons, unbound row bound), both
   HTTP surfaces, `/v1/models` filtering, route-create refusal,
   and repair clearing quarantine.
+
+## S-69 (#85) — visual baselines `toHaveScreenshot`
+
+- `web/tests/e2e/specs/screenshots.e2e.ts`: every one of the 8
+  views captured in settled loaded state (canonical route-mock
+  data, fixed timestamps, static telemetry stream, animations
+  disabled, caret hidden) at both projects → 16 committed PNGs
+  in `screenshots.e2e.ts-snapshots/`. No masks, no threshold
+  loosening.
+- Baselines are generated and verified in the Playwright 1.66.1
+  noble container (Ubuntu 24.04 = CI runner OS) against the
+  production preview build; Fedora local rendering differs
+  (font packages), documented in tests/e2e/README.md with the
+  exact docker command.
+- Acceptance verified in-container: 16/16 pass; a prompts-only
+  heading class change failed exactly the 2 prompts snapshots
+  (14 passed).
+- CI parity: the first CI run failed all 16 shots because the
+  generic stack resolved to the host's fontconfig default (a CJK
+  font in the container vs the runner default) — `--font-sans` /
+  `--font-mono` now lead with `"Liberation Sans"` / `"Liberation
+  Mono"` (installed on ubuntu-24.04 by playwright install-deps and
+  in the container), making rendering identical across both.
+- Review hardening: assertion uses `threshold: 0` (any per-pixel
+  difference counts, catching sub-0.2 token shifts) with
+  `maxDiffPixels: 32` — measured Skia antialiased border jitter is
+  1-4 pixels between identical runs in the container, so a zero
+  budget is flaky; real token/typography changes exceed 32 pixels.
+  Every capture waits for the shared header doctor query plus each
+  view's independent queries (Models downloads, Chat route/prompt/
+  messages, Benchmarks routes/runners); README/comment startup
+  builds in the foreground, backgrounds preview, and waits for
+  HTTP 200 before Docker (the container has no Bun, so Playwright's
+  webServer fallback must not be triggered).
