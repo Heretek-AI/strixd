@@ -5431,3 +5431,14 @@ Commands run locally (trimmed):
   `--font-mono` now lead with `"Liberation Sans"` / `"Liberation
   Mono"` (installed on ubuntu-24.04 by playwright install-deps and
   in the container), making rendering identical across both.
+- Review hardening: assertion uses `threshold: 0` (any per-pixel
+  difference counts, catching sub-0.2 token shifts) with
+  `maxDiffPixels: 32` — measured Skia antialiased border jitter is
+  1-4 pixels between identical runs in the container, so a zero
+  budget is flaky; real token/typography changes exceed 32 pixels.
+  Every capture waits for the shared header doctor query plus each
+  view's independent queries (Models downloads, Chat route/prompt/
+  messages, Benchmarks routes/runners); README/comment startup
+  builds in the foreground, backgrounds preview, and waits for
+  HTTP 200 before Docker (the container has no Bun, so Playwright's
+  webServer fallback must not be triggered).

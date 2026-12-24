@@ -156,9 +156,13 @@ regenerated per run.
 their settled loaded state (canonical route-mock data, fixed
 timestamps, static telemetry stream, animations disabled, caret
 hidden) — 16 committed PNGs under
-`screenshots.e2e.ts-snapshots/`. No masks or threshold
-loosening: a token change fails exactly the views whose
-rendered output changed.
+`screenshots.e2e.ts-snapshots/`. No masks; comparison uses
+`threshold: 0` (any per-pixel difference counts, unlike
+Playwright's default 0.2 YIQ threshold) with a 32-pixel budget
+that only covers the 1-4 antialiased border pixels Skia raster
+jitter produces between identical runs: a real token or
+typography change fails exactly the views whose rendered output
+changed.
 
 Screenshots are font-rendering dependent. The S-69 `--font-sans` /
 `--font-mono` stacks lead with **Liberation Sans / Liberation Mono**
@@ -170,8 +174,11 @@ verified in the **Playwright 1.66.1 noble container** (Ubuntu
 24.04, the CI runner's OS):
 
 ```sh
-# host preview of the production build (webServer reuses it locally)
-bun run build && bunx vite preview --port 4173 --host 127.0.0.1 &
+# Build in the foreground, then serve the production build from
+# the host and wait until the port answers.
+bun run build
+bunx vite preview --port 4173 --host 127.0.0.1 &
+until curl -fsS http://127.0.0.1:4173/ >/dev/null; do sleep 0.2; done
 
 # update / verify snapshots in the Ubuntu container
 docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
@@ -180,6 +187,11 @@ docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   node node_modules/@playwright/test/cli.js test \
   tests/e2e/specs/screenshots.e2e.ts [--update-snapshots]
 ```
+
+The container has Node but not Bun, so it cannot run the
+`webServer` command (`bun run build`); the wait loop guarantees
+Playwright reuses the host preview instead of falling back to
+it.
 
 On a non-Ubuntu host the screenshot spec fails against these
 baselines (different font packages); run the other specs locally
