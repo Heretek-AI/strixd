@@ -164,6 +164,13 @@ const fn default_memory_budget() -> MemoryBudget {
     }
 }
 
+/// Coarse KV-cache cost estimate (S-36): MiB per 1K context
+/// tokens. Deliberately labelled an estimate: real KV cost
+/// varies by architecture, dtype, and layer count, so this
+/// default sizes the *warning* envelope only — callers with
+/// engine-specific numbers override it.
+pub const KV_MIB_PER_1K_TOKENS: u64 = 8;
+
 impl MemoryBudget {
     /// Available unified-RAM bytes for active `Slots` after system reserve.
     #[must_use]
@@ -197,6 +204,201 @@ impl MemoryBudget {
                 }
             }
         }
+    }
+}
+
+/// Pure context/KV envelope arithmetic (S-36): how many context
+/// tokens fit in `envelope_bytes` once `weights_bytes` are
+/// reserved, at `kv_mib_per_1k` MiB per 1K tokens (see
+/// [`KV_MIB_PER_1K_TOKENS`] — a coarse, labelled estimate).
+/// Returns 0 when the weights alone meet or exceed the
+/// envelope. Saturating throughout: absurd inputs degrade to
+/// the smaller side, never wrap.
+#[must_use]
+pub const fn affordable_context(
+    envelope_bytes: u64,
+    weights_bytes: u64,
+    kv_mib_per_1k: u64,
+) -> u64 {
+    if kv_mib_per_1k == 0 || envelope_bytes <= weights_bytes {
+        return 0;
+    }
+    let kv_bytes = envelope_bytes - weights_bytes;
+    // tokens = bytes * 1000 / (MiB per 1K tokens), floored.
+    let per_1k = kv_mib_per_1k.saturating_mul(1024 * 1024);
+    kv_bytes.saturating_mul(1000) / per_1k
+}
+
+/// Bytes the KV cache needs for `context_length` tokens at
+/// `kv_mib_per_1k` MiB per 1K tokens (S-36), rounded up so a
+/// partial 1K block still charges its proportional share.
+#[must_use]
+pub const fn kv_bytes_for(context_length: u64, kv_mib_per_1k: u64) -> u64 {
+    if kv_mib_per_1k == 0 {
+        return 0;
+    }
+    let per_1k = kv_mib_per_1k.saturating_mul(1024 * 1024);
+    // ceil(context_length * per_1k / 1000) without overflow on
+    // the final division (split whole blocks + remainder).
+    let whole = (context_length / 1000).saturating_mul(per_1k);
+    let rem_tokens = context_length % 1000;
+    let rem = rem_tokens.saturating_mul(per_1k).div_ceil(1000);
+    whole.saturating_add(rem)
+}
+
+/// Advisory context-envelope verdict for one (Recipe, Tune)
+/// pair (S-36): never a refusal — the caller warns. `assumption`
+/// distinguishes "budgeted at N tokens" (the recipe declared
+/// the context its footprint estimate assumed) from "no
+/// assumption declared" (the warning asks for one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextEnvelope {
+    /// `context_length` fits the affordable envelope (or no
+    /// envelope applies).
+    WithinEnvelope {
+        /// Affordable tokens the verdict was computed against.
+        affordable: u64,
+    },
+    /// `context_length` exceeds what the envelope affords; the
+    /// footprint estimate no longer covers the KV growth.
+    OverEnvelope {
+        /// Declared `context_length` (tokens).
+        context_length: u64,
+        /// Affordable tokens under the envelope.
+        affordable: u64,
+        /// Bytes the KV cache needs at `context_length`.
+        kv_bytes_needed: u64,
+        /// Bytes available for KV after the weights.
+        kv_bytes_available: u64,
+    },
+    /// No `context_assumption` declared: the footprint was
+    /// budgeted without a stated context, so fit is
+    /// unverifiable (warn, still load).
+    MissingAssumption {
+        /// Declared `context_length` (tokens).
+        context_length: u64,
+    },
+}
+
+impl ContextEnvelope {
+    /// Human-readable advisory naming the source values
+    /// (S-36 acceptance: the warning names source + bytes).
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::WithinEnvelope { affordable } => {
+                format!("context fits envelope (affordable {affordable} tokens)")
+            }
+            Self::OverEnvelope {
+                context_length,
+                affordable,
+                kv_bytes_needed,
+                kv_bytes_available,
+            } => format!(
+                "context_length {context_length} exceeds affordable {affordable} tokens \
+                 in this envelope (KV needs {kv_bytes_needed} bytes, \
+                 {kv_bytes_available} available after weights)"
+            ),
+            Self::MissingAssumption { context_length } => format!(
+                "no context_assumption declared for context_length {context_length}; \
+                 KV footprint unverifiable (advisory only, load proceeds)"
+            ),
+        }
+    }
+}
+
+/// Worst context-envelope advisory across a catalog's
+/// Recipe×Tune pairings (S-36 doctor join): pairs each recipe
+/// with tunes whose `engine` is unset or matches the recipe's
+/// engine, assesses at `envelope_bytes` with the recipe's
+/// estimated weights, and returns the most severe finding
+/// (`OverEnvelope` beats `MissingAssumption`; ties keep the first
+/// recipe id). `None` when every pairing is within envelope
+/// (or the catalog has no pairings).
+#[must_use]
+pub fn worst_context_advisory(
+    recipes: &[Recipe],
+    tunes: &[Tune],
+    envelope_bytes: u64,
+) -> Option<(String, ContextEnvelope)> {
+    let severity = |advisory: &ContextEnvelope| match advisory {
+        ContextEnvelope::OverEnvelope { .. } => 2,
+        ContextEnvelope::MissingAssumption { .. } => 1,
+        ContextEnvelope::WithinEnvelope { .. } => 0,
+    };
+    let mut worst: Option<(u8, String, ContextEnvelope)> = None;
+    for recipe in recipes {
+        // Same GiB->bytes ceiling conversion the scheduler
+        // uses (non-finite/overflowing estimates saturate to
+        // u64::MAX weights, which assess as over-envelope).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let weights = if recipe.memory.estimated_ram_gib.is_finite()
+            && recipe.memory.estimated_ram_gib > 0.0
+        {
+            let ceil_bytes = (recipe.memory.estimated_ram_gib * 1_073_741_824.0).ceil();
+            if ceil_bytes >= 18_446_744_073_709_551_616.0 {
+                u64::MAX
+            } else {
+                ceil_bytes as u64
+            }
+        } else {
+            u64::MAX
+        };
+        for tune in tunes {
+            if tune.engine.is_some_and(|engine| engine != recipe.engine) {
+                continue;
+            }
+            let advisory = assess_context_envelope(
+                &recipe.memory,
+                tune.context_length,
+                envelope_bytes,
+                weights,
+                0,
+            );
+            let score = severity(&advisory);
+            if score == 0 {
+                continue;
+            }
+            let replace = worst.as_ref().is_none_or(|(best, _, _)| score > *best);
+            if replace {
+                worst = Some((score, recipe.id.clone(), advisory));
+            }
+        }
+    }
+    worst.map(|(_, id, advisory)| (id, advisory))
+}
+
+/// Assess a (Recipe, Tune) pair against a byte envelope
+/// (S-36): pure and advisory — callers warn, never refuse.
+/// `weights_bytes` is the recipe's estimated footprint;
+/// `kv_mib_per_1k == 0` selects [`KV_MIB_PER_1K_TOKENS`].
+#[must_use]
+pub fn assess_context_envelope(
+    memory: &RecipeMemory,
+    context_length: u64,
+    envelope_bytes: u64,
+    weights_bytes: u64,
+    kv_mib_per_1k: u64,
+) -> ContextEnvelope {
+    let Some(assumption) = memory.context_assumption else {
+        return ContextEnvelope::MissingAssumption { context_length };
+    };
+    let _ = assumption;
+    let kv_rate = if kv_mib_per_1k == 0 {
+        KV_MIB_PER_1K_TOKENS
+    } else {
+        kv_mib_per_1k
+    };
+    let affordable = affordable_context(envelope_bytes, weights_bytes, kv_rate);
+    if context_length <= affordable {
+        return ContextEnvelope::WithinEnvelope { affordable };
+    }
+    let kv_bytes_needed = kv_bytes_for(context_length, kv_rate);
+    ContextEnvelope::OverEnvelope {
+        context_length,
+        affordable,
+        kv_bytes_needed,
+        kv_bytes_available: envelope_bytes.saturating_sub(weights_bytes),
     }
 }
 
@@ -2438,6 +2640,95 @@ impl ApiKeyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn affordable_context_scales_with_envelope_and_weights() {
+        // 16 GiB envelope, 8 GiB weights, default 8 MiB/1K:
+        // 8 GiB KV headroom * 1000 / 8 MiB = 1,024,000 tokens.
+        assert_eq!(
+            affordable_context(16 * 1024 * MIB, 8 * 1024 * MIB, KV_MIB_PER_1K_TOKENS),
+            1_024_000
+        );
+        // Weights alone exceed the envelope: nothing affordable.
+        assert_eq!(affordable_context(4 * 1024 * MIB, 8 * 1024 * MIB, 8), 0);
+        assert_eq!(affordable_context(8 * 1024 * MIB, 8 * 1024 * MIB, 8), 0);
+        // Zero rate selects no division (assessor substitutes).
+        assert_eq!(affordable_context(16 * 1024 * MIB, 0, 0), 0);
+        // Saturating: huge rate, tiny headroom -> 0, no wrap.
+        assert_eq!(affordable_context(MIB, 0, u64::MAX), 0);
+    }
+
+    fn memory_with_assumption(assumption: Option<u64>) -> RecipeMemory {
+        RecipeMemory {
+            estimated_ram_gib: 8.0,
+            min_host_ram_gib: 32,
+            context_assumption: assumption,
+            source: FootprintSource::default(),
+            measured_on: None,
+        }
+    }
+
+    #[test]
+    fn assess_context_envelope_warns_over_and_missing() {
+        let envelope = 16 * 1024 * MIB;
+        let weights = 8 * 1024 * MIB;
+        // 262144 ctx on a small envelope: affordable is
+        // 1,048,576 at the default rate, so use a tight
+        // envelope (9 GiB - 8 GiB weights = 1 GiB KV; at the
+        // 8 MiB/1K default that affords 128,000 tokens).
+        let tight = 9 * 1024 * MIB;
+        let over = assess_context_envelope(
+            &memory_with_assumption(Some(131_072)),
+            262_144,
+            tight,
+            weights,
+            0,
+        );
+        match &over {
+            ContextEnvelope::OverEnvelope {
+                context_length,
+                affordable,
+                kv_bytes_needed,
+                kv_bytes_available,
+            } => {
+                assert_eq!(*context_length, 262_144);
+                assert_eq!(*affordable, 128_000);
+                assert_eq!(*kv_bytes_needed, 2_199_023_256);
+                assert_eq!(*kv_bytes_available, 1024 * MIB);
+            }
+            other => panic!("expected OverEnvelope, got {other:?}"),
+        }
+        assert!(over.reason().contains("262144"));
+        assert!(over.reason().contains("128000"));
+
+        // Inside the envelope: silent WithinEnvelope.
+        let within = assess_context_envelope(
+            &memory_with_assumption(Some(131_072)),
+            65_536,
+            tight,
+            weights,
+            0,
+        );
+        assert_eq!(
+            within,
+            ContextEnvelope::WithinEnvelope {
+                affordable: 128_000
+            }
+        );
+
+        // Missing assumption warns (still loads — advisory type).
+        let missing =
+            assess_context_envelope(&memory_with_assumption(None), 262_144, envelope, weights, 0);
+        assert_eq!(
+            missing,
+            ContextEnvelope::MissingAssumption {
+                context_length: 262_144
+            }
+        );
+        assert!(missing.reason().contains("no context_assumption"));
+    }
 
     #[test]
     fn generated_recipe_schema_matches_committed_copy() {

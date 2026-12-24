@@ -1839,6 +1839,27 @@ async fn run_doctor(json: bool, write_report: bool) -> Result<()> {
         report.ok = false;
     }
     report.checks.push(schema_check);
+    // S-36: context/KV envelope join over the configured
+    // catalog (advisory Warn only; never fails the report).
+    // No catalog configured (or unreadable) passes with the
+    // envelope as evidence — doctor stays read-only.
+    let envelope = cfg.memory_budget.allocatable_bytes();
+    let worst_detail = match &cfg.catalog_path {
+        Some(path) => match RecipeCatalog::load_from_path(path) {
+            Ok(catalog) => {
+                strixd_core::worst_context_advisory(&catalog.recipes, &catalog.tunes, envelope)
+                    .map(|(recipe_id, advisory)| format!("{recipe_id}: {}", advisory.reason()))
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
+    report
+        .checks
+        .push(strixd_sysfs::DoctorCheck::context_envelope(
+            worst_detail,
+            envelope,
+        ));
     if write_report {
         write_install_report(&report)?;
     }

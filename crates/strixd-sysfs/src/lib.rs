@@ -613,6 +613,51 @@ pub struct DoctorCheck {
 }
 
 impl DoctorCheck {
+    /// The CLI-side context-envelope check (S-36): joins the
+    /// configured catalog's Recipe×Tune pairings against the
+    /// host Memory Budget envelope. Advisory only — never
+    /// `Fail`: over-envelope and missing-assumption findings
+    /// are `Warn` (the load proceeds; see core
+    /// `assess_context_envelope`). `worst` is the most severe
+    /// finding across pairings, pre-rendered by the caller
+    /// (sysfs stays dependency-free of core types); `None`
+    /// (no catalog configured, unreadable, or every pairing
+    /// within envelope) passes with the reason as evidence.
+    #[must_use]
+    pub fn context_envelope(worst: Option<String>, envelope_bytes: u64) -> Self {
+        let evidence = vec![format!(
+            "memory budget envelope {envelope_bytes} bytes (allocatable)"
+        )];
+        match worst {
+            Some(detail) => diagnosed(
+                "context_envelope",
+                DoctorStatus::Warn,
+                DoctorConfidence::Medium,
+                detail.clone(),
+                {
+                    let mut evidence = evidence;
+                    evidence.push(detail);
+                    evidence
+                },
+                vec![fix_step(
+                    "review-context-envelope",
+                    "Review the recipe context_assumption / tune context_length \
+                     against the envelope, then re-run doctor (advisory only; \
+                     loads are not refused)",
+                    None,
+                )],
+            ),
+            None => diagnosed(
+                "context_envelope",
+                DoctorStatus::Pass,
+                DoctorConfidence::High,
+                "catalog context assumptions fit the memory budget envelope".to_string(),
+                evidence,
+                Vec::new(),
+            ),
+        }
+    }
+
     /// The CLI-side `config` check (S-18): a corrupt existing
     /// config file becomes a full diagnosis (`Fail`/`fail`,
     /// `high` confidence — the parse error was observed this
@@ -2205,6 +2250,9 @@ mod tests {
                 "o_direct_nvme_tier_dir",
             ]
         );
+        // CLI-appended checks (config, schema_version,
+        // context_envelope) are not part of doctor()'s frozen
+        // list above; the snapshot covers the sysfs core only.
         // CLI/API parity by construction: both call this same
         // `doctor()` (the gateway handler serializes it
         // verbatim), so the serialized ids are the contract.
@@ -2233,6 +2281,27 @@ mod tests {
         for entry in &report.checks {
             assert_eq!(entry.confidence, DoctorConfidence::High, "{}", entry.name);
         }
+    }
+
+    #[test]
+    fn context_envelope_check_warns_never_fails() {
+        let clean = DoctorCheck::context_envelope(None, 1024);
+        assert_eq!(clean.id, "context_envelope");
+        assert_eq!(clean.status, DoctorStatus::Pass);
+        assert_eq!(clean.severity, DoctorSeverity::Ok);
+        assert_eq!(clean.evidence.len(), 1);
+        assert_eq!(clean.next_steps.len(), 0);
+
+        let warned = DoctorCheck::context_envelope(
+            Some("llama/q: context_length 262144 exceeds affordable 128000".to_string()),
+            1024,
+        );
+        assert_eq!(warned.id, "context_envelope");
+        assert_eq!(warned.status, DoctorStatus::Warn);
+        assert_eq!(warned.severity, DoctorSeverity::Warn);
+        assert!(warned.detail.contains("262144"));
+        assert_eq!(warned.next_steps.len(), 1);
+        assert!(!warned.fixable);
     }
 
     #[test]
