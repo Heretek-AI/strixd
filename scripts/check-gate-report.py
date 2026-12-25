@@ -10,7 +10,7 @@ required check name must have its own PASSING row -- a report whose
 present rows all pass but which silently omits a required check (or
 marks it skipped) fails.
 
-Input contracts (two shapes; see ``docs/NOTES.md`` S-15 for the
+Input contracts (three shapes; see ``docs/NOTES.md`` S-15 for the
 mapping rationale):
 
 1. Wrapper shape (primary; what ``release-check.sh --gate-report``
@@ -46,6 +46,17 @@ mapping rationale):
    satisfy a required-row name equal to its ``runner_id`` (or a name
    present in those ``checks`` lists); it cannot prove other named
    checks. Use the wrapper shape when named rows matter.
+
+3. Hw-smoke shape (``strixd.hw-smoke.v1``, emitted by
+   ``scripts/hw-smoke.py``): the wrapper rows/summary shape under
+   its own schema name, plus smoke-specific top-level evidence
+   fields (``install_ok``/``smoke_ok``/``unload_ok``/``alias``). The
+   checker accepts it as a wrapper report: rows/summary are held
+   to the same coherence and named-row rules, and the smoke
+   booleans must agree with their rows (``install`` row <->
+   ``install_ok``, ``load-chat`` row <-> ``smoke_ok``, ``unload``
+   row <-> ``unload_ok``) when both are present. Extra top-level
+   fields beyond the wrapper contract are ignored.
 
 Rules enforced in both shapes:
 
@@ -88,6 +99,15 @@ from collections import Counter
 
 WRAPPER_SCHEMA = "strixd.release-gate-report.v1"
 SIBLING_SCHEMA = "strixd.verified-gate.v1"
+HW_SMOKE_SCHEMA = "strixd.hw-smoke.v1"
+
+# Hw-smoke top-level booleans that must agree with their named rows
+# (schema 3 above): field name -> row name.
+_HW_SMOKE_ROW_FIELDS = {
+    "install_ok": "install",
+    "smoke_ok": "load-chat",
+    "unload_ok": "unload",
+}
 
 MAX_AGE = datetime.timedelta(hours=24)
 MAX_SKEW = datetime.timedelta(minutes=5)
@@ -225,9 +245,14 @@ def check_report(
         return ["gate report top level must be a JSON object"]
 
     schema = document.get("schema")
-    if schema is not None and schema not in (WRAPPER_SCHEMA, SIBLING_SCHEMA):
+    if schema is not None and schema not in (
+        WRAPPER_SCHEMA,
+        SIBLING_SCHEMA,
+        HW_SMOKE_SCHEMA,
+    ):
         errors.append(
-            f"gate report schema must be {WRAPPER_SCHEMA!r} or {SIBLING_SCHEMA!r}: {schema!r}"
+            f"gate report schema must be {WRAPPER_SCHEMA!r}, {SIBLING_SCHEMA!r}, "
+            f"or {HW_SMOKE_SCHEMA!r}: {schema!r}"
         )
 
     # Freshness (evaluated_at is OPTIONAL in the sibling schema; this
@@ -328,6 +353,32 @@ def check_report(
         errors.append(
             "wrapper gate report: summary is required (counts must be checkable against rows)"
         )
+
+    # Hw-smoke cross-check (schema 3): the top-level booleans are
+    # evidence the row statuses must agree with -- a boolean that
+    # contradicts its row (or a non-boolean value) fails even when
+    # the rows themselves are coherent.
+    if schema == HW_SMOKE_SCHEMA:
+        row_status: dict[str, list[str]] = {}
+        for row_name, status in rows:
+            row_status.setdefault(row_name, []).append(status)
+        for field, row_name in _HW_SMOKE_ROW_FIELDS.items():
+            if field not in document:
+                continue
+            flag = document[field]
+            if not isinstance(flag, bool):
+                errors.append(f"hw-smoke report {field} must be a boolean")
+                continue
+            statuses = row_status.get(row_name)
+            if statuses is None:
+                errors.append(
+                    f"hw-smoke report {field}={flag} has no matching row {row_name!r}"
+                )
+            elif flag != ("pass" in statuses):
+                errors.append(
+                    f"hw-smoke report {field}={flag} disagrees with "
+                    f"row {row_name!r} statuses {statuses}"
+                )
 
     # Fail / running counted from the rows, never from the summary.
     if row_counts.get("fail", 0):
