@@ -5961,3 +5961,29 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   green. New `web/src/api/usage.test.ts` covers URL building.
 - Boot prune landed with W2-04 (`prune_usage_at_boot`, env
   knobs `STRIXD_USAGE_RETENTION_DAYS` / `STRIXD_USAGE_MAX_ROWS`).
+
+## W2-06 (#87) — usage KPI row + throughput history chart
+
+- `UsagePanel` on the Dashboard (below Telemetry/Memory Budget):
+  window selector (`24h`/`7d`/`30d`/`all`, memoized query so
+  `Date.now()` never churns the key), KPI row (requests with
+  ok/error/cancelled split, upstream tokens with the
+  reported-vs-total split, avg TTFT, avg duration), and a
+  throughput chart (upstream tok/s by hour/day bucket) with its
+  data table always visible — the chart never stands alone.
+- Honesty states (S-71 acceptance): empty ledger renders an
+  explicit empty state (no chart, no zeros); unknown-token rows
+  trigger a "Partial data" line naming both counts; a fully
+  upstream window says so explicitly. No client-side synthesis:
+  every number is a `GET /api/v1/usage` ledger aggregate.
+- Pure helpers in `web/src/lib/usage.ts` (window queries,
+  formatting, bucket tok/s with null for unknown-only buckets)
+  with unit tests; DOM tests cover populated/empty/full-upstream
+  states. Fixed a refetch loop the DOM tests caught (unmemoized
+  `Date.now()` query key).
+- E2E: canonical usage mock (`defaultUsage`, fixed timestamps)
+  in `tests/e2e/fixtures/mockApi.ts`; `usage.e2e.ts` asserts
+  KPIs/provenance/chart/table + window switching; dashboard
+  visual baselines regenerated in the Playwright 1.66.1 noble
+  container (both viewports) and verified green there with the
+  full 122-test e2e suite.

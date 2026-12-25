@@ -19,6 +19,7 @@ import type {
   Recipe,
   Slot,
   TelemetrySnapshot,
+  UsageRollup,
   unloadSlot,
 } from "../../../src/api";
 
@@ -160,6 +161,44 @@ const defaultGateReport: GateReport = {
   evaluated_at: "2026-01-01T00:00:00Z",
 };
 
+const defaultUsage: UsageRollup = {
+  sample_count: 12,
+  ok_count: 10,
+  error_count: 1,
+  cancelled_count: 1,
+  prompt_tokens: 1100,
+  completion_tokens: 300,
+  total_tokens: 1400,
+  upstream_count: 10,
+  unknown_count: 2,
+  avg_ttft_ms: 42.5,
+  avg_duration_ms: 120,
+  tokens_source: "upstream",
+  buckets: [
+    {
+      bucket_start_ms: FIXED_TS,
+      sample_count: 6,
+      prompt_tokens: 600,
+      completion_tokens: 200,
+      total_tokens: 800,
+      upstream_count: 5,
+      unknown_count: 1,
+      avg_duration_ms: 100,
+    },
+    {
+      bucket_start_ms: FIXED_TS + 86_400_000,
+      sample_count: 6,
+      prompt_tokens: 500,
+      completion_tokens: 100,
+      total_tokens: 600,
+      upstream_count: 5,
+      unknown_count: 1,
+      avg_duration_ms: 140,
+    },
+  ],
+  bucket_ms: 86_400_000,
+};
+
 const defaultTelemetry: TelemetrySnapshot = {
   gpu_busy_percent: 12,
   vram_used_bytes: 8 * 1024 ** 3,
@@ -201,6 +240,9 @@ export interface MockApiOverrides {
   /// Telemetry stream fulfills this many frames, then closes
   /// cleanly (0 = closes before the first sample).
   telemetryCloseAfterFrames?: number;
+  /// W2-06: canned `GET /api/v1/usage` rollup (canonical smoke data
+  /// by default; timestamps fixed for screenshot stability).
+  usage?: UsageRollup;
 }
 
 export interface MockApiHandle {
@@ -738,8 +780,17 @@ export async function installMockApi(
     return false;
   };
 
+  const handleUsage: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/usage" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.usage ?? defaultUsage);
+      return true;
+    }
+    return false;
+  };
+
   const handlers: MockRouteHandler[] = [
     handleTelemetry,
+    handleUsage,
     handleDoctor,
     handleSlotsList,
     handleSlotActions,

@@ -48,6 +48,11 @@ const VIEWS: readonly ViewShot[] = [
       await expect(page.getByText("12%", { exact: true })).toBeVisible();
       await expect(page.getByRole("heading", { name: "slot-smoke-1" })).toBeVisible();
       await expect(page.getByText(/estimated across 1 Slot\./)).toBeVisible();
+      // W2-06: usage panel settled (KPI row + chart table visible).
+      await expect(
+        page.getByText("Partial data: 2 requests reported no token usage"),
+      ).toBeVisible();
+      await expect(page.getByText("800")).toBeVisible();
     },
   },
   {
