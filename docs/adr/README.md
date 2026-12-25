@@ -18,11 +18,12 @@ anti-pattern this avoids).
 | ADR-0004 | Budgeted multi-slot LRU lifecycle and split NVMe tier store | Accepted |
 | ADR-0005 | Assignment and Tune ownership | Accepted |
 | ADR-0006 | Route resolution: exactly one Assignment, no fallback | Accepted |
+| ADR-0007 | Tune edits live beside the shipped values | Accepted |
 
 Numbering gaps are possible and permanent: ADR numbers are
 **never reused**, and a skipped number stays skipped (add a
 row noting the gap rather than renumbering). Next free
-number: **0007**.
+number: **0008**.
 
 ## Rules
 

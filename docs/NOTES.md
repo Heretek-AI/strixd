@@ -5987,3 +5987,45 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   visual baselines regenerated in the Playwright 1.66.1 noble
   container (both viewports) and verified green there with the
   full 122-test e2e suite.
+
+## W2-07 (#164) — tune-store ADR + schema (edited-in-place semantics)
+
+- ADR-0007 (`docs/adr/0007-tune-edits-live-beside-shipped-values.md`,
+  amends ADR-0005): shipped catalog Tune = built-in default; an
+  operator edit lives in SQLite beside it under the Tune's own
+  id. Hal0 ADR-0071 semantics adapted to strixd's store;
+  external citations allowlisted in `scripts/check-drift.py`
+  (ADR file + migration 0009). Glossary unchanged (no new noun).
+- Migration `0009_tunes.sql`: `tunes(id, tune_json, seed_stamp,
+  edited, created_at, updated_at)` + edited index.
+  `schema_version()` 8→9 (store tracking test + python
+  release-policy floor updated in lockstep). Unedited rows
+  mirror shipped values; edited rows hold operator values +
+  the stamp captured at edit time.
+- Core stamps: `Tune::seed_stamp()` = SHA-256 over canonical
+  JSON (shared with the lineup checksum via the now-public
+  `lineup::canonical_json_string`); `Tune::from_json()` for the
+  persisted shape. New `TuneSource::SeededEdit` provenance and
+  `TuneResolver::{set_tune_override, mark_edited, is_edited}` —
+  the resolver stays the single resolution seam (preview ==
+  launch, ADR-0005 Q5).
+- Load reconciliation (`load_tunes_from_store`, gateway):
+  unedited rows refresh to shipped values/stamp; catalog-absent
+  tunes seed on load; stamped edits apply and mark
+  `seeded-edit`, with stamp mismatch reported as
+  `default_updated` (edit still wins); edit-back to the shipped
+  tuple drops the edit; stamp-less/corrupt/id-contradicting
+  rows quarantine with a reason (row preserved, shipped values
+  serve); orphaned edits stay dormant. Best-effort upserts
+  warn and continue, never block boot.
+- Downgrade safety: additive table only. A pre-0009 binary
+  refuses v9 by version (S-42) and never rewrites it — edits
+  survive untouched (covered by the S-42 snapshot tests over
+  the v(N-1) fixture + fresh/upgrade paths; store round-trip
+  and reconciliation tests cover fresh DB, stale-seed refresh,
+  edit-back drop, corruption quarantine, and orphan dormancy).
+- Tests: store CRUD/upsert + migration table list; gateway
+  reconciliation suite (applied edit + provenance,
+  default-updated, quarantine, edit-back/refresh persisted,
+  orphaned, absent-catalog seeding). Gates: cargo workspace,
+  python 151, drift PASS, web 162, fallow clean.

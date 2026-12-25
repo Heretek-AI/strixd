@@ -84,7 +84,7 @@ use strixd_runtime::{
     BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, PendingUnloadEvent,
     PendingUnloadSchedule, RuntimeError, SlotScheduler,
 };
-use strixd_store::{AssignmentRecord, SlotRecord, Store};
+use strixd_store::{AssignmentRecord, SlotRecord, Store, TuneRecord};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -1296,6 +1296,216 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
         overrides_json,
         created_at: now_ms,
         updated_at: now_ms,
+    }
+}
+
+/// One persisted `Tune` row quarantined at load (W2-07/ADR-0007,
+/// S-63 discipline): excluded from resolution while the rest of
+/// the store keeps serving; naming it surfaces `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct QuarantinedTune {
+    pub id: String,
+    /// Why the entry was refused at load.
+    pub reason: String,
+}
+
+/// Outcome of reconciling persisted `Tune` rows against the
+/// shipped catalog (W2-07/ADR-0007).
+#[derive(Debug, Default)]
+pub struct TuneLoadOutcome {
+    /// Operator edits applied to the resolver (marked
+    /// `seeded-edit` provenance).
+    pub edited: Vec<String>,
+    /// Shipped Tunes whose stored stamp no longer matches the
+    /// current shipped values while an edit is active.
+    pub default_updated: Vec<String>,
+    /// Rows refused for active resolution (corrupt or contradicting
+    /// their stamp); persisted rows are never deleted.
+    pub quarantined: Vec<QuarantinedTune>,
+    /// Edited-row ids absent from the shipped catalog (kept
+    /// dormant, never resolved).
+    pub orphaned: Vec<String>,
+}
+
+/// Reconciles persisted `Tune` rows against the shipped catalog
+/// tunes (ADR-0007 edited-in-place load):
+///
+/// - unedited rows refresh to the current shipped values/stamp
+///   (upserted best-effort when a store is supplied);
+/// - edited rows apply only when stamped and different from the
+///   current shipped values; `seed_stamp` mismatch with the
+///   current shipped stamp lands the id in `default_updated`
+///   (the edit still wins);
+/// - edits equal to the shipped tuple drop to unedited;
+/// - stamp-less/contradicting or corrupt rows quarantine with a
+///   reason (row preserved; shipped values stay active);
+/// - rows for ids absent from the catalog stay dormant
+///   (`orphaned`) and never resolve;
+/// - catalog tunes absent from the store seed as unedited rows.
+///
+/// The shipped map is never mutated by a bad row.
+pub async fn load_tunes_from_store(
+    records: impl IntoIterator<Item = TuneRecord>,
+    catalog: &[(String, Tune)],
+    resolver: &mut TuneResolver,
+    store: Option<&Store>,
+) -> TuneLoadOutcome {
+    let shipped: std::collections::HashMap<&str, &Tune> = catalog
+        .iter()
+        .map(|(id, tune)| (id.as_str(), tune))
+        .collect();
+    let mut outcome = TuneLoadOutcome::default();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for record in records {
+        seen.insert(record.id.clone());
+        let Some(shipped_tune) = shipped.get(record.id.as_str()) else {
+            if record.edited {
+                outcome.orphaned.push(record.id.clone());
+            }
+            continue;
+        };
+        let shipped_stamp = shipped_tune.seed_stamp();
+        reconcile_tune_record(
+            record,
+            shipped_tune,
+            &shipped_stamp,
+            resolver,
+            store,
+            &mut outcome,
+        )
+        .await;
+    }
+    seed_absent_tunes(catalog, &seen, store).await;
+    outcome.edited.sort();
+    outcome.default_updated.sort();
+    outcome.orphaned.sort();
+    outcome
+        .quarantined
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    outcome
+}
+
+/// Reconciles one persisted row whose id exists in the catalog
+/// (see [`load_tunes_from_store`]).
+async fn reconcile_tune_record(
+    record: TuneRecord,
+    shipped_tune: &Tune,
+    shipped_stamp: &str,
+    resolver: &mut TuneResolver,
+    store: Option<&Store>,
+    outcome: &mut TuneLoadOutcome,
+) {
+    if !record.edited {
+        // Refresh unedited rows to the current shipped values.
+        let fresh = TuneRecord {
+            id: record.id.clone(),
+            tune_json: serde_json::to_string(shipped_tune)
+                .unwrap_or_else(|_| record.tune_json.clone()),
+            seed_stamp: shipped_stamp.to_string(),
+            edited: false,
+            created_at: record.created_at,
+            updated_at: now_unix_ms(),
+        };
+        if (fresh.tune_json != record.tune_json || fresh.seed_stamp != record.seed_stamp)
+            && let Some(store) = store
+            && let Err(error) = store.upsert_tune(&fresh).await
+        {
+            warn!(
+                error = %error,
+                tune = %record.id,
+                "failed to persist refreshed tune seed (continuing)"
+            );
+        }
+        return;
+    }
+    // Edited rows require a stamp (ADR-0007): a stamp-less
+    // frozen copy never wins over shipped values.
+    if record.seed_stamp.trim().is_empty() {
+        outcome.quarantined.push(QuarantinedTune {
+            id: record.id.clone(),
+            reason: "edited tune row has no seed stamp; shipped values win".to_string(),
+        });
+        return;
+    }
+    let stored = match Tune::from_json(&record.tune_json) {
+        Ok(tune) => tune,
+        Err(error) => {
+            outcome.quarantined.push(QuarantinedTune {
+                id: record.id.clone(),
+                reason: format!("invalid edited tune_json: {error}"),
+            });
+            return;
+        }
+    };
+    if stored.id != record.id {
+        outcome.quarantined.push(QuarantinedTune {
+            id: record.id.clone(),
+            reason: format!(
+                "edited tune_json id {:?} does not match row id {:?}",
+                stored.id, record.id
+            ),
+        });
+        return;
+    }
+    if stored == *shipped_tune {
+        // Edit-back to the shipped tuple drops the edit.
+        let fresh = TuneRecord {
+            id: record.id.clone(),
+            tune_json: record.tune_json.clone(),
+            seed_stamp: shipped_stamp.to_string(),
+            edited: false,
+            created_at: record.created_at,
+            updated_at: now_unix_ms(),
+        };
+        if let Some(store) = store
+            && let Err(error) = store.upsert_tune(&fresh).await
+        {
+            warn!(
+                error = %error,
+                tune = %record.id,
+                "failed to persist tune edit drop (continuing)"
+            );
+        }
+        return;
+    }
+    if record.seed_stamp != shipped_stamp {
+        outcome.default_updated.push(record.id.clone());
+    }
+    resolver.set_tune_override(stored);
+    resolver.mark_edited(&record.id);
+    outcome.edited.push(record.id.clone());
+}
+
+/// Seeds catalog tunes absent from the store (fresh DB / new
+/// catalog entries) as unedited rows mirroring shipped values.
+async fn seed_absent_tunes(
+    catalog: &[(String, Tune)],
+    seen: &std::collections::HashSet<String>,
+    store: Option<&Store>,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let now_ms = now_unix_ms();
+    for (id, tune) in catalog {
+        if seen.contains(id) {
+            continue;
+        }
+        let fresh = TuneRecord {
+            id: id.clone(),
+            tune_json: serde_json::to_string(tune).unwrap_or_default(),
+            seed_stamp: tune.seed_stamp(),
+            edited: false,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        if let Err(error) = store.upsert_tune(&fresh).await {
+            warn!(
+                error = %error,
+                tune = %id,
+                "failed to seed tune row (continuing)"
+            );
+        }
     }
 }
 
@@ -5479,6 +5689,7 @@ pub fn env_state(bind: SocketAddr) -> Result<GatewayState, GatewayError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strixd_core::TuneSource;
 
     #[test]
     fn router_constructs_cleanly() {
@@ -6035,5 +6246,247 @@ mod tests {
             &["slot-A".to_string()],
             "release must use the captured immutable slot identity, not re-resolve the alias"
         );
+    }
+
+    // ---- W2-07/ADR-0007 tune-store load reconciliation ----
+
+    fn sample_recipe_for_tune() -> Recipe {
+        Recipe {
+            schema: strixd_core::RECIPE_SCHEMA.to_string(),
+            id: "recipes/test".to_string(),
+            name: "Test Recipe".to_string(),
+            engine: Engine::LlamaCpp,
+            revision: None,
+            sha256: None,
+            memory: strixd_core::RecipeMemory {
+                estimated_ram_gib: 1.0,
+                min_host_ram_gib: 16,
+                context_assumption: None,
+                source: strixd_core::FootprintSource::Estimated,
+                measured_on: None,
+            },
+            artifacts: vec![strixd_core::RecipeArtifact {
+                kind: "weights".to_string(),
+                tier: strixd_core::ArtifactTier::ModelDir,
+                source: "local://model.gguf".to_string(),
+                revision: None,
+                sha256: None,
+            }],
+            overlays: Vec::new(),
+            drafter: None,
+            vision: None,
+        }
+    }
+
+    fn tune_fixture(id: &str, context_length: u64) -> Tune {
+        Tune {
+            schema: strixd_core::TUNE_SCHEMA.to_string(),
+            id: id.to_string(),
+            name: "Fixture Tune".to_string(),
+            engine: None,
+            context_length,
+            launch: strixd_core::TuneLaunch::default(),
+            vision: false,
+            speculation: false,
+            enable_thinking: false,
+        }
+    }
+
+    fn tune_record(tune: &Tune, stamp: &str, edited: bool) -> strixd_store::TuneRecord {
+        strixd_store::TuneRecord {
+            id: tune.id.clone(),
+            tune_json: serde_json::to_string(tune).expect("fixture tune serializes"),
+            seed_stamp: stamp.to_string(),
+            edited,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        }
+    }
+
+    fn shipped_pair(tune: Tune) -> Vec<(String, Tune)> {
+        vec![(tune.id.clone(), tune)]
+    }
+
+    #[tokio::test]
+    async fn tune_load_applies_stamped_edit_with_seeded_provenance() {
+        let shipped = tune_fixture("tune-a", 4_096);
+        let mut edited = shipped.clone();
+        edited.context_length = 8_192;
+        let stamp = shipped.seed_stamp();
+        let record = tune_record(&edited, &stamp, true);
+        let catalog = shipped_pair(shipped.clone());
+        let mut resolver = TuneResolver::from_tunes(catalog.iter().map(|(_, t)| t.clone()));
+
+        let outcome = load_tunes_from_store(vec![record], &catalog, &mut resolver, None).await;
+        assert_eq!(outcome.edited, vec!["tune-a".to_string()]);
+        assert_eq!(outcome.default_updated, [] as [String; 0]);
+        assert_eq!(outcome.quarantined, [] as [QuarantinedTune; 0]);
+        assert!(resolver.is_edited("tune-a"));
+
+        // The resolver now serves the edited values (preview ==
+        // launch: the same effective_tune the worker calls).
+        let recipe = sample_recipe_for_tune();
+        let assignment = Assignment {
+            name: "a".to_string(),
+            recipe_id: recipe.id.clone(),
+            tune_ref: Some("tune-a".to_string()),
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+            max_inflight: None,
+        };
+        let effective = resolver
+            .effective_tune(&recipe, &assignment)
+            .expect("edited tune resolves");
+        assert_eq!(effective.tune.context_length, 8_192);
+        assert_eq!(effective.sources.context_length, TuneSource::SeededEdit);
+    }
+
+    #[tokio::test]
+    async fn tune_load_flags_default_updated_but_edit_still_wins() {
+        let shipped = tune_fixture("tune-a", 4_096);
+        let mut edited = shipped.clone();
+        edited.context_length = 8_192;
+        // Stamp from an older shipped tuple (context 2048).
+        let older_stamp = tune_fixture("tune-a", 2_048).seed_stamp();
+        let record = tune_record(&edited, &older_stamp, true);
+        let catalog = shipped_pair(shipped);
+        let mut resolver = TuneResolver::from_tunes(catalog.iter().map(|(_, t)| t.clone()));
+
+        let outcome = load_tunes_from_store(vec![record], &catalog, &mut resolver, None).await;
+        assert_eq!(outcome.default_updated, vec!["tune-a".to_string()]);
+        assert_eq!(outcome.edited, vec!["tune-a".to_string()]);
+        assert!(resolver.is_edited("tune-a"));
+    }
+
+    #[tokio::test]
+    async fn tune_load_quarantines_stamp_less_and_corrupt_rows() {
+        let shipped = tune_fixture("tune-a", 4_096);
+        let mut edited = shipped.clone();
+        edited.context_length = 8_192;
+        let stamp = shipped.seed_stamp();
+        let stamp_less = tune_record(&edited, "", true);
+        let mut corrupt = tune_record(&edited, &stamp, true);
+        corrupt.tune_json = "{not json".to_string();
+        let catalog = shipped_pair(shipped.clone());
+        let mut resolver = TuneResolver::from_tunes(catalog.iter().map(|(_, t)| t.clone()));
+
+        let outcome =
+            load_tunes_from_store(vec![stamp_less, corrupt], &catalog, &mut resolver, None).await;
+        assert_eq!(outcome.edited, [] as [String; 0]);
+        assert_eq!(outcome.quarantined.len(), 2);
+        assert!(
+            outcome
+                .quarantined
+                .iter()
+                .all(|q| q.id == "tune-a" && !q.reason.is_empty())
+        );
+        assert!(!resolver.is_edited("tune-a"), "shipped values stay active");
+        let recipe = sample_recipe_for_tune();
+        let assignment = Assignment {
+            name: "a".to_string(),
+            recipe_id: recipe.id.clone(),
+            tune_ref: Some("tune-a".to_string()),
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+            max_inflight: None,
+        };
+        let effective = resolver
+            .effective_tune(&recipe, &assignment)
+            .expect("shipped tune still resolves");
+        assert_eq!(effective.tune.context_length, 4_096);
+        assert_eq!(effective.sources.context_length, TuneSource::Tune);
+    }
+
+    #[tokio::test]
+    async fn tune_load_drops_edit_back_to_shipped_and_refreshes_unedited() {
+        let shipped = tune_fixture("tune-a", 4_096);
+        let stamp = shipped.seed_stamp();
+        let edit_back = tune_record(&shipped, &stamp, true);
+        let stale_unedited = tune_record(&tune_fixture("tune-b", 2_048), "stale", false);
+        let catalog = vec![
+            (shipped.id.clone(), shipped.clone()),
+            ("tune-b".to_string(), tune_fixture("tune-b", 4_096)),
+        ];
+        let store = Store::connect_memory().await.expect("memory store");
+        store
+            .insert_tune(&edit_back)
+            .await
+            .expect("insert edit-back row");
+        store
+            .insert_tune(&stale_unedited)
+            .await
+            .expect("insert stale unedited row");
+        let mut resolver = TuneResolver::from_tunes(catalog.iter().map(|(_, t)| t.clone()));
+
+        let outcome = load_tunes_from_store(
+            vec![edit_back, stale_unedited],
+            &catalog,
+            &mut resolver,
+            Some(&store),
+        )
+        .await;
+        assert_eq!(
+            outcome.edited,
+            [] as [String; 0],
+            "edit-back drops the edit"
+        );
+        assert!(!resolver.is_edited("tune-a"));
+
+        let dropped = store
+            .get_tune("tune-a")
+            .await
+            .expect("get dropped tune")
+            .expect("row kept");
+        assert!(!dropped.edited);
+        assert_eq!(dropped.seed_stamp, stamp);
+
+        let refreshed = store
+            .get_tune("tune-b")
+            .await
+            .expect("get refreshed tune")
+            .expect("row kept");
+        assert!(!refreshed.edited);
+        assert_eq!(refreshed.seed_stamp, catalog[1].1.seed_stamp());
+        let refreshed_tune = Tune::from_json(&refreshed.tune_json).expect("refreshed tune parses");
+        assert_eq!(refreshed_tune.context_length, 4_096);
+    }
+
+    #[tokio::test]
+    async fn tune_load_seeds_absent_catalog_tunes() {
+        let shipped = tune_fixture("tune-a", 4_096);
+        let catalog = shipped_pair(shipped.clone());
+        let store = Store::connect_memory().await.expect("memory store");
+        let mut resolver = TuneResolver::from_tunes(catalog.iter().map(|(_, t)| t.clone()));
+
+        let outcome =
+            load_tunes_from_store(Vec::new(), &catalog, &mut resolver, Some(&store)).await;
+        assert_eq!(outcome.edited, [] as [String; 0]);
+        assert_eq!(outcome.quarantined, [] as [QuarantinedTune; 0]);
+        let seeded = store
+            .get_tune("tune-a")
+            .await
+            .expect("get seeded tune")
+            .expect("catalog tune seeded on load");
+        assert!(!seeded.edited);
+        assert_eq!(seeded.seed_stamp, shipped.seed_stamp());
+        let parsed = Tune::from_json(&seeded.tune_json).expect("seeded tune parses");
+        assert_eq!(parsed, shipped);
+    }
+
+    #[tokio::test]
+    async fn tune_load_keeps_orphaned_edits_dormant() {
+        let shipped = tune_fixture("tune-a", 4_096);
+        let orphan = tune_record(&tune_fixture("tune-gone", 8_192), "stamp-x", true);
+        let catalog = shipped_pair(shipped);
+        let mut resolver = TuneResolver::from_tunes(catalog.iter().map(|(_, t)| t.clone()));
+
+        let outcome = load_tunes_from_store(vec![orphan], &catalog, &mut resolver, None).await;
+        assert_eq!(outcome.orphaned, vec!["tune-gone".to_string()]);
+        assert_eq!(outcome.edited, [] as [String; 0]);
+        assert!(!resolver.is_edited("tune-gone"));
     }
 }

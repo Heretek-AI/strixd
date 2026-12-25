@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    8
+    9
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -228,6 +228,23 @@ pub struct BenchmarkRecord {
     /// Identity-only bench cell key (S-37, Hal0 `cell_key`):
     /// workload+engine+lane identity, host excluded.
     pub cell_key: Option<String>,
+}
+
+/// One operator-edited `Tune` store row (W2-07/ADR-0007,
+/// migration `0009`): the shipped catalog `Tune` JSON while
+/// unedited, the operator edit beside it once `edited` is set.
+/// `seed_stamp` is the SHA-256 (hex) of the shipped values at
+/// edit time, computed by `strixd-core` over canonical JSON.
+/// Stamps are opaque to this crate — strixd-core owns the
+/// hashing and comparison semantics.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct TuneRecord {
+    pub id: String,
+    pub tune_json: String,
+    pub seed_stamp: String,
+    pub edited: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// One per-request usage ledger row (W2-04, migration `0008`):
@@ -1315,6 +1332,86 @@ impl Store {
                 .bind(name)
                 .execute(&self.pool)
                 .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Inserts one `Tune` record and returns it. Fails when the
+    /// id already exists (use [`Self::upsert_tune`]).
+    pub async fn insert_tune(&self, record: &TuneRecord) -> Result<TuneRecord, StoreError> {
+        sqlx::query_as::<_, TuneRecord>(
+            "INSERT INTO tunes (id, tune_json, seed_stamp, edited, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             RETURNING id, tune_json, seed_stamp, edited, created_at, updated_at",
+        )
+        .bind(&record.id)
+        .bind(&record.tune_json)
+        .bind(&record.seed_stamp)
+        .bind(i64::from(record.edited))
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Fetches one `Tune` record by id, if present.
+    pub async fn get_tune(&self, id: &str) -> Result<Option<TuneRecord>, StoreError> {
+        let record = sqlx::query_as::<_, TuneRecord>(
+            "SELECT id, tune_json, seed_stamp, edited, created_at, updated_at \
+             FROM tunes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(record)
+    }
+
+    /// Lists all `Tune` records, oldest first.
+    pub async fn list_tunes(&self) -> Result<Vec<TuneRecord>, StoreError> {
+        let records = sqlx::query_as::<_, TuneRecord>(
+            "SELECT id, tune_json, seed_stamp, edited, created_at, updated_at \
+             FROM tunes ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Inserts a `Tune` record, or updates its values/stamp and
+    /// `updated_at` (preserving the original `created_at`, the
+    /// Assignment upsert precedent).
+    pub async fn upsert_tune(&self, record: &TuneRecord) -> Result<TuneRecord, StoreError> {
+        sqlx::query_as::<_, TuneRecord>(
+            "INSERT INTO tunes (id, tune_json, seed_stamp, edited, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET \
+             tune_json = excluded.tune_json, \
+             seed_stamp = excluded.seed_stamp, \
+             edited = excluded.edited, \
+             updated_at = excluded.updated_at \
+             RETURNING id, tune_json, seed_stamp, edited, created_at, updated_at",
+        )
+        .bind(&record.id)
+        .bind(&record.tune_json)
+        .bind(&record.seed_stamp)
+        .bind(i64::from(record.edited))
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Deletes one `Tune` record; returns `true` if a row was
+    /// removed. (Restore = upsert with the shipped values;
+    /// deleting a built-in via the API is refused — ADR-0007.)
+    pub async fn delete_tune(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM tunes WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -2485,9 +2582,67 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0008 (usage ledger, W2-04) is the latest
+        // Migration 0009 (tune store, W2-07/ADR-0007) is the latest
         // embedded migration.
-        assert_eq!(schema_version(), 8);
+        assert_eq!(schema_version(), 9);
+    }
+
+    fn sample_tune(id: &str, stamp: &str, edited: bool) -> TuneRecord {
+        TuneRecord {
+            id: id.to_string(),
+            tune_json: format!(
+                r#"{{"schema":"strixd.tune.v1","id":"{id}","name":"T","context_length":4096}}"#
+            ),
+            seed_stamp: stamp.to_string(),
+            edited,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn tune_crud_upsert_preserves_created_at() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let tune = sample_tune("tune.default-1", "stamp-a", false);
+        assert_eq!(store.insert_tune(&tune).await.expect("insert tune"), tune);
+        assert_eq!(
+            store.get_tune("tune.default-1").await.expect("get tune"),
+            Some(tune.clone())
+        );
+        assert_eq!(
+            store.list_tunes().await.expect("list tunes"),
+            vec![tune.clone()]
+        );
+
+        let mut updated = tune.clone();
+        updated.tune_json =
+            r#"{"schema":"strixd.tune.v1","id":"tune.default-1","name":"T","context_length":8192}"#
+                .to_string();
+        updated.seed_stamp = "stamp-b".to_string();
+        updated.edited = true;
+        updated.updated_at = 1_700_000_100_000;
+        let upserted = store.upsert_tune(&updated).await.expect("upsert tune");
+        assert_eq!(upserted.created_at, tune.created_at);
+        assert_eq!(upserted.seed_stamp, "stamp-b");
+        assert!(upserted.edited);
+        assert_eq!(upserted.updated_at, 1_700_000_100_000);
+
+        assert!(
+            store
+                .delete_tune("tune.default-1")
+                .await
+                .expect("delete tune")
+        );
+        assert_eq!(
+            store.get_tune("tune.default-1").await.expect("get deleted"),
+            None
+        );
+        assert!(
+            !store
+                .delete_tune("tune.default-1")
+                .await
+                .expect("delete missing tune")
+        );
     }
 
     #[test]
@@ -2517,6 +2672,7 @@ mod tests {
             "benchmarks",
             "audit",
             "assignments",
+            "tunes",
         ] {
             assert!(names.iter().any(|name| name == table), "missing {table}");
         }

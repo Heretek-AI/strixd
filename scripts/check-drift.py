@@ -102,6 +102,16 @@ EXTERNAL_ADR_REFS: dict[tuple[str, str], str] = {
     ): "Hal0 ADR-0071 cited as external evidence (built-in "
     "profiles edited in place) in the W2-02 delta entry; "
     "not a strixd ADR.",
+    (
+        "ADR-0071",
+        "docs/adr/0007-tune-edits-live-beside-shipped-values.md",
+    ): "Hal0 ADR-0071 cited as external evidence for the "
+    "edited-in-place Tune store decision; not a strixd ADR.",
+    (
+        "ADR-0071",
+        "crates/strixd-store/migrations/0009_tunes.sql",
+    ): "Hal0 ADR-0071 cited as external evidence for the "
+    "tune-store schema semantics; not a strixd ADR.",
 }
 
 ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")

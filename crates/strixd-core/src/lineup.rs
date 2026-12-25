@@ -126,7 +126,10 @@ fn payload_value(schema: &str, assignments: &[Assignment], routes: &[LineupRoute
     })
 }
 
-fn canonical_json_string(value: &Value) -> String {
+/// Canonical JSON: object keys sorted, no whitespace. Shared by
+/// the lineup checksum and the Tune seed stamps (ADR-0007) so
+/// both digest the same byte shape for equal values.
+pub fn canonical_json_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(flag) => flag.to_string(),
