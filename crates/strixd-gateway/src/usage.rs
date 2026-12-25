@@ -64,10 +64,10 @@ pub(crate) struct UsageContext {
 impl UsageContext {
     /// Resolves route/assignment attribution for one dispatch.
     /// `model` is the client-sent model string; resolution mirrors
-    /// `GatewayState::resolve_model` (alias-first, then
-    /// Assignment-name). `recipe_id` is resolved from the backend
-    /// slot snapshot via the injective `slot_id_for_assignment`
-    /// encoding.
+    /// the scheduler's authoritative two-map dispatch
+    /// (Assignment-name first, then Route alias). `recipe_id` is
+    /// resolved from the backend slot snapshot via the injective
+    /// `slot_id_for_assignment` encoding.
     pub(crate) async fn resolve(
         state: &GatewayState,
         target: &crate::UpstreamTarget,
@@ -76,19 +76,25 @@ impl UsageContext {
         stream: bool,
     ) -> Self {
         let routes = state.routes_snapshot();
-        let (route_alias, assignment_name) =
-            if let Some(route) = routes.iter().find(|r| r.alias == model) {
-                (
-                    Some(route.alias.clone()),
-                    Some(route.assignment_name.clone()),
-                )
-            } else {
-                let alias = routes
-                    .iter()
-                    .find(|r| r.assignment_name == model)
-                    .map(|r| r.alias.clone());
-                (alias, Some(model.to_string()))
-            };
+        // Assignment-first, mirroring the scheduler's authoritative
+        // two-map resolution (`resolve_assignment_name`): a model
+        // naming an Assignment dispatch­es to that Assignment even
+        // when a Route alias collides with the same string.
+        let known_assignment = routes.iter().any(|r| r.assignment_name == model);
+        let (route_alias, assignment_name) = if known_assignment {
+            let alias = routes
+                .iter()
+                .find(|r| r.assignment_name == model)
+                .map(|r| r.alias.clone());
+            (alias, Some(model.to_string()))
+        } else if let Some(route) = routes.iter().find(|r| r.alias == model) {
+            (
+                Some(route.alias.clone()),
+                Some(route.assignment_name.clone()),
+            )
+        } else {
+            (None, None)
+        };
         let recipe_id = {
             let slot_id = if target.slot_id.is_empty() {
                 None
@@ -213,15 +219,43 @@ impl ExtractedUsage {
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // presence mask + tap state; see fields
 pub(crate) struct UsageTap {
     buffer: Vec<u8>,
     dropped_oversize: bool,
     pub extracted: ExtractedUsage,
+    /// Original upstream counts captured before translation
+    /// (review fix): translation zero-fills absent fields on the
+    /// client wire; only these pre-translation figures (and
+    /// genuine non-translated wire figures) may mark a field
+    /// present in the ledger.
+    pub original: ExtractedUsage,
+    pub present_prompt: bool,
+    pub present_completion: bool,
+    pub present_total: bool,
+    /// True only on the translated Anthropic path: wire merges
+    /// there are translation output (zero-filled), so they never
+    /// mark presence — only pre-translation originals do.
+    pub translated: bool,
     /// Anthropic-shaped extraction seen (for input-token merge).
     pub anthropic: bool,
+    /// An application-level SSE `error` event was observed
+    /// (translated upstream errors arrive as `Ok` bytes with
+    /// `type: "error"` — the HTTP status stays 200, so the tap
+    /// is the only place the failure is visible).
+    pub saw_error_event: bool,
 }
 
 impl UsageTap {
+    /// Tap for the translated Anthropic path (W2-04 review):
+    /// wire merges never mark presence (translation zero-fills).
+    pub(crate) fn translated_tap() -> Self {
+        Self {
+            translated: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn note_chunk(&mut self, chunk: &[u8]) {
         if self.dropped_oversize {
             return;
@@ -250,6 +284,10 @@ impl UsageTap {
             return;
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if event_type == "error" || value.get("error").is_some_and(Value::is_object) {
+            self.saw_error_event = true;
+            return;
+        }
         if value.get("usage").is_some_and(Value::is_object) {
             if event_type == "message_delta" || value.get("delta").is_some() {
                 self.merge(extract_anthropic_usage(&value));
@@ -291,8 +329,76 @@ impl UsageTap {
 
     /// Folds an `OpenAI`-shaped extraction (non-stream terminal
     /// JSON) into the tap, without marking the tap Anthropic.
+    /// Genuine wire figures: fields present here count as
+    /// reported (presence-marked by `merge` on non-translated
+    /// taps).
     pub(crate) fn merge_openai(&mut self, other: ExtractedUsage) {
         self.merge(other);
+    }
+
+    /// Folds the *original upstream* `OpenAI` counts captured before
+    /// translation (W2-04 review): recorded in the dedicated
+    /// original slot and presence-marked, so translation
+    /// zero-fills can never masquerade as reported usage (the
+    /// translated wire merges via `merge_anthropic` deliberately
+    /// do not mark presence). First original wins per field.
+    pub(crate) fn merge_original(&mut self, other: ExtractedUsage) {
+        if self.original.prompt_tokens.is_none() {
+            self.original.prompt_tokens = other.prompt_tokens;
+        }
+        if self.original.completion_tokens.is_none() {
+            self.original.completion_tokens = other.completion_tokens;
+        }
+        if self.original.total_tokens.is_none() {
+            self.original.total_tokens = other.total_tokens;
+        }
+        self.mark_present(&other);
+    }
+
+    fn mark_present(&mut self, other: &ExtractedUsage) {
+        if other.prompt_tokens.is_some() {
+            self.present_prompt = true;
+        }
+        if other.completion_tokens.is_some() {
+            self.present_completion = true;
+        }
+        if other.total_tokens.is_some() {
+            self.present_total = true;
+        }
+    }
+
+    /// Ledger-facing counts: originals win per field; otherwise
+    /// wire figures count only where presence was marked (never
+    /// from translated zero-fills). Total derives from the two
+    /// effective halves when still absent.
+    pub(crate) fn effective(&self) -> ExtractedUsage {
+        let prompt = self.original.prompt_tokens.or_else(|| {
+            self.present_prompt
+                .then_some(self.extracted.prompt_tokens)
+                .flatten()
+        });
+        let completion = self.original.completion_tokens.or_else(|| {
+            self.present_completion
+                .then_some(self.extracted.completion_tokens)
+                .flatten()
+        });
+        let total = self
+            .original
+            .total_tokens
+            .or_else(|| {
+                self.present_total
+                    .then_some(self.extracted.total_tokens)
+                    .flatten()
+            })
+            .or(match (prompt, completion) {
+                (Some(p), Some(c)) => p.checked_add(c),
+                _ => None,
+            });
+        ExtractedUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+        }
     }
 
     fn merge(&mut self, other: ExtractedUsage) {
@@ -304,10 +410,18 @@ impl UsageTap {
         }
         if other.total_tokens.is_some() {
             self.extracted.total_tokens = other.total_tokens;
-        } else if let (Some(p), Some(c)) = (
-            self.extracted.prompt_tokens,
-            self.extracted.completion_tokens,
-        ) {
+        }
+        // Presence: genuine wire figures mark their fields;
+        // translated zero-fills (tap.translated) never do.
+        if !self.translated {
+            self.mark_present(&other);
+        }
+        if other.total_tokens.is_none()
+            && let (Some(p), Some(c)) = (
+                self.extracted.prompt_tokens,
+                self.extracted.completion_tokens,
+            )
+        {
             // Both halves now known (e.g. Anthropic input from
             // `message_start` + output from `message_delta`):
             // re-derive the total from the reported figures.
@@ -438,7 +552,7 @@ pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finis
         tracing::warn!(
             error = %error,
             endpoint = ctx.endpoint,
-            model = %ctx.model,
+            model = %strixd_core::redaction::redact_log_line(&ctx.model),
             "failed to persist usage row (continuing without persistence)"
         );
     }

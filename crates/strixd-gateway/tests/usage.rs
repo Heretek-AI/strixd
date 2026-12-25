@@ -257,6 +257,136 @@ async fn anthropic_translated_records_usage() {
 }
 
 #[tokio::test]
+async fn anthropic_translated_without_usage_records_unknown_not_zeros() {
+    // Review fix (PR #174 thread): the translator zero-fills
+    // absent OpenAI counts on the client wire; the ledger must
+    // record `unknown` (NULLs), never the zero-fills.
+    let mock = spawn_mock(FnResponder::new(|_, _| {
+        (
+            200_u16,
+            "application/json",
+            br#"{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+                .to_vec(),
+        )
+    }))
+    .await;
+    let backend = MockBackend::new(&mock, Engine::LlamaCpp);
+    let store = Store::connect_memory().await.expect("memory store");
+    let usage_store = store.clone();
+    let state = loopback_store_state(store, vec![test_route("test-model")], backend);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(
+            r#"{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .send()
+        .await
+        .expect("messages request");
+    assert_eq!(response.status().as_u16(), 200);
+    // Client wire still zero-fills (translation contract unchanged).
+    let body = response.text().await.expect("messages body");
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("anthropic json");
+    assert_eq!(parsed["usage"]["input_tokens"], json!(0));
+    assert_eq!(parsed["usage"]["output_tokens"], json!(0));
+
+    let rows = poll_usage_rows(&usage_store, 1).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.tokens_source, "unknown");
+    assert_eq!(
+        row.prompt_tokens, None,
+        "zero-fill never recorded as reported"
+    );
+    assert_eq!(row.completion_tokens, None);
+    assert_eq!(row.total_tokens, None);
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn responses_nonstream_records_input_output_names() {
+    // Review fix: /v1/responses usage uses input/output naming;
+    // the non-stream extractor must select it (not OpenAI names).
+    let mock = spawn_mock(FnResponder::new(|_, _| {
+        (
+            200_u16,
+            "application/json",
+            br#"{"id":"resp_x","output":[],"usage":{"input_tokens":11,"output_tokens":3,"total_tokens":14}}"#
+                .to_vec(),
+        )
+    }))
+    .await;
+    let backend = MockBackend::new(&mock, Engine::LlamaCpp);
+    let store = Store::connect_memory().await.expect("memory store");
+    let usage_store = store.clone();
+    let state = loopback_store_state(store, vec![test_route("test-model")], backend);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/v1/responses"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"test-model","input":"hi"}"#)
+        .send()
+        .await
+        .expect("responses request");
+    assert_eq!(response.status().as_u16(), 200);
+
+    let rows = poll_usage_rows(&usage_store, 1).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.endpoint, "responses");
+    assert_eq!(row.prompt_tokens, Some(11));
+    assert_eq!(row.completion_tokens, Some(3));
+    assert_eq!(row.total_tokens, Some(14));
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn anthropic_sse_error_event_records_error_outcome() {
+    // Review fix: a translated upstream-error SSE chunk arrives
+    // as an `error` event with HTTP 200 — the ledger outcome must
+    // be `error`, not `ok`.
+    let sse = "data: {\"error\":{\"message\":\"boom\",\"type\":\"api_error\"}}\n\n";
+    let mock = spawn_mock(FnResponder::new(move |_, _| {
+        (200_u16, "text/event-stream", sse.as_bytes().to_vec())
+    }))
+    .await;
+    let backend = MockBackend::new(&mock, Engine::LlamaCpp);
+    let store = Store::connect_memory().await.expect("memory store");
+    let usage_store = store.clone();
+    let state = loopback_store_state(store, vec![test_route("test-model")], backend);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(
+            r#"{"model":"test-model","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .send()
+        .await
+        .expect("stream request");
+    assert_eq!(response.status().as_u16(), 200);
+    mock.release_stream();
+    let _body = response.text().await.expect("stream body");
+
+    let rows = poll_usage_rows(&usage_store, 1).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "error");
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
 async fn undispatched_unknown_model_writes_no_row() {
     let mock = spawn_mock(FnResponder::new(|_, _| {
         (200_u16, "application/json", b"{}".to_vec())

@@ -4533,9 +4533,7 @@ where
                 if !self.finished {
                     self.finished = true;
                     let mut outcome = self.outcome.take_for_finish();
-                    tokio::spawn(async move {
-                        outcome.finish_async().await;
-                    });
+                    outcome.finish_async(true);
                 }
             }
             std::task::Poll::Pending => {}
@@ -4551,9 +4549,7 @@ impl<S> Drop for GuardedStream<S> {
             let _ = &self.guard;
             let _ = &self.permit;
             let mut outcome = self.outcome.take_for_finish();
-            tokio::spawn(async move {
-                outcome.finish_async().await;
-            });
+            outcome.finish_async(false);
         }
     }
 }
@@ -4651,6 +4647,7 @@ async fn proxy_with_model(
         stream,
         tap: usage::UsageTap::default(),
         saw_item: false,
+        original_cell: Arc::new(std::sync::Mutex::new(usage::ExtractedUsage::default())),
     });
     proxy_to_upstream_guarded(
         state,
@@ -4707,6 +4704,12 @@ struct UsageCapture {
     stream: bool,
     tap: usage::UsageTap,
     saw_item: bool,
+    /// Pre-translation upstream counts cell (review fix): the
+    /// Anthropic translated path writes the original `OpenAI`
+    /// figures here (non-stream at translation time, streamed at
+    /// translator finish); `finish_async` folds them into the
+    /// tap so zero-fills never read as reported usage.
+    original_cell: Arc<std::sync::Mutex<usage::ExtractedUsage>>,
 }
 
 impl OutcomeRecorder {
@@ -4754,6 +4757,11 @@ impl OutcomeRecorder {
     }
 
     fn note_nonstream_body(&mut self, bytes: &[u8]) {
+        // TTFT parity with the streamed path (review): observing
+        // the nonempty buffered body is the first content.
+        if self.first_content_at.is_none() && !bytes.is_empty() {
+            self.first_content_at = Some(Instant::now());
+        }
         if let Some(capture) = &mut self.usage {
             capture.saw_item = true;
             if !bytes.is_empty() {
@@ -4763,6 +4771,13 @@ impl OutcomeRecorder {
                     let extracted = usage::extract_anthropic_usage(&value);
                     if extracted.has_any() {
                         capture.tap.merge_anthropic(extracted);
+                    }
+                } else if capture.ctx.endpoint == usage::ENDPOINT_RESPONSES {
+                    // Responses API naming is Anthropic-shaped
+                    // (`input_tokens`/`output_tokens`).
+                    let extracted = usage::extract_anthropic_usage(&value);
+                    if extracted.has_any() && !capture.tap.anthropic {
+                        capture.tap.merge_openai(extracted);
                     }
                 } else {
                     let extracted = usage::extract_openai_usage(&value);
@@ -4776,9 +4791,11 @@ impl OutcomeRecorder {
 
     /// Takes this recorder for the detached finish task, leaving
     /// a spent shell behind (the stream's `Drop` must never
-    /// double-record; `done` guards the sync path).
+    /// double-record; the shell starts `done` so its own Drop is
+    /// a no-op — review fix for the double-counter bug).
     fn take_for_finish(&mut self) -> Self {
-        let shell = Self::new(Arc::clone(&self.backend), self.model.clone(), self.started);
+        let mut shell = Self::new(Arc::clone(&self.backend), self.model.clone(), self.started);
+        shell.done = true;
         std::mem::replace(self, shell)
     }
 
@@ -4794,53 +4811,74 @@ impl OutcomeRecorder {
             .record_request_outcome(&self.model, !self.saw_error, ttft_ms);
     }
 
-    async fn finish_async(&mut self) {
+    /// Why a dispatch ended (review fix): completion vs
+    /// cancellation is carried explicitly by the EOF/Drop paths
+    /// instead of being inferred from `saw_item` — a client
+    /// disconnect after one chunk is `Cancelled`, and a first-item
+    /// transport error is `Error` even with zero items seen.
+    fn finish_async(&mut self, completed: bool) {
         if self.done {
             return;
         }
         self.finish();
-        let Some(capture) = self.usage.take() else {
+        let Some(mut capture) = self.usage.take() else {
             return;
         };
-        let outcome = if capture.saw_item {
-            if self.saw_error {
-                usage::UsageOutcome::Error("stream_error")
-            } else {
-                match capture.http_status {
-                    Some(status)
-                        if usage::UsageOutcome::from_http_status(status)
-                            == usage::UsageOutcome::Error("upstream_error") =>
-                    {
-                        usage::UsageOutcome::Error("upstream_error")
-                    }
-                    _ => usage::UsageOutcome::Ok,
-                }
-            }
-        } else {
+        let saw_error = self.saw_error || capture.tap.saw_error_event;
+        let outcome = if saw_error {
+            usage::UsageOutcome::Error("stream_error")
+        } else if !completed {
             usage::UsageOutcome::Cancelled
+        } else {
+            match capture.http_status {
+                Some(status)
+                    if usage::UsageOutcome::from_http_status(status)
+                        == usage::UsageOutcome::Error("upstream_error") =>
+                {
+                    usage::UsageOutcome::Error("upstream_error")
+                }
+                _ => usage::UsageOutcome::Ok,
+            }
         };
         let ttft_ms = self
             .first_content_at
             .map(|at| at.duration_since(self.started).as_secs_f64() * 1000.0);
-        usage::record_usage(
-            &capture.state,
-            &capture.ctx,
-            usage::UsageFinish {
-                request_id: capture.request_id,
-                http_status: capture.http_status,
-                outcome,
-                extracted: capture.tap.extracted,
-                started: self.started,
-                ttft_ms,
-            },
-        )
-        .await;
+        // Fold pre-translation originals (review fix) before
+        // deriving the ledger counts.
+        let original = capture
+            .original_cell
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default();
+        capture.tap.merge_original(original);
+        let finish = usage::UsageFinish {
+            request_id: capture.request_id,
+            http_status: capture.http_status,
+            outcome,
+            extracted: capture.tap.effective(),
+            started: self.started,
+            ttft_ms,
+        };
+        let state = capture.state;
+        let ctx = capture.ctx;
+        tokio::spawn(async move {
+            usage::record_usage(&state, &ctx, finish).await;
+        });
     }
 }
 
 impl Drop for OutcomeRecorder {
     fn drop(&mut self) {
-        self.finish();
+        // Cancellation-safe finalization (review): a dispatch
+        // future dropped before the stream hooks run still
+        // persists its ledger row — detached, so Drop never
+        // blocks. `done` guards exactly-once (take_for_finish
+        // shells and finished recorders no-op here).
+        if !self.done && self.usage.is_some() {
+            self.finish_async(false);
+        } else {
+            self.finish();
+        }
     }
 }
 
@@ -4865,23 +4903,33 @@ async fn proxy_to_upstream_guarded(
     if !stream {
         // Non-stream terminal JSON: buffer the (already-complete)
         // body here so token extraction sees the whole document,
-        // then record from the extracted counts. Error bodies are
-        // forwarded verbatim like every other pass-through byte.
+        // then record from the extracted counts — detached, so a
+        // slow/locked store never delays the response or the
+        // admission release (review). Error statuses keep their
+        // passthrough bytes even when the read fails midway.
         let mut outcome = guards.outcome.take_for_finish();
         let bytes = axum::body::to_bytes(body, usize::MAX).await;
         match bytes {
             Ok(bytes) => {
                 outcome.note_nonstream_body(&bytes);
-                outcome.finish_async().await;
+                outcome.finish_async(true);
                 return Response::from_parts(parts, Body::from(bytes));
             }
             Err(error) => {
                 outcome.saw_error = true;
-                outcome.finish_async().await;
+                outcome.finish_async(false);
                 let _ = error;
-                return backend_unavailable(&GatewayError::InvalidConfig(
-                    "invalid upstream response".to_string(),
-                ));
+                if parts.status.is_success() {
+                    return backend_unavailable(&GatewayError::InvalidConfig(
+                        "invalid upstream response".to_string(),
+                    ));
+                }
+                // Non-success passthrough preserved: empty body
+                // with the upstream status (bytes were lost to the
+                // read failure; the status contract is kept).
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = parts.status;
+                return resp;
             }
         }
     }
