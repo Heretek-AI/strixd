@@ -64,6 +64,17 @@ export interface TelemetrySnapshot {
   sclk_mhz: number | null;
 }
 
+// S-77: crash-loop breaker snapshot for one Slot id (rides the
+// slots DTO per entry; `breaker: null` on the wire = no recorded
+// load failures for that id, i.e. unknown — never healthy-by-default).
+export interface SlotBreakerState {
+  slot_id: string;
+  failures: number;
+  parked: boolean;
+  retry_after_secs: number | null;
+  last_failure_ms: number;
+}
+
 export interface Slot {
   id: string;
   recipe_id: string;
@@ -76,11 +87,21 @@ export interface Slot {
   // S-05 additive: hung-but-accepting report; omitted (false)
   // for healthy Slots.
   stalled?: boolean;
+  // S-37 DTO enrichment: in-flight count; `null` = degraded/
+  // unknown, never a fabricated zero.
+  users?: number | null;
+  // S-77: why a persisted `failed` Slot failed (e.g.
+  // `daemon_restart`); absent on live Slots.
+  failure_reason?: string;
+  // S-77: crash-loop breaker state for this id; `null` = no
+  // recorded failures (unknown), absent on pre-S-77 gateways.
+  breaker?: SlotBreakerState | null;
 }
 
 // S-05: dead-Slot record retained by the watchdog (NOT a Slot).
-// Unexported like `SlotLogs` above (no external consumer today).
-interface SlotTombstone {
+// Exported since S-77: the Dashboard renders tombstones and the
+// diagnostics bundle carries them.
+export interface SlotTombstone {
   slot_id: string;
   recipe_id?: string;
   pid?: number;

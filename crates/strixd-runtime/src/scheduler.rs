@@ -86,8 +86,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
 use strixd_core::{
-    ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotState, SlotTombstone,
-    Tune, assess_context_envelope,
+    ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotBreakerState,
+    SlotState, SlotTombstone, Tune, assess_context_envelope,
 };
 use tracing::{info, warn};
 
@@ -1668,6 +1668,7 @@ impl SlotScheduler {
             requests_served: 0,
             requests_failed: 0,
             last_ttft_ms: None,
+            failure_reason: None,
         };
         provisional.validate().map_err(|error| {
             RuntimeError::InvalidLaunch(format!("invalid slot {slot_id}: {error}"))
@@ -2359,6 +2360,49 @@ impl SlotScheduler {
     #[must_use]
     pub fn crash_loop_refusal(&self, slot_id: &str, now_ms: i64) -> Option<RuntimeError> {
         self.crash_loop_gate(slot_id, now_ms).err()
+    }
+
+    /// Read-only breaker snapshot for every slot id with recorded
+    /// consecutive load failures (S-77), sorted by slot id so the
+    /// wire shape is deterministic. `retry_after_secs` mirrors
+    /// what [`Self::crash_loop_gate`] would refuse right now: the
+    /// parked cap while parked, the remaining backoff (ceil
+    /// seconds) during backoff, and `None` once the backoff has
+    /// expired (half-open — the next attempt proceeds). Ids with
+    /// no entry have no recorded failures; callers distinguish
+    /// "no record" from these states themselves.
+    #[must_use]
+    pub fn crash_loop_states(&self, now_ms: i64) -> Vec<SlotBreakerState> {
+        let mut states: Vec<SlotBreakerState> = self
+            .crash_loops
+            .iter()
+            .filter(|(_, state)| state.failures > 0)
+            .map(|(slot_id, state)| {
+                let parked = state.failures >= CRASH_LOOP_PARK_AFTER;
+                let retry_after_secs = if parked {
+                    Some(CRASH_LOOP_PARKED_RETRY_AFTER_SECS)
+                } else {
+                    let retry_at_ms = state
+                        .last_failure_ms
+                        .saturating_add(crash_loop_backoff_ms(state.failures));
+                    let remaining_ms = retry_at_ms.saturating_sub(now_ms);
+                    if remaining_ms <= 0 {
+                        None
+                    } else {
+                        Some(crash_loop_retry_after_secs(remaining_ms))
+                    }
+                };
+                SlotBreakerState {
+                    slot_id: slot_id.clone(),
+                    failures: state.failures,
+                    parked,
+                    retry_after_secs,
+                    last_failure_ms: state.last_failure_ms,
+                }
+            })
+            .collect();
+        states.sort_by(|left, right| left.slot_id.cmp(&right.slot_id));
+        states
     }
 
     /// Drains the starter's live `Slot` snapshots for
@@ -4054,6 +4098,7 @@ mod tests {
                 requests_served: 0,
                 requests_failed: 0,
                 last_ttft_ms: None,
+                failure_reason: None,
             };
             assert!(
                 !SlotScheduler::is_ready_for_dispatch(&slot),
@@ -4075,6 +4120,7 @@ mod tests {
                 requests_served: 0,
                 requests_failed: 0,
                 last_ttft_ms: None,
+                failure_reason: None,
             }
         };
         assert!(SlotScheduler::is_ready_for_dispatch(&running));
@@ -4839,6 +4885,7 @@ mod tests {
                 requests_served: 0,
                 requests_failed: 0,
                 last_ttft_ms: None,
+                failure_reason: None,
             },
             tune: tune(),
             priority: DEFAULT_SLOT_PRIORITY,
@@ -5340,6 +5387,64 @@ mod tests {
         let at_max = u64::try_from(i64::MAX / 1_000).expect("secs fit u64");
         assert_eq!(crash_loop_retry_after_secs(i64::MAX), at_max);
         assert_eq!(crash_loop_retry_after_secs(i64::MAX - 1), at_max);
+    }
+
+    #[test]
+    fn crash_loop_states_snapshot_backoff_half_open_and_parked() {
+        // S-77: the read-only breaker snapshot mirrors the gate:
+        // backoff retry-after counts down, expiry reads as
+        // half-open (`None`), and the 5th failure parks.
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        assert_eq!(
+            scheduler.crash_loop_states(1_700_000_000_000),
+            Vec::<SlotBreakerState>::new()
+        );
+
+        let t0 = 1_700_000_000_000_i64;
+        scheduler.record_crash_loop_failure("slot-b", t0);
+        scheduler.record_crash_loop_failure("slot-a", t0);
+
+        let states = scheduler.crash_loop_states(t0);
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].slot_id, "slot-a", "sorted by slot id");
+        assert_eq!(states[0].failures, 1);
+        assert!(!states[0].parked);
+        assert_eq!(states[0].retry_after_secs, Some(30));
+        assert_eq!(states[0].last_failure_ms, t0);
+
+        // Ceil countdown, then half-open at the boundary.
+        assert_eq!(
+            scheduler.crash_loop_states(t0 + 29_000)[0].retry_after_secs,
+            Some(1)
+        );
+        assert_eq!(
+            scheduler.crash_loop_states(t0 + 30_000)[0].retry_after_secs,
+            None
+        );
+
+        // Second consecutive failure: 60s backoff.
+        scheduler.record_crash_loop_failure("slot-a", t0 + 30_000);
+        let state_a = scheduler
+            .crash_loop_states(t0 + 30_000)
+            .into_iter()
+            .find(|state| state.slot_id == "slot-a")
+            .expect("slot-a state");
+        assert_eq!(state_a.failures, 2);
+        assert_eq!(state_a.retry_after_secs, Some(60));
+
+        // Fifth consecutive failure parks (300s recheck hint even
+        // far in the future — parked never half-opens).
+        for _ in 0..3 {
+            scheduler.record_crash_loop_failure("slot-a", t0 + 90_000);
+        }
+        let parked = scheduler
+            .crash_loop_states(t0 + 900_000_000)
+            .into_iter()
+            .find(|state| state.slot_id == "slot-a")
+            .expect("parked state");
+        assert_eq!(parked.failures, 5);
+        assert!(parked.parked);
+        assert_eq!(parked.retry_after_secs, Some(300));
     }
 
     #[tokio::test]

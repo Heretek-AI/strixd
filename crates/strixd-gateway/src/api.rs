@@ -42,13 +42,13 @@ use strixd_core::lineup::{
 };
 use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
 use strixd_core::{
-    ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, Tune,
-    now_rfc3339_utc,
+    ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, Slot, SlotState,
+    Tune, now_rfc3339_utc,
 };
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
     ApiKeyRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord,
-    PromptRecord, RouteRecord, Store, StoreError, TuneRecord, new_record_id,
+    PromptRecord, RouteRecord, SlotRecord, Store, StoreError, TuneRecord, new_record_id,
 };
 
 use super::{GatewayError, GatewayState, SlotBackend, TuneSnapshot, WebAssets, is_loopback_bind};
@@ -1660,6 +1660,74 @@ async fn pull_events(
     }
 }
 
+/// Converts one persisted `failed` slot row into the core `Slot`
+/// shape merged into `GET /api/v1/slots` (S-77): the additive
+/// `failure_reason` rides the core field, the state is `Failed`,
+/// and live-process fields (pid, counters) stay empty. Rows whose
+/// persisted engine name is not a known `Engine` are skipped
+/// (warn-logged by the caller) — the gateway only ever writes the
+/// five canonical names, so an unknown name means a foreign or
+/// corrupt row, never a displayable `Slot`.
+fn failed_slot_from_record(record: &SlotRecord) -> Option<Slot> {
+    let engine = match record.engine.as_str() {
+        "libosmos" => Engine::Libosmos,
+        "project-maya" => Engine::ProjectMaya,
+        "gufo" => Engine::Gufo,
+        "crucible-strix-halo" => Engine::CrucibleStrixHalo,
+        "llama-cpp" => Engine::LlamaCpp,
+        _ => return None,
+    };
+    Some(Slot {
+        id: record.id.clone(),
+        recipe_id: record.recipe_id.clone(),
+        engine,
+        state: SlotState::Failed,
+        pinned: record.pinned,
+        estimated_ram_bytes: u64::try_from(record.estimated_ram_bytes).unwrap_or(0),
+        pid: None,
+        last_used_at_unix_ms: record.last_used_at_unix_ms,
+        stalled: false,
+        requests_served: 0,
+        requests_failed: 0,
+        last_ttft_ms: None,
+        failure_reason: record.failure_reason.clone(),
+    })
+}
+
+/// Persisted `failed` slots for the slots DTO (S-77): rows in
+/// state `failed` whose id is not currently live, in store order
+/// (`created_at`, `id`). Without a store (or on a store read
+/// failure) this degrades to no merged rows — the live list is
+/// still served — but never fabricates failed slots.
+async fn persisted_failed_slots(state: &GatewayState, live_ids: &[String]) -> Vec<Slot> {
+    let Some(store) = &state.store else {
+        return Vec::new();
+    };
+    match store.list_slots().await {
+        Ok(records) => records
+            .iter()
+            .filter(|record| {
+                record.state == "failed" && !live_ids.iter().any(|id| id == &record.id)
+            })
+            .filter_map(|record| {
+                let slot = failed_slot_from_record(record);
+                if slot.is_none() {
+                    tracing::warn!(
+                        slot_id = %record.id,
+                        engine = %record.engine,
+                        "skipping persisted failed slot with unknown engine",
+                    );
+                }
+                slot
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to list persisted slots for failed merge");
+            Vec::new()
+        }
+    }
+}
+
 async fn list_slots(State(state): State<GatewayState>) -> Response {
     // S-05 additive envelope: live `Slot`s under `slots`
     // (each carrying the additive `stalled` flag when hung) plus
@@ -1667,7 +1735,24 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
     // S-37 DTO enrichment: each live slot also carries `users`
     // (in-flight count; `null` = degraded/unknown, never a
     // fabricated zero) — counters ride the `Slot` itself.
-    let slots = state.backend.list_slots().await;
+    // S-77: persisted `failed` Slots (e.g. boot-reconciled
+    // `daemon_restart` rows) merge after the live ones, carrying
+    // `failure_reason`; every entry also carries `breaker`
+    // (crash-loop state for its id, `null` = no recorded load
+    // failures — unknown, never rendered as a healthy claim).
+    let mut slots = state.backend.list_slots().await;
+    let live_ids: Vec<String> = slots.iter().map(|slot| slot.id.clone()).collect();
+    slots.extend(persisted_failed_slots(&state, &live_ids).await);
+    let breakers: HashMap<String, Value> = state
+        .backend
+        .crash_loop_states()
+        .await
+        .into_iter()
+        .map(|breaker| {
+            let id = breaker.slot_id.clone();
+            (id, serde_json::to_value(breaker).unwrap_or(Value::Null))
+        })
+        .collect();
     let tombstones = state.backend.tombstones().await;
     let mut slots_value = serde_json::to_value(&slots).unwrap_or(Value::Array(Vec::new()));
     if let Some(array) = slots_value.as_array_mut() {
@@ -1675,6 +1760,8 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
             let users = state.backend.in_use_count(&slot.id).await;
             if let Some(entry) = array.get_mut(index).and_then(Value::as_object_mut) {
                 entry.insert("users".to_string(), json!(users));
+                let breaker = breakers.get(&slot.id).cloned().unwrap_or(Value::Null);
+                entry.insert("breaker".to_string(), breaker);
             }
         }
     }

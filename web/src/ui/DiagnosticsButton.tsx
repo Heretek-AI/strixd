@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { DoctorReport, Slot } from "../api";
+import type { DoctorReport, Slot, SlotTombstone } from "../api";
 import { buildDiagnosticsBundle, diagnosticsFilename } from "../lib/diagnostics";
 import { downloadText } from "../views/ChatView";
 import { Button } from "./Button";
@@ -11,11 +11,13 @@ import { Button } from "./Button";
 export function DiagnosticsButton({
   doctor,
   slots,
+  tombstones,
   getLines,
   disabled,
 }: {
   doctor: DoctorReport | null;
   slots: Slot[];
+  tombstones?: SlotTombstone[];
   getLines: () => Promise<{ slotId: string; lines: string[] }>;
   disabled?: boolean;
 }) {
@@ -35,6 +37,7 @@ export function DiagnosticsButton({
               const bundle = buildDiagnosticsBundle({
                 doctor,
                 slots,
+                tombstones,
                 logsSlotId: logs.slotId,
                 logsLines: logs.lines,
               });

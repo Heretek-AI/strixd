@@ -33,6 +33,7 @@ fn sample_slot(id: &str, pinned: bool) -> Slot {
         requests_served: 0,
         requests_failed: 0,
         last_ttft_ms: None,
+        failure_reason: None,
     }
 }
 

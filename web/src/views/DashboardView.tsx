@@ -7,11 +7,13 @@ import {
   getSlots,
   pinSlot,
   type Slot,
+  type SlotBreakerState,
+  type SlotTombstone,
   streamTelemetry,
   type TelemetrySnapshot,
   unloadSlot,
 } from "../api";
-import { viewHref } from "../app/links";
+import { slotLogsHref, viewHref } from "../app/links";
 import { errorMessage } from "../lib/errors";
 import {
   doctorSeverity,
@@ -288,6 +290,49 @@ function stateBadgeClass(state: string): string {
   }
   return "bg-raised text-fg-3";
 }
+/// Crash-loop breaker badge copy (S-77): mirrors the scheduler
+/// gate states — parked is terminal until an operator reset,
+/// backoff counts down to a half-open trial, and an expired
+/// backoff reads as retry-allowed (never "healthy").
+function breakerBadgeText(breaker: SlotBreakerState): string {
+  if (breaker.parked) {
+    return `Crash-loop breaker parked (${breaker.failures} load failures)`;
+  }
+  if (breaker.retry_after_secs !== null) {
+    return `Crash-loop breaker backoff — retry in ${breaker.retry_after_secs}s (${breaker.failures} load failures)`;
+  }
+  return `Crash-loop breaker: ${breaker.failures} load failures (retry allowed)`;
+}
+
+function SlotBadges({ slot }: { slot: Slot }) {
+  const badges: { text: string; className: string }[] = [];
+  if (slot.stalled === true) {
+    badges.push({
+      text: "stalled — health probes failing",
+      className: "bg-warn-line text-warn-fg",
+    });
+  }
+  const breaker = slot.breaker ?? null;
+  if (breaker !== null) {
+    badges.push({
+      text: breakerBadgeText(breaker),
+      className: breaker.parked ? "bg-err-deep text-err-2" : "bg-warn-line text-warn-fg",
+    });
+  }
+  if (badges.length === 0) {
+    return null;
+  }
+  return (
+    <div className="mt-2 flex flex-wrap gap-2">
+      {badges.map((badge) => (
+        <span key={badge.text} className={`rounded-full px-2 py-0.5 text-xs ${badge.className}`}>
+          {badge.text}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function SlotCard({ slot }: { slot: Slot }) {
   const queryClient = useQueryClient();
   const pinMutation = useMutation({
@@ -307,6 +352,10 @@ export function SlotCard({ slot }: { slot: Slot }) {
     : unloadMutation.isError
       ? errorMessage(unloadMutation.error)
       : null;
+  // S-77: persisted `failed` Slots are merged into this list for
+  // visibility only — pin/unload act on live Slots, and a dead
+  // Slot's log ring no longer exists.
+  const failed = slot.state === "failed";
 
   return (
     <article className="rounded-lg border border-line bg-surface p-4">
@@ -323,6 +372,7 @@ export function SlotCard({ slot }: { slot: Slot }) {
           {slot.state}
         </span>
       </div>
+      <SlotBadges slot={slot} />
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
         <div className="min-w-0">
           <dt className="text-faint">Engine</dt>
@@ -355,32 +405,124 @@ export function SlotCard({ slot }: { slot: Slot }) {
           <dd className="text-fg-2">{slot.pinned ? "★ pinned" : "not pinned"}</dd>
         </div>
       </dl>
+      {failed ? (
+        <p className="mt-3 text-sm text-err">
+          Failed{slot.failure_reason ? `: ${slot.failure_reason}` : ": unknown reason"}. Logs no
+          longer available for this Slot.
+        </p>
+      ) : null}
       {actionError !== null ? (
         <p className="mt-3 text-sm text-err" role="alert">
           {actionError}
         </p>
       ) : null}
-      <div className="mt-3 flex flex-wrap gap-2">
-        <button
-          type="button"
-          disabled={pinMutation.isPending}
-          onClick={() => pinMutation.mutate(!slot.pinned)}
-          className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
-        >
-          {slot.pinned ? "Unpin" : "Pin"}
-        </button>
-        <ConfirmButton
-          label="Unload"
-          confirmLabel={`Unload Slot ${slot.id}?`}
-          consequence="Stops the Engine process now; the Recipe stays in the catalog and can load again on the next request."
-          disabled={unloadMutation.isPending}
-          onConfirm={() => unloadMutation.mutate()}
-          className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
-        />
-      </div>
+      {!failed ? (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={pinMutation.isPending}
+            onClick={() => pinMutation.mutate(!slot.pinned)}
+            className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
+          >
+            {slot.pinned ? "Unpin" : "Pin"}
+          </button>
+          <ConfirmButton
+            label="Unload"
+            confirmLabel={`Unload Slot ${slot.id}?`}
+            consequence="Stops the Engine process now; the Recipe stays in the catalog and can load again on the next request."
+            disabled={unloadMutation.isPending}
+            onConfirm={() => unloadMutation.mutate()}
+            className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
+          />
+          <a
+            href={slotLogsHref(slot.id)}
+            aria-label={`Logs for Slot ${slot.id}`}
+            className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
+          >
+            Logs
+          </a>
+        </div>
+      ) : null}
     </article>
   );
 }
+
+function tombstoneExitText(tombstone: SlotTombstone): string {
+  if (tombstone.exit_status !== undefined) {
+    return tombstone.exit_status;
+  }
+  if (tombstone.exit_code !== undefined) {
+    return `exit code ${tombstone.exit_code}`;
+  }
+  if (tombstone.exit_signal !== undefined) {
+    return `signal ${tombstone.exit_signal}`;
+  }
+  return "unknown";
+}
+
+/// Dead-Slot tombstones (S-77): watchdog-retained records of
+/// Slots that died and were pruned, with cause and flap count.
+/// Tombstoned Slots have no live log ring, so no Logs link is
+/// offered — the card says so instead of linking nowhere.
+export function DeadSlotsPanel({ tombstones }: { tombstones: SlotTombstone[] }) {
+  if (tombstones.length === 0) {
+    return null;
+  }
+  return (
+    <section aria-label="Dead Slots" className="mt-8">
+      <h3 className="text-lg font-medium">Recently dead Slots</h3>
+      <p className="mt-1 text-sm text-mute">
+        These Slots died and were pruned by the watchdog. Logs for them are no longer available.
+      </p>
+      <div className="mt-4 grid gap-4 md:grid-cols-2">
+        {tombstones.map((tombstone) => (
+          <article
+            key={`${tombstone.slot_id}-${tombstone.died_at_ms}`}
+            className="rounded-lg border border-line bg-surface p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4
+                // biome-ignore lint/a11y/noNoninteractiveTabindex: truncated value must be keyboard/touch revealable; focus expands it
+                tabIndex={0}
+                className="min-w-0 flex-1 truncate font-medium text-fg focus:overflow-visible focus:whitespace-normal"
+                title={tombstone.slot_id}
+              >
+                {tombstone.slot_id}
+              </h4>
+              <span className="rounded-full bg-err-deep px-2 py-0.5 text-xs text-err-2">
+                flap count {tombstone.flap_count}
+              </span>
+            </div>
+            <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+              <div className="min-w-0">
+                <dt className="text-faint">Recipe</dt>
+                <dd className="truncate text-fg-2" title={tombstone.recipe_id ?? ""}>
+                  {tombstone.recipe_id ?? "unknown"}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-faint">Died</dt>
+                <dd className="text-fg-2">{new Date(tombstone.died_at_ms).toISOString()}</dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="text-faint">Cause</dt>
+                <dd className="truncate text-fg-2" title={tombstone.last_error}>
+                  {tombstone.last_error}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-faint">Exit</dt>
+                <dd className="text-fg-2">{tombstoneExitText(tombstone)}</dd>
+              </div>
+            </dl>
+            <p className="mt-3 text-sm text-faint">Logs no longer available.</p>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function SlotCardSkeleton() {
   return (
     <article className="rounded-lg border border-line bg-surface p-4" aria-hidden="true">
@@ -536,6 +678,11 @@ export function DashboardView() {
   });
   const telemetry = useTelemetry();
   const slots = slotsQuery.data?.slots ?? [];
+  // S-77: persisted `failed` Slots ride the same DTO list for
+  // visibility; Memory Budget totals and the empty check count
+  // live Slots only (a failed Slot consumes no memory).
+  const liveSlots = slots.filter((slot) => slot.state !== "failed");
+  const tombstones = slotsQuery.data?.tombstones ?? [];
 
   return (
     <section aria-label="Dashboard">
@@ -577,8 +724,9 @@ export function DashboardView() {
         <DiagnosticsButton
           doctor={doctorQuery.data ?? null}
           slots={slots}
+          tombstones={tombstones}
           getLines={async () => {
-            const first = slots[0];
+            const first = liveSlots[0];
             if (first === undefined) {
               return { slotId: "", lines: [] };
             }
@@ -592,7 +740,7 @@ export function DashboardView() {
         <TelemetryPanel snapshot={telemetry.snapshot} telemetryError={telemetry.error} />
 
         <MemoryBudgetPanel
-          slots={slots}
+          slots={liveSlots}
           isPending={slotsQuery.isPending}
           isError={slotsQuery.isError}
           error={slotsQuery.error}
@@ -618,7 +766,7 @@ export function DashboardView() {
           <QueryError error={slotsQuery.error} onRetry={() => slotsQuery.refetch()} />
         </div>
       ) : null}
-      {slotsQuery.data !== undefined && slots.length === 0 ? (
+      {slotsQuery.data !== undefined && liveSlots.length === 0 ? (
         <EmptyState
           title="No Slots are loaded."
           detail="A Slot loads when a request needs a Recipe's Engine."
@@ -638,6 +786,8 @@ export function DashboardView() {
           <SlotCard key={slot.id} slot={slot} />
         ))}
       </div>
+
+      <DeadSlotsPanel tombstones={tombstones} />
     </section>
   );
 }

@@ -78,7 +78,7 @@ use strixd_core::budget::{
 use strixd_core::redaction::redact_log_line;
 use strixd_core::{
     ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, Route, Slot,
-    SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
+    SlotBreakerState, SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
 use strixd_runtime::{
     BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, PendingUnloadEvent,
@@ -277,6 +277,14 @@ pub trait SlotBackend: Send + Sync {
     /// first). Default: empty (mock/unavailable backends retain
     /// no death history).
     fn tombstones(&self) -> BackendFuture<Vec<SlotTombstone>> {
+        Box::pin(async move { Vec::new() })
+    }
+
+    /// Crash-loop breaker snapshot per slot id (S-77): only ids
+    /// with recorded consecutive load failures appear. Default:
+    /// empty (mock/unavailable backends retain no breaker state;
+    /// the slots DTO then reports `breaker: null` per Slot).
+    fn crash_loop_states(&self) -> BackendFuture<Vec<SlotBreakerState>> {
         Box::pin(async move { Vec::new() })
     }
 
@@ -610,6 +618,9 @@ enum BackendCommand {
     },
     Tombstones {
         reply: tokio::sync::oneshot::Sender<Vec<SlotTombstone>>,
+    },
+    CrashLoopStates {
+        reply: tokio::sync::oneshot::Sender<Vec<SlotBreakerState>>,
     },
     PinSlot {
         slot_id: String,
@@ -2709,6 +2720,9 @@ impl SchedulerWorker {
             BackendCommand::Tombstones { reply } => {
                 let _ = reply.send(self.scheduler.tombstones());
             }
+            BackendCommand::CrashLoopStates { reply } => {
+                let _ = reply.send(self.scheduler.crash_loop_states(now_unix_ms()));
+            }
             BackendCommand::PinSlot {
                 slot_id,
                 pinned,
@@ -3860,6 +3874,24 @@ impl SlotBackend for SchedulerBackend {
             let (reply, response) = tokio::sync::oneshot::channel();
             if sender
                 .send(BackendCommand::Tombstones { reply })
+                .await
+                .is_err()
+            {
+                return Vec::new();
+            }
+            response.await.unwrap_or_default()
+        })
+    }
+
+    fn crash_loop_states(&self) -> BackendFuture<Vec<SlotBreakerState>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Vec::new();
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender
+                .send(BackendCommand::CrashLoopStates { reply })
                 .await
                 .is_err()
             {
@@ -6148,6 +6180,7 @@ mod tests {
             requests_served: 0,
             requests_failed: 0,
             last_ttft_ms: None,
+            failure_reason: None,
         }
     }
 

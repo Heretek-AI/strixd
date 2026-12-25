@@ -29,7 +29,7 @@ describe("DiagnosticsButton", () => {
     window.HTMLAnchorElement.prototype.click = originalAnchorClick;
   });
 
-  test("note is visible before download; click downloads the 3-section bundle", async () => {
+  test("note is visible before download; click downloads the 4-section bundle", async () => {
     let captured: Blob | null = null;
     url.createObjectURL = (blob: Blob) => {
       captured = blob;
@@ -55,7 +55,8 @@ describe("DiagnosticsButton", () => {
         string,
         unknown
       >;
-      expect(Object.keys(parsed).sort()).toEqual(["doctor", "logs", "slots"]);
+      expect(Object.keys(parsed).sort()).toEqual(["doctor", "logs", "slots", "tombstones"]);
+      expect(parsed.tombstones).toEqual([]);
     } finally {
       view.unmount();
     }

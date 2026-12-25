@@ -2412,6 +2412,41 @@ pub struct Slot {
     /// streams successfully.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ttft_ms: Option<f64>,
+    /// Why this `Slot` failed, when known (S-77): carried only by
+    /// persisted `failed` rows merged into `GET /api/v1/slots`
+    /// (e.g. `daemon_restart` from boot reconciliation, persisted
+    /// as `slots.failure_reason`). Serde-additive: absent for
+    /// every live `Slot`, so healthy `Slot` JSON is unchanged.
+    /// Live-path construction always sets `None` — a live `Slot`
+    /// has not failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+/// Crash-loop breaker state for one `Slot` id (S-77), snapshotted
+/// from the scheduler's in-memory crash-loop map (S-03) onto
+/// `GET /api/v1/slots` entries. Presence in the map means at least
+/// one consecutive load failure was recorded; `retry_after_secs`
+/// is `None` when the breaker is not currently refusing (backoff
+/// expired — the next attempt is a half-open trial), and the
+/// parked backoff cap while parked. Surfaced read-only: this type
+/// never gates admission by itself (the scheduler gate does).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotBreakerState {
+    /// Stable id of the `Slot` this breaker guards.
+    pub slot_id: String,
+    /// Consecutive spawn/health load failures since the last
+    /// success or operator reset.
+    pub failures: u32,
+    /// Whether the breaker is parked (terminal until an operator
+    /// reset via pin/unload): set at the 5th consecutive failure.
+    pub parked: bool,
+    /// Seconds until a retry may be attempted, per the same
+    /// backoff the gate enforces right now; `None` when not
+    /// refusing (half-open).
+    pub retry_after_secs: Option<u64>,
+    /// Caller-supplied `now_ms` of the most recent failure.
+    pub last_failure_ms: i64,
 }
 
 /// `false` predicate for `skip_serializing_if` on additive bool
@@ -3185,6 +3220,7 @@ revision = "art/1.0"
             requests_served: 0,
             requests_failed: 0,
             last_ttft_ms: None,
+            failure_reason: None,
         };
         assert!(slot.transition(SlotState::Running, false).is_err());
         assert_eq!(slot.state, SlotState::Pending);
@@ -4182,6 +4218,28 @@ sha256 = "{sha}"
     }
 
     #[test]
+    fn slot_failure_reason_serde_additive() {
+        // S-77: live Slots never carry `failure_reason` on the
+        // wire; a persisted-failed Slot merged into the slots DTO
+        // does, and absent fields parse as `None`.
+        let absent: Slot = serde_json::from_str(
+            r#"{"id":"s","recipe_id":"r","engine":"llama-cpp","estimated_ram_bytes":1,"last_used_at_unix_ms":0}"#,
+        )
+        .expect("slot without failure_reason parses");
+        assert_eq!(absent.failure_reason, None);
+        let healthy = serde_json::to_string(&absent).expect("healthy json");
+        assert!(!healthy.contains("failure_reason"), "{healthy}");
+
+        let mut failed = absent;
+        failed.failure_reason = Some("daemon_restart".to_string());
+        let failed_json = serde_json::to_string(&failed).expect("failed json");
+        assert!(
+            failed_json.contains("\"failure_reason\":\"daemon_restart\""),
+            "{failed_json}"
+        );
+    }
+
+    #[test]
     fn slot_route_and_api_key_validate() {
         let mut slot = Slot {
             id: "slot-1".to_string(),
@@ -4196,6 +4254,7 @@ sha256 = "{sha}"
             requests_served: 0,
             requests_failed: 0,
             last_ttft_ms: None,
+            failure_reason: None,
         };
         assert!(slot.validate().is_ok());
         // S-05 additive serde (also covers the S-37 counter skips).

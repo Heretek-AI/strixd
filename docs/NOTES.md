@@ -6160,3 +6160,55 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   toast remains available to undo/commit. Accepted for this
   slice (no polling on these lists, so no mid-window flicker
   in the originating view).
+
+## S-77 (#171) — surface failed/dead/crash-looping Slots to the operator
+
+Owner decision (Wave 3 planning, 2026-12-25): persisted failed
+Slots **merge into the slots DTO** (not store/CLI-only).
+
+- **Core**: additive `Slot.failure_reason` (serde-skipped when
+  `None`; live `Slot` JSON byte-unchanged) + new
+  `SlotBreakerState {slot_id, failures, parked,
+  retry_after_secs, last_failure_ms}`. Pinned by
+  `slot_failure_reason_serde_additive`.
+- **Runtime**: `crash_loop_states(now_ms)` snapshots the S-03
+  breaker map (sorted by slot id; parked = 5th failure with the
+  300s recheck hint, backoff = remaining ceil seconds, expired
+  backoff = `None` half-open). Unit-pinned in
+  `crash_loop_states_snapshot_backoff_half_open_and_parked`.
+- **Gateway**: `SlotBackend::crash_loop_states` (default empty;
+  scheduler backend via new `BackendCommand::CrashLoopStates`).
+  `GET /api/v1/slots` now merges persisted `failed` rows not
+  currently live after the live Slots (`failed_slot_from_record`;
+  unknown-engine rows skipped with a warn, store read failure
+  degrades to live-only with a warn) and inserts per-entry
+  `breaker` (snapshot object, or explicit `null` = no recorded
+  failures — unknown, never a healthy claim; same posture as
+  S-37 `users: null`). Existing payload otherwise unchanged
+  (shape tests: `slots_list_carries_breaker_state_and_unknown_null`,
+  `slots_list_merges_persisted_failed_slots` — the latter also
+  pins: non-failed rows never merge, live ids never duplicate,
+  live entries omit `failure_reason`).
+- **Web**: `Slot` gains `users`/`failure_reason`/`breaker`;
+  `SlotTombstone` exported; `links.slotLogsHref` is the single
+  deep-link builder (`#/logs?slot=<id>`, honoured once per
+  distinct param by `LogsView`; failed Slots are excluded from
+  the Logs picker). Dashboard: `stalled` badge, breaker badges
+  (parked/backoff/half-open copy mirrors gate states), failed
+  cards show `failure_reason` with pin/unload/logs withheld,
+  live cards gain a Logs deep link, Memory Budget counts live
+  Slots only, and a new `DeadSlotsPanel` renders tombstones
+  (recipe, cause, died-at, exit, flap count, "Logs no longer
+  available" — no dead links). Diagnostics bundle gained a
+  `tombstones` section (Dashboard passes them; Logs button
+  defaults empty).
+- **Tests**: gateway shape tests; scheduler snapshot test;
+  web DOM tests (badges incl. parked/half-open copy, breaker
+  null renders nothing, failed card contract, tombstone panel,
+  Logs `?slot=` honoured + unknown falls back); diagnostics
+  section tests; e2e `slot-failures.e2e.ts` (Dashboard surfaces
+  all four states + live-only Memory Budget, live Logs deep
+  link selects the Slot and excludes the failed one). Dashboard
+  screenshot baseline verified unchanged in the Playwright
+  noble container (the Slot card sits below the fixed
+  viewport).

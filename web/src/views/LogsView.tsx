@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { type DoctorReport, getDoctor, getSlotLogs, getSlots, type Slot } from "../api";
 import { viewHref } from "../app/links";
+import { useRoute } from "../app/route";
 
 import { Button } from "../ui/Button";
 import { DiagnosticsButton } from "../ui/DiagnosticsButton";
@@ -17,12 +18,20 @@ export function LogsView() {
     refetchInterval: 5000,
   });
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
-  const [selectedSlotId, setSelectedSlotId] = useState("");
+  // S-77 deep link (`#/logs?slot=<id>` via links.slotLogsHref):
+  // honoured once per distinct param value, so a manual toolbar
+  // change afterwards is not overridden by later polls.
+  const [route] = useRoute();
+  const requestedSlotId = route.params.slot ?? "";
+  const [selectedSlotId, setSelectedSlotId] = useState(requestedSlotId);
+  const appliedRequestedRef = useRef("");
   // Owned here (not in SlotLogsPanel) so the setting survives the
   // panel unmounting while the Slot list is temporarily empty.
   const [autoScroll, setAutoScroll] = useState(true);
 
-  const slots = slotsQuery.data?.slots ?? [];
+  // S-77: persisted `failed` Slots (merged into the DTO) have no
+  // live log ring to show — only live Slots are selectable here.
+  const slots = (slotsQuery.data?.slots ?? []).filter((slot) => slot.state !== "failed");
   const firstSlotId = slots.length > 0 ? slots[0].id : "";
 
   // Reconcile selection against the live Slot list: keep the
@@ -35,10 +44,21 @@ export function LogsView() {
       }
       return;
     }
+    if (
+      requestedSlotId.length > 0 &&
+      requestedSlotId !== appliedRequestedRef.current &&
+      slots.some((slot) => slot.id === requestedSlotId)
+    ) {
+      appliedRequestedRef.current = requestedSlotId;
+      if (selectedSlotId !== requestedSlotId) {
+        setSelectedSlotId(requestedSlotId);
+      }
+      return;
+    }
     if (!slots.some((slot) => slot.id === selectedSlotId)) {
       setSelectedSlotId(firstSlotId);
     }
-  }, [selectedSlotId, firstSlotId, slots]);
+  }, [selectedSlotId, firstSlotId, slots, requestedSlotId]);
 
   return (
     <section aria-label="Logs">

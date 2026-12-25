@@ -15,8 +15,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeMemory, Slot, SlotState,
-    SlotTombstone, StrixdConfig, TierStore,
+    ArtifactTier, Engine, FootprintSource, Recipe, RecipeArtifact, RecipeMemory, Slot,
+    SlotBreakerState, SlotState, SlotTombstone, StrixdConfig, TierStore,
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
 use strixd_store::Store;
@@ -39,6 +39,7 @@ fn sample_slot(id: &str, pinned: bool) -> Slot {
         requests_served: 0,
         requests_failed: 0,
         last_ttft_ms: None,
+        failure_reason: None,
     }
 }
 
@@ -674,6 +675,132 @@ async fn slots_list_carries_stalled_flag_and_tombstones() {
         "{tombstone}"
     );
     handle.abort();
+}
+
+#[tokio::test]
+async fn slots_list_carries_breaker_state_and_unknown_null() {
+    // S-77 API shape: every slot entry gains additive `breaker`
+    // — the crash-loop snapshot object for ids with recorded
+    // failures, explicit `null` (unknown, never a fabricated
+    // healthy state) otherwise. Existing fields are untouched.
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![
+                sample_slot("slot-tripped", false),
+                sample_slot("slot-ok", false),
+            ])
+            .with_crash_loop_states(vec![SlotBreakerState {
+                slot_id: "slot-tripped".to_string(),
+                failures: 5,
+                parked: true,
+                retry_after_secs: Some(300),
+                last_failure_ms: 1_700_000_400_000,
+            }]),
+    );
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    handle.abort();
+    assert_eq!(status, 200);
+    let slots = body["slots"].as_array().expect("slots array");
+    let tripped = slots
+        .iter()
+        .find(|slot| slot["id"] == "slot-tripped")
+        .expect("tripped slot listed");
+    assert_eq!(tripped["breaker"]["slot_id"], "slot-tripped");
+    assert_eq!(tripped["breaker"]["failures"], 5);
+    assert_eq!(tripped["breaker"]["parked"], true);
+    assert_eq!(tripped["breaker"]["retry_after_secs"], 300);
+    assert_eq!(tripped["breaker"]["last_failure_ms"], 1_700_000_400_000_i64);
+    assert!(tripped.get("users").is_some(), "users enrichment kept");
+    assert!(
+        tripped.get("failure_reason").is_none(),
+        "live slot omits failure_reason: {tripped}"
+    );
+    let ok = slots
+        .iter()
+        .find(|slot| slot["id"] == "slot-ok")
+        .expect("healthy slot listed");
+    assert_eq!(
+        ok["breaker"],
+        Value::Null,
+        "no breaker record reads as unknown null: {ok}"
+    );
+}
+
+#[tokio::test]
+async fn slots_list_merges_persisted_failed_slots() {
+    // S-77: persisted `failed` rows (e.g. boot-reconciled
+    // `daemon_restart`) merge into the slots DTO after the live
+    // slots, carrying `failure_reason`; non-failed rows and
+    // failed rows that are live again do not duplicate.
+    let store = Store::connect_memory().await.expect("memory store");
+    let failed_record = |id: &str, state: &str, reason: Option<&str>| strixd_store::SlotRecord {
+        id: id.to_string(),
+        recipe_id: "recipes/test".to_string(),
+        engine: "llama-cpp".to_string(),
+        state: state.to_string(),
+        pinned: true,
+        estimated_ram_bytes: 1024,
+        pid: Some(4242),
+        last_used_at_unix_ms: 1_700_000_000_000,
+        created_at: 1_700_000_000_000,
+        failure_reason: reason.map(str::to_string),
+    };
+    store
+        .insert_slot(&failed_record(
+            "slot-dead-restart",
+            "failed",
+            Some("daemon_restart"),
+        ))
+        .await
+        .expect("seed failed row");
+    store
+        .insert_slot(&failed_record("slot-still-recorded", "running", None))
+        .await
+        .expect("seed running row");
+    store
+        .insert_slot(&failed_record("slot-ok", "failed", Some("daemon_restart")))
+        .await
+        .expect("seed shadowed failed row");
+    let backend = Arc::new(MockBackend::empty().with_slots(vec![sample_slot("slot-ok", false)]));
+    let state = GatewayState::with_store(
+        vec![test_route("test-model")],
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend,
+        Some(store),
+    )
+    .expect("valid store state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    handle.abort();
+    assert_eq!(status, 200);
+    let slots = body["slots"].as_array().expect("slots array");
+    assert_eq!(slots.len(), 2, "live + one merged failed: {body}");
+    let failed = slots
+        .iter()
+        .find(|slot| slot["id"] == "slot-dead-restart")
+        .expect("failed row merged");
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["failure_reason"], "daemon_restart");
+    assert_eq!(failed["engine"], "llama-cpp");
+    assert_eq!(failed["recipe_id"], "recipes/test");
+    assert_eq!(failed["pinned"], true);
+    assert_eq!(failed["breaker"], Value::Null);
+    let live = slots
+        .iter()
+        .find(|slot| slot["id"] == "slot-ok")
+        .expect("live slot listed once");
+    assert_eq!(live["state"], "running");
+    assert!(live.get("failure_reason").is_none(), "live: {live}");
+    assert!(
+        slots.iter().all(|slot| slot["id"] != "slot-still-recorded"),
+        "non-failed persisted rows never merge: {body}"
+    );
 }
 
 #[tokio::test]
