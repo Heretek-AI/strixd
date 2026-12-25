@@ -5632,3 +5632,215 @@ Commands run locally (trimmed):
 - Deliverable is the artifact signal only (no UI/status badge, no
   thresholds); nothing reads it automatically — matching the Hal0
   "nothing read it" warning while keeping an opt-in nightly trail.
+
+## W2-02 (#161) — Hal0 delta re-synthesis 21401b7..0657c12
+
+Re-synthesized the Hal0 delta after the S-01..S-76 pin
+(`Hal0ai/hal0@next/2.0` `21401b7`, 2026-12-10) to current upstream
+(`0657c12`, 2026-12-22) via
+`gh api repos/Hal0ai/hal0/compare/21401b7...0657c12` (7 commits ahead,
+65 files) plus per-commit patches for the two shared-domain commits
+(`c73e726`, `3962b63`). Strixd side verified at `strixd@20847c9`
+(working tree pre-dirty in `docs/NOTES.md`; not touched by this audit).
+
+| Commit | Subject | Files | Strixd verdict |
+|---|---|---|---|
+| `cd36273` | `fix(ci)`: get next/2.0 passing its checks (#4666) | 14 | Pattern-only; see S-75 note below |
+| `295bd2d` | `fix(ui)`: Add memory / Delete fact / refused actions (#4654, #4655, #4625) | 15 | N/A — memory domain; no cached auth-status gate in strixd web |
+| `c73e726` | `fix(ui)`: failed slots reach the bell, slot logs open the right log, secrets text is true (#4670, #4671, #4672) | 9 | **Applicable — genuine gap (different shape)** |
+| `3962b63` | `fix(ui)`: tuning edits staged on one slot no longer carry over to the next (#4669) | 6 | Applicable as W2-09 design requirement; no live bug today |
+| `85d44ed` | `feat(memory)`: promote a private memory to the shared bank (#4602) | 14 | N/A — no memory bank in strixd |
+| `6b7a3d9` | `fix(memory)`: route 2.0 fact deletion through POST /api/memory/delete (#4655) | 9 | N/A — no memory bank in strixd |
+| `0657c12` | `fix(runs)`: set `queue_reason` on queued and swapping runs (#4657) | 14 | N/A — no agent-runs queue in strixd |
+
+Classification evidence: strixd has no `/api/memory`, no memory bank,
+no `queue_reason`, and no `/api/runs` agent-run surface (grep over
+`crates/` + `web/src/`: zero matches). Its queued/boot phases are
+`Slot` states (`pending`/`starting`/`warming`, directly listed by
+`list_slots`), and benchmark runs are a separate, already-modelled
+domain — neither is Hal0's runs scheduler/tree/approvals domain.
+`295bd2d`'s non-memory half (a 401 action rechecks sign-in instead of
+trusting a cached status) has no strixd analogue: web has no
+auth-status cache/hook at all, and the query retry policy already
+refuses to retry 401s (`web/src/lib/queryClient.ts:8-13`).
+
+### Shared-domain check A — failed-slot surfacing (`c73e726`): GAP
+
+Hal0's defect: the notification bell matched slot state `failed`
+while the server sends `error` (`ui/src/app/notifications.ts`), so a
+slot that failed to load never reached the operator; its slot-logs
+links also sent `slot=` where the Logs tab reads `source`, opening
+the merged log instead of that slot's log.
+
+What an operator sees in strixd today depends on *how* the slot
+failed, and in three of the four cases the answer is "nothing":
+
+1. **Crash-looping load (never live).** The S-03 breaker holds state
+   in `SlotScheduler::crash_loops`
+   (`crates/strixd-runtime/src/scheduler.rs:619-623`), explicitly
+   "outside the live-`Slot` map because a failed load leaves no live
+   `Slot`" (`scheduler.rs:35-48`). That state is exported nowhere:
+   the live `Slot` DTO has no breaker/failure field
+   (`crates/strixd-core/src/lib.rs:2289-2328`), and
+   `GET /api/v1/slots` serializes only live slots plus `users`
+   (`crates/strixd-gateway/src/api.rs:1658-1687`). The only surfacing
+   is the inference-path `503 slot_crash_looping` + `Retry-After` to
+   the *caller* (`crates/strixd-gateway/src/lib.rs:132-138`). In the
+   web UI the slot simply does not exist: Dashboard shows the empty
+   state (`web/src/views/DashboardView.tsx:618-632`) and Logs shows
+   "No Slots yet" (`web/src/views/LogsView.tsx:54-68`).
+2. **Live slot dies (watchdog prune).** A `SlotTombstone`
+   (`crates/strixd-core/src/lib.rs:2344-2372`: `slot_id`, `recipe_id`,
+   `last_error`, `died_at_ms`, exit code/signal/status, `flap_count`)
+   is recorded in the bounded 64-ring
+   (`crates/strixd-runtime/src/scheduler.rs:130,2994-2999`) and the
+   gateway *does* expose it: `GET /api/v1/slots` returns
+   `{slots, tombstones}` with `last_error` redacted
+   (`crates/strixd-gateway/src/api.rs:1666,1676-1687`; shape pinned by
+   `crates/strixd-gateway/tests/api.rs:619-677`). But the web client
+   drops it on the floor: `SlotTombstone` is an *unexported* interface
+   annotated "no external consumer today" (`web/src/api.ts:81-93`),
+   `getSlots()` returns the envelope (`web/src/api.ts:96-99,506-507`),
+   and every consumer reads only `.slots`
+   (`web/src/views/DashboardView.tsx:537`,
+   `web/src/views/LogsView.tsx:25`). The diagnostics bundle likewise
+   carries only live `Slot[]`
+   (`web/src/lib/diagnostics.ts:9-13,26-40`). The death is visible
+   only in daemon logs / the S-41 slot event bus — never in the UI.
+3. **Retained-child `Failed` reservation.** This one *is* visible:
+   the slot stays in `list_slots` with state `"failed"` (core serde
+   name, `crates/strixd-core/src/lib.rs:2203-2214`), and the web
+   badge checks exactly that string
+   (`web/src/views/DashboardView.tsx:278-289,321-323`) — so strixd
+   does **not** have Hal0's `failed`-vs-`error` naming mismatch. But
+   `SlotCard` shows only state/engine/recipe/estimated-RAM/pinned
+   (`DashboardView.tsx:325-356`): there is no failure reason (the
+   core `Slot` has no such field at all,
+   `crates/strixd-core/src/lib.rs:2289-2328`), no `stalled` rendering
+   (type exists, `web/src/api.ts:76-79`; UI never reads it — a
+   hung-but-accepting slot badges plain green "running"), and no
+   per-slot Logs link.
+4. **Boot-reconciled persisted failures.** The store stamps
+   `slots.state='failed', failure_reason='daemon_restart'`
+   (`crates/strixd-store/migrations/0002_routes_and_slot_failure.sql:6-7,20`;
+   `crates/strixd-store/src/lib.rs:68,90,923-951`). That reason is
+   never serialized by any gateway route: live-derived rows always
+   write `failure_reason: None`
+   (`crates/strixd-gateway/src/lib.rs:1260-1273`), historical
+   `failed` rows are deliberately kept in the store
+   (`crates/strixd-gateway/src/lib.rs:1817,1824`) but `list_slots`
+   returns live scheduler slots only. `failure_reason` on a persisted
+   row is store/CLI-internal today.
+
+Doctor does not cover any of this: the gateway doctor handler is
+sysfs-derived only (`crates/strixd-gateway/src/api.rs:1214-1233`;
+checks at `crates/strixd-sysfs/src/lib.rs:1819-1888` — AMD card, TTM,
+host memory, kernel, `/dev/kfd`, render nodes, groups, ROCm symlink,
+container runtime, O_DIRECT). The S-55 "triage" surfaces are the
+`DoctorBanner` rows (`web/src/views/DashboardView.tsx:72-145`) and the
+honest header word (`web/src/App.tsx:15-39`), both doctor-only by
+design; there is no needs-look inbox entry for failed slots. Logs
+deep-linking has the Hal0-shaped hole too: `LogsView` takes no route
+props and owns its selection in local state
+(`web/src/views/LogsView.tsx:13,20,31-41`), the only Logs links are
+generic (`DashboardView.tsx:97-99`, nav), and `web/src/app/links.ts:8-17`
+has no per-slot log helper — a retained-`Failed` slot's logs are
+reachable only by manually selecting it, and a pruned/tombstoned
+slot's logs are gone entirely (`logs_for` returns `None` →
+`SlotNotFound`, `crates/strixd-gateway/src/lib.rs:2326-2331`).
+
+Verdict: **gap**. S-03 + S-05 built the right *data* (breaker state,
+tombstone ring, persisted `failure_reason`) and the API already
+carries tombstones, but no operator surface renders tombstones,
+breaker state, `stalled`, or persisted failure reasons. (The
+`#4672` secrets-copy sub-fix is N/A: strixd web has no secrets UI and
+no "encrypted" claim anywhere; API-key responses carry
+labels/scopes/fingerprints only.)
+
+### Shared-domain check B — staged tune-edit carryover (`3962b63`): no live bug; binding W2-09 requirement
+
+Hal0's defect had two halves. (1) The slot drawer stayed mounted
+across slots, so `QuickTuning` draft state staged on one slot was
+still present — and applyable — on the next; the fix renders
+`<OneSlotDrawer key={slot.current}>` so each slot gets fresh state,
+with a regression test for both straight-switch and
+closed-in-between. (2) The shared mutation helpers kept a single
+inflight promise, so a *different* second request (restart/apply on
+slot B while slot A was running) was silently answered with slot A's
+result and never sent; the fix keys inflight promises by request
+body (`Map<JSON.stringify(body), Promise>`).
+
+Strixd today: tune *editing* UI does not exist — the only tune input
+in web is the create-route form's optional `tune_ref` text field
+(`web/src/views/RoutesView.tsx:37,189-197`), which is single-scope
+(no entity switching), cleared on success (`RoutesView.tsx:47-52`),
+and submitted trimmed per-create (`RoutesView.tsx:74-79`). There is
+no mounted drawer/draft keyed by slot or assignment anywhere, the
+Dashboard renders one `SlotCard` instance per slot
+(`DashboardView.tsx:634-636`), and there is no single-flight mutation
+helper to swallow a second request (mutations are per-component
+TanStack `useMutation`, `retry: 0`, `web/src/lib/queryClient.ts:23-25`;
+no `inflight` ref exists in `web/src`). The codebase even has the
+correct pattern as precedent: `LogsView` resets its per-slot toolbar
+state on selection change (`web/src/views/LogsView.tsx:212-217`).
+
+Verdict: **covered today — no analogous live bug**, but W2-09 (tune
+editing UI) must carry both Hal0 lessons as acceptance criteria:
+reset/key staged draft state per assignment/slot switch (React `key`
+on the editor subtree, or the `prevId` reset pattern), and never
+dedupe in-flight mutations across different targets/bodies. Add the
+Hal0-shaped regression test (stage an edit on A, switch to B, assert
+draft empty and Apply would target B; run applies for two slots
+concurrently, assert both requests sent). Fold into W2-09 itself —
+no separate issue.
+
+### Bench / profiles-tunes storage / CI scan
+
+- **Bench:** no `src/hal0/bench/*` (or any bench path) in the delta's
+  65 files. Nothing to re-synthesize.
+- **Profiles/tunes storage:** the only touches are test-side —
+  `tests/api/test_profiles_crud.py` formatting (`cd36273`) and
+  `tests/slot_view/test_aggregator.py` adding the quick-tuning keys
+  (`parallel`, `batch_size`, `ubatch_size`, `flash_attn`,
+  `kv_cache_type`) to a snapshot assertion. No storage-shape change
+  in this delta (ADR-0071 already read by the main agent).
+- **CI / S-75 (strixd#91):** `cd36273` is not classifier/sharding
+  work; it is flake removal — an autouse fixture disabling the
+  lifespan boot-slot-restore in tests (plus a wiring proof that the
+  lifespan still schedules it), recorded-shape comparisons that
+  forgive only *named* hardware-sensor keys, time-relative mocks,
+  and formatting. Strixd's recorded-shape check is a static
+  keys-only diff against the committed `shapes.json`
+  (`web/src/api/shapes.test.ts`, S-50), so the live-sensor variance
+  problem does not arise in that form. The transferable lesson for
+  S-75's evidence pack (W2-01): isolate lifespan background passes
+  (boot restore/watchdog) from request-path tests, and keep a
+  separate wiring test proving the pass is scheduled. S-75 remains
+  trigger-gated (>8 min PR median or >2,000 tests); no new CI issue.
+
+### Recommendation — one new issue
+
+**File S-77:** `[S-77] Surface failed / dead / crash-looping slots to
+the operator (tombstones + breaker state + persisted failure_reason)`
+
+Scope sketch: (a) Dashboard renders tombstones from the existing
+`SlotsListResponse.tombstones` (`slot_id`, recipe, `last_error`,
+`died_at_ms`, exit info, `flap_count`) and the diagnostics bundle
+includes them alongside live slots; (b) `SlotCard` renders the
+`stalled` flag; (c) `GET /api/v1/slots` additively exposes crash-loop
+breaker state per slot id (failures / parked / retry-after) from
+`scheduler.crash_loops`; (d) decide persisted-`failed` surfacing —
+either merge historical failed `SlotRecord`s (incl. `failure_reason`,
+e.g. `daemon_restart`) into the slots response or document them as
+store/CLI-only; if merged, core `Slot` needs the additive field
+(currently absent, `crates/strixd-core/src/lib.rs:2289-2328` vs
+`crates/strixd-store/src/lib.rs:90`); (e) per-slot Logs deep link via
+a single `links.ts` helper (the Hal0 `toSlotLog` analogue) honoured
+by `LogsView`, with tombstoned slots showing "logs no longer
+available" rather than a dead link. Tests: gateway shape test for
+the new fields; web DOM tests for tombstone/stalled/persisted-failed
+rendering and the logs-link parameter.
+
+No other S-77+ issues: `3962b63` folds into W2-09 as acceptance
+criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
+`85d44ed`, `6b7a3d9`, `0657c12` are memory/runs-domain N/A for strixd.

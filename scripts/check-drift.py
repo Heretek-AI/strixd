@@ -86,6 +86,12 @@ EXTERNAL_ADR_REFS: dict[tuple[str, str], str] = {
         "docs/NOTES.md",
     ): "Hal0 ADR-0029 cited as external evidence (Hal0 ownership "
     "split) in the S-07 notes entry; not a strixd ADR.",
+    (
+        "ADR-0071",
+        "docs/NOTES.md",
+    ): "Hal0 ADR-0071 cited as external evidence (built-in "
+    "profiles edited in place) in the W2-02 delta entry; "
+    "not a strixd ADR.",
 }
 
 ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")
