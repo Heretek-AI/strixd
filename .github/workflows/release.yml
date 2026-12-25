@@ -186,9 +186,27 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     steps:
+      # Dispatch-first releases (sign-before-publish) may name a
+      # tag that does not exist yet: build the dispatch SHA then,
+      # and the publish job creates the tag at that same SHA via
+      # --target. An existing tag (tag-push event, or a dispatch
+      # naming an already-tagged release) builds at the tag.
+      - name: Resolve build ref
+        id: buildref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+            echo "ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ steps.buildref.outputs.ref }}
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0 (SHA copied from ci.yml, labelled v2.0.2 there)
@@ -288,24 +306,52 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: ${{ (github.event_name == 'push' || !inputs.dry_run) && (github.event_name == 'push' || needs.policy.outputs.release_exists != 'true') }}
-    needs: [policy, build]
+    # sign-channel runs BEFORE publish on dispatch-first releases
+    # so the signed pair can be part of the single immutable
+    # create; on tag-push runs it is skipped (unsigned publish,
+    # as before) and on re-dispatch it authenticates the existing
+    # pair while this job idempotent-skips via preflight.
+    needs: [policy, build, sign-channel]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      # Same ref resolution as the build job: an existing tag
+      # builds/publishes at the tag; a not-yet-created dispatch tag
+      # resolves to the dispatch SHA (the publish create below
+      # creates the tag at that SHA via --target).
+      - name: Resolve build ref
+        id: buildref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+            echo "ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Same ref as the build job: fails fast when a dispatched
-          # tag does not exist, instead of releasing assets built
-          # from a branch under a freshly created tag.
-          ref: ${{ inputs.tag }}
+          ref: ${{ steps.buildref.outputs.ref }}
           persist-credentials: false
 
       - name: Download release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-assets
+          path: release-assets
+
+      # Dispatch-first only: the fresh signed pair produced by
+      # sign-channel rides along in the same immutable create.
+      - name: Download signed channel pair (dispatch-first)
+        if: ${{ !cancelled() && needs.sign-channel.outputs.signed_mode == 'fresh' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: channel-pair
           path: release-assets
 
       # S-15 immutable-publication preflight. Runs BEFORE any upload:
@@ -316,17 +362,19 @@ jobs:
       #   * any differing digest, missing/extra asset, missing remote
       #     digest, or non-404 API failure -> FAIL before upload.
       # Assets are never overwritten in place.
-      # S-16 tolerance (legacy): releases published in the mutable
-      # era may carry this release's signed channel pair
-      # (<channel>.json + .bundle) as remote-only extras. The pair
-      # is now committed to packaging/channel/ instead (immutable
-      # releases reject appended assets), but a re-dispatch of such
-      # a historical release must not fail here. ONLY the pair for
-      # THIS release's policy CHANNEL is tolerated (preview ->
-      # nightly, stable -> stable) — by channel, not by pointer
-      # eligibility. The other channel's pair still fails here.
-      # Toleration is not generation: sign-channel creates no pair
-      # and moves no pointer for older-line releases.
+      # S-16 tolerance: on dispatch-first releases the signed
+      # channel pair is signed BEFORE publish and is part of the
+      # local asset set, so a re-dispatch legitimately sees it as
+      # a remote-only extra. ONLY the pair for THIS release's
+      # policy CHANNEL is tolerated (preview -> nightly, stable
+      # -> stable) — by channel, not by pointer eligibility: an
+      # older-line tag signed while it was current still carries
+      # its historical stable pair after a newer line takes the
+      # pointer, and redispatch must reuse-and-reauthenticate it
+      # (verify-published owns that check), never reject it here.
+      # The other channel's pair still fails here. Toleration is
+      # not generation: sign-channel creates no pair and moves no
+      # pointer for older-line releases.
       - name: Collision preflight (immutable publication)
         id: preflight
         env:
@@ -448,17 +496,25 @@ jobs:
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
           IS_PRERELEASE: ${{ needs.policy.outputs.is_prerelease }}
           IS_LATEST: ${{ needs.policy.outputs.github_latest }}
+          RELEASE_TARGET: ${{ steps.buildref.outputs.ref }}
         run: |
           set -euo pipefail
           files=()
           while IFS= read -r -d '' f; do files+=("$f"); done \
             < <(find release-assets -type f -print0 | sort -z)
           test "${#files[@]}" -gt 0
+          # Existing tag: gh verifies it. Not-yet-created tag
+          # (dispatch-first): --target creates the tag at the
+          # resolved build ref in the same immutable create, so
+          # the signed pair lands atomically with the assets.
+          create_args=(--title "strixd $RELEASE_TAG" --prerelease="$IS_PRERELEASE" --latest="$IS_LATEST")
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            create_args+=(--verify-tag)
+          else
+            create_args+=(--target "$RELEASE_TARGET")
+          fi
           gh release create "$RELEASE_TAG" \
-            --verify-tag \
-            --title "strixd $RELEASE_TAG" \
-            --prerelease="$IS_PRERELEASE" \
-            --latest="$IS_LATEST" \
+            "${create_args[@]}" \
             "${files[@]}"
 
       - name: Idempotent skip notice
@@ -468,22 +524,28 @@ jobs:
         run: |
           echo "::notice::Release ${RELEASE_TAG} unchanged: identical assets already published; nothing uploaded."
 
-  # S-16 sign-channel: builds the Channel manifest for this release
-  # (stable.json / nightly.json per scripts/release-manifest.py),
-  # signs it keyless with cosign sign-blob --bundle (bundle only,
-  # Rekor entry included), self-verifies under the pinned
-  # production identity, and commits the pair to
-  # packaging/channel/ on main, mirroring strixd-runners
-  # (runners.json + bundle committed beside the catalog;
-  # docs/SIGNING.md there, S-43).
-  #
-  # The pair is NOT uploaded to the GitHub Release: repository
+  # S-16 sign-channel (sign-BEFORE-publish): builds the Channel
+  # manifest for this release (stable.json / nightly.json per
+  # scripts/release-manifest.py) and signs it keyless with cosign
+  # sign-blob --bundle (bundle only, Rekor entry included),
+  # self-verifying under the pinned production identity. The
+  # signed pair then rides along in publish's single immutable
+  # create on dispatch-first releases, because repository
   # immutable releases reject post-publication asset uploads
-  # (HTTP 422, observed on the v0.1.1 and v0.2.0 signing
-  # dispatches), so the committed packaging/channel/ pair is the
-  # canonical signed artifact and verify-published authenticates
-  # that copy. Owner decision 2026-12-25 (W2-12): keep immutable
-  # releases; commit-only signing.
+  # (HTTP 422, observed on the v0.1.1 and v0.2.0 dispatches).
+  # Owner decision 2026-12-25 (W2-12): keep immutable releases;
+  # sign before publish.
+  #
+  # Modes (probe step): fresh = release absent, sign from build
+  # artifacts and hand the pair to publish as an artifact;
+  # reused = release exists with a pair, verify it in place;
+  # append = release exists without a pair and is MUTABLE
+  # (legacy releases only): sign and append as before;
+  # blocked = release exists without a pair and is IMMUTABLE:
+  # fail loudly — that release can never be signed, re-release
+  # dispatch-first under a new tag. Tag-push runs skip this job
+  # entirely (unsigned publish; the OIDC subject would be the
+  # tag ref, not the pinned main identity).
   #
   # Ref/subject mechanics (forced by the confirmed identity):
   # cosign keyless identity is the GitHub OIDC claim
@@ -493,17 +555,11 @@ jobs:
   # the pinned verifier rejects -- therefore this job runs ONLY on
   # workflow_dispatch dispatched from main (with the release tag as
   # the dispatch input), where the subject is exactly the pinned
-  # identity. The strixd-runners workflows run on main themselves
-  # (schedule/dispatch), so they sign in-line; for strixd the
-  # dispatch-from-main run is the signing run. Its publish job is
-  # the S-15 idempotent path when the tag push already published
-  # (identical assets) or the create path when dispatched first.
-  # On tag-push runs this job is skipped and verify-published
-  # verifies digests only, noting the pending signature step.
+  # identity.
   sign-channel:
     name: Sign channel manifest
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && (needs.publish.result == 'success' || (needs.policy.outputs.release_exists == 'true' && needs.publish.result == 'skipped')) }}
-    needs: [policy, build, publish]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    needs: [policy, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -512,6 +568,7 @@ jobs:
     outputs:
       eligible: ${{ steps.decide.outputs.eligible }}
       channel_file: ${{ steps.decide.outputs.channel_file }}
+      signed_mode: ${{ steps.probe.outputs.mode }}
     steps:
       # Signing tooling (scripts/release-manifest.py, schema) comes
       # from main -- the dispatch ref -- never from the tag: the
@@ -561,8 +618,68 @@ jobs:
             echo "::notice::Release moves no channel pointer (older-line backport); no NEW signed channel manifest is generated for it and no channel pointer moves. A pair signed while this tag was current, if already on the release, is reused only after authentication in verify-published."
           fi
 
-      - name: Download published release assets by tag
+      # Decide how signing can proceed for this tag: fresh
+      # (sign from build artifacts, publish carries the pair),
+      # reused (release already carries a pair), append (legacy
+      # mutable release without a pair), or blocked (immutable
+      # release without a pair can never gain one).
+      - name: Probe release state and decide signing mode
+        id: probe
         if: ${{ steps.decide.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          channel_file = os.environ["CHANNEL_FILE"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          result = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if result.returncode != 0:
+              mode = "fresh"
+          else:
+              release = json.loads(result.stdout)
+              names = {asset.get("name") for asset in release.get("assets", [])}
+              if {channel_file, channel_file + ".bundle"} <= names:
+                  mode = "reused"
+              elif release.get("immutable"):
+                  mode = "blocked"
+              else:
+                  mode = "append"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"mode={mode}\n")
+          print(f"signing mode for {tag}: {mode}")
+          PY
+
+      - name: Fail loudly on immutable unsigned release
+        if: ${{ steps.decide.outputs.eligible == 'true' && steps.probe.outputs.mode == 'blocked' }}
+        env:
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "::error::Release $RELEASE_TAG already exists without a signed channel pair and is immutable: assets cannot be appended (HTTP 422). It can never be signed in place. Re-release dispatch-first (workflow_dispatch from main naming a NEW tag) so signing runs before publish."
+          exit 1
+
+      - name: Download build artifacts (fresh signing)
+        if: ${{ steps.decide.outputs.eligible == 'true' && steps.probe.outputs.mode == 'fresh' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/sign-assets
+
+      - name: Download published release assets by tag
+        if: ${{ steps.decide.outputs.eligible == 'true' && (steps.probe.outputs.mode == 'reused' || steps.probe.outputs.mode == 'append') }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
@@ -582,7 +699,7 @@ jobs:
       # (from the release API, so re-runs regenerate byte-identical
       # manifests) for the generator step.
       - name: Authenticate published assets and derive manifest inputs
-        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        if: ${{ steps.decide.outputs.eligible == 'true' && (steps.probe.outputs.mode == 'reused' || steps.probe.outputs.mode == 'append') }}
         id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -683,14 +800,98 @@ jobs:
           print(f"Authenticated published assets for {tag}; upgrade_from={upgrade_from or 'null'}")
           PY
 
+      # Fresh dispatch-first path: authenticate the BUILD
+      # artifacts locally (recomputed digests must match the
+      # build job's SHA256SUMS.txt) and derive manifest inputs
+      # without a published release to consult. published_at is
+      # the signing instant; publish happens moments later in
+      # this same run, so it names the release accurately.
+      - name: Authenticate build artifacts and derive manifest inputs
+        if: ${{ steps.decide.outputs.eligible == 'true' && steps.probe.outputs.mode == 'fresh' }}
+        id: inputs_local
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.policy.outputs.version }}
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAGS_STABLE="$(gh release list --exclude-pre-releases --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')"
+          RELEASE_TAGS_ALL="$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')"
+          export RELEASE_TAGS_STABLE RELEASE_TAGS_ALL
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import importlib.util
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location(
+              "release_manifest", Path("scripts/release-manifest.py")
+          )
+          assert spec is not None and spec.loader is not None
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = module
+          spec.loader.exec_module(module)
+
+          sign_dir = Path(os.environ["RUNNER_TEMP"]) / "sign-assets"
+          version = os.environ["RELEASE_VERSION"]
+          deb_name, rpm_name = module.asset_filenames(version)
+          errors = []
+          sums = {}
+          sums_path = sign_dir / "SHA256SUMS.txt"
+          if not sums_path.is_file():
+              errors.append("SHA256SUMS.txt missing from the build artifact set")
+          else:
+              for line in sums_path.read_text(encoding="utf-8").splitlines():
+                  match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+                  if match is None:
+                      errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
+                      continue
+                  sums[match.group(2)] = match.group(1)
+          for name in (deb_name, rpm_name):
+              path = sign_dir / name
+              if not path.is_file():
+                  errors.append(f"build artifact missing: {name}")
+                  continue
+              actual = hashlib.sha256(path.read_bytes()).hexdigest()
+              if name not in sums:
+                  errors.append(f"{name}: no SHA256SUMS.txt entry; refusing to sign unchecked assets")
+              elif sums[name] != actual:
+                  errors.append(f"{name}: sha256 {actual} != SHA256SUMS.txt {sums[name]}")
+          if errors:
+              for error in errors:
+                  print(f"ERROR: {error}", file=sys.stderr)
+              sys.exit(1)
+
+          tag = os.environ["RELEASE_TAG"]
+          if os.environ["CHANNEL_FILE"] == "stable.json":
+              upgrade_from = module.previous_stable_tag(
+                  tag, os.environ.get("RELEASE_TAGS_STABLE", "").split()
+              )
+          else:
+              upgrade_from = module.previous_preview_tag(
+                  tag, os.environ.get("RELEASE_TAGS_ALL", "").split()
+              )
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime(
+              "%Y-%m-%dT%H:%M:%SZ"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"upgrade_from={upgrade_from or ''}\n")
+              out.write(f"published_at={published_at}\n")
+          print(f"Authenticated build artifacts for {tag}; upgrade_from={upgrade_from or 'null'}")
+          PY
+
       - name: Generate channel manifest
-        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        if: ${{ steps.decide.outputs.eligible == 'true' && (steps.probe.outputs.mode == 'fresh' || steps.probe.outputs.mode == 'append') }}
         env:
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
           CURRENT_STABLE: ${{ needs.policy.outputs.current_stable }}
           CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
-          UPGRADE_FROM: ${{ steps.inputs.outputs.upgrade_from }}
-          PUBLISHED_AT: ${{ steps.inputs.outputs.published_at }}
+          UPGRADE_FROM: ${{ steps.inputs.outputs.upgrade_from || steps.inputs_local.outputs.upgrade_from }}
+          PUBLISHED_AT: ${{ steps.inputs.outputs.published_at || steps.inputs_local.outputs.published_at }}
         run: |
           set -euo pipefail
           args=(--tag "$RELEASE_TAG" --asset-dir "$RUNNER_TEMP/sign-assets" --published-at "$PUBLISHED_AT" --out "$RUNNER_TEMP/sign-assets/$CHANNEL_FILE")
@@ -742,7 +943,7 @@ jobs:
       # legacy .sig/.crt is produced. Self-verify immediately with
       # the pinned production identity before anything is uploaded.
       - name: Sign channel manifest (keyless, bundle only) and self-verify
-        if: ${{ steps.decide.outputs.eligible == 'true' }}
+        if: ${{ steps.decide.outputs.eligible == 'true' && (steps.probe.outputs.mode == 'fresh' || steps.probe.outputs.mode == 'append') }}
         env:
           CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
         run: |
@@ -755,14 +956,40 @@ jobs:
             "$manifest"
           echo "signed and self-verified: $CHANNEL_FILE (+ bundle)"
 
-      # Committed beside the catalogs, mirroring strixd-runners
-      # (runners.json + runners.json.bundle bot-committed to main).
-      # GITHUB_TOKEN pushes do not retrigger workflows, and the
-      # message carries [skip ci] belt-and-braces. A non-fast-
-      # forward push (concurrent channel dispatch) fails loudly;
-      # re-running the dispatch re-attempts the commit.
-      - name: Commit signed channel manifest to packaging/channel/
-        if: ${{ steps.decide.outputs.eligible == 'true' }}
+      # Reused pair (re-dispatch after publish): authenticate the
+      # pair already on the release under the pinned identity.
+      # Manifest field cross-checks happen again in
+      # verify-published; here we only prove the pair is genuine.
+      - name: Verify existing signed pair (reuse)
+        if: ${{ steps.decide.outputs.eligible == 'true' && steps.probe.outputs.mode == 'reused' }}
+        env:
+          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
+          cosign verify-blob --bundle "$manifest.bundle" \
+            --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$manifest"
+          echo "existing signed pair verified: $CHANNEL_FILE (+ bundle)"
+
+      # Fresh dispatch-first: hand the pair to publish as an
+      # artifact so it lands in the same immutable create.
+      - name: Upload signed channel pair artifact (fresh)
+        if: ${{ steps.decide.outputs.eligible == 'true' && steps.probe.outputs.mode == 'fresh' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: channel-pair
+          path: |
+            ${{ runner.temp }}/sign-assets/${{ steps.decide.outputs.channel_file }}
+            ${{ runner.temp }}/sign-assets/${{ steps.decide.outputs.channel_file }}.bundle
+          if-no-files-found: error
+
+      # Legacy mutable releases only: append the pair after
+      # publish (immutable releases reject this with HTTP 422;
+      # the probe routes those to the blocked fail-fast step).
+      - name: Append signed pair to mutable release (legacy)
+        if: ${{ steps.decide.outputs.eligible == 'true' && steps.probe.outputs.mode == 'append' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
@@ -770,32 +997,20 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
-          mkdir -p packaging/channel
-          install -m 0644 "$manifest" "packaging/channel/$CHANNEL_FILE"
-          install -m 0644 "$manifest.bundle" "packaging/channel/$CHANNEL_FILE.bundle"
-          if [ -z "$(git status --porcelain -- "packaging/channel/$CHANNEL_FILE" "packaging/channel/$CHANNEL_FILE.bundle")" ]; then
-            echo "::notice::packaging/channel/$CHANNEL_FILE and bundle unchanged on main; nothing to commit."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "packaging/channel/$CHANNEL_FILE" "packaging/channel/$CHANNEL_FILE.bundle"
-          git commit --signoff -m "chore(release): sign ${CHANNEL_FILE} channel manifest for ${RELEASE_TAG} [skip ci]"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          gh release upload -R "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$manifest" "$manifest.bundle"
+          echo "appended $CHANNEL_FILE and $CHANNEL_FILE.bundle to mutable release $RELEASE_TAG"
 
   # S-15 read-only post-publish verification: re-downloads the exact
   # release assets BY TAG and recomputes every digest. Holds only
   # contents: read -- it cannot mutate the release it verifies.
-  # S-16: when sign-channel has committed a signed channel
-  # manifest to packaging/channel/ on main (the main-branch
-  # dispatch run), this job also authenticates that committed
-  # pair with cosign under the pinned production identity BEFORE
+  # S-16: when the release carries a signed channel manifest
+  # (dispatch-first runs sign before publish, so the pair is
+  # part of the immutable create), this job also authenticates
+  # it with cosign under the pinned production identity BEFORE
   # parsing it, then cross-checks the parsed fields against the
-  # tag and the downloaded asset bytes. The pair is committed to
-  # the repo, not uploaded to the release (immutable releases
-  # reject appended assets). On a tag-push run no pair is
-  # committed yet (signing pending dispatch) and the digest
-  # verification alone runs.
+  # tag and the downloaded asset bytes. On a tag-push run no
+  # pair exists (signing runs only on main dispatches) and the
+  # digest verification alone runs.
   verify-published:
     name: Verify published release
     if: ${{ !cancelled() && (github.event_name == 'push' || !inputs.dry_run) && (needs.publish.result == 'success' || (needs.policy.outputs.release_exists == 'true' && needs.publish.result == 'skipped')) && (needs.sign-channel.result == 'success' || needs.sign-channel.result == 'skipped') }}
@@ -805,14 +1020,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      # Checkout gives this job the committed packaging/channel/
-      # pair to authenticate: on a dispatch run the ref is main
-      # (including sign-channel's bot commit from this same run);
-      # on a tag-push run it is the tag, which predates the pair.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Re-download release assets by tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -880,17 +1087,19 @@ jobs:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
                   sums[match.group(2)] = match.group(1)
-          # S-16: a legacy signed channel pair carried on the
-          # release is not listed in SHA256SUMS.txt (which covers
-          # the build assets only); its API digests are still
-          # checked in the loop below. The pair is selected by
-          # policy CHANNEL (preview -> nightly, stable -> stable):
-          # that exclusion is not trust — the committed
-          # packaging/channel/ pair must still authenticate and
-          # cross-check in the next step, and a partial committed
-          # pair fails there. Only this channel's pair is
-          # excluded: the OTHER channel's pair stays in
-          # expected_sums and fails the set equality below.
+          # S-16: THIS release's signed channel pair is not listed
+          # in SHA256SUMS.txt (which covers the build assets only);
+          # its API digests are still checked in the loop below,
+          # and the pair is authenticated by the cosign step that
+          # follows. The pair is selected by policy CHANNEL
+          # (preview -> nightly, stable -> stable, including an
+          # older-line tag whose historical pair was signed while
+          # it was current): that exclusion is not trust — a
+          # present pair must still authenticate and cross-check
+          # in the next step, and a partial pair fails there.
+          # Only this channel's pair is excluded: the OTHER
+          # channel's pair stays in expected_sums and fails the
+          # set equality below.
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_pair = {"nightly.json", "nightly.json.bundle"}
           elif os.environ.get("POLICY_CHANNEL") == "stable":
@@ -970,7 +1179,6 @@ jobs:
           POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
           POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
           POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
-          CHANNEL_DIR: ${{ github.workspace }}/packaging/channel
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -982,22 +1190,19 @@ jobs:
           from pathlib import Path
 
           verify_dir = Path(os.environ["RUNNER_TEMP"]) / "verify-published"
-          channel_dir = Path(os.environ.get("CHANNEL_DIR", "packaging/channel"))
           tag = os.environ["RELEASE_TAG"]
 
           # Expected pair for THIS release, selected by policy
           # CHANNEL (S-16 fix round 2): preview -> nightly pair;
-          # stable -> stable pair. The pair under verification is
-          # the one committed to packaging/channel/ (sign-channel
-          # no longer appends to the release: immutable releases
-          # reject uploads). Pointer eligibility decides only
+          # stable -> stable pair. Pointer eligibility decides only
           # whether sign-channel may CREATE a new pair (older-line:
-          # never — no new pair, no channel-pointer move); an
-          # older-line release reuses the pair committed while it
-          # was current, but only after full cosign authentication
-          # + field/digest cross-checks below pass; with no pair
-          # committed it is a normal unsigned backport and this
-          # step is a notice.
+          # never — no new pair, no channel-pointer move); it does
+          # not decide whether an already-present pair is allowed.
+          # An older-line release carrying the pair signed while it
+          # was current reuses that historical pair here, but only
+          # after full cosign authentication + field/digest
+          # cross-checks below pass; with no pair present it is a
+          # normal unsigned backport and this step is a notice.
           expected_file = None
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_file = "nightly.json"
@@ -1018,12 +1223,6 @@ jobs:
           }
           downloaded_names = {p.name for p in verify_dir.iterdir() if p.is_file()}
           unexpected = sorted(downloaded_names & (all_channel_assets - expected_pair))
-          committed_names = (
-              {p.name for p in channel_dir.iterdir() if p.is_file()}
-              if channel_dir.is_dir()
-              else set()
-          )
-          unexpected += sorted(committed_names & (all_channel_assets - expected_pair))
           if unexpected:
               print(
                   f"ERROR: unexpected channel asset(s) {unexpected} for {tag} "
@@ -1037,17 +1236,17 @@ jobs:
                   "expected. Digest verification above stands."
               )
               sys.exit(0)
-          has_manifest = (channel_dir / expected_file).is_file()
-          has_bundle = (channel_dir / (expected_file + ".bundle")).is_file()
+          has_manifest = (verify_dir / expected_file).is_file()
+          has_bundle = (verify_dir / (expected_file + ".bundle")).is_file()
           if not has_manifest and not has_bundle:
               if creation_eligible:
                   print(
-                      "::notice::No signed channel manifest committed yet (signing runs in the "
+                      "::notice::No signed channel manifest on this release (signing runs in the "
                       "main-branch dispatch sign-channel job); digest verification above stands."
                   )
               else:
                   print(
-                      "::notice::Older-line release has no signed channel manifest committed "
+                      "::notice::Older-line release carries no signed channel manifest "
                       "(no new pair is generated and no channel pointer moves); "
                       "digest verification above stands."
                   )
@@ -1060,8 +1259,8 @@ jobs:
               )
               sys.exit(1)
           channel_file = expected_file
-          manifest_path = channel_dir / channel_file
-          bundle_path = channel_dir / (channel_file + ".bundle")
+          manifest_path = verify_dir / channel_file
+          bundle_path = verify_dir / (channel_file + ".bundle")
 
           identity = "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
           result = subprocess.run(
