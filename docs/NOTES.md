@@ -6212,3 +6212,147 @@ Slots **merge into the slots DTO** (not store/CLI-only).
   screenshot baseline verified unchanged in the Playwright
   noble container (the Slot card sits below the fixed
   viewport).
+
+## W2-11 (#167) — CI-lab release rehearsal for 0.2.0 (no hardware claims)
+
+**Hardware validation was NOT performed.** No gfx1151 host is
+available (owner decision 2026-12-25); everything below ran in
+containers on non-GPU machines. No GPU, Engine-load, or
+hardware claim is made anywhere in this rehearsal, and W2-14
+(strixd-recipes#24) remains blocked. `channels.verified` stay
+`null`.
+
+Staged artifacts (local lab staging, STRIXD_VERSION=0.2.0,
+binary built in a Debian 13 container after the glibc finding
+below; SHA256SUMS.txt alongside):
+
+```
+777aa6200b519d5eb679006bdff172ff579b1d89bcc153ec5dda1bc8e822c702  strixd
+0cff517f26968b076658cf2c6e05c665fa732179693e63248f44fe68eff3adda  strixd_0.2.0_amd64.deb
+4b1635685f4c36a41ea684e4c7d5b47318a6a61ffc5d44da44f74faf1ed1b1d6  strixd_0.2.0-1.x86_64.rpm
+```
+
+Note: the staged binary still reports `strixd 0.1.0` (workspace
+`Cargo.toml` version) — the version bump is W2-12's job before
+tagging; package version comes from `STRIXD_VERSION`.
+
+### fresh-test.sh (Debian 13 disposable container, verbatim)
+
+```
+$ bash /tmp/fresh-test.sh --deb /tmp/strixd_0.2.0_amd64.deb --prev-deb /tmp/strixd_0.1.1_amd64.deb --api http://127.0.0.1:8080
+{"install_ok":true,"smoke_ok":false,"upgrade_ok":true,"rollback_ok":true,"residue":["/var/lib/strixd"]}
+EXIT=1
+```
+
+- `install_ok`/`upgrade_ok`/`rollback_ok` true: deb installs,
+  doctor JSON parses, reinstall-as-upgrade and rollback to the
+  published v0.1.1 deb both succeed.
+- `smoke_ok` false is the lab's honest result, not a packaging
+  failure: `strixd doctor --json` in the GPU-less container
+  reports `ok=false` with criticals `amd_gpu_card` (no AMD DRM
+  card) and `dev_kfd` (missing /dev/kfd), so hw-smoke's
+  load-chat row cannot run. No hardware claim attempted.
+- `residue:[/var/lib/strixd]` at script purge time comes from
+  the **0.1.1 prev package's** postremove (rollback installs
+  it last; its postinst wrote `install-report.json` and its
+  postremove never cleaned the state dir). Fixed in 0.2.0 —
+  see below — and proven separately: install 0.2.0 then
+  `dpkg -P strixd` leaves no `/var/lib/strixd`, `/etc/strixd`,
+  or `/usr/bin/strixd`.
+
+### Defect found + fixed in this PR: purge left state residue
+
+`packaging/scripts/postremove.sh` treated deb `remove` and
+`purge` identically (disable only), so a purge left
+`/var/lib/strixd` (install-report + store DB) and `/etc/strixd`
+behind — violating the S-44 zero-residue contract
+`fresh-test.sh` asserts. Fix: deb `purge` and rpm erase (`0`)
+now also remove both directories; plain deb `remove` keeps
+them (reinstall preserves operator data). Verified in-container
+(above): 0.2.0 purge → zero residue.
+
+### Lab-method finding: host-built binary not portable
+
+A release binary built on the Fedora 46 dev host requires
+`GLIBC_2.45` and does not even load on Debian 13 (glibc 2.41):
+`strixd: /lib/x86_64-linux-gnu/libc.so.6: version 'GLIBC_2.45'
+not found`. The production release workflow builds on
+ubuntu-24.04 (glibc 2.39 symbol ceiling, verified in the
+Debian-built artifact: max `GLIBC_2.39`), so shipped artifacts
+are unaffected; lab staging must build on the oldest target
+(Debian 13 container used here). Not a shipped-code defect.
+
+### hw-smoke.py against the stub (verbatim)
+
+Stub doctor on PATH (passing report) + stub HTTP API
+(chat-shaped canned responses, clean 404 on slot delete):
+
+```
+{"schema": "strixd.hw-smoke.v1", "install_ok": true, "smoke_ok": true, "unload_ok": true, "alias": "smoke", "evaluated_at": "2026-12-25T11:25:07.579921+00:00", "summary": {"total": 4, "pass": 4, "fail": 0, "skip": 0, "deferred": 0, "running": 0}, "rows": [{"name": "install", "status": "pass"}, {"name": "doctor", "status": "pass"}, {"name": "load-chat", "status": "pass"}, {"name": "unload", "status": "pass"}]}
+HWSMOKE_EXIT=0
+```
+
+Escaped defect filed: #183 (check-gate-report.py rejects the
+`strixd.hw-smoke.v1` schema despite hw-smoke's docstring —
+`ERROR: gate report schema must be ... 'strixd.hw-smoke.v1'`).
+
+### release-check.sh --local ritual (verbatim summary)
+
+Second run with the correct runners URL
+(`https://raw.githubusercontent.com/Heretek-AI/strixd-runners/main/runners.json`;
+the first run's gate-4 FAIL was a guessed Pages URL returning
+404 — my error, not a gate defect):
+
+```
+WARN  LOCAL rehearsal mode: publication-read-only (no tag, release, or upload will be created)
+== 1. Rust: fmt, clippy, test, cargo-deny
+PASS  cargo fmt --all -- --check
+PASS  cargo clippy --workspace --all-targets -- -D warnings
+PASS  cargo test --workspace
+PASS  cargo deny check
+== 2. Python: scripts/tests + schema floor (strixd-store schema_version)
+PASS  python3 -m unittest discover -s scripts/tests
+PASS  schema floor matches strixd-store schema_version() (crates/strixd-store/src/lib.rs)
+== 3. WebUI: bun lint, test, build, fallow (deps assumed present)
+PASS  web: bun run lint
+PASS  web: bun test
+PASS  web: bun run build
+PASS  web: fallow dead-code --no-cache
+== 4. Runner-pin readiness (STRIXD_RUNNERS_URL)
+PASS  configured STRIXD_RUNNERS_URL is reachable
+== 5. Package contents: nfpm .deb contains /usr/bin/strixd + systemd system unit
+PASS  nfpm .deb contains /usr/bin/strixd and /usr/lib/systemd/system/strixd.service (no user unit)
+== 6. Gate report freshness/coherence (--gate-report)
+SKIP  no --gate-report <path> supplied; gate-report gate not run (SKIP, not pass). Pass --gate-report to check a fresh coherent report.
+PASS  release-check --local: every executed gate passed
+LOCAL REHEARSAL ONLY — not a release authorization
+```
+(EXIT=0.)
+
+### Signing path (S-16) mechanics + policy dry-run
+
+- Channel manifest generated by `scripts/release-manifest.py`
+  for `v0.2.0` (stable, `min_schema_version: 9`,
+  `upgrade_from: v0.1.1`, digests cross-checked against the
+  staged SHA256SUMS above).
+- Local cosign 3.1.7 (SHA-256 pinned as in release.yml):
+  throwaway local keypair sign-blob + verify-blob →
+  `Verified OK`. Production keyless signing is bound to the
+  GitHub OIDC identity `.../release.yml@refs/heads/main` and
+  happens only in the main-branch dispatch `sign-channel`
+  job — it cannot be replicated from a lab host, by design.
+- Immutable-release `stable.json` append limitation stands as
+  documented in S-16: the signed pair is appended to the
+  already-published release; collision preflight tolerates
+  exactly this release's channel pair (see release.yml).
+- Policy dry-run dispatch (run 51777975905, `dry_run=true`,
+  tag `v0.2.0`): completed/success — `"channel": "stable"`,
+  `"pointer": "stable"`, `"github_latest": true`,
+  `"current_stable": "0.1.1"`, `Dry run for v0.2.0: policy
+  evaluated above; no build, upload, or publish steps will run.`
+
+Exit criteria for W2-12 are met from the lab side: artifacts
+stage cleanly, signing mechanics verify, policy accepts the
+tag, the full local ritual is green, and the one packaging
+defect found is fixed. Hardware validation remains NOT
+performed; W2-14 stays blocked.
