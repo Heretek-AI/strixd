@@ -98,7 +98,7 @@ mockTest({ slots: [LIVE_SLOT, FAILED_SLOT] })(
     const liveCard = page.locator("article", { hasText: "slot-live-1" });
     await expect(liveCard).toBeVisible();
 
-    await liveCard.getByRole("link", { name: "Logs", exact: true }).click();
+    await liveCard.getByRole("link", { name: "Logs for Slot slot-live-1", exact: true }).click();
     await expect(page).toHaveURL(/#\/logs\?slot=slot-live-1$/);
     await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
     await expect(page.getByText("smoke Slot log line")).toBeVisible();

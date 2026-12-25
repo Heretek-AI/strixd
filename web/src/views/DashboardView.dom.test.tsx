@@ -207,6 +207,9 @@ describe("SlotCard failure surfacing (S-77)", () => {
       const logs = view.container.querySelector('a[href="#/logs?slot=slot-1"]');
       expect(logs).not.toBeNull();
       expect(logs?.textContent).toContain("Logs");
+      // Distinct accessible name so the nav "Logs" link stays
+      // unambiguous (failure-injection e2e regression).
+      expect(logs?.getAttribute("aria-label")).toBe("Logs for Slot slot-1");
     } finally {
       view.unmount();
     }

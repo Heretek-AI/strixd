@@ -436,6 +436,7 @@ export function SlotCard({ slot }: { slot: Slot }) {
           />
           <a
             href={slotLogsHref(slot.id)}
+            aria-label={`Logs for Slot ${slot.id}`}
             className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
           >
             Logs
