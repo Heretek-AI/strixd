@@ -98,6 +98,37 @@ interface SlotsListResponse {
   tombstones: SlotTombstone[];
 }
 
+// W2-05: `GET /api/v1/usage` rollup. Token sums cover
+// upstream-reported rows only; `upstream_count`/`unknown_count`
+// split the window by token provenance (S-71 guard).
+export interface UsageRollup {
+  sample_count: number;
+  ok_count: number;
+  error_count: number;
+  cancelled_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  upstream_count: number;
+  unknown_count: number;
+  avg_ttft_ms: number | null;
+  avg_duration_ms: number | null;
+  tokens_source: string;
+  buckets?: UsageBucket[];
+  bucket_ms?: number;
+}
+
+export interface UsageBucket {
+  bucket_start_ms: number;
+  sample_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  upstream_count: number;
+  unknown_count: number;
+  avg_duration_ms: number | null;
+}
+
 interface SlotLogs {
   slot_id: string;
   lines: string[];
@@ -330,7 +361,8 @@ type ApiKind =
   | "promptDelete"
   | "benchmarks"
   | "benchmarkCreate"
-  | "gateReport";
+  | "gateReport"
+  | "usage";
 
 /// Closed endpoint dispatch: the fetch URL is derived ONLY from the
 /// kind + encoded path segments below — never from a caller-supplied
@@ -351,6 +383,20 @@ function runnersPath(segments: string[]): string {
   }
   const query = params.toString();
   return query.length > 0 ? `/api/v1/runners?${query}` : "/api/v1/runners";
+}
+
+/// Builds the usage query from segment-carried `key=value` pairs
+/// (percent-encoded), mirroring `runnersPath`.
+function usagePath(segments: string[]): string {
+  const params = new URLSearchParams();
+  for (const segment of segments) {
+    const eq = segment.indexOf("=");
+    if (eq > 0) {
+      params.set(segment.slice(0, eq), segment.slice(eq + 1));
+    }
+  }
+  const query = params.toString();
+  return query.length > 0 ? `/api/v1/usage?${query}` : "/api/v1/usage";
 }
 
 /// Trusted origins for gateway requests: exactly this origin
@@ -476,6 +522,11 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
+      case "usage": {
+        const url = new URL(usagePath(segments), origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
     }
   })().catch((error: unknown) => {
     // The origin guards in the dispatch above throw plain
@@ -501,6 +552,42 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
 
 export function getDoctor(): Promise<DoctorReport> {
   return request<DoctorReport>("doctor", []);
+}
+
+export interface UsageQuery {
+  since?: number;
+  until?: number;
+  route?: string;
+  assignment?: string;
+  engine?: string;
+  outcome?: string;
+  bucket?: "hour" | "day";
+}
+
+export function getUsage(query: UsageQuery = {}): Promise<UsageRollup> {
+  const segments: string[] = [];
+  if (query.since !== undefined) {
+    segments.push(`since=${query.since}`);
+  }
+  if (query.until !== undefined) {
+    segments.push(`until=${query.until}`);
+  }
+  if (query.route !== undefined) {
+    segments.push(`route=${query.route}`);
+  }
+  if (query.assignment !== undefined) {
+    segments.push(`assignment=${query.assignment}`);
+  }
+  if (query.engine !== undefined) {
+    segments.push(`engine=${query.engine}`);
+  }
+  if (query.outcome !== undefined) {
+    segments.push(`outcome=${query.outcome}`);
+  }
+  if (query.bucket !== undefined) {
+    segments.push(`bucket=${query.bucket}`);
+  }
+  return request<UsageRollup>("usage", segments);
 }
 
 export function getSlots(): Promise<SlotsListResponse> {

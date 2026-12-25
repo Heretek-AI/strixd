@@ -196,5 +196,32 @@
     "hardware": {},
     "evaluated_at": "",
     "metrics": {}
+  },
+  "UsageRollup": {
+    "sample_count": 0,
+    "ok_count": 0,
+    "error_count": 0,
+    "cancelled_count": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+    "upstream_count": 0,
+    "unknown_count": 0,
+    "avg_ttft_ms": null,
+    "avg_duration_ms": null,
+    "tokens_source": "",
+    "buckets": [
+      {
+        "bucket_start_ms": 0,
+        "sample_count": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "upstream_count": 0,
+        "unknown_count": 0,
+        "avg_duration_ms": null
+      }
+    ],
+    "bucket_ms": 0
   }
 }

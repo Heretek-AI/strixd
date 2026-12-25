@@ -135,6 +135,24 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         reps: u32,
     },
+    /// Summarize recorded usage (`GET /api/v1/usage`, W2-05).
+    Usage {
+        /// Filter to one route alias.
+        #[arg(long)]
+        route: Option<String>,
+        /// Filter to one assignment name.
+        #[arg(long)]
+        assignment: Option<String>,
+        /// Filter to one outcome (`ok`|`error`|`cancelled`).
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Time bucket (`hour`|`day`); omit for a single rollup.
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Print the rollup as pretty JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2007,7 +2025,14 @@ fn init_tracing() {
 async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
-    match cli.command {
+    run_command(cli).await
+}
+
+async fn run_command(cli: Cli) -> Result<()> {
+    let api_url = cli.api_url.clone();
+    let token = cli.token.clone();
+    let command = cli.command;
+    match command {
         Command::Serve { bind } => run_serve(bind.as_deref()).await?,
         Command::Doctor {
             json,
@@ -2030,12 +2055,21 @@ async fn main() -> Result<()> {
             json,
         )?,
         Command::Setup { apply } => run_setup(apply).await?,
+        other => run_client_command(&api_url, token.as_deref(), other).await?,
+    }
+    Ok(())
+}
+
+/// Gateway-client subcommands (everything that talks to a running
+/// gateway) — split out of `run_command` for the line budget.
+async fn run_client_command(api_url: &str, token: Option<&str>, command: Command) -> Result<()> {
+    match command {
         Command::Models => {
-            let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
+            let api = ApiClient::new(api_url, resolve_token(token));
             print_json(&api.get_json("/v1/models").await?)?;
         }
         Command::Runners { channel, engine } => {
-            let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
+            let api = ApiClient::new(api_url, resolve_token(token));
             let mut path = String::from("/api/v1/runners");
             let mut params: Vec<String> = Vec::new();
             if let Some(channel) = channel {
@@ -2051,7 +2085,7 @@ async fn main() -> Result<()> {
             print_json(&api.get_json(&path).await?)?;
         }
         Command::Slots { command } => {
-            let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
+            let api = ApiClient::new(api_url, resolve_token(token));
             match command {
                 SlotsCommand::List => {
                     print_json(&api.get_json("/api/v1/slots").await?)?;
@@ -2075,7 +2109,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Routes { command } => {
-            let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
+            let api = ApiClient::new(api_url, resolve_token(token));
             match command {
                 RoutesCommand::List => {
                     print_json(&api.get_json("/api/v1/routes").await?)?;
@@ -2100,11 +2134,135 @@ async fn main() -> Result<()> {
             max_tokens,
             reps,
         } => {
-            let api = ApiClient::new(&cli.api_url, resolve_token(cli.token.as_deref()));
+            let api = ApiClient::new(api_url, resolve_token(token));
             run_bench(&api, &alias, prompt, engine, max_tokens, reps).await?;
         }
+        Command::Usage {
+            route,
+            assignment,
+            outcome,
+            bucket,
+            json,
+        } => {
+            run_usage_command(api_url, token, route, assignment, outcome, bucket, json).await?;
+        }
+        // Unreachable: `run_command` dispatches Serve/Doctor/
+        // VerifyChannel/Setup itself and only delegates the rest.
+        Command::Serve { .. }
+        | Command::Doctor { .. }
+        | Command::VerifyChannel { .. }
+        | Command::Setup { .. } => unreachable!("non-client command delegated"),
     }
     Ok(())
+}
+
+/// `strixd usage` (W2-05): fetch the rollup and print it as JSON
+/// or a human summary with the provenance split visible.
+#[allow(clippy::too_many_arguments)]
+async fn run_usage_command(
+    api_url: &str,
+    token: Option<&str>,
+    route: Option<String>,
+    assignment: Option<String>,
+    outcome: Option<String>,
+    bucket: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let api = ApiClient::new(api_url, resolve_token(token));
+    let mut path = String::from("/api/v1/usage");
+    let mut params: Vec<String> = Vec::new();
+    if let Some(route) = route {
+        params.push(format!("route={route}"));
+    }
+    if let Some(assignment) = assignment {
+        params.push(format!("assignment={assignment}"));
+    }
+    if let Some(outcome) = outcome {
+        params.push(format!("outcome={outcome}"));
+    }
+    if let Some(bucket) = bucket {
+        params.push(format!("bucket={bucket}"));
+    }
+    if !params.is_empty() {
+        path.push('?');
+        path.push_str(&params.join("&"));
+    }
+    let rollup = api.get_json(&path).await?;
+    if json {
+        print_json(&rollup)?;
+    } else {
+        print_usage_summary(&rollup);
+    }
+    Ok(())
+}
+
+/// Human-readable one-block summary for `strixd usage` (W2-05).
+/// Token counts are shown with their provenance split — never a
+/// single blended number (S-71 guard).
+fn print_usage_summary(rollup: &Value) {
+    let num = |key: &str| -> String {
+        rollup
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .map_or_else(|| "-".to_string(), |v| v.to_string())
+    };
+    println!(
+        "samples {} (ok {}, error {}, cancelled {})",
+        num("sample_count"),
+        num("ok_count"),
+        num("error_count"),
+        num("cancelled_count")
+    );
+    println!(
+        "tokens upstream: {} prompt / {} completion / {} total ({} rows)",
+        num("prompt_tokens"),
+        num("completion_tokens"),
+        num("total_tokens"),
+        num("upstream_count")
+    );
+    println!(
+        "tokens unknown: {} rows (no upstream usage reported)",
+        num("unknown_count")
+    );
+    if let Some(ttft) = rollup
+        .get("avg_ttft_ms")
+        .and_then(serde_json::Value::as_f64)
+    {
+        println!("avg ttft {ttft:.1} ms");
+    }
+    if let Some(avg) = rollup
+        .get("avg_duration_ms")
+        .and_then(serde_json::Value::as_f64)
+    {
+        println!("avg duration {avg:.1} ms");
+    }
+    if let Some(buckets) = rollup.get("buckets").and_then(serde_json::Value::as_array) {
+        for bucket in buckets {
+            let start = bucket
+                .get("bucket_start_ms")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            println!(
+                "bucket {start}: {} samples, {} tokens ({} upstream / {} unknown)",
+                bucket
+                    .get("sample_count")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                bucket
+                    .get("total_tokens")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                bucket
+                    .get("upstream_count")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                bucket
+                    .get("unknown_count")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
