@@ -61,6 +61,7 @@ not codegen — the TS interfaces remain hand-owned).
 | GET, POST | `/api/v1/benchmarks` | `listBenchmarks`, `createBenchmark` |
 | GET, DELETE | `/api/v1/benchmarks/{id}` | — |
 | GET | `/api/v1/audit` | — |
+| GET | `/api/v1/usage` | `getUsage` |
 | GET | `/api/v1/events` | — |
 | GET, POST | `/api/v1/keys` | — |
 | DELETE | `/api/v1/keys/{id}` | — |

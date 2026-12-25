@@ -489,38 +489,24 @@ pub(crate) struct UsageFinish {
     pub ttft_ms: Option<f64>,
 }
 
-/// Builds the ledger row for one finished dispatch and persists
-/// it best-effort: recording must never fail a completed
-/// response (the audit write pattern — log and continue). No
-/// store configured (stateless/test states) is a no-op.
-pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finish: UsageFinish) {
-    let UsageFinish {
-        request_id,
-        http_status,
-        outcome,
-        extracted,
-        started,
-        ttft_ms,
-    } = finish;
-    let Some(store) = state.store.clone() else {
-        return;
-    };
-    let duration_ms = f64::from_finite_or_zero(started.elapsed().as_secs_f64() * 1000.0);
-    let tokens_source = if extracted.has_any() {
+/// Builds the ledger row for one finished dispatch (token
+/// honesty rules + write-edge redaction of attribution strings).
+fn build_usage_row(ctx: &UsageContext, finish: &UsageFinish) -> UsageRecord {
+    let duration_ms = f64::from_finite_or_zero(finish.started.elapsed().as_secs_f64() * 1000.0);
+    let tokens_source = if finish.extracted.has_any() {
         TOKENS_UPSTREAM
     } else {
         TOKENS_UNKNOWN
     };
     let (prompt, completion, total) = if tokens_source == TOKENS_UPSTREAM {
         (
-            extracted.prompt_tokens,
-            extracted.completion_tokens,
-            extracted.total_tokens,
+            finish.extracted.prompt_tokens,
+            finish.extracted.completion_tokens,
+            finish.extracted.total_tokens,
         )
     } else {
         (None, None, None)
     };
-    let ts_ms = crate::now_unix_ms();
     let mut route_alias = ctx.route_alias.clone();
     let mut assignment_name = ctx.assignment_name.clone();
     let mut recipe_id = ctx.recipe_id.clone();
@@ -533,10 +519,10 @@ pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finis
     ] {
         redact_attribution(value);
     }
-    let row = UsageRecord {
+    UsageRecord {
         id: 0,
-        ts_ms,
-        request_id,
+        ts_ms: crate::now_unix_ms(),
+        request_id: finish.request_id.clone(),
         route_alias,
         assignment_name,
         recipe_id,
@@ -544,23 +530,68 @@ pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finis
         slot_id,
         endpoint: ctx.endpoint.to_string(),
         stream: ctx.stream,
-        outcome: outcome.label().to_string(),
-        http_status,
+        outcome: finish.outcome.label().to_string(),
+        http_status: finish.http_status,
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
         tokens_source: tokens_source.to_string(),
-        ttft_ms: ttft_ms.filter(|v| v.is_finite()),
+        ttft_ms: finish.ttft_ms.filter(|v| v.is_finite()),
         duration_ms: Some(duration_ms),
-        error_kind: outcome.error_kind().map(str::to_string),
+        error_kind: finish.outcome.error_kind().map(str::to_string),
+    }
+}
+
+/// Persists the ledger row best-effort (recording must never fail
+/// a completed response — the audit write pattern) and publishes
+/// the persisted row on the S-41 bus as kind `usage` (W2-05),
+/// beside `telemetry`/`audit`/`slot`. No store configured
+/// (stateless/test states) is a no-op.
+pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finish: UsageFinish) {
+    let Some(store) = state.store.clone() else {
+        return;
     };
-    if let Err(error) = store.insert_usage_event(&row).await {
-        tracing::warn!(
-            error = %error,
-            endpoint = ctx.endpoint,
-            model = %strixd_core::redaction::redact_log_line(&ctx.model),
-            "failed to persist usage row (continuing without persistence)"
-        );
+    let row = build_usage_row(ctx, &finish);
+    match store.insert_usage_event(&row).await {
+        Ok(persisted) => {
+            state.event_bus.publish(
+                "usage",
+                if persisted.outcome == "ok" {
+                    "info"
+                } else {
+                    "error"
+                },
+                serde_json::json!({
+                    "id": persisted.id,
+                    "ts_ms": persisted.ts_ms,
+                    "request_id": persisted.request_id,
+                    "route_alias": persisted.route_alias,
+                    "assignment_name": persisted.assignment_name,
+                    "recipe_id": persisted.recipe_id,
+                    "engine": persisted.engine,
+                    "slot_id": persisted.slot_id,
+                    "endpoint": persisted.endpoint,
+                    "stream": persisted.stream,
+                    "outcome": persisted.outcome,
+                    "http_status": persisted.http_status,
+                    "prompt_tokens": persisted.prompt_tokens,
+                    "completion_tokens": persisted.completion_tokens,
+                    "total_tokens": persisted.total_tokens,
+                    "tokens_source": persisted.tokens_source,
+                    "ttft_ms": persisted.ttft_ms,
+                    "duration_ms": persisted.duration_ms,
+                    "error_kind": persisted.error_kind,
+                }),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                endpoint = ctx.endpoint,
+                model = %strixd_core::redaction::redact_log_line(&ctx.model),
+                "failed to persist usage row (continuing without persistence)"
+            );
+        }
     }
 }
 

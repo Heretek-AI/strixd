@@ -213,6 +213,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/benchmarks",
             "/api/v1/benchmarks/{id}",
             "/api/v1/audit",
+            "/api/v1/usage",
             "/api/v1/lineups/export",
         ],
     },

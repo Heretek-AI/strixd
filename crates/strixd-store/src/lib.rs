@@ -269,6 +269,80 @@ pub struct UsageRecord {
     pub error_kind: Option<String>,
 }
 
+/// Window/filter for usage rollups (W2-05): every field optional;
+/// `None` means unbounded on that axis. `since_ms` is inclusive,
+/// `until_ms` exclusive (half-open windows compose cleanly).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageFilter {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub route_alias: Option<String>,
+    pub assignment_name: Option<String>,
+    pub engine: Option<String>,
+    pub outcome: Option<String>,
+}
+
+/// Aggregate rollup over one filtered window (W2-05). Token sums
+/// cover `upstream`-sourced rows only (SQL `SUM` skips NULLs);
+/// `upstream_count` / `unknown_count` split the window by token
+/// provenance so measured and unknown rows are never mixed
+/// silently. Averages are `None` when no row carried the metric.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRollup {
+    pub sample_count: i64,
+    pub ok_count: i64,
+    pub error_count: i64,
+    pub cancelled_count: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub upstream_count: i64,
+    pub unknown_count: i64,
+    pub avg_ttft_ms: Option<f64>,
+    pub avg_duration_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct UsageRollupRow {
+    sample_count: i64,
+    ok_count: i64,
+    error_count: i64,
+    cancelled_count: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    upstream_count: i64,
+    unknown_count: i64,
+    avg_ttft_ms: Option<f64>,
+    avg_duration_ms: Option<f64>,
+}
+
+/// One non-empty time bucket (W2-05). `bucket_start_ms` is the
+/// epoch-aligned window start; empty windows never appear.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageBucket {
+    pub bucket_start_ms: i64,
+    pub sample_count: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub upstream_count: i64,
+    pub unknown_count: i64,
+    pub avg_duration_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct UsageBucketRow {
+    bucket_start_ms: i64,
+    sample_count: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    upstream_count: i64,
+    unknown_count: i64,
+    avg_duration_ms: Option<f64>,
+}
+
 /// Default audit retention age bound at boot (S-12): rows older
 /// than this many days are pruned on `serve` startup. The CLI may
 /// override via `STRIXD_AUDIT_RETENTION_DAYS` (invalid values fall
@@ -2110,6 +2184,122 @@ impl Store {
         }
         Ok(deleted)
     }
+
+    /// Aggregate rollup over the filtered ledger window (W2-05):
+    /// every aggregate is `None`/zero-honest — `sample_count`
+    /// counts **all** rows in the window, token sums cover only
+    /// `upstream`-sourced rows (`NULL` counts excluded by SQL
+    /// `SUM` semantics), and the per-source split is reported so
+    /// callers can never silently mix measured and unknown rows.
+    pub async fn usage_rollup(&self, filter: &UsageFilter) -> Result<UsageRollup, StoreError> {
+        let row = sqlx::query_as::<_, UsageRollupRow>(
+            "SELECT COUNT(*) AS sample_count, \
+             COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count, \
+             COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0) AS error_count, \
+             COALESCE(SUM(CASE WHEN outcome = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_count, \
+             COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, \
+             COALESCE(SUM(completion_tokens), 0) AS completion_tokens, \
+             COALESCE(SUM(total_tokens), 0) AS total_tokens, \
+             COALESCE(SUM(CASE WHEN tokens_source = 'upstream' THEN 1 ELSE 0 END), 0) AS upstream_count, \
+             COALESCE(SUM(CASE WHEN tokens_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_count, \
+             AVG(ttft_ms) AS avg_ttft_ms, \
+             AVG(duration_ms) AS avg_duration_ms \
+             FROM usage_events \
+             WHERE (? IS NULL OR ts_ms >= ?) \
+             AND (? IS NULL OR ts_ms < ?) \
+             AND (? IS NULL OR route_alias = ?) \
+             AND (? IS NULL OR assignment_name = ?) \
+             AND (? IS NULL OR engine = ?) \
+             AND (? IS NULL OR outcome = ?)",
+        )
+        .bind(filter.since_ms)
+        .bind(filter.since_ms)
+        .bind(filter.until_ms)
+        .bind(filter.until_ms)
+        .bind(&filter.route_alias)
+        .bind(&filter.route_alias)
+        .bind(&filter.assignment_name)
+        .bind(&filter.assignment_name)
+        .bind(&filter.engine)
+        .bind(&filter.engine)
+        .bind(&filter.outcome)
+        .bind(&filter.outcome)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(UsageRollup {
+            sample_count: row.sample_count,
+            ok_count: row.ok_count,
+            error_count: row.error_count,
+            cancelled_count: row.cancelled_count,
+            prompt_tokens: row.prompt_tokens,
+            completion_tokens: row.completion_tokens,
+            total_tokens: row.total_tokens,
+            upstream_count: row.upstream_count,
+            unknown_count: row.unknown_count,
+            avg_ttft_ms: row.avg_ttft_ms,
+            avg_duration_ms: row.avg_duration_ms,
+        })
+    }
+
+    /// Time-bucketed rollups (W2-05): one row per non-empty fixed
+    /// window (`hour` = `3_600_000` ms, `day` = `86_400_000` ms,
+    /// aligned to the Unix epoch), oldest bucket first. Same
+    /// honesty rules as [`Self::usage_rollup`]. Empty buckets are
+    /// omitted — callers must not read absence as zero traffic.
+    pub async fn usage_buckets(
+        &self,
+        filter: &UsageFilter,
+        bucket_ms: i64,
+    ) -> Result<Vec<UsageBucket>, StoreError> {
+        let rows = sqlx::query_as::<_, UsageBucketRow>(
+            "SELECT (ts_ms / ?) * ? AS bucket_start_ms, \
+             COUNT(*) AS sample_count, \
+             COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, \
+             COALESCE(SUM(completion_tokens), 0) AS completion_tokens, \
+             COALESCE(SUM(total_tokens), 0) AS total_tokens, \
+             COALESCE(SUM(CASE WHEN tokens_source = 'upstream' THEN 1 ELSE 0 END), 0) AS upstream_count, \
+             COALESCE(SUM(CASE WHEN tokens_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_count, \
+             AVG(duration_ms) AS avg_duration_ms \
+             FROM usage_events \
+             WHERE (? IS NULL OR ts_ms >= ?) \
+             AND (? IS NULL OR ts_ms < ?) \
+             AND (? IS NULL OR route_alias = ?) \
+             AND (? IS NULL OR assignment_name = ?) \
+             AND (? IS NULL OR engine = ?) \
+             AND (? IS NULL OR outcome = ?) \
+             GROUP BY bucket_start_ms \
+             ORDER BY bucket_start_ms ASC",
+        )
+        .bind(bucket_ms)
+        .bind(bucket_ms)
+        .bind(filter.since_ms)
+        .bind(filter.since_ms)
+        .bind(filter.until_ms)
+        .bind(filter.until_ms)
+        .bind(&filter.route_alias)
+        .bind(&filter.route_alias)
+        .bind(&filter.assignment_name)
+        .bind(&filter.assignment_name)
+        .bind(&filter.engine)
+        .bind(&filter.engine)
+        .bind(&filter.outcome)
+        .bind(&filter.outcome)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| UsageBucket {
+                bucket_start_ms: row.bucket_start_ms,
+                sample_count: row.sample_count,
+                prompt_tokens: row.prompt_tokens,
+                completion_tokens: row.completion_tokens,
+                total_tokens: row.total_tokens,
+                upstream_count: row.upstream_count,
+                unknown_count: row.unknown_count,
+                avg_duration_ms: row.avg_duration_ms,
+            })
+            .collect())
+    }
 }
 
 /// Whether `url` names an in-memory `SQLite` database, decoding query
@@ -3343,6 +3533,107 @@ mod tests {
             store.prune_usage_events(0, 10).await.expect("prune noop"),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn usage_rollup_splits_provenance_and_filters() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let base = 1_700_000_000_000_i64;
+        let mut ok = sample_usage(base, "alpha");
+        ok.completion_tokens = Some(3);
+        store.insert_usage_event(&ok).await.expect("insert ok");
+        let mut unknown = sample_usage(base + 1_000, "alpha");
+        unknown.tokens_source = "unknown".to_string();
+        unknown.prompt_tokens = None;
+        unknown.completion_tokens = None;
+        unknown.total_tokens = None;
+        unknown.ttft_ms = None;
+        store
+            .insert_usage_event(&unknown)
+            .await
+            .expect("insert unknown");
+        let mut err = sample_usage(base + 2_000, "beta");
+        err.outcome = "error".to_string();
+        err.error_kind = Some("upstream_error".to_string());
+        err.prompt_tokens = None;
+        err.completion_tokens = None;
+        err.total_tokens = None;
+        err.tokens_source = "unknown".to_string();
+        store.insert_usage_event(&err).await.expect("insert error");
+
+        let all = store
+            .usage_rollup(&UsageFilter::default())
+            .await
+            .expect("rollup all");
+        assert_eq!(all.sample_count, 3);
+        assert_eq!(all.ok_count, 2);
+        assert_eq!(all.error_count, 1);
+        assert_eq!(all.cancelled_count, 0);
+        assert_eq!(all.upstream_count, 1);
+        assert_eq!(all.unknown_count, 2);
+        assert_eq!(all.prompt_tokens, 11);
+        assert_eq!(all.total_tokens, 14);
+        assert_eq!(all.avg_ttft_ms, Some(12.5));
+
+        let alpha = store
+            .usage_rollup(&UsageFilter {
+                route_alias: Some("alpha".to_string()),
+                ..UsageFilter::default()
+            })
+            .await
+            .expect("rollup route");
+        assert_eq!(alpha.sample_count, 2);
+        assert_eq!(alpha.upstream_count, 1);
+
+        let errors_only = store
+            .usage_rollup(&UsageFilter {
+                outcome: Some("error".to_string()),
+                ..UsageFilter::default()
+            })
+            .await
+            .expect("rollup outcome");
+        assert_eq!(errors_only.sample_count, 1);
+        assert_eq!(errors_only.total_tokens, 0);
+
+        let window = store
+            .usage_rollup(&UsageFilter {
+                since_ms: Some(base + 1_000),
+                until_ms: Some(base + 2_000),
+                ..UsageFilter::default()
+            })
+            .await
+            .expect("rollup window");
+        assert_eq!(window.sample_count, 1, "half-open [since, until)");
+    }
+
+    #[tokio::test]
+    async fn usage_buckets_group_by_epoch_aligned_window() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let hour = 3_600_000_i64;
+        let t0 = hour * 10;
+        for (offset, route) in [(0_i64, "alpha"), (1_000, "alpha"), (hour + 1_000, "beta")] {
+            store
+                .insert_usage_event(&sample_usage(t0 + offset, route))
+                .await
+                .expect("insert usage");
+        }
+        let buckets = store
+            .usage_buckets(&UsageFilter::default(), hour)
+            .await
+            .expect("buckets");
+        assert_eq!(buckets.len(), 2, "empty buckets are omitted");
+        assert_eq!(buckets[0].bucket_start_ms, t0);
+        assert_eq!(buckets[0].sample_count, 2);
+        assert_eq!(buckets[0].total_tokens, 28);
+        assert_eq!(buckets[0].upstream_count, 2);
+        assert_eq!(buckets[1].bucket_start_ms, t0 + hour);
+        assert_eq!(buckets[1].sample_count, 1);
+        let day_buckets = store
+            .usage_buckets(&UsageFilter::default(), 86_400_000)
+            .await
+            .expect("day buckets");
+        assert_eq!(day_buckets.len(), 1);
+        assert_eq!(day_buckets[0].sample_count, 3);
     }
 
     #[tokio::test]

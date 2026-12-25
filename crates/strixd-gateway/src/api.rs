@@ -133,6 +133,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
             get(get_benchmark).delete(delete_benchmark),
         )
         .route("/api/v1/audit", get(list_audit))
+        .route("/api/v1/usage", get(get_usage))
         .route("/api/v1/events", get(events_stream))
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{id}", delete(delete_key))
@@ -4474,6 +4475,124 @@ async fn list_audit(
         }
         Err(error) => store_failure(&error),
     }
+}
+
+/// Query parameters for `GET /api/v1/usage` (W2-05).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    since: Option<String>,
+    until: Option<String>,
+    route: Option<String>,
+    assignment: Option<String>,
+    engine: Option<String>,
+    outcome: Option<String>,
+    bucket: Option<String>,
+}
+
+/// Parses one epoch-millis bound (`since` inclusive / `until`
+/// exclusive); absent ⇒ unbounded.
+fn parse_usage_bound(raw: Option<&str>, field: &'static str) -> Result<Option<i64>, Response> {
+    match raw {
+        None => Ok(None),
+        Some(text) => match text.trim().parse::<i64>() {
+            Ok(value) if value >= 0 => Ok(Some(value)),
+            _ => Err(bad_request_field(
+                field,
+                &format!("{field} must be a non-negative integer (epoch milliseconds)"),
+            )),
+        },
+    }
+}
+
+/// `GET /api/v1/usage` (W2-05): aggregate rollup over the usage
+/// ledger plus optional epoch-aligned time buckets. Token sums
+/// cover upstream-reported rows only; every aggregate carries
+/// `sample_count` and the upstream/unknown split so measured
+/// and unknown rows are never mixed silently (S-71 guard).
+/// Classified `Management` (read-only) in
+/// [`crate::authz::ROUTE_CLASSES`].
+async fn get_usage(State(state): State<GatewayState>, Query(query): Query<UsageQuery>) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let since_ms = match parse_usage_bound(query.since.as_deref(), "since") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let until_ms = match parse_usage_bound(query.until.as_deref(), "until") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let (Some(since), Some(until)) = (since_ms, until_ms)
+        && until <= since
+    {
+        return bad_request_field("until", "until must be after since");
+    }
+    if let Some(outcome) = query.outcome.as_deref()
+        && !matches!(outcome, "ok" | "error" | "cancelled")
+    {
+        return bad_request_field("outcome", "outcome must be one of ok|error|cancelled");
+    }
+    let bucket_ms = match query.bucket.as_deref() {
+        None => None,
+        Some("hour") => Some(3_600_000_i64),
+        Some("day") => Some(86_400_000_i64),
+        Some(_) => {
+            return bad_request_field("bucket", "bucket must be one of hour|day");
+        }
+    };
+    let filter = strixd_store::UsageFilter {
+        since_ms,
+        until_ms,
+        route_alias: query.route.clone(),
+        assignment_name: query.assignment.clone(),
+        engine: query.engine.clone(),
+        outcome: query.outcome.clone(),
+    };
+    let rollup = match store.usage_rollup(&filter).await {
+        Ok(rollup) => rollup,
+        Err(error) => return store_failure(&error),
+    };
+    let mut body = json!({
+        "sample_count": rollup.sample_count,
+        "ok_count": rollup.ok_count,
+        "error_count": rollup.error_count,
+        "cancelled_count": rollup.cancelled_count,
+        "prompt_tokens": rollup.prompt_tokens,
+        "completion_tokens": rollup.completion_tokens,
+        "total_tokens": rollup.total_tokens,
+        "upstream_count": rollup.upstream_count,
+        "unknown_count": rollup.unknown_count,
+        "avg_ttft_ms": rollup.avg_ttft_ms,
+        "avg_duration_ms": rollup.avg_duration_ms,
+        "tokens_source": "upstream",
+    });
+    if let Some(bucket_ms) = bucket_ms {
+        let buckets = match store.usage_buckets(&filter, bucket_ms).await {
+            Ok(buckets) => buckets,
+            Err(error) => return store_failure(&error),
+        };
+        let values: Vec<Value> = buckets
+            .iter()
+            .map(|bucket| {
+                json!({
+                    "bucket_start_ms": bucket.bucket_start_ms,
+                    "sample_count": bucket.sample_count,
+                    "prompt_tokens": bucket.prompt_tokens,
+                    "completion_tokens": bucket.completion_tokens,
+                    "total_tokens": bucket.total_tokens,
+                    "upstream_count": bucket.upstream_count,
+                    "unknown_count": bucket.unknown_count,
+                    "avg_duration_ms": bucket.avg_duration_ms,
+                })
+            })
+            .collect();
+        body["buckets"] = Value::Array(values);
+        body["bucket_ms"] = json!(bucket_ms);
+    }
+    Json(body).into_response()
 }
 
 /// SPA fallback for unmatched routes: embedded assets under

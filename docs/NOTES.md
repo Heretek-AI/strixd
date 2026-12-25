@@ -5929,3 +5929,35 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   `crates/strixd-gateway/tests/usage.rs` end-to-end (non-stream
   known/unknown, upstream-503 error row, streamed SSE terminal
   usage, translated-Anthropic, unknown-model writes nothing).
+
+## W2-05 (#163) — usage query API + live events + prune (W2-04 follow-up)
+
+- `GET /api/v1/usage` (Management read, route-class table +
+  ratchet): half-open `[since, until)` window × `route` /
+  `assignment` / `engine` / `outcome` filters × optional
+  `bucket=hour|day`. Response carries `sample_count` and the
+  ok/error/cancelled split, token sums over **upstream-reported
+  rows only**, `upstream_count`/`unknown_count` provenance
+  split, and nullable averages; `tokens_source: "upstream"`
+  labels the sums. Field errors ride the standard envelope
+  (`since`/`until`/`outcome`/`bucket` validated; `until <= since`
+  rejected). Store-side `usage_rollup` / `usage_buckets` in
+  `strixd-store` (epoch-aligned buckets, empty buckets omitted).
+- Live events: `record_usage` now publishes the persisted row
+  on the S-41 bus as kind `usage` (severity info/error by
+  outcome) — typed events ride `data:` with a `type` field per
+  the existing bus contract; subscribe via
+  `/api/v1/events?type=usage`. Publish happens only after a
+  successful insert (persisted row, never in-memory fiction).
+- CLI: `strixd usage [--route] [--assignment] [--outcome]
+  [--bucket hour|day] [--json]` against a running gateway;
+  human summary always shows the provenance split. The CLI
+  dispatch was split (`run_command` / `run_client_command` /
+  `run_usage_command`) to stay under the line budget.
+- Web contract (S-50 trio): `getUsage` client fn with closed
+  `ApiKind` dispatch + `UsageRollup`/`UsageBucket`/`UsageQuery`
+  interfaces, `shapes.json` fixture, `CONTRACTS.md` row — the
+  shapes audit (router ↔ contracts ↔ client fns ↔ shapes) is
+  green. New `web/src/api/usage.test.ts` covers URL building.
+- Boot prune landed with W2-04 (`prune_usage_at_boot`, env
+  knobs `STRIXD_USAGE_RETENTION_DAYS` / `STRIXD_USAGE_MAX_ROWS`).
