@@ -27,6 +27,7 @@ import { EmptyState } from "../ui/EmptyState";
 import { Progress } from "../ui/Progress";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
 import { QueryError } from "./QueryError";
+import { UsagePanel } from "./UsagePanel";
 
 export function formatMemoryGiB(bytes: number): string {
   const gib = bytes / (1024 * 1024 * 1024);
@@ -598,6 +599,8 @@ export function DashboardView() {
           onRetry={() => slotsQuery.refetch()}
         />
       </div>
+
+      <UsagePanel />
 
       <h3 className="mt-8 text-lg font-medium">Slots</h3>
       {slotsQuery.isPending ? (
