@@ -5887,3 +5887,45 @@ rendering and the logs-link parameter.
 No other S-77+ issues: `3962b63` folds into W2-09 as acceptance
 criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
 `85d44ed`, `6b7a3d9`, `0657c12` are memory/runs-domain N/A for strixd.
+
+## W2-04 (#162) — usage ledger: schema + per-request recording
+
+- Migration `0008_usage_events.sql`: append-only `usage_events`
+  (INTEGER AUTOINCREMENT id, audit precedent) — `ts_ms`,
+  `request_id`, route/assignment/recipe/engine/slot attribution,
+  closed `endpoint` (`chat-completions`|`messages`|`responses`),
+  `stream`, classified `outcome` (`ok`|`error`|`cancelled`),
+  `http_status`, nullable token counts + `tokens_source`
+  (`upstream`|`unknown`), `ttft_ms`, `duration_ms`, closed
+  `error_kind`. No prompt/completion text columns exist.
+  `schema_version()` bumped 7→8 with its tracking test.
+- Recording lives in new `crates/strixd-gateway/src/usage.rs`:
+  `UsageContext::resolve` captures attribution at dispatch
+  (route via alias or Assignment-name resolution; recipe via the
+  live-slot snapshot joined on `slot_id_for_assignment`), and an
+  SSE `UsageTap` extracts only upstream-reported `usage` blocks
+  (OpenAI terminal chunk incl. cross-chunk-boundary lines;
+  Anthropic `message_start` input + `message_delta` output;
+  Responses `response.completed` nested usage). Missing usage
+  records `unknown` with NULL counts — never 0, never a
+  chars/4 estimate (the S-71 anti-pattern guard). Buffering is
+  bounded (64KiB line cap degrades to `unknown`).
+- Wiring: `OutcomeRecorder` gained an optional `UsageCapture`
+  (state clone + context + request id + HTTP status). Streams
+  record from the `GuardedStream` end/drop hook (exactly once,
+  detached task); non-stream OpenAI bodies are buffered in
+  `proxy_to_upstream_guarded` for whole-document extraction;
+  Anthropic non-stream chunks parse directly. Pre-dispatch
+  rejections (unknown model, shed before send) write no row.
+  Failures to persist warn and never fail a completed response.
+- Store: `insert_usage_event` (RETURNING), `list_usage_events`
+  (since + route filters), `count_usage_events`,
+  `prune_usage_events` (age-then-size, audit contract);
+  defaults 90d / 500k rows; CLI boot prune via
+  `STRIXD_USAGE_RETENTION_DAYS` / `STRIXD_USAGE_MAX_ROWS`
+  (`prune_usage_at_boot`, called next to the audit prune).
+- Tests: usage tap unit tests (cross-boundary terminal chunk,
+  Anthropic start+delta), store round-trip/prune tests, and
+  `crates/strixd-gateway/tests/usage.rs` end-to-end (non-stream
+  known/unknown, upstream-503 error row, streamed SSE terminal
+  usage, translated-Anthropic, unknown-model writes nothing).

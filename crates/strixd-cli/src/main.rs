@@ -1118,6 +1118,12 @@ const AUDIT_RETENTION_DAYS_ENV: &str = "STRIXD_AUDIT_RETENTION_DAYS";
 /// Audit retention size bound env knob (S-12; rows).
 const AUDIT_MAX_ROWS_ENV: &str = "STRIXD_AUDIT_MAX_ROWS";
 
+/// Usage-ledger retention age bound env knob (W2-04; days).
+const USAGE_RETENTION_DAYS_ENV: &str = "STRIXD_USAGE_RETENTION_DAYS";
+
+/// Usage-ledger retention size bound env knob (W2-04; rows).
+const USAGE_MAX_ROWS_ENV: &str = "STRIXD_USAGE_MAX_ROWS";
+
 /// Parses one positive audit-retention value. Retention is not
 /// security-critical (unlike the fail-loud `Origin` allowlist), so
 /// an absent/invalid/non-positive value falls back to `default`
@@ -1155,6 +1161,22 @@ fn audit_retention_from_env() -> (i64, i64) {
     (days, max_rows)
 }
 
+/// Effective (`retention_days`, `max_rows`) for the boot
+/// usage-ledger prune (W2-04), from the environment over the
+/// store defaults ([`strixd_store::DEFAULT_USAGE_RETENTION_DAYS`]
+/// / [`strixd_store::DEFAULT_USAGE_MAX_ROWS`]).
+fn usage_retention_from_env() -> (i64, i64) {
+    let days = parse_retention_value(
+        std::env::var(USAGE_RETENTION_DAYS_ENV).ok().as_deref(),
+        strixd_store::DEFAULT_USAGE_RETENTION_DAYS,
+    );
+    let max_rows = parse_retention_value(
+        std::env::var(USAGE_MAX_ROWS_ENV).ok().as_deref(),
+        strixd_store::DEFAULT_USAGE_MAX_ROWS,
+    );
+    (days, max_rows)
+}
+
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1180,6 +1202,25 @@ async fn prune_audit_at_boot(store: &Store) {
         }
         Err(error) => {
             warn!(error = %error, "audit retention prune failed at boot; continuing to serve");
+        }
+    }
+}
+
+/// Boot retention prune for the usage ledger (W2-04): same
+/// contract as the audit prune above.
+async fn prune_usage_at_boot(store: &Store) {
+    let (retention_days, max_rows) = usage_retention_from_env();
+    let cutoff_ms = now_unix_ms().saturating_sub(retention_days.saturating_mul(86_400_000));
+    match store.prune_usage_events(cutoff_ms, max_rows).await {
+        Ok(0) => {}
+        Ok(pruned) => {
+            info!(
+                pruned,
+                retention_days, max_rows, "pruned usage rows at boot (W2-04 retention)"
+            );
+        }
+        Err(error) => {
+            warn!(error = %error, "usage retention prune failed at boot; continuing to serve");
         }
     }
 }
@@ -1235,6 +1276,7 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     })?;
     reconcile_stale_slots_at_boot(&store).await;
     prune_audit_at_boot(&store).await;
+    prune_usage_at_boot(&store).await;
     // S-25 boot backfill: legacy route rows become Assignments
     // before routes load. A failure refuses to serve (anyhow) —
     // a half-migrated route set must not serve silently.

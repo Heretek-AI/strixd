@@ -179,24 +179,51 @@ pub(crate) async fn handle_messages(
             return admission_shed(&target.slot_id);
         }
     }
+    // Attribution resolved BEFORE the upstream await (review):
+    // a lineup remap mid-flight must not re-attribute this row.
+    let usage_ctx = crate::usage::UsageContext::resolve(
+        &state,
+        &target,
+        &model,
+        crate::usage::ENDPOINT_MESSAGES,
+        stream,
+    )
+    .await;
+    let request_id = headers
+        .get(axum::http::header::HeaderName::from_static("x-request-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let original_cell = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::usage::ExtractedUsage::default(),
+    ));
+    let mut recorder = crate::OutcomeRecorder::new(
+        std::sync::Arc::clone(&state.backend),
+        model.clone(),
+        dispatch_started,
+    );
+    recorder.usage = Some(crate::UsageCapture {
+        state: state.clone(),
+        ctx: usage_ctx,
+        request_id,
+        http_status: None,
+        stream,
+        // Translated wire figures are zero-filled for absent
+        // fields (review): they must never mark ledger presence —
+        // only the pre-translation originals in original_cell do.
+        tap: if strixd_runtime::supports_native_anthropic(target.engine) {
+            crate::usage::UsageTap::default()
+        } else {
+            crate::usage::UsageTap::translated_tap()
+        },
+        saw_item: false,
+        original_cell: std::sync::Arc::clone(&original_cell),
+    });
     let mut response = if strixd_runtime::supports_native_anthropic(target.engine) {
         proxy_native(&state, &target, body, stream, &headers).await
     } else {
-        proxy_translated(&state, &target, &headers, &parsed, stream).await
+        proxy_translated(&state, &target, &headers, &parsed, stream, &original_cell).await
     };
-    crate::attach_guard_to_response(
-        &mut response,
-        guard,
-        admission_permit,
-        crate::OutcomeRecorder {
-            backend: std::sync::Arc::clone(&state.backend),
-            model: model.clone(),
-            started: dispatch_started,
-            first_content_at: None,
-            saw_error: false,
-            done: false,
-        },
-    );
+    crate::attach_guard_to_response(&mut response, guard, admission_permit, recorder);
     response
 }
 
@@ -297,6 +324,7 @@ async fn proxy_translated(
     headers: &HeaderMap,
     request: &Value,
     stream: bool,
+    original_cell: &std::sync::Arc<std::sync::Mutex<crate::usage::ExtractedUsage>>,
 ) -> Response {
     let translated = anthropic_request_to_openai(request);
     let raw = Bytes::from(serde_json::to_vec(&translated).unwrap_or_default());
@@ -325,6 +353,7 @@ async fn proxy_translated(
             input_done: false,
             translator_done: false,
             errored: false,
+            original_cell: std::sync::Arc::clone(original_cell),
         };
         let translated_stream =
             futures_util::stream::unfold(
@@ -357,6 +386,12 @@ async fn proxy_translated(
     match response.bytes().await {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(openai) => {
+                // Capture the ORIGINAL upstream counts before
+                // translation zero-fills absent fields (review):
+                // the ledger records only what upstream reported.
+                if let Ok(mut cell) = original_cell.lock() {
+                    *cell = crate::usage::extract_openai_usage(&openai);
+                }
                 let anthropic = openai_response_to_anthropic(&openai);
                 let mut builder = Response::builder().status(status);
                 if let Some(map) = builder.headers_mut() {
@@ -389,6 +424,10 @@ struct StreamTranslateState {
     input_done: bool,
     translator_done: bool,
     errored: bool,
+    /// Pre-translation upstream usage cell (review fix): filled
+    /// from `translator.usage_presence()` when translation
+    /// finishes, so the ledger never records zero-fills.
+    original_cell: std::sync::Arc<std::sync::Mutex<crate::usage::ExtractedUsage>>,
 }
 
 fn events_for_line(state: &mut StreamTranslateState, line: &[u8]) -> Vec<String> {
@@ -400,10 +439,26 @@ fn events_for_line(state: &mut StreamTranslateState, line: &[u8]) -> Vec<String>
     let payload = trimmed.strip_prefix("data:").map_or(trimmed, str::trim);
     if payload == "[DONE]" {
         state.translator_done = true;
+        if let Ok(mut cell) = state.original_cell.lock() {
+            *cell = state.translator.usage_presence();
+        }
         return state.translator.finish();
     }
     match serde_json::from_str::<Value>(payload) {
-        Ok(value) => state.translator.push_openai_chunk(&value),
+        Ok(value) => {
+            let events = state.translator.push_openai_chunk(&value);
+            // Publish originally-reported usage after EVERY chunk
+            // (review fix): counts reported before a later error
+            // or disconnect must survive in the ledger, not only
+            // counts known at [DONE]/EOF. Presence-only snapshot:
+            // zero-filled absent fields stay excluded.
+            if value.get("usage").is_some_and(Value::is_object)
+                && let Ok(mut cell) = state.original_cell.lock()
+            {
+                *cell = state.translator.usage_presence();
+            }
+            events
+        }
         Err(error) if trimmed.starts_with("data:") => {
             state.translator.push_openai_chunk(&json!({"error": {
                 "type": "api_error",
@@ -471,6 +526,12 @@ async fn pull_translated(
                 return None;
             }
             state.translator_done = true;
+            // Record originally-reported usage presence before
+            // finishing (review fix): the emitted message_delta
+            // zero-fills absent counts for the client wire.
+            if let Ok(mut cell) = state.original_cell.lock() {
+                *cell = state.translator.usage_presence();
+            }
             let events = state.translator.finish();
             if events.is_empty() {
                 return None;
@@ -973,6 +1034,12 @@ pub struct AnthropicStreamTranslator {
     stop_reason: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
+    /// Whether the upstream actually reported each count (W2-04
+    /// ledger provenance): translation zero-fills absent counts
+    /// for the client wire, but the ledger must record `unknown`
+    /// for fields the upstream never sent.
+    saw_prompt_tokens: bool,
+    saw_completion_tokens: bool,
     next_block_index: usize,
     open_block: Option<OpenBlock>,
     tools: HashMap<usize, ToolState>,
@@ -996,6 +1063,8 @@ impl AnthropicStreamTranslator {
             stop_reason: None,
             input_tokens: 0,
             output_tokens: 0,
+            saw_prompt_tokens: false,
+            saw_completion_tokens: false,
             next_block_index: 0,
             open_block: None,
             tools: HashMap::new(),
@@ -1347,9 +1416,11 @@ impl AnthropicStreamTranslator {
         if let Some(usage) = chunk.get("usage") {
             if let Some(value) = usage.get("prompt_tokens").and_then(Value::as_u64) {
                 self.input_tokens = value;
+                self.saw_prompt_tokens = true;
             }
             if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
                 self.output_tokens = value;
+                self.saw_completion_tokens = true;
             }
         }
         self.emit_message_start(&mut events);
@@ -1378,6 +1449,31 @@ impl AnthropicStreamTranslator {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.phase == Phase::Finished
+    }
+
+    /// Upstream-reported usage presence (W2-04 ledger): which of
+    /// `prompt_tokens` / `completion_tokens` any chunk actually
+    /// carried. The emitted wire always zero-fills absent counts;
+    /// the ledger must not (unknown ≠ 0).
+    #[must_use]
+    pub(crate) fn usage_presence(&self) -> crate::usage::ExtractedUsage {
+        crate::usage::ExtractedUsage {
+            prompt_tokens: self
+                .saw_prompt_tokens
+                .then(|| i64::try_from(self.input_tokens).ok())
+                .flatten(),
+            completion_tokens: self
+                .saw_completion_tokens
+                .then(|| i64::try_from(self.output_tokens).ok())
+                .flatten(),
+            total_tokens: match (self.saw_prompt_tokens, self.saw_completion_tokens) {
+                (true, true) => self
+                    .input_tokens
+                    .checked_add(self.output_tokens)
+                    .and_then(|total| i64::try_from(total).ok()),
+                _ => None,
+            },
+        }
     }
 
     fn error_events(&mut self, error: &Value) -> Vec<String> {
