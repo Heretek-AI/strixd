@@ -4826,7 +4826,9 @@ impl OutcomeRecorder {
         };
         let saw_error = self.saw_error || capture.tap.saw_error_event;
         let outcome = if saw_error {
-            usage::UsageOutcome::Error("stream_error")
+            // Documented taxonomy only (review fix): application
+            // SSE errors are upstream errors, not "stream_error".
+            usage::UsageOutcome::Error("upstream_error")
         } else if !completed {
             usage::UsageOutcome::Cancelled
         } else {

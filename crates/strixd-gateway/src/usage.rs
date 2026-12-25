@@ -433,6 +433,12 @@ impl UsageTap {
         if self.extracted.prompt_tokens.is_none() {
             self.extracted.prompt_tokens = other.prompt_tokens;
         }
+        // Native `message_start` input is genuine wire presence
+        // (review fix): without this mark `effective()` discards
+        // the count. Translated taps never mark (zero-fills).
+        if !self.translated && other.prompt_tokens.is_some() {
+            self.present_prompt = true;
+        }
     }
 }
 
@@ -622,6 +628,40 @@ mod tests {
         assert_eq!(tap.extracted.prompt_tokens, Some(7));
         assert_eq!(tap.extracted.completion_tokens, Some(2));
         assert_eq!(tap.extracted.total_tokens, Some(9));
+    }
+
+    #[test]
+    fn effective_retains_native_message_start_input() {
+        // Review fix (PR #174 round 2): native message_start
+        // input must survive presence filtering in effective() —
+        // (42, 6, 48), not (NULL, 6, NULL).
+        let mut tap = UsageTap::default();
+        tap.note_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42,\"output_tokens\":0}}}\n\n",
+        );
+        tap.note_chunk(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n",
+        );
+        let effective = tap.effective();
+        assert_eq!(effective.prompt_tokens, Some(42));
+        assert_eq!(effective.completion_tokens, Some(6));
+        assert_eq!(effective.total_tokens, Some(48));
+    }
+
+    #[test]
+    fn effective_excludes_translated_zero_fills() {
+        // Translated wire merges never mark presence: zero-filled
+        // fields stay unknown in effective() until originals land.
+        let mut tap = UsageTap::translated_tap();
+        tap.note_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+        );
+        tap.note_chunk(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}\n\n",
+        );
+        let effective = tap.effective();
+        assert_eq!(effective.prompt_tokens, None);
+        assert_eq!(effective.completion_tokens, None);
     }
 
     #[test]

@@ -445,7 +445,20 @@ fn events_for_line(state: &mut StreamTranslateState, line: &[u8]) -> Vec<String>
         return state.translator.finish();
     }
     match serde_json::from_str::<Value>(payload) {
-        Ok(value) => state.translator.push_openai_chunk(&value),
+        Ok(value) => {
+            let events = state.translator.push_openai_chunk(&value);
+            // Publish originally-reported usage after EVERY chunk
+            // (review fix): counts reported before a later error
+            // or disconnect must survive in the ledger, not only
+            // counts known at [DONE]/EOF. Presence-only snapshot:
+            // zero-filled absent fields stay excluded.
+            if value.get("usage").is_some_and(Value::is_object)
+                && let Ok(mut cell) = state.original_cell.lock()
+            {
+                *cell = state.translator.usage_presence();
+            }
+            events
+        }
         Err(error) if trimmed.starts_with("data:") => {
             state.translator.push_openai_chunk(&json!({"error": {
                 "type": "api_error",
@@ -1454,7 +1467,10 @@ impl AnthropicStreamTranslator {
                 .then(|| i64::try_from(self.output_tokens).ok())
                 .flatten(),
             total_tokens: match (self.saw_prompt_tokens, self.saw_completion_tokens) {
-                (true, true) => (self.input_tokens + self.output_tokens).try_into().ok(),
+                (true, true) => self
+                    .input_tokens
+                    .checked_add(self.output_tokens)
+                    .and_then(|total| i64::try_from(total).ok()),
                 _ => None,
             },
         }
