@@ -87,6 +87,16 @@ EXTERNAL_ADR_REFS: dict[tuple[str, str], str] = {
     ): "Hal0 ADR-0029 cited as external evidence (Hal0 ownership "
     "split) in the S-07 notes entry; not a strixd ADR.",
     (
+        "ADR-0057",
+        "docs/U-1-SCOPE-MEMO.md",
+    ): "Hal0 ADR-0057 cited as external evidence (xdna runner "
+    "explicit-only/opt-in decision) in the U-1 memo; not a strixd ADR.",
+    (
+        "ADR-0059",
+        "docs/U-1-SCOPE-MEMO.md",
+    ): "Hal0 ADR-0059 cited as external evidence (per-op xdna "
+    "vs FLM trichotomy) in the U-1 memo; not a strixd ADR.",
+    (
         "ADR-0071",
         "docs/NOTES.md",
     ): "Hal0 ADR-0071 cited as external evidence (built-in "
