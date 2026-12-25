@@ -6456,3 +6456,31 @@ install from the signed repo (`strixd_0.2.1_amd64.deb`),
 - Verified against the actual W2-11 rehearsal fixture:
   `check-gate-report.py hw-smoke-stub.json --require ...`
   → `gate report OK`, exit 0 (previously exit 1 on schema).
+
+## W4-02 (#82) — passive tri-state NPU readiness in doctor (S-66 NPU half)
+
+Owner decision U-1 = (a2) explicit-only NPU via Gufo, fixture-first
+with a hard hardware gate. This slice is the sysfs readout only:
+no load path, no supported claim.
+
+- `NpuReadiness { accel_present, vpu_module_loaded,
+  firmware_present, iommu_cmdline_hint, memlock_generous }` —
+  each `Option<bool>`: `Some` only when the watched path was
+  observable (`/dev/accel/accel*` naming, `/sys/module/amd-vpu`,
+  firmware entry under `/sys/class/accel/*/device/firmware`,
+  kernel cmdline hints, memlock from `/proc/self/limits` —
+  soft limit, `unlimited` → `u64::MAX`; pure parser
+  `parse_memlock_bytes` for fixtures). Unreadable inputs read
+  `None` (unknown), never fabricated false/healthy. No driver
+  calls; presence is never validity.
+- Doctor gains `npu_readiness` (frozen id list updated in both
+  the sysfs snapshot test and the gateway API test): always
+  informational `Pass`/`ok`, Medium confidence, detail
+  `NPU passive readout (presence only, not validated): accel=…;
+  amd-vpu module=…; firmware=…; iommu cmdline=…; memlock=…`.
+  An absent/unknown NPU never fails host readiness (explicit-only
+  opt-in). `doctor()` probes the real limits file;
+  `doctor_with_memlock` is the test seam.
+- Live GPU-less evidence (dev host): `accel=no; amd-vpu
+  module=no; firmware=unknown; iommu cmdline=no; memlock=yes`.
+- Multi-GPU enumeration stays deferred per (a2); S-61 untouched.

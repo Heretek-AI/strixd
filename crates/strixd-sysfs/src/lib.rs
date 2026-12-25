@@ -1500,6 +1500,126 @@ fn check_render_node_char_device(dev_root: &Path) -> DoctorCheck {
 /// `/proc/self/status`), so `doctor()`'s signature is unchanged.
 /// Informational only: `Pass` when a nonempty string reads,
 /// `Warn` (never `Fail`) when it does not.
+/// Passive tri-state NPU readiness facts (W4-02, S-66): each
+/// fact is `Some(true)`/`Some(false)` only when the watched path
+/// was actually observable this run, else `None` (unknown).
+/// Presence is never validity — the driver may load and yet no
+/// NPU may ever compute; this readout claims nothing beyond
+/// what the paths showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpuReadiness {
+    /// `/dev/accel/accel*` char device exists (amdxdna node).
+    pub accel_present: Option<bool>,
+    /// `amd-vpu` module loaded (`/sys/module/amd-vpu` present).
+    pub vpu_module_loaded: Option<bool>,
+    /// Firmware entry exists under the accel device's `firmware`
+    /// sysfs dir (either device dir).
+    pub firmware_present: Option<bool>,
+    /// Kernel cmdline mentions `amdgpu`/`amd-vpu` IOMMU handling
+    /// (`amdgpu.sg_display`/`amd_iommu`); `None` when cmdline is
+    /// unreadable.
+    pub iommu_cmdline_hint: Option<bool>,
+    /// Effective memlock/unlocked core ulimit is generous
+    /// (`ulimit -l` >= 8 MiB); `None` when unknown.
+    pub memlock_generous: Option<bool>,
+}
+
+/// Passive NPU readiness probe (W4-02): pure path reads under the
+/// injected roots, no driver calls. Unknown stays `None` —
+/// never fabricated as false, never as healthy.
+#[must_use]
+pub fn npu_readiness(
+    sys_root: &Path,
+    dev_root: &Path,
+    proc_root: &Path,
+    memlock_bytes: Option<u64>,
+) -> NpuReadiness {
+    let accel_dir = dev_root.join("accel");
+    let accel_present = match accel_dir.read_dir() {
+        Ok(mut entries) => Some(entries.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("accel"))
+        })),
+        Err(_) => Some(false),
+    };
+    let vpu_module_loaded = Some(sys_root.join("module").join("amd-vpu").exists());
+    let firmware_present = sys_root
+        .join("class")
+        .join("accel")
+        .read_dir()
+        .ok()
+        .and_then(|mut entries| {
+            entries.find_map(|entry| {
+                let dir = entry.ok()?.path();
+                let firmware_dir = dir.join("device").join("firmware");
+                let fw = firmware_dir
+                    .read_dir()
+                    .is_ok_and(|mut it| it.next().is_some());
+                Some(fw)
+            })
+        });
+    let cmdline = fs::read_to_string(proc_root.join("cmdline")).ok();
+    let iommu_cmdline_hint = cmdline.as_ref().map(|content| {
+        content.contains("amd_iommu") || content.contains("amdgpu") || content.contains("amd-vpu")
+    });
+    let memlock_generous = memlock_bytes.map(|bytes| bytes >= 8 * 1024 * 1024);
+    NpuReadiness {
+        accel_present,
+        vpu_module_loaded,
+        firmware_present,
+        iommu_cmdline_hint,
+        memlock_generous,
+    }
+}
+
+fn describe_npu_readiness(readiness: NpuReadiness) -> String {
+    let fact = |name: &str, value: Option<bool>| match value {
+        Some(true) => format!("{name}=yes"),
+        Some(false) => format!("{name}=no"),
+        None => format!("{name}=unknown"),
+    };
+    format!(
+        "NPU passive readout (presence only, not validated): {}",
+        [
+            fact("accel", readiness.accel_present),
+            fact("amd-vpu module", readiness.vpu_module_loaded),
+            fact("firmware", readiness.firmware_present),
+            fact("iommu cmdline", readiness.iommu_cmdline_hint),
+            fact("memlock", readiness.memlock_generous),
+        ]
+        .join("; ")
+    )
+}
+
+fn check_npu_readiness(
+    sys_root: &Path,
+    dev_root: &Path,
+    proc_status: &Path,
+    memlock_bytes: Option<u64>,
+) -> DoctorCheck {
+    let proc_root = proc_status
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| proc_status.to_path_buf(), Path::to_path_buf);
+    let readiness = npu_readiness(sys_root, dev_root, &proc_root, memlock_bytes);
+    // Informational always: NPU is explicit-only opt-in (U-1 a2),
+    // never required for GPU loads, so even a fully negative or
+    // unknown readout is `Pass` with the facts in the detail —
+    // absence of an NPU must never fail host readiness.
+    let mut evidence = vec![describe_npu_readiness(readiness)];
+    evidence.push(format!(
+        "{} (accel dir probed)",
+        dev_root.join("accel").display()
+    ));
+    diagnosed(
+        "npu_readiness",
+        DoctorStatus::Pass,
+        DoctorConfidence::Medium,
+        describe_npu_readiness(readiness),
+        evidence,
+        Vec::new(),
+    )
+}
+
 fn check_kernel_string(proc_status: &Path) -> DoctorCheck {
     let proc_root = proc_status
         .parent()
@@ -1825,6 +1945,33 @@ pub fn doctor(
     path_dirs: &[PathBuf],
     nvme_tier_dir: Option<&Path>,
 ) -> DoctorReport {
+    doctor_with_memlock(
+        sys_root,
+        dev_root,
+        opt_root,
+        proc_status,
+        group_path,
+        path_dirs,
+        nvme_tier_dir,
+        current_memlock_bytes(),
+    )
+}
+
+/// [`doctor`] with an explicit memlock observation for tests:
+/// the NPU readiness fact reads the supplied value instead of
+/// probing the process rlimit.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn doctor_with_memlock(
+    sys_root: &Path,
+    dev_root: &Path,
+    opt_root: &Path,
+    proc_status: &Path,
+    group_path: &Path,
+    path_dirs: &[PathBuf],
+    nvme_tier_dir: Option<&Path>,
+    memlock_bytes: Option<u64>,
+) -> DoctorReport {
     let amd_card_path = discover_amd_card(sys_root);
     let amd_card = amd_card_path.as_ref().and_then(|path| {
         path.file_name()
@@ -1880,6 +2027,7 @@ pub fn doctor(
         ),
         check_container_runtime(path_dirs),
         check_o_direct(nvme_tier_dir),
+        check_npu_readiness(sys_root, dev_root, proc_status, memlock_bytes),
     ];
     let ok = checks
         .iter()
@@ -1889,6 +2037,32 @@ pub fn doctor(
         ok,
         amd_card,
     }
+}
+
+/// Effective memlock rlimit in bytes, read from
+/// `/proc/self/limits` (this crate forbids unsafe code, so no
+/// `getrlimit` FFI). `None` when the file or the `Max locked
+/// memory` line is unobservable — the NPU fact then reads
+/// unknown rather than guessing. `unlimited` maps to `u64::MAX`.
+fn current_memlock_bytes() -> Option<u64> {
+    parse_memlock_bytes(&fs::read_to_string("/proc/self/limits").ok()?)
+}
+
+/// Parses the `Max locked memory` soft limit from `/proc` limits
+/// text. Pure for fixture tests.
+fn parse_memlock_bytes(limits: &str) -> Option<u64> {
+    for line in limits.lines() {
+        if let Some(rest) = line.strip_prefix("Max locked memory") {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // Format: "Max locked memory <soft> <hard> bytes"
+            let soft = fields.first()?;
+            if *soft == "unlimited" {
+                return Some(u64::MAX);
+            }
+            return soft.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 /// One exact command in a [`SetupPlan`]: an argv array (never a shell
@@ -2217,7 +2391,7 @@ mod tests {
         let report = run_doctor(&fixture);
         assert_eq!(report.amd_card.as_deref(), Some("card1"));
         assert!(report.ok, "checks: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 11);
+        assert_eq!(report.checks.len(), 12);
         for entry in &report.checks {
             assert_eq!(
                 entry.status,
@@ -2265,6 +2439,7 @@ mod tests {
                 "rocm_current",
                 "container_runtime",
                 "o_direct_nvme_tier_dir",
+                "npu_readiness",
             ]
         );
         // CLI-appended checks (config, schema_version,
@@ -2294,9 +2469,16 @@ mod tests {
                     .is_some_and(|detail| detail == entry.detail)
             );
         }
-        // Every pass-fixture observation was direct this run.
+        // Every pass-fixture observation was direct this run,
+        // except npu_readiness: passive path probes (presence
+        // only, never validated) honestly claim Medium.
         for entry in &report.checks {
-            assert_eq!(entry.confidence, DoctorConfidence::High, "{}", entry.name);
+            let expected = if entry.id == "npu_readiness" {
+                DoctorConfidence::Medium
+            } else {
+                DoctorConfidence::High
+            };
+            assert_eq!(entry.confidence, expected, "{}", entry.name);
         }
     }
 
@@ -2433,6 +2615,89 @@ mod tests {
             );
         }
         assert!(!report.ok, "a Fail must fail the report");
+    }
+
+    #[test]
+    fn npu_readiness_tri_state_facts() {
+        // W4-02: passive facts — present trees read Some(true),
+        // absent observables read Some(false), unreadable ones
+        // (cmdline) read None (unknown), never fabricated.
+        let root = TestRoot::new("npu-ready");
+        root.write("dev/accel/accel0", "");
+        root.mkdir("sys/module/amd-vpu");
+        root.write("sys/class/accel/accel0/device/firmware/vpu.bin", "fw");
+        root.write(
+            "proc/cmdline",
+            "quiet amd_iommu=on amdgpu.ppfeaturemask=0x1\n",
+        );
+        let readiness = npu_readiness(
+            &root.path.join("sys"),
+            &root.path.join("dev"),
+            &root.path.join("proc"),
+            Some(16 * 1024 * 1024),
+        );
+        assert_eq!(readiness.accel_present, Some(true));
+        assert_eq!(readiness.vpu_module_loaded, Some(true));
+        assert_eq!(readiness.firmware_present, Some(true));
+        assert_eq!(readiness.iommu_cmdline_hint, Some(true));
+        assert_eq!(readiness.memlock_generous, Some(true));
+
+        let empty = TestRoot::new("npu-empty");
+        let absent = npu_readiness(
+            &empty.path.join("sys"),
+            &empty.path.join("dev"),
+            &empty.path.join("proc"),
+            None,
+        );
+        assert_eq!(absent.accel_present, Some(false));
+        assert_eq!(absent.vpu_module_loaded, Some(false));
+        assert_eq!(absent.firmware_present, None);
+        assert_eq!(absent.iommu_cmdline_hint, None);
+        assert_eq!(absent.memlock_generous, None);
+    }
+
+    #[test]
+    fn npu_readiness_check_is_informational_and_never_fails_doctor() {
+        // Absence/unknown NPU facts are Pass (informational):
+        // NPU is explicit-only opt-in, never required for loads.
+        let fixture = pass_fixture();
+        let report = doctor_with_memlock(
+            &fixture.sys,
+            &fixture.dev,
+            &fixture.opt,
+            &fixture.root.path.join("proc/self/status"),
+            &fixture.root.path.join("etc/group"),
+            std::slice::from_ref(&fixture.bin),
+            Some(&fixture.nvme),
+            Some(2 * 1024 * 1024),
+        );
+        let check = check_named(&report, "npu_readiness");
+        assert_eq!(check.status, DoctorStatus::Pass);
+        assert_eq!(check.severity, DoctorSeverity::Ok);
+        assert!(check.detail.contains("presence only, not validated"));
+        assert!(check.detail.contains("accel=no"));
+        assert!(check.detail.contains("memlock=no"));
+        assert!(
+            check.detail.contains("iommu cmdline=yes")
+                || check.detail.contains("iommu cmdline=unknown")
+        );
+        assert!(report.ok, "informational check must not fail doctor");
+    }
+
+    #[test]
+    fn parse_memlock_bytes_reads_soft_limit() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
+                      Max locked memory         8388608              8388608              bytes\n";
+        assert_eq!(parse_memlock_bytes(limits), Some(8_388_608));
+        assert_eq!(
+            parse_memlock_bytes("Max locked memory unlimited unlimited bytes\n"),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            parse_memlock_bytes("Max open files 1024 1024 files\n"),
+            None
+        );
+        assert_eq!(parse_memlock_bytes(""), None);
     }
 
     #[test]

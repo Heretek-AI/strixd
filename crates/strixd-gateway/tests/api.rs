@@ -260,7 +260,25 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
             "rocm_current",
             "container_runtime",
             "o_direct_nvme_tier_dir",
+            "npu_readiness",
         ]
+    );
+    // W4-02: the NPU readout is informational Pass on any host
+    // (explicit-only opt-in; presence is never validated).
+    let npu = body["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|check| check["id"] == "npu_readiness")
+        .expect("npu_readiness check present");
+    assert_eq!(npu["status"], "pass");
+    assert_eq!(npu["severity"], "ok");
+    assert!(
+        npu["detail"]
+            .as_str()
+            .expect("detail string")
+            .contains("presence only, not validated"),
+        "npu detail: {npu}"
     );
     handle.abort();
 
