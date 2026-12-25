@@ -5633,6 +5633,49 @@ Commands run locally (trimmed):
   thresholds); nothing reads it automatically — matching the Hal0
   "nothing read it" warning while keeping an opt-in nightly trail.
 
+## W2-03 (#80) — bench planner + regression guard suite tool
+
+- `scripts/bench-suite.py` (stdlib only, external driver — no
+  daemon code, no writes): `plan` prints stale suite cells over
+  S-37 records; `regress` flags decode regressions. Records come
+  from `--records <file>` (bare API array or
+  `{"benchmarks": [...]}` wrapper) or `--api-url` (`GET
+  /api/v1/benchmarks`, bearer taken from the env var named by
+  `--token-env`, default `STRIXD_API_KEYS`, first entry, never
+  printed).
+- Planner staleness is Hal0's two-clause set-difference: a cell is
+  stale iff no `ok` record matches its identity, or the newest
+  matching `ok` record is older than the suite `max_age_days`
+  (evaluated at injected `--now-ms` for determinism). Identity =
+  Engine | `engine_digest` | lane | workload-identity subset
+  `{kind, prompt_tokens, depth, sampler, concurrency, reps}`.
+  The subset is load-bearing: the stored S-37 `cell_key` hashes
+  the *whole* workload JSON including per-rep measurements and
+  the measured-estimate `gen_tokens`, so exact-key matching alone
+  would re-plan every CLI-benched cell on every run. A suite cell
+  may pin an exact stored `cell_key` instead (matched
+  byte-for-byte; the replication of gateway `bench_cell_key`'s
+  `engine|digest|lane|workload_json` format is pinned by a test).
+- Hal0's empty-digest-at-plan-time hole is not copied: digest is
+  identity when the suite pins it (digest change replans exactly
+  the affected cells — tested); omitted-vs-omitted still matches,
+  as in the gateway. Host provenance never stales a cell.
+- Regression guard groups `ok` records by the same identity
+  (stored `cell_key` fallback when no workload was recorded),
+  compares the newest `decode_tok_s` against the trailing median
+  of the prior ok records (default last 5, min history 3 incl.
+  newest), and flags drops past the threshold (default 10%) only
+  when host provenance (kernel, ROCm version, engine build)
+  equals the previous record's. Any provenance difference —
+  including known-vs-unknown — annotates an explained step and
+  never flags. Heuristic (chars/4) figures are marked on the
+  flag. `--fail-on-stale` / `--fail-on-regression` exit 1 for
+  suite-driver use; default exit 0 with the JSON report.
+- Tests: `scripts/tests/test_bench_suite.py`, 19 black-box cases
+  (digests, exact cell_key format, expiry, provenance annotate,
+  trailing-window median). `python3 -m unittest discover -s
+  scripts/tests` → 146 tests OK; ruff clean on both files.
+
 ## W2-02 (#161) — Hal0 delta re-synthesis 21401b7..0657c12
 
 Re-synthesized the Hal0 delta after the S-01..S-76 pin
