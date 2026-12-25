@@ -745,19 +745,50 @@ pub fn sleep_factory() -> AdapterFactory {
     Arc::new(|engine| Box::new(SleepAdapter { engine }) as Box<dyn EngineAdapter>)
 }
 
+/// Builds the `python3 -c <script> <port> [extra...]` launch
+/// command shared by the script-backed fake adapters.
+#[allow(dead_code)]
+pub fn python_engine_command(
+    script: &str,
+    extra_args: &[String],
+    req: &LaunchRequest,
+) -> LaunchCommand {
+    let mut args = vec!["-c".to_string(), script.to_string(), req.port.to_string()];
+    args.extend(extra_args.iter().cloned());
+    LaunchCommand {
+        program: "python3".to_string(),
+        args,
+        env: Vec::new(),
+        mode: req.mode,
+        container_image: req.container_image.clone(),
+        container_name: None,
+    }
+}
+
 /// Child-process loopback engine for [`ScriptAdapter`]: serves
 /// `/health` and one canned chat completion on the port given
-/// as argv[1]. Test harness only.
+/// as argv[1]. Optional gate mode (argv[2] = gate file path,
+/// argv[3] = pid file path) answers 503 until the gate file
+/// exists, for the gated-adapter suites. Test harness only.
 #[allow(dead_code)]
 pub const ENGINE_SCRIPT: &str = r#"
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+gate = sys.argv[2] if len(sys.argv) > 2 else None
+if len(sys.argv) > 3:
+    with open(sys.argv[3], "w") as fh:
+        fh.write(str(os.getpid()))
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
     def do_GET(self):
-        if self.path.startswith("/v1/models"):
+        if gate is not None and not os.path.exists(gate):
+            body = b"gated"
+            self.send_response(503)
+        elif self.path.startswith("/v1/models"):
             body = b'{"object":"list","data":[{"id":"fixture-model","object":"model"}]}'
             ctype = "application/json"
         else:
@@ -820,18 +851,7 @@ impl EngineAdapter for ScriptAdapter {
         // The child binds the allocated port itself (python HTTP
         // server): pre-binding health servers would now be
         // skipped by the allocator occupancy probe.
-        Ok(LaunchCommand {
-            program: "python3".to_string(),
-            args: vec![
-                "-c".to_string(),
-                ENGINE_SCRIPT.to_string(),
-                req.port.to_string(),
-            ],
-            env: Vec::new(),
-            mode: req.mode,
-            container_image: req.container_image.clone(),
-            container_name: None,
-        })
+        Ok(python_engine_command(ENGINE_SCRIPT, &[], req))
     }
 }
 

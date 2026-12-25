@@ -26,7 +26,10 @@ use strixd_gateway::{
 };
 mod common;
 
-use common::{ENGINE_SCRIPT, MockBackend, ScriptAdapter, fake_recipe, script_factory};
+use common::{
+    ENGINE_SCRIPT, MockBackend, ScriptAdapter, SleepAdapter, fake_recipe, python_engine_command,
+    script_factory,
+};
 use strixd_runtime::{
     EngineAdapter, LaunchCommand, LaunchRequest, ReadinessProbeKind, RuntimeError, TierStoreManager,
 };
@@ -1427,18 +1430,10 @@ impl EngineAdapter for FlakyAdapter {
                 container_name: None,
             });
         }
-        Ok(LaunchCommand {
-            program: "python3".to_string(),
-            args: vec![
-                "-c".to_string(),
-                ENGINE_SCRIPT.to_string(),
-                req.port.to_string(),
-            ],
-            env: Vec::new(),
-            mode: req.mode,
-            container_image: req.container_image.clone(),
-            container_name: None,
-        })
+        ScriptAdapter {
+            engine: self.engine,
+        }
+        .build_command(req)
     }
 }
 
@@ -1927,53 +1922,6 @@ async fn cancelled_create_with_delayed_registration_then_successor_wins() {
 // adapter derives the gate path from the sanitized slot name.
 // ---------------------------------------------------------------------------
 
-/// Child loopback engine gated on a file: `503` until the gate
-/// file (argv[2]) exists, then healthy like `ENGINE_SCRIPT`.
-const GATED_ENGINE_SCRIPT: &str = r#"
-import os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-gate = sys.argv[2]
-with open(sys.argv[3], "w") as fh:
-    fh.write(str(os.getpid()))
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-    def do_GET(self):
-        if not os.path.exists(gate):
-            body = b"gated"
-            self.send_response(503)
-        elif self.path.startswith("/v1/models"):
-            body = b'{"object":"list","data":[{"id":"fixture-model","object":"model"}]}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-        else:
-            body = b"ok"
-            self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        body = (
-            b'{"id":"chatcmpl-fixture","object":"chat.completion","created":0,'
-            b'"model":"fixture-model","choices":[{"index":0,"message":'
-            b'{"role":"assistant","content":"fixture hello"},'
-            b'"finish_reason":"stop"}],"usage":{"prompt_tokens":1,'
-            b'"completion_tokens":1,"total_tokens":2}}'
-        )
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
-"#;
-
 /// Adapter whose engine stays unhealthy until `<slot>.gate`
 /// appears in `gate_dir`; factory constructions are counted.
 struct GatedAdapter {
@@ -2001,20 +1949,14 @@ impl EngineAdapter for GatedAdapter {
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
         let gate = self.gate_dir.join(format!("{}.gate", req.slot_name));
         let pid_file = self.gate_dir.join(format!("{}.pid", req.slot_name));
-        Ok(LaunchCommand {
-            program: "python3".to_string(),
-            args: vec![
-                "-c".to_string(),
-                GATED_ENGINE_SCRIPT.to_string(),
-                req.port.to_string(),
+        Ok(python_engine_command(
+            ENGINE_SCRIPT,
+            &[
                 gate.to_string_lossy().into_owned(),
                 pid_file.to_string_lossy().into_owned(),
             ],
-            env: Vec::new(),
-            mode: req.mode,
-            container_image: req.container_image.clone(),
-            container_name: None,
-        })
+            req,
+        ))
     }
 }
 
@@ -4637,14 +4579,12 @@ impl EngineAdapter for HangingStartAdapter {
     }
 
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        Ok(LaunchCommand {
-            program: "sleep".to_string(),
-            args: vec!["30".to_string()],
-            env: Vec::new(),
-            mode: req.mode,
-            container_image: req.container_image.clone(),
-            container_name: None,
-        })
+        let mut command = SleepAdapter {
+            engine: self.engine,
+        }
+        .build_command(req)?;
+        command.container_name = None;
+        Ok(command)
     }
 }
 
