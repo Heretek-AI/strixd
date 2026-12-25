@@ -1,0 +1,527 @@
+//! Per-request usage ledger recording (W2-04, unlocks S-71).
+//!
+//! Every inference request that reaches dispatch (`ensure_loaded`
+//! succeeded) appends exactly one metadata-only row to
+//! `usage_events` when its response body finishes, errors, or is
+//! cancelled — the same drop point the S-37 `OutcomeRecorder`
+//! already uses. Token figures come only from upstream-reported
+//! `usage` blocks (non-stream JSON, the streaming terminal chunk,
+//! or the translated-`Anthropic` `message_delta`); when the
+//! upstream omits them the row records `tokens_source = "unknown"`
+//! with NULL counts — never `0`, never a chars/4 estimate
+//! presented as fact (Hal0's mock-at-full-authority usage figures
+//! are the anti-pattern S-71 exists to avoid).
+//!
+//! Prompt/completion text never enters this module: extraction
+//! reads only the closed `usage` shape, and attribution strings
+//! pass through the S-11 redaction helpers at the write edge.
+
+use std::time::Instant;
+
+use serde_json::Value;
+use strixd_store::UsageRecord;
+
+use crate::{GatewayState, slot_id_for_assignment};
+
+/// Closed `endpoint` labels stored in the ledger (migration 0008
+/// CHECK). Native-`Anthropic` passthrough shares the `messages`
+/// label with the translated path.
+pub(crate) const ENDPOINT_CHAT_COMPLETIONS: &str = "chat-completions";
+pub(crate) const ENDPOINT_MESSAGES: &str = "messages";
+pub(crate) const ENDPOINT_RESPONSES: &str = "responses";
+
+pub(crate) const TOKENS_UPSTREAM: &str = "upstream";
+pub(crate) const TOKENS_UNKNOWN: &str = "unknown";
+
+/// Immutable per-dispatch attribution captured before the upstream
+/// call, so recording never re-derives identity after the fact
+/// (a Route rewrite mid-request cannot re-attribute the row).
+#[derive(Debug, Clone)]
+pub(crate) struct UsageContext {
+    pub endpoint: &'static str,
+    pub stream: bool,
+    /// Client-facing model string from the request body (alias or
+    /// Assignment name, as sent).
+    pub model: String,
+    /// Resolved `Route` alias: the alias row when the model named
+    /// an alias, else the (unique) alias pointing at the named
+    /// Assignment.
+    pub route_alias: Option<String>,
+    /// Resolved `Assignment` name (`Route.assignment_name` for an
+    /// alias-named request; the model itself when it named an
+    /// Assignment directly).
+    pub assignment_name: Option<String>,
+    /// `Recipe` id from the live `Slot` behind the alias — filled
+    /// best-effort at dispatch (`None` when no live slot row names
+    /// it, e.g. mock backends).
+    pub recipe_id: Option<String>,
+    /// `Engine` kebab-case name from the `UpstreamTarget`.
+    pub engine: String,
+    /// Live `Slot` id from the `UpstreamTarget`.
+    pub slot_id: Option<String>,
+}
+
+impl UsageContext {
+    /// Resolves route/assignment attribution for one dispatch.
+    /// `model` is the client-sent model string; resolution mirrors
+    /// `GatewayState::resolve_model` (alias-first, then
+    /// Assignment-name). `recipe_id` is resolved from the backend
+    /// slot snapshot via the injective `slot_id_for_assignment`
+    /// encoding.
+    pub(crate) async fn resolve(
+        state: &GatewayState,
+        target: &crate::UpstreamTarget,
+        model: &str,
+        endpoint: &'static str,
+        stream: bool,
+    ) -> Self {
+        let routes = state.routes_snapshot();
+        let (route_alias, assignment_name) =
+            if let Some(route) = routes.iter().find(|r| r.alias == model) {
+                (
+                    Some(route.alias.clone()),
+                    Some(route.assignment_name.clone()),
+                )
+            } else {
+                let alias = routes
+                    .iter()
+                    .find(|r| r.assignment_name == model)
+                    .map(|r| r.alias.clone());
+                (alias, Some(model.to_string()))
+            };
+        let recipe_id = {
+            let slot_id = if target.slot_id.is_empty() {
+                None
+            } else {
+                Some(target.slot_id.clone())
+            };
+            let from_target = match (&slot_id, &assignment_name) {
+                (Some(id), _) if !id.is_empty() => Some(id.clone()),
+                _ => assignment_name.as_deref().map(slot_id_for_assignment),
+            };
+            match from_target {
+                Some(wanted) => state
+                    .backend
+                    .list_slots()
+                    .await
+                    .into_iter()
+                    .find(|slot| slot.id == wanted)
+                    .map(|slot| slot.recipe_id),
+                None => None,
+            }
+        };
+        Self {
+            endpoint,
+            stream,
+            model: model.to_string(),
+            route_alias,
+            assignment_name,
+            recipe_id,
+            engine: target.engine.as_str().to_string(),
+            slot_id: if target.slot_id.is_empty() {
+                None
+            } else {
+                Some(target.slot_id.clone())
+            },
+        }
+    }
+}
+
+/// Token counts extracted from an upstream `usage` object.
+/// Field names mirror the wire keys (`prompt_tokens` etc.) —
+/// the `tokens` postfix is the API shape, not incidental naming.
+#[allow(clippy::struct_field_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ExtractedUsage {
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+}
+
+fn usage_i64(usage: &Value, key: &str) -> Option<i64> {
+    usage.get(key).and_then(Value::as_i64).filter(|v| *v >= 0)
+}
+
+/// Extracts counts from an `OpenAI`-shaped `usage` object
+/// (`prompt_tokens` / `completion_tokens` / `total_tokens`).
+/// `total_tokens` is derived as prompt+completion only when both
+/// were reported and the field itself is absent — a derivation
+/// from reported figures, labelled `upstream` like its inputs.
+pub(crate) fn extract_openai_usage(value: &Value) -> ExtractedUsage {
+    let Some(usage) = value.get("usage") else {
+        return ExtractedUsage::default();
+    };
+    let prompt = usage_i64(usage, "prompt_tokens");
+    let completion = usage_i64(usage, "completion_tokens");
+    let total = usage_i64(usage, "total_tokens").or(match (prompt, completion) {
+        (Some(p), Some(c)) => p.checked_add(c),
+        _ => None,
+    });
+    ExtractedUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+    }
+}
+
+/// Extracts counts from an `Anthropic`-shaped `usage` object
+/// (`input_tokens` / `output_tokens` — also the `/v1/responses`
+/// naming). An explicit `total_tokens` wins when present
+/// (Responses API reports one); otherwise the total is derived
+/// from the two reported counts.
+pub(crate) fn extract_anthropic_usage(value: &Value) -> ExtractedUsage {
+    let Some(usage) = value.get("usage") else {
+        return ExtractedUsage::default();
+    };
+    let prompt = usage_i64(usage, "input_tokens");
+    let completion = usage_i64(usage, "output_tokens");
+    ExtractedUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: usage_i64(usage, "total_tokens").or(match (prompt, completion) {
+            (Some(p), Some(c)) => p.checked_add(c),
+            _ => None,
+        }),
+    }
+}
+
+impl ExtractedUsage {
+    pub(crate) fn has_any(&self) -> bool {
+        self.prompt_tokens.is_some()
+            || self.completion_tokens.is_some()
+            || self.total_tokens.is_some()
+    }
+}
+
+/// Streaming usage tap: observes response chunks in the guarded
+/// stream map and captures the terminal `usage` block.
+///
+/// Two wire shapes reach this tap:
+/// - `OpenAI` SSE (also `/v1/responses` passthrough): data lines
+///   are JSON chunks; a chunk whose `usage` object carries counts
+///   is terminal usage. Chunks are inspected line-wise so a chunk
+///   boundary inside a JSON document never loses the block.
+/// - Translated `Anthropic`: the translator emits its own SSE
+///   framing (`message_delta` with `usage.output_tokens`); input
+///   tokens ride the `message_start` snapshot the translator
+///   already parsed — the caller folds `input_tokens` into the
+///   extracted usage via [`Extraction::merge_anthropic_input`].
+///
+/// Buffering is bounded: an unterminated line beyond
+/// [`MAX_LINE_BYTES`] is dropped (usage capture degrades to
+/// `unknown`, never to fabricated numbers).
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+pub(crate) struct UsageTap {
+    buffer: Vec<u8>,
+    dropped_oversize: bool,
+    pub extracted: ExtractedUsage,
+    /// Anthropic-shaped extraction seen (for input-token merge).
+    pub anthropic: bool,
+}
+
+impl UsageTap {
+    pub(crate) fn note_chunk(&mut self, chunk: &[u8]) {
+        if self.dropped_oversize {
+            return;
+        }
+        self.buffer.extend_from_slice(chunk);
+        while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
+            self.observe_line(&line);
+        }
+        if self.buffer.len() > MAX_LINE_BYTES {
+            self.buffer.clear();
+            self.dropped_oversize = true;
+        }
+    }
+
+    fn observe_line(&mut self, line: &[u8]) {
+        let text = String::from_utf8_lossy(line);
+        let Some(rest) = text.trim().strip_prefix("data:") else {
+            return;
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if value.get("usage").is_some_and(Value::is_object) {
+            if event_type == "message_delta" || value.get("delta").is_some() {
+                self.merge(extract_anthropic_usage(&value));
+                self.anthropic = true;
+            } else {
+                self.merge(extract_openai_usage(&value));
+            }
+            return;
+        }
+        // Anthropic `message_start` nests usage under `message`
+        // and carries input tokens only.
+        if event_type == "message_start" {
+            if let Some(message) = value.get("message") {
+                let extracted = extract_anthropic_usage(message);
+                if extracted.prompt_tokens.is_some() {
+                    self.merge_input_only(extracted);
+                    self.anthropic = true;
+                }
+            }
+            return;
+        }
+        // Responses API terminal event nests usage under `response`.
+        if event_type == "response.completed"
+            && let Some(response) = value.get("response")
+        {
+            let extracted = extract_anthropic_usage(response);
+            if extracted.has_any() {
+                self.merge(extracted);
+            }
+        }
+    }
+
+    /// Folds an `Anthropic`-shaped extraction (non-stream terminal
+    /// JSON on the translated path) into the tap.
+    pub(crate) fn merge_anthropic(&mut self, other: ExtractedUsage) {
+        self.merge(other);
+        self.anthropic = true;
+    }
+
+    /// Folds an `OpenAI`-shaped extraction (non-stream terminal
+    /// JSON) into the tap, without marking the tap Anthropic.
+    pub(crate) fn merge_openai(&mut self, other: ExtractedUsage) {
+        self.merge(other);
+    }
+
+    fn merge(&mut self, other: ExtractedUsage) {
+        if other.prompt_tokens.is_some() {
+            self.extracted.prompt_tokens = other.prompt_tokens;
+        }
+        if other.completion_tokens.is_some() {
+            self.extracted.completion_tokens = other.completion_tokens;
+        }
+        if other.total_tokens.is_some() {
+            self.extracted.total_tokens = other.total_tokens;
+        } else if let (Some(p), Some(c)) = (
+            self.extracted.prompt_tokens,
+            self.extracted.completion_tokens,
+        ) {
+            // Both halves now known (e.g. Anthropic input from
+            // `message_start` + output from `message_delta`):
+            // re-derive the total from the reported figures.
+            self.extracted.total_tokens = p.checked_add(c);
+        }
+    }
+
+    fn merge_input_only(&mut self, other: ExtractedUsage) {
+        if self.extracted.prompt_tokens.is_none() {
+            self.extracted.prompt_tokens = other.prompt_tokens;
+        }
+    }
+}
+
+/// Outcome classification for one dispatched request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageOutcome {
+    Ok,
+    Error(&'static str),
+    Cancelled,
+}
+
+impl UsageOutcome {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error(_) => "error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Maps a final HTTP status onto an outcome when token
+    /// extraction already ran (non-stream terminal JSON): 5xx and
+    /// transport failures are errors, everything else completed.
+    pub(crate) fn from_http_status(status: i64) -> Self {
+        if status >= 500 {
+            Self::Error("upstream_error")
+        } else {
+            Self::Ok
+        }
+    }
+
+    pub(crate) fn error_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Error(kind) => Some(kind),
+            _ => None,
+        }
+    }
+}
+
+/// One finished dispatch awaiting ledger persistence (grouped so
+/// `record_usage` stays under the argument-count lint).
+pub(crate) struct UsageFinish {
+    pub request_id: Option<String>,
+    pub http_status: Option<i64>,
+    pub outcome: UsageOutcome,
+    pub extracted: ExtractedUsage,
+    pub started: Instant,
+    pub ttft_ms: Option<f64>,
+}
+
+/// Builds the ledger row for one finished dispatch and persists
+/// it best-effort: recording must never fail a completed
+/// response (the audit write pattern — log and continue). No
+/// store configured (stateless/test states) is a no-op.
+pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finish: UsageFinish) {
+    let UsageFinish {
+        request_id,
+        http_status,
+        outcome,
+        extracted,
+        started,
+        ttft_ms,
+    } = finish;
+    let Some(store) = state.store.clone() else {
+        return;
+    };
+    let duration_ms = f64::from_finite_or_zero(started.elapsed().as_secs_f64() * 1000.0);
+    let tokens_source = if extracted.has_any() {
+        TOKENS_UPSTREAM
+    } else {
+        TOKENS_UNKNOWN
+    };
+    let (prompt, completion, total) = if tokens_source == TOKENS_UPSTREAM {
+        (
+            extracted.prompt_tokens,
+            extracted.completion_tokens,
+            extracted.total_tokens,
+        )
+    } else {
+        (None, None, None)
+    };
+    let ts_ms = crate::now_unix_ms();
+    let mut route_alias = ctx.route_alias.clone();
+    let mut assignment_name = ctx.assignment_name.clone();
+    let mut recipe_id = ctx.recipe_id.clone();
+    let mut slot_id = ctx.slot_id.clone();
+    for value in [
+        &mut route_alias,
+        &mut assignment_name,
+        &mut recipe_id,
+        &mut slot_id,
+    ] {
+        redact_attribution(value);
+    }
+    let row = UsageRecord {
+        id: 0,
+        ts_ms,
+        request_id,
+        route_alias,
+        assignment_name,
+        recipe_id,
+        engine: ctx.engine.clone(),
+        slot_id,
+        endpoint: ctx.endpoint.to_string(),
+        stream: ctx.stream,
+        outcome: outcome.label().to_string(),
+        http_status,
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        tokens_source: tokens_source.to_string(),
+        ttft_ms: ttft_ms.filter(|v| v.is_finite()),
+        duration_ms: Some(duration_ms),
+        error_kind: outcome.error_kind().map(str::to_string),
+    };
+    if let Err(error) = store.insert_usage_event(&row).await {
+        tracing::warn!(
+            error = %error,
+            endpoint = ctx.endpoint,
+            model = %ctx.model,
+            "failed to persist usage row (continuing without persistence)"
+        );
+    }
+}
+
+trait FiniteOrZero {
+    fn from_finite_or_zero(value: f64) -> f64;
+}
+
+impl FiniteOrZero for f64 {
+    fn from_finite_or_zero(value: f64) -> f64 {
+        if value.is_finite() { value } else { 0.0 }
+    }
+}
+
+/// S-11 write-edge redaction for the attribution strings that
+/// land in the ledger: route/assignment/recipe/slot ids are
+/// operator-chosen names, but the choke-point helpers still run
+/// so a secret-shaped name can never persist verbatim.
+pub(crate) fn redact_attribution(value: &mut Option<String>) {
+    if let Some(text) = value.as_deref() {
+        *value = Some(strixd_core::redaction::redact_log_line(text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_usage_extraction_and_total_derivation() {
+        let value = serde_json::json!({
+            "usage": {"prompt_tokens": 11, "completion_tokens": 3}
+        });
+        let extracted = extract_openai_usage(&value);
+        assert_eq!(extracted.prompt_tokens, Some(11));
+        assert_eq!(extracted.completion_tokens, Some(3));
+        assert_eq!(extracted.total_tokens, Some(14));
+    }
+
+    #[test]
+    fn openai_usage_missing_is_unknown() {
+        let value = serde_json::json!({"choices": []});
+        assert!(!extract_openai_usage(&value).has_any());
+        let negative = serde_json::json!({"usage": {"prompt_tokens": -1}});
+        assert!(!extract_openai_usage(&negative).has_any());
+    }
+
+    #[test]
+    fn anthropic_usage_extraction() {
+        let value = serde_json::json!({
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let extracted = extract_anthropic_usage(&value);
+        assert_eq!(extracted.prompt_tokens, Some(10));
+        assert_eq!(extracted.completion_tokens, Some(5));
+        assert_eq!(extracted.total_tokens, Some(15));
+    }
+
+    #[test]
+    fn tap_captures_terminal_openai_chunk_across_boundaries() {
+        let mut tap = UsageTap::default();
+        tap.note_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        tap.note_chunk(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,");
+        tap.note_chunk(b"\"completion_tokens\":2,\"total_tokens\":9}}\n\n");
+        tap.note_chunk(b"data: [DONE]\n\n");
+        assert_eq!(tap.extracted.prompt_tokens, Some(7));
+        assert_eq!(tap.extracted.completion_tokens, Some(2));
+        assert_eq!(tap.extracted.total_tokens, Some(9));
+    }
+
+    #[test]
+    fn tap_captures_anthropic_delta_and_start_input() {
+        let mut tap = UsageTap::default();
+        tap.note_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42,\"output_tokens\":0}}}\n\n",
+        );
+        tap.note_chunk(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n",
+        );
+        assert_eq!(tap.extracted.prompt_tokens, Some(42));
+        assert_eq!(tap.extracted.completion_tokens, Some(6));
+        assert_eq!(tap.extracted.total_tokens, Some(48));
+        assert!(tap.anthropic);
+    }
+}

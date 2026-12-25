@@ -95,6 +95,7 @@ pub mod authz;
 pub mod origin;
 pub mod request_id;
 pub mod sse_bus;
+mod usage;
 
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
@@ -4496,6 +4497,67 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Stream wrapper holding the dispatch guards (slot mark +
+/// admission permit) plus the outcome/usage recorder for the
+/// response-body lifetime (W2-04): when the body stream
+/// terminates — last item yielded or dropped mid-flight — a
+/// detached task runs `finish_async` exactly once. Drop-only
+/// recording would lose the usage row whenever a client
+/// disconnects cleanly.
+struct GuardedStream<S> {
+    inner: S,
+    outcome: OutcomeRecorder,
+    guard: SlotGuard,
+    permit: AdmissionPermit,
+    finished: bool,
+}
+
+impl<S> futures_util::Stream for GuardedStream<S>
+where
+    S: futures_util::Stream<
+            Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
+        > + Unpin,
+{
+    type Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let result = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        match &result {
+            std::task::Poll::Ready(Some(item)) => {
+                self.outcome.note_item(item);
+            }
+            std::task::Poll::Ready(None) => {
+                if !self.finished {
+                    self.finished = true;
+                    let mut outcome = self.outcome.take_for_finish();
+                    tokio::spawn(async move {
+                        outcome.finish_async().await;
+                    });
+                }
+            }
+            std::task::Poll::Pending => {}
+        }
+        result
+    }
+}
+
+impl<S> Drop for GuardedStream<S> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = &self.guard;
+            let _ = &self.permit;
+            let mut outcome = self.outcome.take_for_finish();
+            tokio::spawn(async move {
+                outcome.finish_async().await;
+            });
+        }
+    }
+}
+
 /// Wraps a response body so `guard` lives until the body finishes
 /// (completion/error/cancel), for handlers built outside lib.rs.
 pub(crate) fn attach_guard_to_response(
@@ -4509,15 +4571,22 @@ pub(crate) fn attach_guard_to_response(
         .body(Body::empty())
         .expect("static placeholder response");
     let (parts, body) = std::mem::replace(response, placeholder).into_parts();
-    let data_stream = body.into_data_stream().map(
-        move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
-            outcome.note_item(&item);
-            let _held = &guard;
-            let _held_permit = &admission_permit;
+    if let Some(capture) = &mut outcome.usage {
+        capture.http_status = Some(i64::from(parts.status.as_u16()));
+    }
+    let mapped = body.into_data_stream().map(
+        |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         },
     );
-    *response = Response::from_parts(parts, Body::from_stream(data_stream));
+    let stream = GuardedStream {
+        inner: mapped,
+        outcome,
+        guard,
+        permit: admission_permit,
+        finished: false,
+    };
+    *response = Response::from_parts(parts, Body::from_stream(stream));
 }
 
 async fn proxy_with_model(
@@ -4563,6 +4632,26 @@ async fn proxy_with_model(
             return admission_shed_response(&target.slot_id);
         }
     }
+    let endpoint = match path {
+        "/v1/responses" => usage::ENDPOINT_RESPONSES,
+        _ => usage::ENDPOINT_CHAT_COMPLETIONS,
+    };
+    let usage_ctx = usage::UsageContext::resolve(state, &target, &model, endpoint, stream).await;
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut recorder =
+        OutcomeRecorder::new(Arc::clone(&state.backend), model.clone(), dispatch_started);
+    recorder.usage = Some(UsageCapture {
+        state: state.clone(),
+        ctx: usage_ctx,
+        request_id,
+        http_status: None,
+        stream,
+        tap: usage::UsageTap::default(),
+        saw_item: false,
+    });
     proxy_to_upstream_guarded(
         state,
         &target,
@@ -4573,14 +4662,7 @@ async fn proxy_with_model(
         DispatchGuards {
             slot_guard: guard,
             admission_permit,
-            outcome: OutcomeRecorder {
-                backend: Arc::clone(&state.backend),
-                model: model.clone(),
-                started: dispatch_started,
-                first_content_at: None,
-                saw_error: false,
-                done: false,
-            },
+            outcome: recorder,
         },
     )
     .await
@@ -4610,23 +4692,94 @@ struct OutcomeRecorder {
     first_content_at: Option<Instant>,
     saw_error: bool,
     done: bool,
+    /// W2-04 usage-ledger capture: attribution context, the SSE
+    /// usage tap, and the upstream HTTP status. Set at dispatch;
+    /// `None` keeps the recorder S-37-only (unit tests, early
+    /// returns before `ensure_loaded`).
+    usage: Option<UsageCapture>,
+}
+
+struct UsageCapture {
+    state: GatewayState,
+    ctx: usage::UsageContext,
+    request_id: Option<String>,
+    http_status: Option<i64>,
+    stream: bool,
+    tap: usage::UsageTap,
+    saw_item: bool,
 }
 
 impl OutcomeRecorder {
+    fn new(backend: Arc<dyn SlotBackend>, model: String, started: Instant) -> Self {
+        Self {
+            backend,
+            model,
+            started,
+            first_content_at: None,
+            saw_error: false,
+            done: false,
+            usage: None,
+        }
+    }
+
     fn note_item<E>(&mut self, item: &Result<axum::body::Bytes, E>) {
         match item {
-            Ok(chunk) if self.first_content_at.is_none() => {
-                // Cheap content sniff mirroring the CLI bench
-                // definition (first chunk carrying delta content
-                // is approximated by first non-empty chunk here;
-                // exact SSE parsing stays in the CLI).
-                if !chunk.is_empty() {
+            Ok(chunk) => {
+                if self.first_content_at.is_none() && !chunk.is_empty() {
+                    // Cheap content sniff mirroring the CLI bench
+                    // definition (first chunk carrying delta content
+                    // is approximated by first non-empty chunk here;
+                    // exact SSE parsing stays in the CLI).
                     self.first_content_at = Some(Instant::now());
+                }
+                if let Some(capture) = &mut self.usage {
+                    capture.saw_item = true;
+                    if capture.stream {
+                        capture.tap.note_chunk(chunk);
+                    } else if capture.ctx.endpoint == usage::ENDPOINT_MESSAGES {
+                        // Anthropic non-stream bodies stream through
+                        // the guard wrapper as whole documents:
+                        // parse the chunk directly.
+                        let value = serde_json::from_slice::<serde_json::Value>(chunk)
+                            .unwrap_or(serde_json::Value::Null);
+                        let extracted = usage::extract_anthropic_usage(&value);
+                        if extracted.has_any() {
+                            capture.tap.merge_anthropic(extracted);
+                        }
+                    }
                 }
             }
             Err(_) => self.saw_error = true,
-            _ => {}
         }
+    }
+
+    fn note_nonstream_body(&mut self, bytes: &[u8]) {
+        if let Some(capture) = &mut self.usage {
+            capture.saw_item = true;
+            if !bytes.is_empty() {
+                let value = serde_json::from_slice::<serde_json::Value>(bytes)
+                    .unwrap_or(serde_json::Value::Null);
+                if capture.ctx.endpoint == usage::ENDPOINT_MESSAGES {
+                    let extracted = usage::extract_anthropic_usage(&value);
+                    if extracted.has_any() {
+                        capture.tap.merge_anthropic(extracted);
+                    }
+                } else {
+                    let extracted = usage::extract_openai_usage(&value);
+                    if extracted.has_any() && !capture.tap.anthropic {
+                        capture.tap.merge_openai(extracted);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes this recorder for the detached finish task, leaving
+    /// a spent shell behind (the stream's `Drop` must never
+    /// double-record; `done` guards the sync path).
+    fn take_for_finish(&mut self) -> Self {
+        let shell = Self::new(Arc::clone(&self.backend), self.model.clone(), self.started);
+        std::mem::replace(self, shell)
     }
 
     fn finish(&mut self) {
@@ -4639,6 +4792,49 @@ impl OutcomeRecorder {
             .map(|at| at.duration_since(self.started).as_secs_f64() * 1000.0);
         self.backend
             .record_request_outcome(&self.model, !self.saw_error, ttft_ms);
+    }
+
+    async fn finish_async(&mut self) {
+        if self.done {
+            return;
+        }
+        self.finish();
+        let Some(capture) = self.usage.take() else {
+            return;
+        };
+        let outcome = if capture.saw_item {
+            if self.saw_error {
+                usage::UsageOutcome::Error("stream_error")
+            } else {
+                match capture.http_status {
+                    Some(status)
+                        if usage::UsageOutcome::from_http_status(status)
+                            == usage::UsageOutcome::Error("upstream_error") =>
+                    {
+                        usage::UsageOutcome::Error("upstream_error")
+                    }
+                    _ => usage::UsageOutcome::Ok,
+                }
+            }
+        } else {
+            usage::UsageOutcome::Cancelled
+        };
+        let ttft_ms = self
+            .first_content_at
+            .map(|at| at.duration_since(self.started).as_secs_f64() * 1000.0);
+        usage::record_usage(
+            &capture.state,
+            &capture.ctx,
+            usage::UsageFinish {
+                request_id: capture.request_id,
+                http_status: capture.http_status,
+                outcome,
+                extracted: capture.tap.extracted,
+                started: self.started,
+                ttft_ms,
+            },
+        )
+        .await;
     }
 }
 
@@ -4663,15 +4859,45 @@ async fn proxy_to_upstream_guarded(
     // drop (releasing the slot mark and the admission permit)
     // when the stream finishes, errors, or is cancelled.
     let mut guards = guards;
-    let data_stream = body.into_data_stream().map(
-        move |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
-            guards.outcome.note_item(&item);
-            let _held = &guards.slot_guard;
-            let _held_permit = &guards.admission_permit;
+    if let Some(capture) = &mut guards.outcome.usage {
+        capture.http_status = Some(i64::from(parts.status.as_u16()));
+    }
+    if !stream {
+        // Non-stream terminal JSON: buffer the (already-complete)
+        // body here so token extraction sees the whole document,
+        // then record from the extracted counts. Error bodies are
+        // forwarded verbatim like every other pass-through byte.
+        let mut outcome = guards.outcome.take_for_finish();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await;
+        match bytes {
+            Ok(bytes) => {
+                outcome.note_nonstream_body(&bytes);
+                outcome.finish_async().await;
+                return Response::from_parts(parts, Body::from(bytes));
+            }
+            Err(error) => {
+                outcome.saw_error = true;
+                outcome.finish_async().await;
+                let _ = error;
+                return backend_unavailable(&GatewayError::InvalidConfig(
+                    "invalid upstream response".to_string(),
+                ));
+            }
+        }
+    }
+    let mapped = body.into_data_stream().map(
+        |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         },
     );
-    Response::from_parts(parts, Body::from_stream(data_stream))
+    let stream = GuardedStream {
+        inner: mapped,
+        outcome: guards.outcome,
+        guard: guards.slot_guard,
+        permit: guards.admission_permit,
+        finished: false,
+    };
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 /// Sends raw `body` bytes to `{target}{path}`, forwarding the

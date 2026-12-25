@@ -184,19 +184,33 @@ pub(crate) async fn handle_messages(
     } else {
         proxy_translated(&state, &target, &headers, &parsed, stream).await
     };
-    crate::attach_guard_to_response(
-        &mut response,
-        guard,
-        admission_permit,
-        crate::OutcomeRecorder {
-            backend: std::sync::Arc::clone(&state.backend),
-            model: model.clone(),
-            started: dispatch_started,
-            first_content_at: None,
-            saw_error: false,
-            done: false,
-        },
+    let usage_ctx = crate::usage::UsageContext::resolve(
+        &state,
+        &target,
+        &model,
+        crate::usage::ENDPOINT_MESSAGES,
+        stream,
+    )
+    .await;
+    let request_id = headers
+        .get(axum::http::header::HeaderName::from_static("x-request-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut recorder = crate::OutcomeRecorder::new(
+        std::sync::Arc::clone(&state.backend),
+        model.clone(),
+        dispatch_started,
     );
+    recorder.usage = Some(crate::UsageCapture {
+        state: state.clone(),
+        ctx: usage_ctx,
+        request_id,
+        http_status: None,
+        stream,
+        tap: crate::usage::UsageTap::default(),
+        saw_item: false,
+    });
+    crate::attach_guard_to_response(&mut response, guard, admission_permit, recorder);
     response
 }
 

@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    7
+    8
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -230,6 +230,45 @@ pub struct BenchmarkRecord {
     pub cell_key: Option<String>,
 }
 
+/// One per-request usage ledger row (W2-04, migration `0008`):
+/// metadata only — prompt/completion text never lands here.
+/// `id` is `INTEGER AUTOINCREMENT` (audit-table precedent):
+/// monotonic insertion order gives a stable tiebreak for equal
+/// `ts_ms` and cheap oldest-first retention pruning. Callers
+/// inserting a new row leave `id = 0`;
+/// [`Store::insert_usage_event`] returns the persisted row via
+/// `RETURNING`. Token columns stay `None` when the upstream did
+/// not report usage (`tokens_source = "unknown"`) — never `0`,
+/// never an estimate presented as fact (S-71 guard).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct UsageRecord {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub request_id: Option<String>,
+    pub route_alias: Option<String>,
+    pub assignment_name: Option<String>,
+    pub recipe_id: Option<String>,
+    pub engine: String,
+    pub slot_id: Option<String>,
+    /// `chat-completions` | `messages` | `responses`.
+    pub endpoint: String,
+    pub stream: bool,
+    /// `ok` | `error` | `cancelled`.
+    pub outcome: String,
+    pub http_status: Option<i64>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    /// `upstream` | `unknown` (see struct docs).
+    pub tokens_source: String,
+    pub ttft_ms: Option<f64>,
+    pub duration_ms: Option<f64>,
+    /// Closed error-kind label (`upstream_error` / `transport` /
+    /// `stall_timeout` / `cancelled`); `None` on success. Never
+    /// carries upstream body text.
+    pub error_kind: Option<String>,
+}
+
 /// Default audit retention age bound at boot (S-12): rows older
 /// than this many days are pruned on `serve` startup. The CLI may
 /// override via `STRIXD_AUDIT_RETENTION_DAYS` (invalid values fall
@@ -242,6 +281,19 @@ pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
 /// override via `STRIXD_AUDIT_MAX_ROWS` (invalid values fall back
 /// to this default with a warning).
 pub const DEFAULT_AUDIT_MAX_ROWS: i64 = 100_000;
+
+/// Default usage-ledger retention age bound at boot (W2-04):
+/// rows older than this many days are pruned on `serve` startup.
+/// The CLI may override via `STRIXD_USAGE_RETENTION_DAYS`
+/// (invalid values fall back to this default with a warning —
+/// same posture as the audit knobs).
+pub const DEFAULT_USAGE_RETENTION_DAYS: i64 = 90;
+
+/// Default usage-ledger size bound at boot (W2-04): at most this
+/// many rows survive the boot prune (oldest first out). The CLI
+/// may override via `STRIXD_USAGE_MAX_ROWS` (invalid values fall
+/// back to this default with a warning).
+pub const DEFAULT_USAGE_MAX_ROWS: i64 = 500_000;
 
 /// One durable audit row for a management mutation (S-12,
 /// migration `0003`): recorded after the handler outcome is known,
@@ -1945,6 +1997,119 @@ impl Store {
         }
         Ok(deleted)
     }
+
+    /// Appends one usage-ledger row (W2-04) and returns the
+    /// persisted row via `RETURNING`. The row is metadata only:
+    /// callers must never bind prompt/completion text here.
+    pub async fn insert_usage_event(
+        &self,
+        record: &UsageRecord,
+    ) -> Result<UsageRecord, StoreError> {
+        sqlx::query_as::<_, UsageRecord>(
+            "INSERT INTO usage_events (ts_ms, request_id, route_alias, \
+             assignment_name, recipe_id, engine, slot_id, endpoint, \
+             stream, outcome, http_status, prompt_tokens, \
+             completion_tokens, total_tokens, tokens_source, ttft_ms, \
+             duration_ms, error_kind) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             RETURNING id, ts_ms, request_id, route_alias, \
+             assignment_name, recipe_id, engine, slot_id, endpoint, \
+             stream, outcome, http_status, prompt_tokens, \
+             completion_tokens, total_tokens, tokens_source, ttft_ms, \
+             duration_ms, error_kind",
+        )
+        .bind(record.ts_ms)
+        .bind(&record.request_id)
+        .bind(&record.route_alias)
+        .bind(&record.assignment_name)
+        .bind(&record.recipe_id)
+        .bind(&record.engine)
+        .bind(&record.slot_id)
+        .bind(&record.endpoint)
+        .bind(i64::from(record.stream))
+        .bind(&record.outcome)
+        .bind(record.http_status)
+        .bind(record.prompt_tokens)
+        .bind(record.completion_tokens)
+        .bind(record.total_tokens)
+        .bind(&record.tokens_source)
+        .bind(record.ttft_ms)
+        .bind(record.duration_ms)
+        .bind(&record.error_kind)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)
+    }
+
+    /// Lists usage rows oldest-first (`ts_ms`, then the monotonic
+    /// `id` tiebreak), optionally filtered to `ts_ms >= since_ms`
+    /// and one route alias, capped at `limit` rows. (Rollup
+    /// queries land with the W2-05 usage API.)
+    pub async fn list_usage_events(
+        &self,
+        since_ms: Option<i64>,
+        route_alias: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<UsageRecord>, StoreError> {
+        let records = sqlx::query_as::<_, UsageRecord>(
+            "SELECT id, ts_ms, request_id, route_alias, \
+             assignment_name, recipe_id, engine, slot_id, endpoint, \
+             stream, outcome, http_status, prompt_tokens, \
+             completion_tokens, total_tokens, tokens_source, ttft_ms, \
+             duration_ms, error_kind \
+             FROM usage_events \
+             WHERE (? IS NULL OR ts_ms >= ?) \
+             AND (? IS NULL OR route_alias = ?) \
+             ORDER BY ts_ms ASC, id ASC LIMIT ?",
+        )
+        .bind(since_ms)
+        .bind(since_ms)
+        .bind(route_alias)
+        .bind(route_alias)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(records)
+    }
+
+    /// Counts usage-ledger rows.
+    pub async fn count_usage_events(&self) -> Result<i64, StoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_events")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Boot retention prune (W2-04): same contract as
+    /// [`Self::prune_audit`] — delete rows with
+    /// `ts_ms < older_than_ms`, then the oldest excess so at most
+    /// `max_rows` rows remain (negative `max_rows` treated as
+    /// `0`). Called at `serve` startup; the gateway never prunes
+    /// mid-flight.
+    pub async fn prune_usage_events(
+        &self,
+        older_than_ms: i64,
+        max_rows: i64,
+    ) -> Result<i64, StoreError> {
+        let by_age = sqlx::query("DELETE FROM usage_events WHERE ts_ms < ?")
+            .bind(older_than_ms)
+            .execute(&self.pool)
+            .await?;
+        let total = self.count_usage_events().await?;
+        let excess = total - max_rows.max(0);
+        let mut deleted = i64::try_from(by_age.rows_affected()).unwrap_or(i64::MAX);
+        if excess > 0 {
+            let by_excess = sqlx::query(
+                "DELETE FROM usage_events WHERE id IN \
+                 (SELECT id FROM usage_events ORDER BY id ASC LIMIT ?)",
+            )
+            .bind(excess)
+            .execute(&self.pool)
+            .await?;
+            deleted += i64::try_from(by_excess.rows_affected()).unwrap_or(i64::MAX);
+        }
+        Ok(deleted)
+    }
 }
 
 /// Whether `url` names an in-memory `SQLite` database, decoding query
@@ -2130,9 +2295,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0007 (benchmark provenance, S-37) is the latest
+        // Migration 0008 (usage ledger, W2-04) is the latest
         // embedded migration.
-        assert_eq!(schema_version(), 7);
+        assert_eq!(schema_version(), 8);
     }
 
     #[test]
@@ -3079,6 +3244,104 @@ mod tests {
                 .await
                 .expect("list limit"),
             vec![pin_ok]
+        );
+    }
+
+    fn sample_usage(ts_ms: i64, route: &str) -> UsageRecord {
+        UsageRecord {
+            id: 0,
+            ts_ms,
+            request_id: Some("req-usage-1".to_string()),
+            route_alias: Some(route.to_string()),
+            assignment_name: Some(route.to_string()),
+            recipe_id: Some("recipes/test".to_string()),
+            engine: "llama-cpp".to_string(),
+            slot_id: Some("slot-1".to_string()),
+            endpoint: "chat-completions".to_string(),
+            stream: false,
+            outcome: "ok".to_string(),
+            http_status: Some(200),
+            prompt_tokens: Some(11),
+            completion_tokens: Some(3),
+            total_tokens: Some(14),
+            tokens_source: "upstream".to_string(),
+            ttft_ms: Some(12.5),
+            duration_ms: Some(40.0),
+            error_kind: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_insert_returning_filters_and_count() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let first = store
+            .insert_usage_event(&sample_usage(1_700_000_001_000, "alpha"))
+            .await
+            .expect("insert usage");
+        assert!(first.id > 0, "RETURNING yields AUTOINCREMENT id");
+        let mut expected = sample_usage(1_700_000_001_000, "alpha");
+        expected.id = first.id;
+        assert_eq!(first, expected);
+
+        let second = store
+            .insert_usage_event(&sample_usage(1_700_000_002_000, "beta"))
+            .await
+            .expect("insert usage second");
+        assert!(second.id > first.id);
+        assert_eq!(store.count_usage_events().await.expect("count"), 2);
+        assert_eq!(
+            store
+                .list_usage_events(None, None, 10)
+                .await
+                .expect("list all"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            store
+                .list_usage_events(Some(1_700_000_002_000), None, 10)
+                .await
+                .expect("list since"),
+            vec![second]
+        );
+        assert_eq!(
+            store
+                .list_usage_events(None, Some("alpha"), 10)
+                .await
+                .expect("list by route"),
+            vec![first]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_prune_bounds_by_age_then_oldest_excess() {
+        let store = Store::connect_memory().await.expect("memory store");
+        for ts in [1_000, 2_000, 3_000_000, 4_000_000, 5_000_000] {
+            store
+                .insert_usage_event(&sample_usage(ts, "alpha"))
+                .await
+                .expect("insert usage");
+        }
+        assert_eq!(store.count_usage_events().await.expect("count"), 5);
+        assert_eq!(
+            store
+                .prune_usage_events(3_000, 100)
+                .await
+                .expect("prune by age"),
+            2
+        );
+        assert_eq!(
+            store.prune_usage_events(0, 2).await.expect("prune by size"),
+            1
+        );
+        let survivors = store
+            .list_usage_events(None, None, 10)
+            .await
+            .expect("list survivors");
+        let surviving_ts: Vec<i64> = survivors.iter().map(|row| row.ts_ms).collect();
+        assert_eq!(surviving_ts, vec![4_000_000, 5_000_000]);
+        assert_eq!(
+            store.prune_usage_events(0, 10).await.expect("prune noop"),
+            0
         );
     }
 
