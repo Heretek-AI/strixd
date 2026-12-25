@@ -9,6 +9,7 @@ import {
   updatePrompt,
 } from "../api";
 import { promptHref } from "../app/links";
+import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
 import { errorMessage } from "../lib/errors";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
@@ -74,12 +75,25 @@ export function PromptsView() {
     },
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: (id: string) => deletePrompt(id),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["prompts"] });
-    },
-  });
+  // W2-10 (#166): deletes are deferred behind an Undo toast —
+  // the row drops optimistically and the DELETE commits only
+  // when the toast settles without Undo.
+  function onDeletePrompt(prompt: PromptRecord) {
+    removeFromQueryList<PromptRecord>(queryClient, ["prompts"], prompt.id);
+    if (editingId === prompt.id) {
+      resetForm();
+    }
+    enqueueDeferredDelete({
+      message: `Deleted prompt "${prompt.title}"`,
+      commit: async () => {
+        await deletePrompt(prompt.id);
+        await queryClient.invalidateQueries({ queryKey: ["prompts"] });
+      },
+      onRestored: async () => {
+        await queryClient.invalidateQueries({ queryKey: ["prompts"] });
+      },
+    });
+  }
 
   const savingPrompt = saveMutation.isPending;
   const formDirty = promptFormDirty({
@@ -127,11 +141,7 @@ export function PromptsView() {
   }
 
   const prompts = promptsQuery.data ?? [];
-  const mutationError = saveMutation.isError
-    ? errorMessage(saveMutation.error)
-    : deleteMutation.isError
-      ? errorMessage(deleteMutation.error)
-      : null;
+  const mutationError = saveMutation.isError ? errorMessage(saveMutation.error) : null;
 
   return (
     <section aria-label="Prompt Library">
@@ -181,9 +191,8 @@ export function PromptsView() {
               <ConfirmButton
                 label="Delete"
                 confirmLabel={`Delete prompt ${prompt.title}?`}
-                consequence="Deletes this Prompt Library entry permanently."
-                disabled={deleteMutation.isPending}
-                onConfirm={() => deleteMutation.mutate(prompt.id)}
+                consequence="Deletes this Prompt Library entry. Undo is available briefly afterwards."
+                onConfirm={() => onDeletePrompt(prompt)}
                 className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover disabled:opacity-50"
               />
             </div>

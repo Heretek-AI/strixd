@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
-import { createRoute, getRoutes } from "../api";
+import { type ApiKeyRecord, createRoute, deleteKey, getRoutes, listKeys } from "../api";
+import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
 import { errorMessage } from "../lib/errors";
 import { parseRecipeIds } from "../lib/format";
 import { clearToken, hasStoredToken, saveToken } from "../lib/token";
@@ -267,6 +268,8 @@ export function RoutesView() {
         </div>
       </div>
 
+      <ApiKeysPanel />
+
       <div className="mt-8 grid gap-4 lg:grid-cols-2">
         {snippetCopies(origin).map((snippet) => (
           <div key={snippet.label} className="rounded-lg border border-line bg-surface p-4">
@@ -287,5 +290,95 @@ export function RoutesView() {
         ))}
       </div>
     </section>
+  );
+}
+
+/// Store-backed API keys (W2-10/#166): rows are shown by
+/// fingerprint only (secrets are never listed). Deletes are
+/// deferred behind an Undo toast — the row drops
+/// optimistically and the DELETE commits only when the toast
+/// settles without Undo (a key's secret could never be
+/// recreated by an immediate delete).
+function ApiKeysPanel() {
+  const queryClient = useQueryClient();
+  const keysQuery = useQuery({ queryKey: ["keys"], queryFn: listKeys });
+
+  function onDeleteKey(key: ApiKeyRecord) {
+    removeFromQueryList<ApiKeyRecord>(queryClient, ["keys"], key.id);
+    enqueueDeferredDelete({
+      message: `Deleted API key "${key.label}"`,
+      commit: async () => {
+        await deleteKey(key.id);
+        await queryClient.invalidateQueries({ queryKey: ["keys"] });
+      },
+      onRestored: async () => {
+        await queryClient.invalidateQueries({ queryKey: ["keys"] });
+      },
+    });
+  }
+
+  return (
+    <div className="mt-8 rounded-lg border border-line bg-surface p-4">
+      <h3 className="font-medium">Store-backed API keys</h3>
+      <p className="mt-1 text-sm text-mute">
+        Keys minted by the gateway (shown by fingerprint only — secrets are never listed). Deleting
+        a key revokes it immediately once the delete commits; Undo is available briefly afterwards.
+      </p>
+      {keysQuery.isPending ? <p className="mt-3 text-sm text-mute">Loading API keys…</p> : null}
+      {keysQuery.isError ? (
+        <div className="mt-3">
+          <QueryError error={keysQuery.error} onRetry={() => keysQuery.refetch()} />
+        </div>
+      ) : null}
+      {keysQuery.data !== undefined && keysQuery.data.length === 0 ? (
+        <p className="mt-3 text-sm text-fg-3">No store-backed API keys.</p>
+      ) : null}
+      {keysQuery.data !== undefined && keysQuery.data.length > 0 ? (
+        <div className="mt-3 overflow-x-auto rounded-lg border border-line">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-surface text-mute">
+              <tr>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Label
+                </th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Scopes
+                </th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Fingerprint
+                </th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  State
+                </th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Delete
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {keysQuery.data.map((key) => (
+                <tr key={key.id} className="border-t border-line">
+                  <td className="px-4 py-2 font-medium text-fg">{key.label}</td>
+                  <td className="px-4 py-2 text-fg-3">{key.scopes}</td>
+                  <td className="px-4 py-2 font-mono text-xs break-all text-fg-3">
+                    {key.fingerprint}
+                  </td>
+                  <td className="px-4 py-2 text-fg-3">{key.disabled ? "Disabled" : "Active"}</td>
+                  <td className="px-4 py-2">
+                    <ConfirmButton
+                      label="Delete"
+                      confirmLabel={`Delete API key ${key.label}?`}
+                      consequence="Deletes this API key and revokes its live streams. Undo is available briefly afterwards."
+                      onConfirm={() => onDeleteKey(key)}
+                      className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
   );
 }

@@ -628,8 +628,15 @@ test("chat delete uses the shared confirmation as its final step", async ({ page
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirm delete", exact: true })).toHaveCount(0);
 
-  // Second click is the final step — no third-click panel.
+  // Second click confirms; the delete itself is deferred
+  // behind the W2-10 Undo toast (#166) — no DELETE until the
+  // toast is dismissed. Undo restoration is covered in
+  // toast-undo.e2e.ts.
   await page.getByRole("button", { name: "Delete chat Smoke chat?", exact: true }).click();
+  await expect(page.getByText('Deleted chat "Smoke chat"')).toBeVisible();
+  expect(mockApi.deletedChatIds).toEqual([]);
+
+  await page.getByRole("button", { name: /Dismiss notification/ }).click();
   await expect.poll(() => mockApi.deletedChatIds, { timeout: 10_000 }).toEqual(["chat-smoke-1"]);
   await expect(page.getByText("Smoke chat")).toHaveCount(0);
 });

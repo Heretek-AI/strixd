@@ -5,6 +5,7 @@ import { AREAS, NavList, PhoneBar } from "./app/areas";
 import { useRoute } from "./app/route";
 import { doctorSeverity } from "./lib/format";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
+import { ToastViewport } from "./ui/Toasts";
 import { ChatView } from "./views";
 
 // S-22 (issue #47): the shell is hash-routed. `useRoute` owns the
@@ -125,6 +126,9 @@ export function App() {
         </div>
       </div>
       <PhoneBar currentView={route.view} />
+      {/* W2-10 (#166): single toast viewport for the whole shell;
+          destructive deletes settle through its Undo/Dismiss. */}
+      <ToastViewport />
     </div>
   );
 }

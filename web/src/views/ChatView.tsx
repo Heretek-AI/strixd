@@ -26,6 +26,7 @@ import {
   updateChat,
 } from "../api";
 import { buildSystemMessage, exportChatJson, exportChatMarkdown } from "../lib/chatStream";
+import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
 import { errorMessage } from "../lib/errors";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
@@ -51,7 +52,6 @@ function ChatSidebar({
   chatsErrorMessage,
   chatsLoaded,
   selectedChatId,
-  deletingChatId,
   newChatDisabled,
   onNewChat,
   onSelectChat,
@@ -63,7 +63,6 @@ function ChatSidebar({
   chatsErrorMessage: string | null;
   chatsLoaded: boolean;
   selectedChatId: string;
-  deletingChatId: string | null;
   newChatDisabled: boolean;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
@@ -76,7 +75,7 @@ function ChatSidebar({
         <h3 className="font-medium">Chats</h3>
         <button
           type="button"
-          disabled={newChatDisabled || deletingChatId !== null}
+          disabled={newChatDisabled}
           onClick={onNewChat}
           className="rounded-md bg-inverse px-3 py-1.5 text-sm font-medium text-inverse-fg disabled:opacity-50"
         >
@@ -114,8 +113,7 @@ function ChatSidebar({
               <ConfirmButton
                 label="Delete"
                 confirmLabel={`Delete chat ${chat.title}?`}
-                consequence="Deletes the chat and all its messages permanently."
-                disabled={deletingChatId !== null}
+                consequence="Deletes the chat and all its messages. Undo is available briefly afterwards."
                 onConfirm={() => onDeleteChat(chat.id)}
                 className="rounded-md bg-raised px-2 py-1 text-xs text-fg-3 hover:bg-hover"
                 cancelClassName="rounded-md bg-raised px-2 py-1 text-xs text-fg-2 hover:bg-hover"
@@ -696,7 +694,6 @@ export function ChatView({
   const [sending, setSending] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
-  const [deletingChatId, setDeletingChatId] = useState<string | null>(null);
   const [handoffPrompt, setHandoffPrompt] = useState<PromptRecord | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
@@ -882,20 +879,33 @@ export function ChatView({
     await queryClient.invalidateQueries({ queryKey: ["chats"] });
   }
 
-  async function onDeleteChat(id: string) {
+  // W2-10 (#166): deletes are deferred behind an Undo toast —
+  // the row drops optimistically (clearing the selection when
+  // the deleted chat was open) and the DELETE commits only
+  // when the toast settles without Undo. Undo (or a failed
+  // commit) restores the row and, when it was selected, the
+  // selection.
+  function onDeleteChat(id: string) {
     setChatError(null);
-    setDeletingChatId(id);
-    try {
-      await deleteChat(id);
-      if (id === selectedChatId) {
-        setSelectedChatId("");
-      }
-      await queryClient.invalidateQueries({ queryKey: ["chats"] });
-    } catch (error) {
-      setChatError(errorMessage(error));
-    } finally {
-      setDeletingChatId(null);
+    const chat = (chatsQuery.data ?? []).find((candidate) => candidate.id === id);
+    const wasSelected = id === selectedChatId;
+    removeFromQueryList<ChatRecord>(queryClient, ["chats"], id);
+    if (wasSelected) {
+      setSelectedChatId("");
     }
+    enqueueDeferredDelete({
+      message: `Deleted chat "${chat?.title ?? id}"`,
+      commit: async () => {
+        await deleteChat(id);
+        await queryClient.invalidateQueries({ queryKey: ["chats"] });
+      },
+      onRestored: async () => {
+        if (wasSelected) {
+          setSelectedChatId(id);
+        }
+        await queryClient.invalidateQueries({ queryKey: ["chats"] });
+      },
+    });
   }
 
   async function onSend(event: FormEvent<HTMLFormElement>) {
@@ -1052,7 +1062,6 @@ export function ChatView({
           chatsErrorMessage={chatsQuery.isError ? errorMessage(chatsQuery.error) : null}
           chatsLoaded={chatsQuery.data !== undefined}
           selectedChatId={selectedChatId}
-          deletingChatId={deletingChatId}
           newChatDisabled={promptApplyPending}
           onNewChat={onNewChat}
           onSelectChat={(id) => {

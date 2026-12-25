@@ -186,6 +186,14 @@
     "notes": null,
     "report_json": null
   },
+  "ApiKeyRecord": {
+    "id": "",
+    "label": "",
+    "scopes": "",
+    "fingerprint": "",
+    "disabled": false,
+    "created_at_unix_ms": null
+  },
   "GateReport": {
     "schema": "",
     "runner_id": "",
