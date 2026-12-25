@@ -6029,3 +6029,5 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   default-updated, quarantine, edit-back/refresh persisted,
   orphaned, absent-catalog seeding). Gates: cargo workspace,
   python 151, drift PASS, web 162, fallow clean.
+=======
+>>>>>>> 361baab (feat(usage): GET /api/v1/usage rollup + buckets, bus events, CLI summary (W2-05, #163))
