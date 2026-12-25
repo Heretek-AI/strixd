@@ -276,9 +276,10 @@ def load_suite(path: str, errors: list[str]) -> dict:
     if (
         not isinstance(max_age, (int, float))
         or isinstance(max_age, bool)
+        or not math.isfinite(max_age)
         or max_age <= 0
     ):
-        errors.append(f"max_age_days must be a positive number, got {max_age!r}")
+        errors.append(f"max_age_days must be a positive finite number, got {max_age!r}")
         max_age = 30
     cells = suite.get("cells")
     if not isinstance(cells, list) or not cells:
@@ -352,7 +353,15 @@ def run_plan(args) -> int:
         matched: list[dict] = []
         match_kind = "identity"
         if cell.get("cell_key"):
-            matched = by_cell_key.get(cell["cell_key"], [])
+            pinned = by_cell_key.get(cell["cell_key"], [])
+            declared = {
+                k: cell[k]
+                for k in ("engine", "engine_digest", "lane")
+                if cell.get(k) is not None
+            }
+            matched = [
+                r for r in pinned if all(r.get(k) == v for k, v in declared.items())
+            ]
             match_kind = "cell_key"
         else:
             matched = by_identity.get(cell_identity, [])
@@ -413,8 +422,8 @@ def run_regress(args) -> int:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
-    if args.threshold_pct < 0:
-        print("ERROR: --threshold-pct must be >= 0", file=sys.stderr)
+    if not math.isfinite(args.threshold_pct) or args.threshold_pct < 0:
+        print("ERROR: --threshold-pct must be a finite number >= 0", file=sys.stderr)
         return 1
     if args.trailing_n < 1:
         print("ERROR: --trailing-n must be >= 1", file=sys.stderr)
@@ -465,8 +474,12 @@ def run_regress(args) -> int:
             continue
         evaluated += 1
         delta_pct = 100.0 * (new_value - baseline) / baseline
-        if delta_pct >= -args.threshold_pct:
-            continue
+        prior_records = history[-(args.trailing_n + 1) : -1]
+        baseline_heuristic = any(
+            r["heuristic"]
+            for r in prior_records
+            if r["decode_tok_s"] is not None and r["decode_tok_s"] > 0
+        )
         base = {
             "group": group,
             "engine": newest["engine"],
@@ -479,9 +492,12 @@ def run_regress(args) -> int:
             "previous_record_id": previous["id"],
             "newest_at_ms": newest["created_at"],
             "heuristic": newest["heuristic"],
+            "baseline_heuristic": baseline_heuristic,
+            "heuristic_comparison": newest["heuristic"] or baseline_heuristic,
             "history_records": len(history),
         }
-        if provenance(newest) != provenance(previous):
+        provenance_changed = provenance(newest) != provenance(previous)
+        if provenance_changed:
             annotated.append(
                 {
                     **base,
@@ -490,7 +506,7 @@ def run_regress(args) -> int:
                     "previous_provenance": provenance(previous),
                 }
             )
-        else:
+        elif delta_pct < -args.threshold_pct:
             flags.append(base)
 
     document = {

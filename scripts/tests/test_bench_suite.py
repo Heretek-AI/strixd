@@ -265,6 +265,50 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("bogus_key", result.stderr)
 
+    def test_pinned_cell_mismatch_is_not_fresh(self):
+        # CodeRabbit PR#170: declared engine_digest must match the
+        # pinned records; a silent mismatch must not read fresh.
+        workload_json = '{"depth":1,"kind":"chat-stream"}'
+        expected = hashlib.sha256(
+            f"llama-cpp|sha256:bbb|lane1|{workload_json}".encode()
+        ).hexdigest()
+        records = [
+            record(
+                "r1",
+                created_at=NOW_MS - DAY_MS,
+                digest="sha256:bbb",
+                lane="lane1",
+                cell_key=expected,
+            )
+        ]
+        suite = suite_cell(cell_key=expected, engine_digest="sha256:ccc")
+        suite["cells"][0].pop("workload")
+        doc = self.plan(records, suite)
+        self.assertEqual(doc["stale_count"], 1)
+        self.assertEqual(doc["cells"][0]["reason"], "missing-ok-record")
+
+    def test_infinite_max_age_rejected(self):
+        suite_text = (
+            '{"schema":"strixd.bench-suite.v1","max_age_days":1e309,'
+            '"cells":[{"engine":"llama-cpp"}]}'
+        )
+        rec_path, suite_path = temp_json([]), temp_json(suite_text)
+        try:
+            result = run_tool(
+                "plan",
+                "--suite",
+                suite_path,
+                "--records",
+                rec_path,
+                "--now-ms",
+                str(NOW_MS),
+            )
+        finally:
+            Path(rec_path).unlink(missing_ok=True)
+            Path(suite_path).unlink(missing_ok=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("max_age_days", result.stderr)
+
     def test_wrapper_records_shape_loads(self):
         records = {
             "benchmarks": [record("r1", created_at=NOW_MS - DAY_MS, workload=WORKLOAD)]
@@ -358,6 +402,47 @@ class RegressTests(unittest.TestCase):
         records = self.history([10.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 80.0])
         doc = self.regress(records)
         self.assertEqual(doc["flags"][0]["trailing_median_decode_tok_s"], 100.0)
+
+    def test_nan_threshold_rejected(self):
+        rec_path = temp_json(self.history([100.0, 100.0, 100.0, 80.0]))
+        try:
+            result = run_tool(
+                "regress", "--records", rec_path, "--threshold-pct", "nan"
+            )
+        finally:
+            Path(rec_path).unlink(missing_ok=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--threshold-pct", result.stderr)
+
+    def test_provenance_change_annotated_even_without_drop(self):
+        records = self.history([100.0, 100.0])
+        records.append(
+            record(
+                "r2", decode=100.0, created_at=NOW_MS, workload=WORKLOAD, host=HOST_B
+            )
+        )
+        doc = self.regress(records)
+        self.assertEqual(doc["flags"], [])
+        self.assertEqual(len(doc["annotated"]), 1)
+        self.assertEqual(doc["annotated"][0]["delta_pct"], 0.0)
+
+    def test_baseline_heuristic_is_carried_on_flag(self):
+        records = self.history([100.0, 100.0, 100.0], heuristic=True)
+        records.append(
+            record(
+                "r3",
+                decode=80.0,
+                created_at=NOW_MS,
+                workload=WORKLOAD,
+                host=HOST_A,
+                heuristic=False,
+            )
+        )
+        doc = self.regress(records)
+        self.assertEqual(len(doc["flags"]), 1)
+        self.assertEqual(doc["flags"][0]["heuristic"], False)
+        self.assertEqual(doc["flags"][0]["baseline_heuristic"], True)
+        self.assertEqual(doc["flags"][0]["heuristic_comparison"], True)
 
     def test_fail_on_regression_exit_code(self):
         rec_path = temp_json(self.history([100.0, 100.0, 100.0, 80.0]))
