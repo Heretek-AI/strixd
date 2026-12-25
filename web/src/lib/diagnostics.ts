@@ -1,14 +1,17 @@
-import type { DoctorReport, Slot } from "../api";
+import type { DoctorReport, Slot, SlotTombstone } from "../api";
 
 /// Diagnostics bundle (S-56, issue #75): one JSON download with
-/// exactly three sections — doctor report, slots, and visible
-/// log lines. Gateway responses are already S-11-redacted
-/// upstream; bundle assembly additionally scrubs bearer/JWT
-/// shapes from log text as defense in depth before writing.
+/// doctor report, slots, tombstones (S-77: dead-Slot records
+/// ride alongside live Slots so a crash-loop death is visible
+/// in the bundle), and visible log lines. Gateway responses
+/// are already S-11-redacted upstream; bundle assembly
+/// additionally scrubs bearer/JWT shapes from log text as
+/// defense in depth before writing.
 
 interface DiagnosticsBundle {
   doctor: DoctorReport | null;
   slots: Slot[];
+  tombstones: SlotTombstone[];
   logs: { slot_id: string; lines: string[] };
 }
 
@@ -26,12 +29,14 @@ export function redactBundleLine(line: string): string {
 export function buildDiagnosticsBundle(input: {
   doctor: DoctorReport | null;
   slots: Slot[];
+  tombstones?: SlotTombstone[];
   logsSlotId: string;
   logsLines: string[];
 }): DiagnosticsBundle {
   return {
     doctor: input.doctor,
     slots: input.slots,
+    tombstones: input.tombstones ?? [],
     logs: {
       slot_id: input.logsSlotId,
       lines: input.logsLines.map(redactBundleLine),

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { doctorHeaderWord } from "../App";
-import type { DoctorReport, Slot } from "../api";
+import type { DoctorReport, Slot, SlotTombstone } from "../api";
 import { click, mount, settle } from "../test/mount";
-import { DoctorBanner, MemoryBudgetPanel, SlotCard } from "./DashboardView";
+import { DeadSlotsPanel, DoctorBanner, MemoryBudgetPanel, SlotCard } from "./DashboardView";
 
 function check(name: string, status: "pass" | "warn" | "fail") {
   return {
@@ -178,6 +178,150 @@ describe("MemoryBudgetPanel segmented bar", () => {
       const bar = view.container.querySelector('[role="img"]');
       expect(bar?.getAttribute("aria-label")).toContain("slot-1");
       expect(bar?.children.length).toBe(2);
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
+describe("SlotCard failure surfacing (S-77)", () => {
+  test("stalled badge, breaker badges, and Logs deep link render for a live Slot", async () => {
+    const slot: Slot = {
+      ...SLOT,
+      stalled: true,
+      breaker: {
+        slot_id: "slot-1",
+        failures: 2,
+        parked: false,
+        retry_after_secs: 42,
+        last_failure_ms: 1_700_000_000_000,
+      },
+    };
+    const view = mount(withClient(<SlotCard slot={slot} />));
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("stalled — health probes failing");
+      expect(view.container.textContent).toContain(
+        "Crash-loop breaker backoff — retry in 42s (2 load failures)",
+      );
+      const logs = view.container.querySelector('a[href="#/logs?slot=slot-1"]');
+      expect(logs).not.toBeNull();
+      expect(logs?.textContent).toContain("Logs");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("parked and half-open breaker copy mirrors the gate states", async () => {
+    const parked = mount(
+      withClient(
+        <SlotCard
+          slot={{
+            ...SLOT,
+            breaker: {
+              slot_id: "slot-1",
+              failures: 5,
+              parked: true,
+              retry_after_secs: 300,
+              last_failure_ms: 1_700_000_000_000,
+            },
+          }}
+        />,
+      ),
+    );
+    try {
+      await settle();
+      expect(parked.container.textContent).toContain("Crash-loop breaker parked (5 load failures)");
+    } finally {
+      parked.unmount();
+    }
+    const halfOpen = mount(
+      withClient(
+        <SlotCard
+          slot={{
+            ...SLOT,
+            breaker: {
+              slot_id: "slot-1",
+              failures: 1,
+              parked: false,
+              retry_after_secs: null,
+              last_failure_ms: 1_700_000_000_000,
+            },
+          }}
+        />,
+      ),
+    );
+    try {
+      await settle();
+      expect(halfOpen.container.textContent).toContain(
+        "Crash-loop breaker: 1 load failures (retry allowed)",
+      );
+    } finally {
+      halfOpen.unmount();
+    }
+  });
+
+  test("breaker null (unknown) renders no breaker badge at all", async () => {
+    const view = mount(withClient(<SlotCard slot={{ ...SLOT, breaker: null }} />));
+    try {
+      await settle();
+      expect(view.container.textContent).not.toContain("Crash-loop breaker");
+      expect(view.container.textContent).not.toContain("stalled — health probes failing");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("failed Slot shows failure_reason, no live actions, no Logs link", async () => {
+    const view = mount(
+      withClient(
+        <SlotCard slot={{ ...SLOT, state: "failed", failure_reason: "daemon_restart" }} />,
+      ),
+    );
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("Failed: daemon_restart");
+      expect(view.container.textContent).toContain("Logs no longer available");
+      const buttons = [...view.container.querySelectorAll("button")].map((b) => b.textContent);
+      expect(buttons.some((text) => text?.includes("Pin"))).toBe(false);
+      expect(buttons.some((text) => text?.includes("Unload"))).toBe(false);
+      expect(view.container.querySelector('a[href*="logs"]')).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
+describe("DeadSlotsPanel (S-77)", () => {
+  const TOMBSTONE: SlotTombstone = {
+    slot_id: "slot-dead",
+    recipe_id: "recipes/test",
+    last_error: "child exited: exit status: 1",
+    died_at_ms: 1_700_000_500_000,
+    exit_status: "exit status: 1",
+    flap_count: 3,
+  };
+
+  test("renders tombstone fields with flap count and no Logs link", async () => {
+    const view = mount(<DeadSlotsPanel tombstones={[TOMBSTONE]} />);
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("slot-dead");
+      expect(view.container.textContent).toContain("recipes/test");
+      expect(view.container.textContent).toContain("child exited: exit status: 1");
+      expect(view.container.textContent).toContain("flap count 3");
+      expect(view.container.textContent).toContain("Logs no longer available");
+      expect(view.container.querySelector('a[href*="logs"]')).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("renders nothing when there are no tombstones", async () => {
+    const view = mount(<DeadSlotsPanel tombstones={[]} />);
+    try {
+      await settle();
+      expect(view.container.textContent).toBe("");
     } finally {
       view.unmount();
     }

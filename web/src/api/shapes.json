@@ -51,7 +51,16 @@
         "estimated_ram_bytes": 0,
         "pid": 0,
         "last_used_at_unix_ms": 0,
-        "stalled": false
+        "stalled": false,
+        "users": null,
+        "failure_reason": null,
+        "breaker": {
+          "slot_id": "",
+          "failures": 0,
+          "parked": false,
+          "retry_after_secs": null,
+          "last_failure_ms": 0
+        }
       }
     ],
     "tombstones": [

@@ -13,7 +13,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use strixd_core::{ApiKeyConfig, Assignment, EffectiveTune, Engine, Recipe, Route, Slot};
+use strixd_core::{
+    ApiKeyConfig, Assignment, EffectiveTune, Engine, Recipe, Route, Slot, SlotBreakerState,
+};
 use strixd_gateway::{GatewayState, SlotBackend, UpstreamTarget};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -228,6 +230,8 @@ pub struct MockBackend {
     add_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Tombstone fixtures returned by `tombstones` (S-05).
     tombstones: Vec<strixd_core::SlotTombstone>,
+    /// Breaker fixtures returned by `crash_loop_states` (S-77).
+    crash_loop_states: Vec<SlotBreakerState>,
 }
 
 #[allow(dead_code)]
@@ -261,6 +265,7 @@ impl MockBackend {
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
+            crash_loop_states: Vec::new(),
         }
     }
 
@@ -284,6 +289,7 @@ impl MockBackend {
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
+            crash_loop_states: Vec::new(),
         }
     }
 
@@ -302,6 +308,7 @@ impl MockBackend {
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
+            crash_loop_states: Vec::new(),
         }
     }
 
@@ -323,6 +330,7 @@ impl MockBackend {
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
+            crash_loop_states: Vec::new(),
         }
     }
 
@@ -341,6 +349,7 @@ impl MockBackend {
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
+            crash_loop_states: Vec::new(),
         }
     }
 
@@ -362,6 +371,7 @@ impl MockBackend {
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
+            crash_loop_states: Vec::new(),
         }
     }
 
@@ -376,6 +386,12 @@ impl MockBackend {
     #[must_use]
     pub fn with_tombstones(mut self, tombstones: Vec<strixd_core::SlotTombstone>) -> Self {
         self.tombstones = tombstones;
+        self
+    }
+
+    /// Sets the breaker fixtures returned by `crash_loop_states` (S-77).
+    pub fn with_crash_loop_states(mut self, states: Vec<SlotBreakerState>) -> Self {
+        self.crash_loop_states = states;
         self
     }
 
@@ -471,6 +487,11 @@ impl SlotBackend for MockBackend {
     fn tombstones(&self) -> BackendFuture<Vec<strixd_core::SlotTombstone>> {
         let tombstones = self.tombstones.clone();
         Box::pin(async move { tombstones })
+    }
+
+    fn crash_loop_states(&self) -> BackendFuture<Vec<SlotBreakerState>> {
+        let states = self.crash_loop_states.clone();
+        Box::pin(async move { states })
     }
 
     fn pin_slot(

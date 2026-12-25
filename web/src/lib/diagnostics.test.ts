@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { DoctorReport, Slot } from "../api";
+import type { DoctorReport, Slot, SlotTombstone } from "../api";
 import { buildDiagnosticsBundle, redactBundleLine } from "./diagnostics";
 
 const DOCTOR: DoctorReport = { ok: true, amd_card: "card1", checks: [] };
@@ -13,18 +13,38 @@ const SLOT: Slot = {
   last_used_at_unix_ms: 0,
 };
 
+const TOMBSTONE: SlotTombstone = {
+  slot_id: "slot-dead",
+  recipe_id: "llama",
+  last_error: "child exited: exit status: 1",
+  died_at_ms: 1_700_000_500_000,
+  flap_count: 2,
+};
+
 describe("buildDiagnosticsBundle", () => {
-  test("contains exactly the doctor, slots, and logs sections", () => {
+  test("contains exactly the doctor, slots, tombstones, and logs sections", () => {
     const bundle = buildDiagnosticsBundle({
       doctor: DOCTOR,
       slots: [SLOT],
+      tombstones: [TOMBSTONE],
       logsSlotId: "slot-1",
       logsLines: ["boot ok"],
     });
-    expect(Object.keys(bundle).sort()).toEqual(["doctor", "logs", "slots"]);
+    expect(Object.keys(bundle).sort()).toEqual(["doctor", "logs", "slots", "tombstones"]);
     expect(bundle.doctor).toBe(DOCTOR);
     expect(bundle.slots).toEqual([SLOT]);
+    expect(bundle.tombstones).toEqual([TOMBSTONE]);
     expect(bundle.logs).toEqual({ slot_id: "slot-1", lines: ["boot ok"] });
+  });
+
+  test("tombstones default to an empty section when omitted (S-77)", () => {
+    const bundle = buildDiagnosticsBundle({
+      doctor: null,
+      slots: [],
+      logsSlotId: "",
+      logsLines: [],
+    });
+    expect(bundle.tombstones).toEqual([]);
   });
 
   test("fixture secret shapes are absent after redaction", () => {

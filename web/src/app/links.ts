@@ -15,3 +15,11 @@ export function viewHref(view: ViewName, id?: string, params?: Record<string, st
 export function promptHref(promptId: string): string {
   return viewHref("chat", undefined, { prompt: promptId });
 }
+
+/// Dashboard -> Logs deep link (S-77): carries the Slot id in the
+/// route (`#/logs?slot=<id>`); LogsView honours it as the initial
+/// selection when that Slot is live. Dead/failed Slots must not
+/// use this helper — they render "logs no longer available".
+export function slotLogsHref(slotId: string): string {
+  return viewHref("logs", undefined, { slot: slotId });
+}

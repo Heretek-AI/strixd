@@ -113,3 +113,74 @@ describe("LogsView toolbar (DOM)", () => {
     }
   });
 });
+
+describe("LogsView slot deep link (S-77)", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    window.location.hash = "";
+  });
+
+  function stubTwoSlots(): void {
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      const slotParam = /slots\/([^/]+)\/logs/.exec(url)?.[1] ?? "";
+      const payload = url.includes("/logs")
+        ? { slot_id: slotParam, lines: [`log line for ${slotParam}`] }
+        : {
+            slots: ["slot-1", "slot-2"].map((id) => ({
+              id,
+              recipe_id: "llama",
+              engine: "llama-cpp",
+              state: "running",
+              pinned: false,
+              estimated_ram_bytes: 1,
+              last_used_at_unix_ms: 0,
+            })),
+            tombstones: [],
+          };
+      return { ok: true, status: 200, json: async () => payload } as Response;
+    }) as unknown as typeof fetch;
+  }
+
+  test("#/logs?slot=slot-2 selects that Slot instead of the first", async () => {
+    stubTwoSlots();
+    window.location.hash = "#/logs?slot=slot-2";
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = mount(
+      <QueryClientProvider client={client}>
+        <LogsView />
+      </QueryClientProvider>,
+    );
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("log line for slot-2");
+      expect(view.container.textContent).not.toContain("log line for slot-1");
+      const select = view.container.querySelector("select") as HTMLSelectElement;
+      expect(select.value).toBe("slot-2");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("unknown ?slot= falls back to the first live Slot", async () => {
+    stubTwoSlots();
+    window.location.hash = "#/logs?slot=slot-gone";
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = mount(
+      <QueryClientProvider client={client}>
+        <LogsView />
+      </QueryClientProvider>,
+    );
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("log line for slot-1");
+    } finally {
+      view.unmount();
+    }
+  });
+});
