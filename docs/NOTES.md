@@ -6356,3 +6356,85 @@ stage cleanly, signing mechanics verify, policy accepts the
 tag, the full local ritual is green, and the one packaging
 defect found is fixed. Hardware validation remains NOT
 performed; W2-14 stays blocked.
+
+## W2-12 (#168) — 0.2.0/0.2.1 signed release evidence (verbatim)
+
+**Hardware validation was NOT performed** (no gfx1151 host;
+CI-lab evidence only). All `channels.verified` remain `null`.
+
+### Signing-flow defects found during execution (both fixed)
+
+1. **Immutable-release append (422)**: the v0.1.1 and v0.2.0
+   main-dispatch signing runs failed at
+   `HTTP 422: Cannot upload assets to an immutable release` —
+   the S-16 append design cannot work with repository
+   immutable releases enabled, and `packaging/channel/` never
+   landed. Owner decision 2026-12-25: keep immutability.
+2. **Ruleset push rejection (GH013)**: the #186 commit-only
+   fallback (bot commit to `packaging/channel/`) was rejected
+   by the `keep summer safe` ruleset (PR required, no bypass
+   actors). The GitHub Actions Integration bypass actor is
+   rejected on GitHub Free (422) and org rulesets require an
+   upgrade (403). Owner decision 2026-12-25: sign-before-publish
+   (#187): probe modes fresh/reused/append/blocked; dispatch-first
+   signing from build artifacts; pair rides the single immutable
+   create; publishing is dispatch-only (tag-push builds only —
+   a dynamic step-output checkout ref was CodeQL-tainted, so
+   refs stayed static `inputs.tag` and the tag is pushed first).
+
+### v0.2.0 (unsigned, superseded) and v0.2.1 (signed, latest)
+
+```
+v0.2.1 assets (published 2026-12-25T12:27:08Z, pre=false):
+  SHA256SUMS.txt        sha256:e3f60d7eb0237f305e4b16e10dea6b56dc9b5a0adfaeac87cda8f80385c8f991
+  stable.json           sha256:37533ba2de9ba311ed090ae585da829b01ac48f66105c176de7fe70326ffb658
+  stable.json.bundle    sha256:4f77ef40520a147d22495ff75ec9447722fb9fc2e85e51de83b4a559e3563e1a
+  strixd                sha256:dac7e676ad5791710ac0c204501e8ffcd9d33b15d47a4ba2c00b84305b3c4a96
+  strixd_0.2.1-1.x86_64.rpm  sha256:6e7a6a6ce0ef0c7cda8a1a7e4e38545c1bf50cfc9b6f7282d735abb5c5961bc4
+  strixd_0.2.1_amd64.deb     sha256:15d793126d7a2f7bcf30c1bc63f555e098b96c61088eff97882b99e8ea09ccb3
+$ sha256sum -c SHA256SUMS.txt   -> strixd: OK / .deb: OK / .rpm: OK
+$ cosign verify-blob --bundle stable.json.bundle \
+    --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com stable.json
+Verified OK
+$ ./strixd --version  ->  strixd 0.2.1
+latest (releases/latest) -> v0.2.1
+```
+
+Runs: tag-push `51784062039` success (policy+build; publish
+skipped by design) → dispatch `51784090302` success (policy,
+build, sign-channel, publish, verify-published). Known cosmetic
+quirk: `stable.json.upgrade_from` is `null` (creation-order
+derivation ran before the release existed); identity/digest
+fields verified correct above. v0.2.0 remains immutable and
+unsigned; its notes say so and point at v0.2.1. S-16 limitation
+carried explicitly: pairs exist only at creation; re-dispatch
+of an immutable unsigned release now fails loudly in
+sign-channel with dispatch-first guidance.
+
+### Runners Pages mirror (strixd-runners#69)
+
+First dispatch rebuilt all targets, producing same-version
+packages whose bytes differ from the pinned `runners.json`
+digests — Pages parity correctly refused (run 51785008046).
+The scheduled run then landed new digests via app PRs
+(#70/#72: rocm `10.4.0a20261225`, project-maya `1.2.40`,
+crucible `0.58.0`), and a `refresh_pages` dispatch
+(51802988508, success) seeded the published pairs and staged
+core v0.2.1. Live verification:
+
+```
+APT Packages (nightly): strixd 0.2.1; strixd-rocm-nightly-gfx1151
+  10.4.0a20261225; crucible 0.58.0; gufo 0.45.0; libosmos 0.37.1;
+  llama-cpp 1.2.0 (x2 configs); project-maya 1.2.40
+gpg InRelease (clearsigned) : GOODSIG + VALIDSIG 7F50FDB0...0332B16
+gpg Release.gpg over Release: GOODSIG + VALIDSIG (same key)
+gpg repomd.xml.asc          : GOODSIG + VALIDSIG (same key)
+key fingerprint: 7F50FDB068975D3AE939DD353A519E42A0332B16
+```
+
+Debian 13 container proof (`install.sh`): dry-run → real
+install from the signed repo (`strixd_0.2.1_amd64.deb`),
+`strixd 0.2.1`, `dpkg -l` shows `ii strixd 0.2.1 amd64`,
+`apt-get check` OK. Watchdog dispatch (51804277015):
+`"state": "healthy"`, success.
