@@ -41,7 +41,7 @@ describe("PhoneBar (S-52)", () => {
       const drawer = navByLabel(view.container, "More");
       expect(drawer).not.toBeNull();
       const rows = [...(drawer as Element).querySelectorAll("a")].map((a) => a.textContent);
-      expect(rows).toEqual(["Runners", "Routes & API", "Prompts", "Benchmarks"]);
+      expect(rows).toEqual(["Runners", "Routes & API", "Tunes", "Prompts", "Benchmarks"]);
     } finally {
       view.unmount();
     }

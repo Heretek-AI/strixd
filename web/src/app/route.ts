@@ -24,6 +24,7 @@ export const VIEW_NAMES = [
   "models",
   "runners",
   "routes",
+  "tunes",
   "logs",
   "chat",
   "prompts",

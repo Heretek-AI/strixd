@@ -19,6 +19,8 @@ import type {
   Recipe,
   Slot,
   TelemetrySnapshot,
+  TuneDocument,
+  TuneSnapshot,
   UsageRollup,
   unloadSlot,
 } from "../../../src/api";
@@ -199,6 +201,30 @@ const defaultUsage: UsageRollup = {
   bucket_ms: 86_400_000,
 };
 
+const smokeTuneDocument: TuneDocument = {
+  schema: "strixd.tune.v1",
+  id: "smoke-tune",
+  name: "Smoke Tune",
+  engine: null,
+  context_length: 32768,
+  launch: { extra_args: [], sentinel: false },
+  vision: false,
+  speculation: false,
+  enable_thinking: false,
+};
+
+const defaultTunes: TuneSnapshot[] = [
+  {
+    id: "smoke-tune",
+    active: smokeTuneDocument,
+    default: smokeTuneDocument,
+    edited: false,
+    default_updated: false,
+    seed_stamp: "a".repeat(64),
+    quarantined: null,
+  },
+];
+
 const defaultTelemetry: TelemetrySnapshot = {
   gpu_busy_percent: 12,
   vram_used_bytes: 8 * 1024 ** 3,
@@ -243,6 +269,8 @@ export interface MockApiOverrides {
   /// W2-06: canned `GET /api/v1/usage` rollup (canonical smoke data
   /// by default; timestamps fixed for screenshot stability).
   usage?: UsageRollup;
+  /// W2-09: canned `GET /api/v1/tunes` snapshots.
+  tunes?: TuneSnapshot[];
 }
 
 export interface MockApiHandle {
@@ -788,9 +816,86 @@ export async function installMockApi(
     return false;
   };
 
+  const handleTunes: MockRouteHandler = async (ctx) => {
+    const tunes = overrides.tunes ?? defaultTunes;
+    if (ctx.path === "/api/v1/tunes" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, tunes);
+      return true;
+    }
+    return handleTuneItem(ctx, tunes);
+  };
+
+  const handleTuneItem = async (ctx: MockRouteCtx, tunes: TuneSnapshot[]): Promise<boolean> => {
+    if (ctx.seg[2] !== "tunes") {
+      return false;
+    }
+    const id = ctx.seg[3] ?? "";
+    if (ctx.seg.length === 4 && ctx.method === "GET") {
+      const found = tunes.find((t) => t.id === id);
+      if (found === undefined) {
+        return false;
+      }
+      await fulfillJson(ctx.route, found);
+      return true;
+    }
+    if (ctx.seg.length === 4 && ctx.method === "PUT") {
+      return handleTunePut(ctx, tunes, id);
+    }
+    if (ctx.seg.length === 5 && ctx.seg[4] === "restore" && ctx.method === "POST") {
+      return handleTuneRestore(ctx, tunes, id);
+    }
+    return false;
+  };
+
+  const handleTuneRestore = async (
+    ctx: MockRouteCtx,
+    tunes: TuneSnapshot[],
+    id: string,
+  ): Promise<boolean> => {
+    const current = tunes.find((t) => t.id === id);
+    if (current === undefined || current.default === null) {
+      return false;
+    }
+    await fulfillJson(ctx.route, {
+      ...current,
+      active: current.default,
+      edited: false,
+      default_updated: false,
+    });
+    return true;
+  };
+
+  const handleTunePut = async (
+    ctx: MockRouteCtx,
+    tunes: TuneSnapshot[],
+    id: string,
+  ): Promise<boolean> => {
+    const body = ctx.body as TuneDocument | null;
+    if (body === null || typeof body !== "object") {
+      return false;
+    }
+    const current = tunes.find((t) => t.id === id);
+    const active: TuneDocument = { ...body, id };
+    const edited =
+      current?.default !== null &&
+      current?.default !== undefined &&
+      JSON.stringify(active) !== JSON.stringify(current.default);
+    await fulfillJson(ctx.route, {
+      id,
+      active,
+      default: current?.default ?? active,
+      edited,
+      default_updated: false,
+      seed_stamp: "a".repeat(64),
+      quarantined: null,
+    });
+    return true;
+  };
+
   const handlers: MockRouteHandler[] = [
     handleTelemetry,
     handleUsage,
+    handleTunes,
     handleDoctor,
     handleSlotsList,
     handleSlotActions,
