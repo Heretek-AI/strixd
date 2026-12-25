@@ -858,12 +858,12 @@ impl RunnerSupports {
                 "{context}.supports.min_build must be greater than 0"
             )));
         }
-        if let Some(accel) = &self.accel {
-            if is_blank_or_whitespace(accel) {
-                return Err(validation(format!(
-                    "{context}.supports.accel must be a non-empty string without whitespace"
-                )));
-            }
+        if let Some(accel) = &self.accel
+            && is_blank_or_whitespace(accel)
+        {
+            return Err(validation(format!(
+                "{context}.supports.accel must be a non-empty string without whitespace"
+            )));
         }
         Ok(())
     }

@@ -6512,3 +6512,40 @@ no load path, no supported claim.
   accepted configurations from build.sh, so the staged entry
   validates immediately (`6 entries, all configurations
   buildable` + onboarding target in change matrix).
+
+## W4-04 (#82) — gated accel passthrough; W4-05 — Gufo --npu verification
+
+- Passthrough: `LaunchRequest.runner_configuration: Option<String>`
+  (default `None`); container mode appends
+  `--device=/dev/accel/accel0` iff it equals
+  `NPU_RUNNER_CONFIGURATION` (`"rocm-gfx1151-npu"`). Native mode
+  never mentions accel. Tests pin both directions incl. plain
+  Gufo GPU and unknown/empty values. Nothing plumbs the field
+  from the scheduler yet — explicit opt-in surface only, per
+  (a2) staging (W4-03 memo (iv): no scheduler device field).
+- **Upstream verification (W4-05)**: cloned `gufo-org/gufo`
+  (HEAD `5aaa2fc`, 2026-12-25; pinned release `v0.45.0` =
+  `3b440f2`). Activation mechanism exists and is spelled
+  `--npu` (boolean provider option; `--npu`, `--npu=true`,
+  `--npu=false` all parse):
+  - Declared per-model in `extension.json`:
+    `qwen3-asr` (`serve asr`, `transcribe`),
+    `qwen3-tts` (`serve tts`),
+    `embeddinggemma-2` (`serve embedding`).
+  - Read via `ext::FindOption<bool>(options.provider_options,
+    "--npu")` in each provider.cpp (verified at v0.45.0:
+    qwen3_asr:62, qwen3_tts:96, embedding_gemma2:441); absent
+    ⇒ GPU path. Equivalent env vars exist only for design
+    discovery (`GUFO_NPU_DESIGNS`) and profiling
+    (`GUFO_NPU_PROFILE`) — not activation.
+  - **No text-generation (`serve llm`) provider declares
+    `--npu`**: our Gufo adapter serves `serve … llm`, and no
+    shipped recipe/tune is an ASR/TTS/embedding model. An
+    undeclared `--npu` token on `serve llm` would be rejected
+    by provider-option validation rather than honored.
+- Outcome: **no recipe tune shipped in W4-05** — there is
+  nothing honest for it to attach to today. The verified
+  spelling is recorded above for whenever an ASR/TTS/embedding
+  recipe (or an upstream text-LLM NPU option) lands; that tune
+  would carry `extra_args = ["--npu"]` behind the gated
+  `rocm-gfx1151-npu` configuration + hardware validation.

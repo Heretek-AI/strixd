@@ -74,6 +74,13 @@ pub struct LaunchRequest {
     pub nvme_tier_dir: Option<PathBuf>,
     /// Extra environment variables for the child process.
     pub env: Vec<(String, String)>,
+    /// Runner configuration identity (W4-04, U-1 a2): when set to
+    /// the NPU configuration (`rocm-gfx1151-npu`), container mode
+    /// additionally passes `--device=/dev/accel/accel0`. This is
+    /// the operator's explicit opt-in surface — selection identity
+    /// lives in the runner entry's `configuration`, never in
+    /// scheduler placement. `None` (default) never passes accel.
+    pub runner_configuration: Option<String>,
 }
 
 impl LaunchRequest {
@@ -94,6 +101,7 @@ impl LaunchRequest {
             slot_name,
             nvme_tier_dir: None,
             env: Vec::new(),
+            runner_configuration: None,
         }
     }
 }
@@ -396,6 +404,17 @@ fn container_model_path(req: &LaunchRequest) -> Result<String, RuntimeError> {
     Ok(format!("/models/{}", file_name.to_string_lossy()))
 }
 
+/// Runner configuration that opts into `/dev/accel/accel0`
+/// passthrough (W4-04, U-1 a2): the explicit-only NPU Gufo
+/// configuration. Matched exactly; any other value (including
+/// `None`) never receives the device.
+pub const NPU_RUNNER_CONFIGURATION: &str = "rocm-gfx1151-npu";
+
+/// Whether this request opted into the accel device (W4-04).
+fn wants_accel_device(req: &LaunchRequest) -> bool {
+    req.runner_configuration.as_deref() == Some(NPU_RUNNER_CONFIGURATION)
+}
+
 /// Wraps engine argv in `podman`/`docker run` when in container mode,
 /// or returns the native command otherwise.
 fn finish(
@@ -448,6 +467,12 @@ fn finish(
                     )
                 },
             ];
+            // W4-04: accel passthrough is explicit-only, gated to
+            // the NPU runner configuration; every other launch
+            // (including plain Gufo GPU) never receives it.
+            if wants_accel_device(req) {
+                args.push("--device=/dev/accel/accel0".to_string());
+            }
             if let Some(nvme_dir) = &req.nvme_tier_dir {
                 args.push("-v".to_string());
                 args.push(format!(
@@ -849,6 +874,66 @@ mod tests {
         let mut req = request(engine, mode);
         req.tune.launch.extra_args = extra_args.iter().map(ToString::to_string).collect();
         req
+    }
+
+    #[test]
+    fn accel_device_only_for_npu_configuration() {
+        // W4-04: /dev/accel/accel0 passthrough is explicit-only,
+        // gated to the NPU runner configuration. Plain Gufo GPU,
+        // unset configuration, and unknown values never get it.
+        let mut npu = request(Engine::Gufo, ExecutionMode::Container);
+        npu.runner_configuration = Some(NPU_RUNNER_CONFIGURATION.to_string());
+        let command = gufo_adapter()
+            .build_command(&npu)
+            .expect("npu container command");
+        assert!(
+            command
+                .args
+                .iter()
+                .any(|arg| arg == "--device=/dev/accel/accel0"),
+            "npu config must pass accel: {:?}",
+            command.args
+        );
+        assert!(
+            command.args.iter().any(|arg| arg == "--device=/dev/kfd"),
+            "gpu devices still pass alongside: {:?}",
+            command.args
+        );
+
+        for configuration in [
+            None,
+            Some("rocm-gfx1151".to_string()),
+            Some("rocm-gfx1151-npu2".to_string()),
+            Some(String::new()),
+        ] {
+            let mut plain = request(Engine::Gufo, ExecutionMode::Container);
+            plain.runner_configuration = configuration.clone();
+            let command = gufo_adapter()
+                .build_command(&plain)
+                .expect("plain container command");
+            assert!(
+                !command.args.iter().any(|arg| arg.contains("accel")),
+                "configuration {configuration:?} must never pass accel: {:?}",
+                command.args
+            );
+        }
+    }
+
+    #[test]
+    fn accel_device_never_in_native_mode() {
+        // Native mode has no container devices at all; the NPU
+        // configuration changes nothing there.
+        let mut npu = request(Engine::Gufo, ExecutionMode::Native);
+        npu.runner_configuration = Some(NPU_RUNNER_CONFIGURATION.to_string());
+        let command = gufo_adapter()
+            .build_command(&npu)
+            .expect("npu native command");
+        assert_eq!(command.mode, ExecutionMode::Native);
+        assert!(
+            !command.args.iter().any(|arg| arg.contains("accel")),
+            "native argv must not mention accel: {:?}",
+            command.args
+        );
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
