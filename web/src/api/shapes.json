@@ -223,5 +223,41 @@
       }
     ],
     "bucket_ms": 0
+  },
+  "TuneDocument": {
+    "schema": "",
+    "id": "",
+    "name": "",
+    "engine": null,
+    "context_length": 0,
+    "launch": {
+      "extra_args": [""],
+      "sentinel": false
+    },
+    "vision": false,
+    "speculation": false,
+    "enable_thinking": false
+  },
+  "TuneSnapshot": {
+    "id": "",
+    "active": {
+      "schema": "",
+      "id": "",
+      "name": "",
+      "engine": null,
+      "context_length": 0,
+      "launch": {
+        "extra_args": [""],
+        "sentinel": false
+      },
+      "vision": false,
+      "speculation": false,
+      "enable_thinking": false
+    },
+    "default": null,
+    "edited": false,
+    "default_updated": false,
+    "seed_stamp": "",
+    "quarantined": null
   }
 }

@@ -129,6 +129,32 @@ export interface UsageBucket {
   avg_duration_ms: number | null;
 }
 
+// W2-08/ADR-0007: one `Tune` with its edit state. `active` is
+// the document the resolver currently serves (the operator
+// edit when one applies); `default` is the shipped catalog
+// document (`null` only for a persisted orphan row).
+export interface TuneDocument {
+  schema: string;
+  id: string;
+  name: string;
+  engine?: string | null;
+  context_length: number;
+  launch: { extra_args: string[]; sentinel: boolean };
+  vision: boolean;
+  speculation: boolean;
+  enable_thinking: boolean;
+}
+
+export interface TuneSnapshot {
+  id: string;
+  active: TuneDocument;
+  default: TuneDocument | null;
+  edited: boolean;
+  default_updated: boolean;
+  seed_stamp: string;
+  quarantined: string | null;
+}
+
 interface SlotLogs {
   slot_id: string;
   lines: string[];
@@ -362,7 +388,11 @@ type ApiKind =
   | "benchmarks"
   | "benchmarkCreate"
   | "gateReport"
-  | "usage";
+  | "usage"
+  | "tunes"
+  | "tuneGet"
+  | "tuneUpdate"
+  | "tuneRestore";
 
 /// Closed endpoint dispatch: the fetch URL is derived ONLY from the
 /// kind + encoded path segments below — never from a caller-supplied
@@ -527,6 +557,25 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
+      case "tunes": {
+        const url = new URL("/api/v1/tunes", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "tuneGet":
+      case "tuneUpdate": {
+        const url = new URL(`/api/v1/tunes/${encodeURIComponent(segments[0] ?? "")}`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "tuneRestore": {
+        const url = new URL(
+          `/api/v1/tunes/${encodeURIComponent(segments[0] ?? "")}/restore`,
+          origin,
+        );
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
     }
   })().catch((error: unknown) => {
     // The origin guards in the dispatch above throw plain
@@ -588,6 +637,25 @@ export function getUsage(query: UsageQuery = {}): Promise<UsageRollup> {
     segments.push(`bucket=${query.bucket}`);
   }
   return request<UsageRollup>("usage", segments);
+}
+
+export function getTunes(): Promise<TuneSnapshot[]> {
+  return request<TuneSnapshot[]>("tunes", []);
+}
+
+export function getTune(id: string): Promise<TuneSnapshot> {
+  return request<TuneSnapshot>("tuneGet", [id]);
+}
+
+export function updateTune(id: string, tune: TuneDocument): Promise<TuneSnapshot> {
+  return request<TuneSnapshot>("tuneUpdate", [id], {
+    method: "PUT",
+    body: JSON.stringify(tune),
+  });
+}
+
+export function restoreTune(id: string): Promise<TuneSnapshot> {
+  return request<TuneSnapshot>("tuneRestore", [id], { method: "POST" });
 }
 
 export function getSlots(): Promise<SlotsListResponse> {

@@ -42,15 +42,16 @@ use strixd_core::lineup::{
 };
 use strixd_core::redaction::{MASK, redact_config, redact_log_line, redact_text_tree};
 use strixd_core::{
-    ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, now_rfc3339_utc,
+    ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, Tune,
+    now_rfc3339_utc,
 };
 use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
 use strixd_store::{
     ApiKeyRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord,
-    PromptRecord, RouteRecord, Store, StoreError, new_record_id,
+    PromptRecord, RouteRecord, Store, StoreError, TuneRecord, new_record_id,
 };
 
-use super::{GatewayError, GatewayState, SlotBackend, WebAssets, is_loopback_bind};
+use super::{GatewayError, GatewayState, SlotBackend, TuneSnapshot, WebAssets, is_loopback_bind};
 
 /// Default `SSE` telemetry tick interval (tests override to `50ms`).
 pub const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -134,6 +135,9 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         )
         .route("/api/v1/audit", get(list_audit))
         .route("/api/v1/usage", get(get_usage))
+        .route("/api/v1/tunes", get(list_tunes))
+        .route("/api/v1/tunes/{id}", get(get_tune).put(update_tune))
+        .route("/api/v1/tunes/{id}/restore", post(restore_tune))
         .route("/api/v1/events", get(events_stream))
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{id}", delete(delete_key))
@@ -2204,6 +2208,248 @@ async fn get_effective_tune(
             Json(value).into_response()
         }
         Ok(None) => not_found(&format!("assignment {name} not found")),
+        Err(error) => backend_error(&error),
+    }
+}
+
+/// Public JSON shape of one `Tune` snapshot (W2-08/ADR-0007):
+/// the active values, the shipped `default` (when the id is in
+/// the catalog), and the edit stamps. Redacted like every
+/// other management echo (argv secrets included).
+fn tune_json(snapshot: &TuneSnapshot) -> Value {
+    let mut value = json!({
+        "id": snapshot.id,
+        "active": serde_json::to_value(&snapshot.active).unwrap_or(Value::Null),
+        "default": snapshot.default.as_ref().map(|default| serde_json::to_value(default).unwrap_or(Value::Null)),
+        "edited": snapshot.edited,
+        "default_updated": snapshot.default_updated,
+        "seed_stamp": snapshot.seed_stamp,
+        "quarantined": snapshot.quarantined,
+    });
+    redact_text_tree(&mut value);
+    redact_config(&mut value);
+    redact_secret_argv(&mut value);
+    value
+}
+
+/// Serializes one `Tune` for persistence (store `tune_json`).
+fn tune_record_json(tune: &Tune) -> String {
+    serde_json::to_string(tune).unwrap_or_default()
+}
+
+/// `GET /api/v1/tunes` (W2-08): every catalog `Tune` with its
+/// edit state, sorted by id. Read-only; classified
+/// `Management` in [`crate::authz::ROUTE_CLASSES`].
+async fn list_tunes(State(state): State<GatewayState>) -> Response {
+    let snapshots = state.backend.tunes().await;
+    let values: Vec<Value> = snapshots.iter().map(tune_json).collect();
+    Json(Value::Array(values)).into_response()
+}
+
+/// `GET /api/v1/tunes/{id}` (W2-08): one `Tune` snapshot;
+/// `404` when the id is unknown to both catalog and store.
+async fn get_tune(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+    match state.backend.tunes().await.iter().find(|s| s.id == id) {
+        Some(snapshot) => Json(tune_json(snapshot)).into_response(),
+        None => not_found(&format!("tune {id} not found")),
+    }
+}
+
+/// `PUT /api/v1/tunes/{id}` (W2-08): edit a built-in `Tune` in
+/// place. The body is the full replacement `Tune` document;
+/// identity is immutable (`id`/`schema` must match the shipped
+/// Tune), screening (S-07) runs at save. Persist-then-apply
+/// under the lineup lock (S-28 write seam): the store row is
+/// written first, then the worker applies the edit — a failed
+/// apply rolls the row back best-effort. Edit-back to the
+/// shipped tuple drops the edit (row returns to unedited,
+/// stamp refreshed). Audited (`tune.update`).
+async fn update_tune(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let before = state
+        .backend
+        .tunes()
+        .await
+        .iter()
+        .find(|s| s.id == id)
+        .map(tune_json);
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "tune.update",
+        id.clone(),
+        before,
+        |_| {},
+        update_tune_inner(state, id, body),
+    )
+    .await
+}
+
+async fn update_tune_inner(state: GatewayState, id: String, body: Bytes) -> Response {
+    let submitted: Tune = match parse_json_body(&body) {
+        Ok(tune) => tune,
+        Err(response) => return response,
+    };
+    if submitted.id != id {
+        return bad_request_field(
+            "id",
+            "tune id in body must match the path id (renames are refused)",
+        );
+    }
+    if let Err(error) = submitted.validate() {
+        return bad_request_body(&redact_log_line(&error.to_string()));
+    }
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let _guard = state.lineup_lock.lock().await;
+    let snapshots = state.backend.tunes().await;
+    let Some(snapshot) = snapshots.iter().find(|s| s.id == id) else {
+        return not_found(&format!("tune {id} not found"));
+    };
+    let Some(default) = snapshot.default.clone() else {
+        return not_found(&format!("tune {id} not found in catalog"));
+    };
+    if submitted.schema != default.schema {
+        return bad_request_field("schema", "tune schema must match the shipped Tune");
+    }
+    let shipped_stamp = default.seed_stamp();
+    let now = now_ms();
+    let (row, edited) = if submitted == default {
+        (
+            TuneRecord {
+                id: id.clone(),
+                tune_json: tune_record_json(&default),
+                seed_stamp: shipped_stamp.clone(),
+                edited: false,
+                created_at: now,
+                updated_at: now,
+            },
+            false,
+        )
+    } else {
+        (
+            TuneRecord {
+                id: id.clone(),
+                tune_json: tune_record_json(&submitted),
+                seed_stamp: shipped_stamp.clone(),
+                edited: true,
+                created_at: now,
+                updated_at: now,
+            },
+            true,
+        )
+    };
+    // Preserve the original created_at on upsert (store
+    // precedent): read first, inside the lock.
+    let preserved_created_at = match store.get_tune(&id).await {
+        Ok(Some(existing)) => existing.created_at,
+        Ok(None) => row.created_at,
+        Err(error) => return store_failure(&error),
+    };
+    let mut row = row;
+    row.created_at = preserved_created_at;
+    if let Err(error) = store.upsert_tune(&row).await {
+        return store_failure(&error);
+    }
+    let applied = if edited {
+        state.backend.apply_tune_edit(submitted).await
+    } else {
+        state.backend.restore_tune(&id).await
+    };
+    match applied {
+        Ok(snapshot) => Json(tune_json(&snapshot)).into_response(),
+        Err(error) => {
+            // Roll the persisted row back best-effort so disk and
+            // memory never disagree about which values are live.
+            if let Err(rollback) = store
+                .upsert_tune(&TuneRecord {
+                    id: id.clone(),
+                    tune_json: tune_record_json(&default),
+                    seed_stamp: shipped_stamp,
+                    edited: false,
+                    created_at: preserved_created_at,
+                    updated_at: now_ms(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    error = %rollback,
+                    tune = %id,
+                    "failed to roll back tune row after apply failure"
+                );
+            }
+            backend_error(&error)
+        }
+    }
+}
+
+/// `POST /api/v1/tunes/{id}/restore` (W2-08): removes the edit
+/// and re-stamps to the shipped tuple. Persist-then-apply under
+/// the lineup lock; audited (`tune.restore`).
+async fn restore_tune(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let before = state
+        .backend
+        .tunes()
+        .await
+        .iter()
+        .find(|s| s.id == id)
+        .map(tune_json);
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "tune.restore",
+        id.clone(),
+        before,
+        |_| {},
+        restore_tune_inner(state, id),
+    )
+    .await
+}
+
+async fn restore_tune_inner(state: GatewayState, id: String) -> Response {
+    let store = match require_store(&state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let _guard = state.lineup_lock.lock().await;
+    let snapshots = state.backend.tunes().await;
+    let Some(snapshot) = snapshots.iter().find(|s| s.id == id) else {
+        return not_found(&format!("tune {id} not found"));
+    };
+    let Some(default) = snapshot.default.clone() else {
+        return not_found(&format!("tune {id} not found in catalog"));
+    };
+    let now = now_ms();
+    let preserved_created_at = match store.get_tune(&id).await {
+        Ok(Some(existing)) => existing.created_at,
+        Ok(None) => now,
+        Err(error) => return store_failure(&error),
+    };
+    let row = TuneRecord {
+        id: id.clone(),
+        tune_json: tune_record_json(&default),
+        seed_stamp: default.seed_stamp(),
+        edited: false,
+        created_at: preserved_created_at,
+        updated_at: now,
+    };
+    if let Err(error) = store.upsert_tune(&row).await {
+        return store_failure(&error);
+    }
+    match state.backend.restore_tune(&id).await {
+        Ok(snapshot) => Json(tune_json(&snapshot)).into_response(),
         Err(error) => backend_error(&error),
     }
 }

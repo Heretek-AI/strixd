@@ -430,6 +430,7 @@ impl MockBackend {
     }
 }
 
+#[allow(dead_code)]
 type BackendFuture<T> = Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 impl SlotBackend for MockBackend {

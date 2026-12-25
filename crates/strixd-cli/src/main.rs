@@ -135,6 +135,11 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         reps: u32,
     },
+    /// Inspect and edit `Tune`s on a running gateway (ADR-0007).
+    Tunes {
+        #[command(subcommand)]
+        command: TunesCommand,
+    },
     /// Summarize recorded usage (`GET /api/v1/usage`, W2-05).
     Usage {
         /// Filter to one route alias.
@@ -194,6 +199,51 @@ enum RoutesCommand {
         /// omitted defaults to the recipe's derived tune when present.
         #[arg(long = "tune-ref")]
         tune_ref: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TunesCommand {
+    /// List catalog `Tune`s with their edit state.
+    List,
+    /// Show one `Tune` snapshot as JSON.
+    Show {
+        /// Tune id.
+        id: String,
+    },
+    /// Edit a built-in `Tune` in place (ADR-0007): applies the
+    /// given field changes to the tune's active values and PUTs
+    /// the full document. At least one change flag is required.
+    Edit {
+        /// Tune id.
+        id: String,
+        /// New context length (must be > 0).
+        #[arg(long = "context-length")]
+        context_length: Option<u64>,
+        /// Launch flags (repeatable; replaces `extra_args` wholesale).
+        /// Values starting with `-` are accepted (engine flags).
+        #[arg(long = "extra-arg", allow_hyphen_values = true)]
+        extra_args: Vec<String>,
+        /// Clear all launch flags.
+        #[arg(long = "clear-extra-args")]
+        clear_extra_args: bool,
+        /// Readiness sentinel probe on/off.
+        #[arg(long)]
+        sentinel: Option<bool>,
+        /// Vision toggle on/off.
+        #[arg(long)]
+        vision: Option<bool>,
+        /// Speculation toggle on/off.
+        #[arg(long)]
+        speculation: Option<bool>,
+        /// Enable-thinking toggle on/off.
+        #[arg(long = "enable-thinking")]
+        enable_thinking: Option<bool>,
+    },
+    /// Restore a `Tune` to its shipped values (removes the edit).
+    Restore {
+        /// Tune id.
+        id: String,
     },
 }
 
@@ -405,6 +455,11 @@ impl ApiClient {
 
     async fn delete_json(&self, path: &str) -> Result<Value> {
         self.request_json(reqwest::Method::DELETE, path, None).await
+    }
+
+    async fn put_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request_json(reqwest::Method::PUT, path, Some(body))
+            .await
     }
 }
 
@@ -970,6 +1025,7 @@ fn build_scheduler_backend(
     assignments: HashMap<String, strixd_core::Assignment>,
     resolver: TuneResolver,
     kits: Vec<strixd_core::CatalogKit>,
+    shipped_tunes: Vec<strixd_core::Tune>,
     store: Option<Store>,
 ) -> SchedulerBackend {
     let host_memory = strixd_sysfs::HostMemoryReader::live().read();
@@ -1017,7 +1073,83 @@ fn build_scheduler_backend(
         std::time::Duration::from_secs(config.idle_ttl_secs),
         std::path::PathBuf::from("/sys"),
         kits,
+        shipped_tunes,
     )
+}
+
+/// Installs the boot snapshots on the worker (S-63 quarantine
+/// report + W2-08 tune state). Split out of `run_serve` for the
+/// line budget.
+async fn install_boot_state(
+    backend: &Arc<SchedulerBackend>,
+    quarantined: Vec<strixd_gateway::QuarantinedAssignment>,
+    shipped_tunes: Vec<strixd_core::Tune>,
+    tune_load: strixd_gateway::TuneLoadOutcome,
+) -> Result<()> {
+    backend
+        .set_quarantined_assignments(quarantined)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("failed to install quarantined assignment report: {error}")
+        })?;
+    backend
+        .set_tune_state(shipped_tunes, tune_load)
+        .await
+        .map_err(|error| anyhow::anyhow!("failed to install tune state at boot: {error}"))?;
+    Ok(())
+}
+
+/// Boot tune reconciliation (W2-08): pairs the shipped tunes,
+/// then delegates to [`persisted_tunes`]. Split out of
+/// `run_serve` for the line budget.
+async fn reconcile_boot_tunes(
+    store: &Store,
+    shipped_tunes: &[strixd_core::Tune],
+    resolver: &mut TuneResolver,
+) -> strixd_gateway::TuneLoadOutcome {
+    let catalog: Vec<(String, strixd_core::Tune)> = shipped_tunes
+        .iter()
+        .map(|tune| (tune.id.clone(), tune.clone()))
+        .collect();
+    persisted_tunes(store, &catalog, resolver).await
+}
+
+/// Reconciles persisted `Tune` rows against the shipped catalog
+/// at boot (W2-07/W2-08, ADR-0007): seeds absent tunes, refreshes
+/// unedited rows, applies stamped edits, and quarantines
+/// corrupt/stamp-less rows with reasons (S-63 discipline). A
+/// store read failure yields an empty outcome with a warning.
+async fn persisted_tunes(
+    store: &Store,
+    catalog: &[(String, strixd_core::Tune)],
+    resolver: &mut TuneResolver,
+) -> strixd_gateway::TuneLoadOutcome {
+    let records = match store.list_tunes().await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(error = %error, "failed to load persisted tunes at boot; starting with shipped values only");
+            return strixd_gateway::TuneLoadOutcome::default();
+        }
+    };
+    let outcome =
+        strixd_gateway::load_tunes_from_store(records, catalog, resolver, Some(store)).await;
+    for id in &outcome.edited {
+        info!(tune = %id, "applied persisted tune edit at boot (ADR-0007)");
+    }
+    for id in &outcome.default_updated {
+        warn!(tune = %id, "shipped tune default changed since the edit was stamped; edit still wins (ADR-0007)");
+    }
+    for entry in &outcome.quarantined {
+        warn!(
+            tune = %entry.id,
+            reason = %strixd_core::redaction::redact_log_line(&entry.reason),
+            "quarantining invalid persisted tune edit at boot (ADR-0007)"
+        );
+    }
+    for id in &outcome.orphaned {
+        warn!(tune = %id, "persisted tune edit has no shipped catalog entry; kept dormant (ADR-0007)");
+    }
+    outcome
 }
 
 /// Loads persisted `Assignment`s for boot (S-25/S-26/S-63): valid
@@ -1319,9 +1451,14 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         },
     );
     let routes = persisted_routes(&store).await;
-    let resolver = catalog
+    let mut resolver = catalog
         .as_ref()
         .map_or_else(TuneResolver::default, RecipeCatalog::tune_resolver);
+    // W2-07/W2-08 (ADR-0007): seed + reconcile persisted tune
+    // edits before assignments resolve through the resolver.
+    let shipped_tunes: Vec<strixd_core::Tune> =
+        catalog.as_ref().map_or_else(Vec::new, |c| c.tunes.clone());
+    let tune_load = reconcile_boot_tunes(&store, &shipped_tunes, &mut resolver).await;
     // S-26/S-63: bind unbound valid assignments to derived tunes,
     // quarantine invalid operator-edited entries with reasons.
     let assignment_load = persisted_assignments(&store, &recipes, &resolver).await;
@@ -1333,14 +1470,16 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         assignment_load.assignments,
         resolver,
         catalog.as_ref().map_or_else(Vec::new, |c| c.kits.clone()),
+        shipped_tunes.clone(),
         Some(store.clone()),
     ));
-    backend
-        .set_quarantined_assignments(assignment_load.quarantined)
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!("failed to install quarantined assignment report: {error}")
-        })?;
+    install_boot_state(
+        &backend,
+        assignment_load.quarantined,
+        shipped_tunes,
+        tune_load,
+    )
+    .await?;
     // Fail loud on an invalid STRIXD_ALLOWED_ORIGINS entry
     // (S-09): a skipped typo would silently punch a hole in
     // the Origin defence.
@@ -2146,6 +2285,10 @@ async fn run_client_command(api_url: &str, token: Option<&str>, command: Command
         } => {
             run_usage_command(api_url, token, route, assignment, outcome, bucket, json).await?;
         }
+        Command::Tunes { command } => {
+            let api = ApiClient::new(api_url, resolve_token(token));
+            run_tunes_command(&api, command).await?;
+        }
         // Unreachable: `run_command` dispatches Serve/Doctor/
         // VerifyChannel/Setup itself and only delegates the rest.
         Command::Serve { .. }
@@ -2192,6 +2335,81 @@ async fn run_usage_command(
         print_json(&rollup)?;
     } else {
         print_usage_summary(&rollup);
+    }
+    Ok(())
+}
+
+/// `strixd tunes` (W2-08/ADR-0007): list/show/edit/restore
+/// against a running gateway. `edit` loads the snapshot's
+/// active document, applies the given field changes, and PUTs
+/// the full document back (the API owns screening/persistence).
+async fn run_tunes_command(api: &ApiClient, command: TunesCommand) -> Result<()> {
+    match command {
+        TunesCommand::List => {
+            print_json(&api.get_json("/api/v1/tunes").await?)?;
+        }
+        TunesCommand::Show { id } => {
+            let path = format!("/api/v1/tunes/{id}");
+            print_json(&api.get_json(&path).await?)?;
+        }
+        TunesCommand::Restore { id } => {
+            let path = format!("/api/v1/tunes/{id}/restore");
+            print_json(&api.post_json(&path, &json!({})).await?)?;
+        }
+        TunesCommand::Edit {
+            id,
+            context_length,
+            extra_args,
+            clear_extra_args,
+            sentinel,
+            vision,
+            speculation,
+            enable_thinking,
+        } => {
+            if clear_extra_args && !extra_args.is_empty() {
+                bail!("--clear-extra-args and --extra-arg are mutually exclusive");
+            }
+            let changed = context_length.is_some()
+                || !extra_args.is_empty()
+                || clear_extra_args
+                || sentinel.is_some()
+                || vision.is_some()
+                || speculation.is_some()
+                || enable_thinking.is_some();
+            if !changed {
+                bail!(
+                    "tunes edit needs at least one change flag \
+                     (--context-length, --extra-arg, --clear-extra-args, \
+                     --sentinel, --vision, --speculation, --enable-thinking)"
+                );
+            }
+            let show_path = format!("/api/v1/tunes/{id}");
+            let snapshot = api.get_json(&show_path).await?;
+            let Some(mut document) = snapshot.get("active").cloned() else {
+                bail!("tune {id} snapshot carries no active document");
+            };
+            if let Some(value) = context_length {
+                document["context_length"] = json!(value);
+            }
+            if clear_extra_args {
+                document["launch"]["extra_args"] = json!([]);
+            } else if !extra_args.is_empty() {
+                document["launch"]["extra_args"] = json!(extra_args);
+            }
+            if let Some(value) = sentinel {
+                document["launch"]["sentinel"] = json!(value);
+            }
+            if let Some(value) = vision {
+                document["vision"] = json!(value);
+            }
+            if let Some(value) = speculation {
+                document["speculation"] = json!(value);
+            }
+            if let Some(value) = enable_thinking {
+                document["enable_thinking"] = json!(value);
+            }
+            print_json(&api.put_json(&show_path, &document).await?)?;
+        }
     }
     Ok(())
 }
@@ -2663,6 +2881,7 @@ mod tests {
             model_paths,
             HashMap::new(),
             TuneResolver::default(),
+            Vec::new(),
             Vec::new(),
             None,
         );
@@ -3320,6 +3539,51 @@ mod tests {
         let error = require_root_for_doctor_fix(&missing).expect_err("missing status refused");
         assert!(error.to_string().contains("requires root"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunes_subcommands_parse() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["strixd", "tunes", "list"]).expect("list parses");
+        assert!(matches!(cli.command, Command::Tunes { .. }));
+        let cli = Cli::try_parse_from(["strixd", "tunes", "show", "tune-a"]).expect("show parses");
+        assert!(matches!(
+            cli.command,
+            Command::Tunes {
+                command: TunesCommand::Show { id }
+            } if id == "tune-a"
+        ));
+        let cli = Cli::try_parse_from([
+            "strixd",
+            "tunes",
+            "edit",
+            "tune-a",
+            "--context-length",
+            "8192",
+            "--extra-arg",
+            "--flash-attn",
+            "--extra-arg",
+            "on",
+        ])
+        .expect("edit parses");
+        assert!(matches!(
+            cli.command,
+            Command::Tunes {
+                command: TunesCommand::Edit {
+                    context_length: Some(8192),
+                    ref extra_args,
+                    ..
+                }
+            } if extra_args == &["--flash-attn".to_string(), "on".to_string()]
+        ));
+        let cli =
+            Cli::try_parse_from(["strixd", "tunes", "restore", "tune-a"]).expect("restore parses");
+        assert!(matches!(
+            cli.command,
+            Command::Tunes {
+                command: TunesCommand::Restore { id }
+            } if id == "tune-a"
+        ));
     }
 
     #[test]
