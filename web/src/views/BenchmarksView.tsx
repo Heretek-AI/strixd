@@ -4,6 +4,7 @@ import {
   type BenchmarkRecord,
   createBenchmark,
   createGateReport,
+  deleteBenchmark,
   type GateReport,
   getRoutes,
   getRunners,
@@ -13,9 +14,11 @@ import {
   type TelemetrySnapshot,
 } from "../api";
 import { summarizeBenchmark, validateGateReportPayload } from "../lib/benchmark";
+import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
 import { errorMessage } from "../lib/errors";
 import { formatBytes } from "../lib/format";
 import { Card } from "../ui/Card";
+import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
 import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
@@ -498,7 +501,26 @@ function BenchmarkRunPanel({ benchRun }: { benchRun: BenchmarkRunState }) {
 }
 
 function PastBenchmarksPanel() {
+  const queryClient = useQueryClient();
   const benchmarksQuery = useQuery({ queryKey: ["benchmarks"], queryFn: listBenchmarks });
+
+  // W2-10 (#166): deletes are deferred behind an Undo toast —
+  // the row drops optimistically and the DELETE commits only
+  // when the toast settles without Undo.
+  function onDeleteBenchmark(benchmark: BenchmarkRecord) {
+    removeFromQueryList<BenchmarkRecord>(queryClient, ["benchmarks"], benchmark.id);
+    setSelectedIds((previous) => previous.filter((id) => id !== benchmark.id));
+    enqueueDeferredDelete({
+      message: `Deleted benchmark ${benchmark.engine} run (${benchmark.route ?? "no Route"})`,
+      commit: async () => {
+        await deleteBenchmark(benchmark.id);
+        await queryClient.invalidateQueries({ queryKey: ["benchmarks"] });
+      },
+      onRestored: async () => {
+        await queryClient.invalidateQueries({ queryKey: ["benchmarks"] });
+      },
+    });
+  }
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const benchmarks: BenchmarkRecord[] = benchmarksQuery.data ?? [];
   const compared: BenchmarkRecord[] = selectedIds
@@ -576,6 +598,9 @@ function PastBenchmarksPanel() {
                 <th scope="col" className="px-4 py-2 font-medium">
                   Created
                 </th>
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Delete
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -604,6 +629,15 @@ function PastBenchmarksPanel() {
                   </td>
                   <td className="px-4 py-2 text-xs text-mute">
                     {new Date(benchmark.created_at).toISOString()}
+                  </td>
+                  <td className="px-4 py-2">
+                    <ConfirmButton
+                      label="Delete"
+                      confirmLabel={`Delete benchmark ${benchmark.id}?`}
+                      consequence="Deletes this benchmark record. Undo is available briefly afterwards."
+                      onConfirm={() => onDeleteBenchmark(benchmark)}
+                      className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
+                    />
                   </td>
                 </tr>
               ))}

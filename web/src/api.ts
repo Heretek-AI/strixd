@@ -292,6 +292,17 @@ export interface BenchmarkRecord {
   report_json: string | null;
 }
 
+/// Store-backed API key row (`key_json` in api.rs, list shape:
+/// fingerprint only, never the secret or hash).
+export interface ApiKeyRecord {
+  id: string;
+  label: string;
+  scopes: string;
+  fingerprint: string;
+  disabled: boolean;
+  created_at_unix_ms: number | null;
+}
+
 /// Canonical `strixd.verified-gate.v1` document returned by
 /// `POST /api/v1/benchmarks/gate-report` (mirrors the sibling
 /// `strixd-runners` validator contract).
@@ -387,7 +398,10 @@ type ApiKind =
   | "promptDelete"
   | "benchmarks"
   | "benchmarkCreate"
+  | "benchmarkDelete"
   | "gateReport"
+  | "keys"
+  | "keyDelete"
   | "usage"
   | "tunes"
   | "tuneGet"
@@ -544,6 +558,21 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
       case "benchmarks":
       case "benchmarkCreate": {
         const url = new URL("/api/v1/benchmarks", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "benchmarkDelete": {
+        const url = new URL(`/api/v1/benchmarks/${encodeURIComponent(segments[0] ?? "")}`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "keys": {
+        const url = new URL("/api/v1/keys", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "keyDelete": {
+        const url = new URL(`/api/v1/keys/${encodeURIComponent(segments[0] ?? "")}`, origin);
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
@@ -826,6 +855,22 @@ export function createBenchmark(input: CreateBenchmarkInput): Promise<BenchmarkR
   return request<BenchmarkRecord>("benchmarkCreate", [], {
     method: "POST",
     body: JSON.stringify(input),
+  });
+}
+
+export function deleteBenchmark(id: string): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>("benchmarkDelete", [id], {
+    method: "DELETE",
+  });
+}
+
+export function listKeys(): Promise<ApiKeyRecord[]> {
+  return request<ApiKeyRecord[]>("keys", []);
+}
+
+export function deleteKey(id: string): Promise<{ id: string; deleted: boolean }> {
+  return request<{ id: string; deleted: boolean }>("keyDelete", [id], {
+    method: "DELETE",
   });
 }
 

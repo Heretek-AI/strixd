@@ -2,12 +2,15 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Page, Request, Route } from "@playwright/test";
 import type {
+  ApiKeyRecord,
   BenchmarkRecord,
   ChatMessageRecord,
   ChatRecord,
   DoctorReport,
   DownloadRecord,
+  deleteBenchmark,
   deleteChat,
+  deleteKey,
   deletePrompt,
   GateReport,
   getRoutes,
@@ -27,7 +30,12 @@ import type {
 
 type PinAck = Awaited<ReturnType<typeof pinSlot>>;
 type UnloadAck = Awaited<ReturnType<typeof unloadSlot>>;
-type DeleteAck = Awaited<ReturnType<typeof deleteChat> | ReturnType<typeof deletePrompt>>;
+type DeleteAck = Awaited<
+  | ReturnType<typeof deleteChat>
+  | ReturnType<typeof deletePrompt>
+  | ReturnType<typeof deleteBenchmark>
+  | ReturnType<typeof deleteKey>
+>;
 
 // S-21 route-mock layer (issue #46): network-level `page.route`
 // stubs only — no in-page application mock. Every endpoint the
@@ -154,6 +162,15 @@ const defaultBenchmark: BenchmarkRecord = {
   report_json: null,
 };
 
+const defaultKey: ApiKeyRecord = {
+  id: "key-smoke-1",
+  label: "smoke key",
+  scopes: "inference",
+  fingerprint: "smoke-fingerprint",
+  disabled: false,
+  created_at_unix_ms: FIXED_TS,
+};
+
 const defaultGateReport: GateReport = {
   schema: "strixd.verified-gate.v1",
   runner_id: "runner-smoke",
@@ -271,6 +288,8 @@ export interface MockApiOverrides {
   usage?: UsageRollup;
   /// W2-09: canned `GET /api/v1/tunes` snapshots.
   tunes?: TuneSnapshot[];
+  /// W2-10: canned `GET /api/v1/keys` rows (fingerprints only).
+  keys?: ApiKeyRecord[];
 }
 
 export interface MockApiHandle {
@@ -285,6 +304,12 @@ export interface MockApiHandle {
   readonly createdDownloadSources: string[];
   /// Chat ids passed to DELETE /api/v1/chats/<id>.
   readonly deletedChatIds: string[];
+  /// Prompt ids passed to DELETE /api/v1/prompts/<id> (W2-10).
+  readonly deletedPromptIds: string[];
+  /// Benchmark ids passed to DELETE /api/v1/benchmarks/<id> (W2-10).
+  readonly deletedBenchmarkIds: string[];
+  /// API key ids passed to DELETE /api/v1/keys/<id> (W2-10).
+  readonly deletedKeyIds: string[];
   /// Replace the Slots returned by later GET /api/v1/slots calls,
   /// like the real gateway converging to a new Slot list (specs use
   /// this to drive empty -> repopulated transitions across polls).
@@ -360,6 +385,9 @@ export async function installMockApi(
     createdRouteAliases: [],
     createdDownloadSources: [],
     deletedChatIds: [],
+    deletedPromptIds: [],
+    deletedBenchmarkIds: [],
+    deletedKeyIds: [],
     injectedFailurePatterns: [],
     // Assigned below, once slotsState exists.
     setSlots: () => undefined,
@@ -378,6 +406,8 @@ export async function installMockApi(
     ]),
   ];
   const prompts: PromptRecord[] = [...(overrides.prompts ?? [defaultPrompt])];
+  const benchmarksState: BenchmarkRecord[] = [...(overrides.benchmarks ?? [defaultBenchmark])];
+  const keysState: ApiKeyRecord[] = [...(overrides.keys ?? [defaultKey])];
   const messagesByChat = new Map<string, ChatMessageRecord[]>(
     Object.entries(overrides.initialMessages ?? {}),
   );
@@ -781,6 +811,7 @@ export async function installMockApi(
       return true;
     }
     if (ctx.method === "DELETE") {
+      handle.deletedPromptIds.push(promptId);
       const index = prompts.findIndex((prompt) => prompt.id === promptId);
       if (index >= 0) {
         prompts.splice(index, 1);
@@ -798,11 +829,45 @@ export async function installMockApi(
       return true;
     }
     if (ctx.path === "/api/v1/benchmarks" && ctx.method === "GET") {
-      await fulfillJson(ctx.route, overrides.benchmarks ?? [defaultBenchmark]);
+      await fulfillJson(ctx.route, benchmarksState);
       return true;
     }
     if (ctx.path === "/api/v1/benchmarks" && ctx.method === "POST") {
       await fulfillJson(ctx.route, { ...defaultBenchmark, id: "benchmark-created-1" });
+      return true;
+    }
+    return handleBenchmarkDelete(ctx);
+  };
+
+  const handleBenchmarkDelete: MockRouteHandler = async (ctx) => {
+    if (!segIs(ctx, "benchmarks", 4) || ctx.method !== "DELETE") {
+      return false;
+    }
+    const benchmarkId = ctx.seg[3] ?? "";
+    handle.deletedBenchmarkIds.push(benchmarkId);
+    const index = benchmarksState.findIndex((benchmark) => benchmark.id === benchmarkId);
+    if (index >= 0) {
+      benchmarksState.splice(index, 1);
+    }
+    const benchmarkDeleteAck: DeleteAck = { id: benchmarkId, deleted: true };
+    await fulfillJson(ctx.route, benchmarkDeleteAck);
+    return true;
+  };
+
+  const handleKeys: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/keys" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, keysState);
+      return true;
+    }
+    if (segIs(ctx, "keys", 4) && ctx.method === "DELETE") {
+      const keyId = ctx.seg[3] ?? "";
+      handle.deletedKeyIds.push(keyId);
+      const index = keysState.findIndex((key) => key.id === keyId);
+      if (index >= 0) {
+        keysState.splice(index, 1);
+      }
+      const keyDeleteAck: DeleteAck = { id: keyId, deleted: true };
+      await fulfillJson(ctx.route, keyDeleteAck);
       return true;
     }
     return false;
@@ -911,6 +976,7 @@ export async function installMockApi(
     handlePromptGet,
     handlePromptUpdateDelete,
     handleBenchmarks,
+    handleKeys,
   ];
 
   await page.route("**/api/v1/**", async (route) => {

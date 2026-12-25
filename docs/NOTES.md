@@ -6115,3 +6115,48 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   edit-back clears it ✓ (API test + editor re-seed); restore
   equals the shipped tuple ✓. Hal0 ADR-0071 trigger note in
   W2-02 applies; trigger met via W2-07/W2-08.
+
+## W2-10 (#166) — S-70a toast + undo-once for destructive deletes
+
+- Single toast store (`web/src/ui/toast.ts`, Hal0 `toastStore`
+  shape): module-level store + `useSyncExternalStore`; settle-
+  once semantics — a toast settles exactly once via Undo
+  (`activateToastUndo`), expiry, or Dismiss, and is removed
+  synchronously before its callback runs, so a second Undo
+  activation (double click, keyboard repeat, racing expiry)
+  is a no-op. Pinned by unit tests (`toast.test.ts`,
+  `deferredDelete.test.ts`) and DOM tests
+  (`Toasts.dom.test.tsx`: `aria-live="polite"` region, Undo
+  click-twice fires `onUndo` once).
+- Deletes are **deferred**, not recreated: the backend DELETEs
+  are hard deletes with no restore endpoint (and a deleted
+  API key's secret cannot be recreated), so confirming hides
+  the row optimistically (`removeFromQueryList`) and the
+  DELETE commits only when the 8s toast window expires or is
+  dismissed (`web/src/lib/deferredDelete.ts`). Undo restores
+  visibility by invalidating the list query (chat also
+  restores the selection). A failed commit restores the item
+  and pushes an honest error toast (`Delete failed: … The
+  item was restored.`) — never a fake success.
+- Applied to all four destructive surfaces: chat delete
+  (`ChatView`, selection-aware), prompt delete
+  (`PromptsView`, also resets the editor when the edited
+  prompt is deleted), benchmark delete (new Delete column in
+  `PastBenchmarksPanel`; backend endpoint existed, WebUI had
+  no button), API key delete (new store-backed keys table in
+  `RoutesView` + `listKeys`/`deleteKey` client fns; creating
+  keys stays API/CLI-side as before). New client fns
+  `deleteBenchmark`/`listKeys`/`deleteKey` added with
+  `ApiKeyRecord` shape pinned in `api/shapes.json` and
+  `CONTRACTS.md` cells filled (`deleteBenchmark` was `—`).
+- E2E: `toast-undo.e2e.ts` (prompt Undo restores with zero
+  DELETEs; benchmark Dismiss commits exactly once; API-key
+  Undo restores; chat Undo restores selection); the
+  safety-a11y chat-delete spec updated to the deferred
+  semantics (confirm → toast, Dismiss → DELETE). Mock gained
+  mutable benchmark/key state and `deleted*Ids` recorders.
+- Known edge: a view remount inside the undo window refetches
+  the still-live row until the deferred DELETE commits; the
+  toast remains available to undo/commit. Accepted for this
+  slice (no polling on these lists, so no mid-window flicker
+  in the originating view).

@@ -59,15 +59,15 @@ not codegen — the TS interfaces remain hand-owned).
 | GET, PUT, DELETE | `/api/v1/prompts/{id}` | `getPrompt`, `updatePrompt`, `deletePrompt` |
 | POST | `/api/v1/benchmarks/gate-report` | `createGateReport` |
 | GET, POST | `/api/v1/benchmarks` | `listBenchmarks`, `createBenchmark` |
-| GET, DELETE | `/api/v1/benchmarks/{id}` | — |
+| GET, DELETE | `/api/v1/benchmarks/{id}` | `deleteBenchmark` |
 | GET | `/api/v1/audit` | — |
 | GET | `/api/v1/usage` | `getUsage` |
 | GET | `/api/v1/tunes` | `getTunes` |
 | GET, PUT | `/api/v1/tunes/{id}` | `getTune`, `updateTune` |
 | POST | `/api/v1/tunes/{id}/restore` | `restoreTune` |
 | GET | `/api/v1/events` | — |
-| GET, POST | `/api/v1/keys` | — |
-| DELETE | `/api/v1/keys/{id}` | — |
+| GET, POST | `/api/v1/keys` | `listKeys` |
+| DELETE | `/api/v1/keys/{id}` | `deleteKey` |
 | POST | `/api/v1/keys/{id}/rotate` | — |
 | POST | `/api/v1/config/preview` | — |
 | PUT | `/api/v1/config` | — |
