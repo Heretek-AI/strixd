@@ -13,6 +13,7 @@ import {
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
+import { Table } from "../ui/Table";
 import { QueryError } from "./QueryError";
 
 const WINDOWS: UsageWindow[] = ["24h", "7d", "30d", "all"];
@@ -82,35 +83,35 @@ function ThroughputChart({ buckets, bucketMs }: { buckets: UsageBucket[]; bucket
       </div>
       {/* Data-table equivalent: always visible (S-71 acceptance —
           the chart never stands alone without its numbers). */}
-      <table className="mt-3 w-full text-left text-xs text-fg-2">
-        <caption className="sr-only">Throughput by bucket, tokens per second</caption>
-        <thead>
-          <tr className="border-b border-line text-fg-3">
-            <th scope="col" className="py-1 pr-2 font-normal">
-              Bucket start
-            </th>
-            <th scope="col" className="py-1 pr-2 font-normal">
-              Requests
-            </th>
-            <th scope="col" className="py-1 pr-2 font-normal">
-              Tokens (upstream)
-            </th>
-            <th scope="col" className="py-1 font-normal">
-              tok/s
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {rates.map(({ bucket, rate }) => (
-            <tr key={bucket.bucket_start_ms} className="border-b border-line/60">
-              <td className="py-1 pr-2">{new Date(bucket.bucket_start_ms).toISOString()}</td>
-              <td className="py-1 pr-2">{formatCount(bucket.sample_count)}</td>
-              <td className="py-1 pr-2">{formatCount(bucket.total_tokens)}</td>
-              <td className="py-1">{rate === null ? "—" : rate.toFixed(1)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <Table
+        density="compact"
+        className="mt-3"
+        caption="Throughput by bucket, tokens per second"
+        rows={rates}
+        keyOf={(row) => String(row.bucket.bucket_start_ms)}
+        columns={[
+          {
+            key: "bucket-start",
+            header: "Bucket start",
+            render: (row) => new Date(row.bucket.bucket_start_ms).toISOString(),
+          },
+          {
+            key: "requests",
+            header: "Requests",
+            render: (row) => formatCount(row.bucket.sample_count),
+          },
+          {
+            key: "tokens-upstream",
+            header: "Tokens (upstream)",
+            render: (row) => formatCount(row.bucket.total_tokens),
+          },
+          {
+            key: "tok-s",
+            header: "tok/s",
+            render: (row) => (row.rate === null ? "—" : row.rate.toFixed(1)),
+          },
+        ]}
+      />
     </div>
   );
 }

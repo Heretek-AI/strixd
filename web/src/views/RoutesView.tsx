@@ -7,6 +7,7 @@ import { parseRecipeIds } from "../lib/format";
 import { clearToken, hasStoredToken, saveToken } from "../lib/token";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
+import { Table } from "../ui/Table";
 import { QueryError } from "./QueryError";
 
 function snippetCopies(origin: string): { label: string; text: string }[] {
@@ -138,32 +139,31 @@ export function RoutesView() {
         />
       ) : null}
       {routesQuery.data !== undefined && routesQuery.data.length > 0 ? (
-        <div className="mt-6 overflow-x-auto rounded-lg border border-line">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface text-mute">
-              <tr>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Alias
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Assignment
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Recipe id
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {routesQuery.data.map((route) => (
-                <tr key={route.alias} className="border-t border-line">
-                  <td className="px-4 py-2 font-medium text-fg">{route.alias}</td>
-                  <td className="px-4 py-2 text-fg-3">{route.assignment_name}</td>
-                  <td className="px-4 py-2 text-fg-3">{route.recipe_id ?? "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <Table
+          wrapperClassName="mt-6"
+          rows={routesQuery.data ?? []}
+          keyOf={(route) => route.alias}
+          columns={[
+            {
+              key: "alias",
+              header: "Alias",
+              cellClassName: "font-medium text-fg",
+              render: (route) => route.alias,
+            },
+            {
+              key: "assignment",
+              header: "Assignment",
+              cellClassName: "text-fg-3",
+              render: (route) => route.assignment_name,
+            },
+            {
+              key: "recipe-id",
+              header: "Recipe id",
+              cellClassName: "text-fg-3",
+              render: (route) => route.recipe_id ?? "—",
+            },
+          ]}
+        />
       ) : null}
 
       <form onSubmit={onCreateRoute} className="mt-8 rounded-lg border border-line bg-surface p-4">
@@ -334,50 +334,50 @@ function ApiKeysPanel() {
         <p className="mt-3 text-sm text-fg-3">No store-backed API keys.</p>
       ) : null}
       {keysQuery.data !== undefined && keysQuery.data.length > 0 ? (
-        <div className="mt-3 overflow-x-auto rounded-lg border border-line">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface text-mute">
-              <tr>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Label
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Scopes
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Fingerprint
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  State
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Delete
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {keysQuery.data.map((key) => (
-                <tr key={key.id} className="border-t border-line">
-                  <td className="px-4 py-2 font-medium text-fg">{key.label}</td>
-                  <td className="px-4 py-2 text-fg-3">{key.scopes}</td>
-                  <td className="px-4 py-2 font-mono text-xs break-all text-fg-3">
-                    {key.fingerprint}
-                  </td>
-                  <td className="px-4 py-2 text-fg-3">{key.disabled ? "Disabled" : "Active"}</td>
-                  <td className="px-4 py-2">
-                    <ConfirmButton
-                      label="Delete"
-                      confirmLabel={`Delete API key ${key.label}?`}
-                      consequence="Deletes this API key and revokes its live streams. Undo is available briefly afterwards."
-                      onConfirm={() => onDeleteKey(key)}
-                      className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
-                    />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <Table
+          wrapperClassName="mt-3"
+          rows={keysQuery.data ?? []}
+          keyOf={(key) => key.id}
+          columns={[
+            {
+              key: "label",
+              header: "Label",
+              cellClassName: "font-medium text-fg",
+              render: (key) => key.label,
+            },
+            {
+              key: "scopes",
+              header: "Scopes",
+              cellClassName: "text-fg-3",
+              render: (key) => key.scopes,
+            },
+            {
+              key: "fingerprint",
+              header: "Fingerprint",
+              cellClassName: "font-mono text-xs break-all text-fg-3",
+              render: (key) => key.fingerprint,
+            },
+            {
+              key: "state",
+              header: "State",
+              cellClassName: "text-fg-3",
+              render: (key) => (key.disabled ? "Disabled" : "Active"),
+            },
+            {
+              key: "delete",
+              header: "Delete",
+              render: (key) => (
+                <ConfirmButton
+                  label="Delete"
+                  confirmLabel={`Delete API key ${key.label}?`}
+                  consequence="Deletes this API key and revokes its live streams. Undo is available briefly afterwards."
+                  onConfirm={() => onDeleteKey(key)}
+                  className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
+                />
+              ),
+            },
+          ]}
+        />
       ) : null}
     </div>
   );
