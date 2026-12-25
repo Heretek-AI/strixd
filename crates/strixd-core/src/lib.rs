@@ -820,16 +820,28 @@ pub struct RocmBase {
 /// serve as a speculative drafter and the minimum acceptable
 /// llama.cpp-style `b<N>` build number. Mirrors the sibling
 /// `strixd-runners` publication-gate shape bit-compatibly (field
-/// order `draft_kinds`, then `min_build`); the gate itself stays
-/// publisher-side CI — core only parses, validates, and (in the
-/// runtime registry) refuses a selected release whose build is
-/// positively known to be below `min_build`.
+/// order `draft_kinds`, then `min_build`, then `accel`); the gate
+/// itself stays publisher-side CI — core only parses, validates,
+/// and (in the runtime registry) refuses a selected release whose
+/// build is positively known to be below `min_build`. `accel` is
+/// advisory-only (see [`RunnerSupports::accel`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RunnerSupports {
     #[serde(default)]
     pub draft_kinds: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_build: Option<u64>,
+    /// Accelerator floor this runner requires (W4-03, U-1 a2):
+    /// `"accel0"` names the `/dev/accel/accel0` device class the
+    /// runner needs (amdxdna NPU on Strix Halo). Advisory only:
+    /// selection identity stays engine+configuration (the NPU
+    /// Gufo configuration is `rocm-gfx1151-npu`), and `accel`
+    /// never gates `select_release` — host readiness lives in
+    /// the doctor/`npu_readiness` readout, and presence never
+    /// validates. Skipped on the wire when `None`; validated as
+    /// a non-empty token when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accel: Option<String>,
 }
 
 impl RunnerSupports {
@@ -845,6 +857,13 @@ impl RunnerSupports {
             return Err(validation(format!(
                 "{context}.supports.min_build must be greater than 0"
             )));
+        }
+        if let Some(accel) = &self.accel {
+            if is_blank_or_whitespace(accel) {
+                return Err(validation(format!(
+                    "{context}.supports.accel must be a non-empty string without whitespace"
+                )));
+            }
         }
         Ok(())
     }
@@ -4074,6 +4093,57 @@ sha256 = "{sha}"
     }
 
     #[test]
+    fn runner_supports_accel_parses_validates_and_omits_when_absent() {
+        // W4-03: `accel` is the additive accelerator floor. A
+        // present value round-trips after min_build; absent it is
+        // skipped on the wire (byte-identical legacy output).
+        let raw = runners_json_with_first_supports(
+            r#"{"draft_kinds": [], "min_build": null, "accel": "accel0"}"#,
+        );
+        let manifest = RunnerManifest::from_json(&raw).expect("accel supports");
+        let supports = manifest.runners[0]
+            .supports
+            .as_ref()
+            .expect("supports present");
+        assert_eq!(supports.accel.as_deref(), Some("accel0"));
+        let serialized = serde_json::to_string(&manifest).expect("manifest serializes");
+        assert!(serialized.contains(r#""accel":"accel0""#), "{serialized}");
+        let reparsed = RunnerManifest::from_json(&serialized).expect("round-tripped manifest");
+        assert_eq!(reparsed, manifest);
+
+        // Blank/whitespace accel tokens are rejected.
+        for blank in ["", " ", "has space"] {
+            let raw = runners_json_with_first_supports(&format!(
+                r#"{{"draft_kinds": [], "accel": "{blank}"}}"#
+            ));
+            let err = RunnerManifest::from_json(&raw).expect_err("blank accel must fail");
+            assert!(
+                err.to_string().contains("supports.accel"),
+                "unexpected error for {blank:?}: {err}"
+            );
+        }
+
+        // Direct validation path too (constructed manifests).
+        let mut manifest = RunnerManifest::from_json(&runners_json_with_first_supports(
+            r#"{"draft_kinds": [], "accel": "accel0"}"#,
+        ))
+        .expect("accel parses");
+        manifest.runners[0].supports = Some(RunnerSupports {
+            draft_kinds: vec![],
+            min_build: None,
+            accel: Some(" ".to_string()),
+        });
+        let err = manifest
+            .validate()
+            .expect_err("blank accel must fail validate");
+        assert!(
+            err.to_string()
+                .contains("runners[libosmos-rocm-gfx1151].supports.accel"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn runner_supports_empty_object_is_some_default() {
         let raw = runners_json_with_first_supports("{}");
         let manifest = RunnerManifest::from_json(&raw).expect("empty supports object");
@@ -4123,6 +4193,7 @@ sha256 = "{sha}"
         manifest.runners[0].supports = Some(RunnerSupports {
             draft_kinds: vec![],
             min_build: Some(0),
+            accel: None,
         });
         let err = manifest
             .validate()
@@ -4175,6 +4246,7 @@ sha256 = "{sha}"
         manifest.runners[0].supports = Some(RunnerSupports {
             draft_kinds: vec!["a b".to_string()],
             min_build: None,
+            accel: None,
         });
         let err = manifest
             .validate()
