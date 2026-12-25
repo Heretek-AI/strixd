@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { getUsage } from "../api";
 import type { UsageBucket, UsageQuery, UsageRollup } from "../api";
+import { getUsage } from "../api";
 
 const rollupBody: UsageRollup = {
   sample_count: 3,
