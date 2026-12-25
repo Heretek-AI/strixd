@@ -177,11 +177,11 @@ class PointerTests(unittest.TestCase):
         self.assertEqual(policy.pointer_reason, "older-line")
 
     def test_schema_floor_matches_store_source_of_truth(self):
-        self.assertEqual(release_policy.SCHEMA_FLOOR, 8)
+        self.assertEqual(release_policy.SCHEMA_FLOOR, 9)
         store = (REPO_ROOT / "crates" / "strixd-store" / "src" / "lib.rs").read_text()
-        self.assertIn("pub const fn schema_version() -> u32 {\n    8\n}", store)
+        self.assertIn("pub const fn schema_version() -> u32 {\n    9\n}", store)
         policy = ReleasePolicy.from_tag("v1.2.3")
-        self.assertEqual(policy.to_dict()["schema_floor"], 8)
+        self.assertEqual(policy.to_dict()["schema_floor"], 9)
 
 
 class CurrentStableValidationTests(unittest.TestCase):

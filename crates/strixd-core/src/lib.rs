@@ -1279,6 +1279,36 @@ pub struct Tune {
 }
 
 impl Tune {
+    /// Parses `strixd.tune.v1` `JSON` text and validates every
+    /// field (the persisted-store shape; `from_toml` covers the
+    /// catalog-file shape).
+    pub fn from_json(raw: &str) -> Result<Self, CoreError> {
+        let tune: Self = serde_json::from_str(raw)
+            .map_err(|error| validation(format!("tune JSON is invalid: {error}")))?;
+        tune.validate()?;
+        Ok(tune)
+    }
+
+    /// Seed stamp of these values (ADR-0007): SHA-256 over the
+    /// canonical JSON of the serialized `Tune`. Two stamps match
+    /// iff the shipped tuples are equal; the stamp never changes
+    /// for equal values regardless of key order or whitespace.
+    #[must_use]
+    pub fn seed_stamp(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        use std::fmt::Write as _;
+
+        let value = serde_json::to_value(self).expect("tune serializes to JSON value");
+        let canonical = lineup::canonical_json_string(&value);
+        let digest = Sha256::digest(canonical.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
     /// Parses `strixd.tune.v1` `TOML` text and validates every field.
     pub fn from_toml(raw: &str) -> Result<Self, CoreError> {
         let tune: Self = toml::from_str(raw).map_err(CoreError::TuneParse)?;
@@ -1525,8 +1555,12 @@ impl Recipe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TuneSource {
-    /// The bound catalog `Tune` (explicit `Assignment.tune_ref`).
+    /// The bound catalog `Tune` (explicit `Assignment.tune_ref`),
+    /// unedited.
     Tune,
+    /// A persisted operator edit of the bound built-in `Tune`
+    /// (ADR-0007 seeded-edit store).
+    SeededEdit,
     /// A sparse per-`Assignment` override.
     Assignment,
     /// A normalized legacy `strixd.recipe.v1` field (dual-publish).
@@ -1755,6 +1789,10 @@ fn restart_required_keys(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TuneResolver {
     tunes: std::collections::HashMap<String, Tune>,
+    /// Ids whose active values come from a persisted operator
+    /// edit (ADR-0007): those keys resolve with
+    /// [`TuneSource::SeededEdit`] provenance.
+    edited: std::collections::HashSet<String>,
 }
 
 impl TuneResolver {
@@ -1766,7 +1804,29 @@ impl TuneResolver {
                 .into_iter()
                 .map(|tune| (tune.id.clone(), tune))
                 .collect(),
+            edited: std::collections::HashSet::new(),
         }
+    }
+
+    /// Replaces the resolved values for `tune.id` with a
+    /// persisted operator edit (ADR-0007). Callers (the gateway
+    /// load path) own the validation/quarantine decision; this
+    /// is the single mutation point so preview == launch.
+    pub fn set_tune_override(&mut self, tune: Tune) {
+        self.tunes.insert(tune.id.clone(), tune);
+    }
+
+    /// Marks `id` as resolved from a persisted operator edit
+    /// (ADR-0007): its keys report [`TuneSource::SeededEdit`]
+    /// unless a sparse `Assignment` override wins.
+    pub fn mark_edited(&mut self, id: &str) {
+        self.edited.insert(id.to_string());
+    }
+
+    /// Whether `id` is known to resolve from a persisted edit.
+    #[must_use]
+    pub fn is_edited(&self, id: &str) -> bool {
+        self.edited.contains(id)
     }
 
     /// Whether a catalog `Tune` with this id is known.
@@ -1802,7 +1862,11 @@ impl TuneResolver {
             )));
         };
         let mut tune = self.resolve_bound_tune(recipe, tune_ref, &assignment.name)?;
-        let mut sources = TuneSources::all(TuneSource::Tune);
+        let mut sources = TuneSources::all(if self.is_edited(tune_ref) {
+            TuneSource::SeededEdit
+        } else {
+            TuneSource::Tune
+        });
         let base = BaseTuneValues::from_tune(&tune);
         apply_tune_overrides(&mut tune, &mut sources, &assignment.overrides);
         tune.validate()?;
@@ -2059,6 +2123,7 @@ impl RecipeCatalog {
                 .iter()
                 .map(|tune| (tune.id.clone(), tune.clone()))
                 .collect(),
+            edited: std::collections::HashSet::new(),
         }
     }
 
