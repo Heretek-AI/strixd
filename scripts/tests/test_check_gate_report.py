@@ -260,6 +260,97 @@ class WrapperShapeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class HwSmokeShapeTests(unittest.TestCase):
+    """Schema 3 (issue #183): hw-smoke reports are wrapper-shaped
+    and must pass the documented --require composition."""
+
+    def hw_smoke(self, *, smoke_ok=True, rows=None, **extra):
+        if rows is None:
+            rows = [
+                {"name": "install", "status": "pass"},
+                {"name": "doctor", "status": "pass"},
+                {"name": "load-chat", "status": "pass" if smoke_ok else "fail"},
+                {"name": "unload", "status": "pass"},
+            ]
+        counts = {"pass": 0, "fail": 0, "skip": 0, "deferred": 0, "running": 0}
+        for row in rows:
+            if row["status"] in counts:
+                counts[row["status"]] += 1
+        document = {
+            "schema": "strixd.hw-smoke.v1",
+            "install_ok": True,
+            "smoke_ok": smoke_ok,
+            "unload_ok": True,
+            "alias": "smoke",
+            "evaluated_at": "2026-12-21T11:00:00+00:00",
+            "summary": {"total": len(rows), **counts},
+            "rows": rows,
+        }
+        document.update(extra)
+        return document
+
+    def test_documented_require_command_passes(self):
+        # The exact composition from the W2-11 rehearsal / hw-smoke
+        # docstring: require all four smoke rows.
+        result = run_checker(
+            self.hw_smoke(),
+            "--require",
+            "install",
+            "--require",
+            "doctor",
+            "--require",
+            "load-chat",
+            "--require",
+            "unload",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_smoke_boolean_must_agree_with_row(self):
+        # smoke_ok=true while the load-chat row failed: incoherent
+        # evidence fails even though rows/summary agree.
+        document = self.hw_smoke(smoke_ok=True)
+        document["rows"][2] = {"name": "load-chat", "status": "fail"}
+        document["summary"] = {
+            "total": 4,
+            "pass": 3,
+            "fail": 1,
+            "skip": 0,
+            "deferred": 0,
+            "running": 0,
+        }
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("smoke_ok", result.stderr)
+
+    def test_smoke_boolean_false_with_passing_row_fails(self):
+        # smoke_ok=false while every row passes: the boolean
+        # contradicts its passing row and must fail on that rule.
+        document = self.hw_smoke()
+        document["smoke_ok"] = False
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("smoke_ok", result.stderr)
+
+    def test_smoke_boolean_without_matching_row_fails(self):
+        document = self.hw_smoke()
+        document["rows"] = [r for r in document["rows"] if r["name"] != "load-chat"]
+        document["summary"]["total"] = 3
+        document["summary"]["pass"] = 3
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("load-chat", result.stderr)
+
+    def test_smoke_boolean_non_boolean_fails(self):
+        document = self.hw_smoke(smoke_ok="yes")
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("smoke_ok", result.stderr)
+
+    def test_failed_smoke_rows_fail_report(self):
+        result = run_checker(self.hw_smoke(smoke_ok=False))
+        self.assertEqual(result.returncode, 1)
+
+
 class SiblingShapeTests(unittest.TestCase):
     def sibling(
         self, *, result="pass", evaluated_at="2026-12-21T11:00:00+00:00", **extra

@@ -6438,3 +6438,21 @@ install from the signed repo (`strixd_0.2.1_amd64.deb`),
 `strixd 0.2.1`, `dpkg -l` shows `ii strixd 0.2.1 amd64`,
 `apt-get check` OK. Watchdog dispatch (51804277015):
 `"state": "healthy"`, success.
+
+## W4-01 (#183) — hw-smoke schema accepted by check-gate-report
+
+- `scripts/check-gate-report.py` gains a third accepted shape,
+  `strixd.hw-smoke.v1` (schema 3 in the module docstring): the
+  wrapper rows/summary rules apply unchanged, and the smoke
+  booleans must agree with their rows (`install_ok`<->`install`,
+  `smoke_ok`<->`load-chat`, `unload_ok`<->`unload`) when both
+  are present; a boolean without its row, or a non-boolean
+  value, fails. This makes hw-smoke's documented composition
+  (`--require install --require doctor --require load-chat
+  --require unload`) work as written.
+- Regression tests (`HwSmokeShapeTests`, 6 cases): documented
+  require command passes; boolean/row disagreement (both
+  directions), missing row, non-boolean, and failed rows fail.
+- Verified against the actual W2-11 rehearsal fixture:
+  `check-gate-report.py hw-smoke-stub.json --require ...`
+  → `gate report OK`, exit 0 (previously exit 1 on schema).
