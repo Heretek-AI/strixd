@@ -186,27 +186,9 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      # Dispatch-first releases (sign-before-publish) may name a
-      # tag that does not exist yet: build the dispatch SHA then,
-      # and the publish job creates the tag at that same SHA via
-      # --target. An existing tag (tag-push event, or a dispatch
-      # naming an already-tagged release) builds at the tag.
-      - name: Resolve build ref
-        id: buildref
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ -n "$INPUT_TAG" ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${INPUT_TAG}" >/dev/null 2>&1; then
-            echo "ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.buildref.outputs.ref }}
+          ref: ${{ inputs.tag }}
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0 (SHA copied from ci.yml, labelled v2.0.2 there)
@@ -305,38 +287,27 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: ${{ (github.event_name == 'push' || !inputs.dry_run) && (github.event_name == 'push' || needs.policy.outputs.release_exists != 'true') }}
-    # sign-channel runs BEFORE publish on dispatch-first releases
-    # so the signed pair can be part of the single immutable
-    # create; on tag-push runs it is skipped (unsigned publish,
-    # as before) and on re-dispatch it authenticates the existing
-    # pair while this job idempotent-skips via preflight.
+    # Publishing happens ONLY on workflow_dispatch from main, after
+    # sign-channel: immutable releases reject appended assets, so
+    # the signed pair must exist before the single create. A
+    # tag-push run therefore only builds (policy + build) and
+    # never publishes; the operator then dispatches this workflow
+    # from main naming the pushed tag. On re-dispatch after a
+    # successful publish this job is skipped by the
+    # release_exists gate and sign-channel reuses the pair.
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run && needs.policy.outputs.release_exists != 'true' }}
     needs: [policy, build, sign-channel]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      # Same ref resolution as the build job: an existing tag
-      # builds/publishes at the tag; a not-yet-created dispatch tag
-      # resolves to the dispatch SHA (the publish create below
-      # creates the tag at that SHA via --target).
-      - name: Resolve build ref
-        id: buildref
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ -n "$INPUT_TAG" ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${INPUT_TAG}" >/dev/null 2>&1; then
-            echo "ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.buildref.outputs.ref }}
+          # Same ref as the build job: fails fast when a dispatched
+          # tag does not exist, instead of releasing assets built
+          # from a branch under a freshly created tag.
+          ref: ${{ inputs.tag }}
           persist-credentials: false
 
       - name: Download release assets
@@ -496,25 +467,17 @@ jobs:
           RELEASE_TAG: ${{ needs.policy.outputs.tag }}
           IS_PRERELEASE: ${{ needs.policy.outputs.is_prerelease }}
           IS_LATEST: ${{ needs.policy.outputs.github_latest }}
-          RELEASE_TARGET: ${{ steps.buildref.outputs.ref }}
         run: |
           set -euo pipefail
           files=()
           while IFS= read -r -d '' f; do files+=("$f"); done \
             < <(find release-assets -type f -print0 | sort -z)
           test "${#files[@]}" -gt 0
-          # Existing tag: gh verifies it. Not-yet-created tag
-          # (dispatch-first): --target creates the tag at the
-          # resolved build ref in the same immutable create, so
-          # the signed pair lands atomically with the assets.
-          create_args=(--title "strixd $RELEASE_TAG" --prerelease="$IS_PRERELEASE" --latest="$IS_LATEST")
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-            create_args+=(--verify-tag)
-          else
-            create_args+=(--target "$RELEASE_TARGET")
-          fi
           gh release create "$RELEASE_TAG" \
-            "${create_args[@]}" \
+            --verify-tag \
+            --title "strixd $RELEASE_TAG" \
+            --prerelease="$IS_PRERELEASE" \
+            --latest="$IS_LATEST" \
             "${files[@]}"
 
       - name: Idempotent skip notice

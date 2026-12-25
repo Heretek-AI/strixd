@@ -133,15 +133,14 @@ class PolicyCheckoutTests(unittest.TestCase):
 
     def test_build_and_publish_jobs_stay_pinned_to_tag(self):
         # The fix above must not unpin the jobs that build/publish
-        # the requested tag's contents. Dispatch-first releases
-        # resolve the ref through the buildref step: an existing
-        # tag wins, otherwise the dispatch SHA (the publish create
-        # then creates the tag at that SHA via --target).
+        # the requested tag's contents. Static inputs.tag refs only:
+        # a dynamic step-output ref is CodeQL-tainted as an
+        # untrusted checkout (cache-poisoning rule), so the
+        # dispatch-first flow pushes the tag first and publishes
+        # only from the dispatch (see SignBeforePublishTests).
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        for section in (_build_section(workflow), _publish_section(workflow)):
-            self.assertIn("id: buildref", section)
-            self.assertIn("ref: ${{ steps.buildref.outputs.ref }}", section)
-            self.assertIn("git/ref/tags/${INPUT_TAG}", section)
+        self.assertIn("ref: ${{ inputs.tag }}", _build_section(workflow))
+        self.assertIn("ref: ${{ inputs.tag }}", _publish_section(workflow))
 
 
 class SignBeforePublishTests(unittest.TestCase):
@@ -149,10 +148,14 @@ class SignBeforePublishTests(unittest.TestCase):
         # Immutable releases reject appended assets (HTTP 422 on
         # the v0.1.1/v0.2.0 signing dispatches), so dispatch-first
         # signing must complete before publish and the pair must
-        # travel as an artifact into the same create.
+        # travel as an artifact into the same create. Publishing
+        # is dispatch-only: a tag-push run builds but never
+        # publishes unsigned (which would lock the release
+        # without a pair forever).
         workflow = WORKFLOW.read_text(encoding="utf-8")
         publish = _publish_section(workflow)
         self.assertIn("needs: [policy, build, sign-channel]", publish)
+        self.assertIn("github.event_name == 'workflow_dispatch'", publish)
         self.assertIn("name: channel-pair", publish)
         self.assertIn("signed_mode == 'fresh'", publish)
         sign = _job_section(workflow, "\n  sign-channel:\n", "\n  verify-published:\n")
