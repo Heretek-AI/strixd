@@ -13,54 +13,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use strixd_core::{
-    ArtifactTier, Assignment, Engine, FootprintSource, MemoryBudget, Recipe, RecipeArtifact,
-    RecipeMemory, Route, Tune, TuneLaunch, TuneOverrides, TuneResolver,
-};
+use strixd_core::{Assignment, MemoryBudget, Route, Tune, TuneLaunch, TuneOverrides, TuneResolver};
 use strixd_gateway::{GatewayState, SchedulerBackend};
-use strixd_runtime::{
-    EngineAdapter, LaunchCommand, LaunchRequest, ReadinessProbeKind, RuntimeError,
-};
 use strixd_store::{Store, TuneRecord};
 
-use common::spawn_gateway;
-
-struct FakeAdapter {
-    engine: Engine,
-}
-
-impl EngineAdapter for FakeAdapter {
-    fn engine(&self) -> Engine {
-        self.engine
-    }
-
-    fn binary_name(&self) -> &'static str {
-        "sleep"
-    }
-
-    fn health_url(&self, host: &str, port: u16) -> String {
-        format!("http://{host}:{port}/health")
-    }
-
-    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
-        ReadinessProbeKind::ModelsNonEmpty
-    }
-
-    fn build_command(&self, request: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        Ok(LaunchCommand {
-            program: "sleep".to_string(),
-            args: vec!["30".to_string()],
-            env: Vec::new(),
-            mode: request.mode,
-            container_image: request.container_image.clone(),
-            container_name: Some(request.slot_name.clone()),
-        })
-    }
-}
-
-fn fake_factory() -> strixd_runtime::AdapterFactory {
-    Arc::new(|engine| Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>)
-}
+use common::{fake_recipe, sleep_factory, spawn_gateway};
 
 fn shipped_tune() -> Tune {
     Tune {
@@ -82,34 +39,6 @@ fn new_default_tune() -> Tune {
     let mut tune = shipped_tune();
     tune.context_length = 65_536;
     tune
-}
-
-fn fake_recipe() -> Recipe {
-    Recipe {
-        schema: "strixd.recipe.v2".to_string(),
-        id: "recipes/test".to_string(),
-        name: "Test Recipe".to_string(),
-        engine: Engine::LlamaCpp,
-        revision: None,
-        sha256: None,
-        memory: RecipeMemory {
-            estimated_ram_gib: 1.0,
-            min_host_ram_gib: 32,
-            context_assumption: None,
-            source: FootprintSource::default(),
-            measured_on: None,
-        },
-        artifacts: vec![RecipeArtifact {
-            kind: "weights".to_string(),
-            tier: ArtifactTier::ModelDir,
-            source: "local://model.gguf".to_string(),
-            revision: None,
-            sha256: None,
-        }],
-        overlays: Vec::new(),
-        drafter: None,
-        vision: None,
-    }
 }
 
 fn test_assignment(name: &str, tune_ref: &str, overrides: TuneOverrides) -> Assignment {
@@ -154,7 +83,7 @@ async fn tuned_state_with(
             max_bytes: 8 * 1024 * 1024 * 1024,
             reserve_bytes: 0,
         },
-        fake_factory(),
+        sleep_factory(),
         vec![Route {
             alias: "test-model".to_string(),
             assignment_name: "test-assign".to_string(),
