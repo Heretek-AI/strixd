@@ -62,6 +62,7 @@ jobs:
       pointer: ${{ steps.policy.outputs.pointer }}
       pointer_reason: ${{ steps.policy.outputs.pointer_reason }}
       current_stable: ${{ steps.policy.outputs.current_stable }}
+      release_exists: ${{ steps.release.outputs.exists }}
     steps:
       # Deliberately NO ref override: the policy loader and
       # scripts/release-policy.py must load from the WORKFLOW
@@ -151,6 +152,21 @@ jobs:
               print(f"{key}={value}")
           PY
 
+      - name: Check whether a published release already exists
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.policy.outputs.tag }}
+        run: |
+          set -euo pipefail
+          exists=false
+          if draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.draft' 2>/dev/null)"; then
+            if [[ "$draft" == "false" ]]; then
+              exists=true
+            fi
+          fi
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+
       - name: Dry-run notice
         if: ${{ inputs.dry_run }}
         env:
@@ -160,7 +176,7 @@ jobs:
 
   build:
     name: Build release binary and packages
-    if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+    if: ${{ (github.event_name == 'push' || !inputs.dry_run) && (github.event_name == 'push' || needs.policy.outputs.release_exists != 'true') }}
     needs: [policy]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -271,7 +287,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+    if: ${{ (github.event_name == 'push' || !inputs.dry_run) && (github.event_name == 'push' || needs.policy.outputs.release_exists != 'true') }}
     needs: [policy, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -483,7 +499,7 @@ jobs:
   # verifies digests only, noting the pending signature step.
   sign-channel:
     name: Sign channel manifest
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && (needs.publish.result == 'success' || (needs.policy.outputs.release_exists == 'true' && needs.publish.result == 'skipped')) }}
     needs: [policy, build, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -818,7 +834,7 @@ jobs:
   # and the digest verification alone runs.
   verify-published:
     name: Verify published release
-    if: ${{ !cancelled() && (github.event_name == 'push' || !inputs.dry_run) && needs.publish.result == 'success' && (needs.sign-channel.result == 'success' || needs.sign-channel.result == 'skipped') }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || !inputs.dry_run) && (needs.publish.result == 'success' || (needs.policy.outputs.release_exists == 'true' && needs.publish.result == 'skipped')) && (needs.sign-channel.result == 'success' || needs.sign-channel.result == 'skipped') }}
     needs: [policy, publish, sign-channel]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
