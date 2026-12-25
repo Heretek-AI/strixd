@@ -14,9 +14,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use strixd_core::{
-    ApiKeyConfig, Assignment, EffectiveTune, Engine, Recipe, Route, Slot, SlotBreakerState,
+    ApiKeyConfig, ArtifactTier, Assignment, EffectiveTune, Engine, FootprintSource, Recipe,
+    RecipeArtifact, RecipeMemory, Route, Slot, SlotBreakerState,
 };
 use strixd_gateway::{GatewayState, SlotBackend, UpstreamTarget};
+use strixd_runtime::{
+    AdapterFactory, EngineAdapter, LaunchCommand, LaunchRequest, ReadinessProbeKind, RuntimeError,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -663,4 +667,176 @@ pub fn loopback_state(
         backend,
     )
     .expect("valid state")
+}
+
+/// Canonical fake `Recipe` for scheduler-backed suites (shared
+/// since the W2/S-77-series duplication cleanup): a `LlamaCpp`
+/// recipe with one local weights artifact.
+#[allow(dead_code)]
+pub fn fake_recipe() -> Recipe {
+    Recipe {
+        schema: "strixd.recipe.v2".to_string(),
+        id: "recipes/test".to_string(),
+        name: "Test Recipe".to_string(),
+        engine: Engine::LlamaCpp,
+        revision: None,
+        sha256: None,
+        memory: RecipeMemory {
+            estimated_ram_gib: 1.0,
+            min_host_ram_gib: 32,
+            context_assumption: None,
+            source: FootprintSource::default(),
+            measured_on: None,
+        },
+        artifacts: vec![RecipeArtifact {
+            kind: "weights".to_string(),
+            tier: ArtifactTier::ModelDir,
+            source: "local://model.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        }],
+        overlays: Vec::new(),
+        drafter: None,
+        vision: None,
+    }
+}
+
+/// Fake engine adapter that just `sleep`s (never exits during a
+/// test; tunes-store style suites register a fake health URL and
+/// drive loads that never complete a real serve).
+#[allow(dead_code)]
+pub struct SleepAdapter {
+    pub engine: Engine,
+}
+
+#[allow(dead_code)]
+impl EngineAdapter for SleepAdapter {
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "sleep"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        format!("http://{host}:{port}/health")
+    }
+
+    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
+        ReadinessProbeKind::ModelsNonEmpty
+    }
+
+    fn build_command(&self, request: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        Ok(LaunchCommand {
+            program: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            env: Vec::new(),
+            mode: request.mode,
+            container_image: request.container_image.clone(),
+            container_name: Some(request.slot_name.clone()),
+        })
+    }
+}
+
+/// Adapter factory returning a [`SleepAdapter`] for any Engine.
+#[allow(dead_code)]
+pub fn sleep_factory() -> AdapterFactory {
+    Arc::new(|engine| Box::new(SleepAdapter { engine }) as Box<dyn EngineAdapter>)
+}
+
+/// Child-process loopback engine for [`ScriptAdapter`]: serves
+/// `/health` and one canned chat completion on the port given
+/// as argv[1]. Test harness only.
+#[allow(dead_code)]
+pub const ENGINE_SCRIPT: &str = r#"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.path.startswith("/v1/models"):
+            body = b'{"object":"list","data":[{"id":"fixture-model","object":"model"}]}'
+            ctype = "application/json"
+        else:
+            body = b"ok"
+            ctype = "text/plain"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        body = (
+            b'{"id":"chatcmpl-fixture","object":"chat.completion","created":0,'
+            b'"model":"fixture-model","choices":[{"index":0,"message":'
+            b'{"role":"assistant","content":"fixture hello"},'
+            b'"finish_reason":"stop"}],"usage":{"prompt_tokens":1,'
+            b'"completion_tokens":1,"total_tokens":2}}'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+
+/// Fake engine adapter running the python loopback engine
+/// ([`ENGINE_SCRIPT`]) bound to the scheduler-allocated port.
+#[allow(dead_code)]
+pub struct ScriptAdapter {
+    pub engine: Engine,
+}
+
+#[allow(dead_code)]
+impl EngineAdapter for ScriptAdapter {
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn binary_name(&self) -> &'static str {
+        "sleep"
+    }
+
+    fn health_url(&self, host: &str, port: u16) -> String {
+        format!("http://{host}:{port}/health")
+    }
+
+    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
+        // The fake recipe engine is the verified LlamaCpp, so
+        // the fake adapter declares the S-04 models probe and
+        // the python engine below serves a nonempty `/v1/models`.
+        ReadinessProbeKind::ModelsNonEmpty
+    }
+
+    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
+        // The child binds the allocated port itself (python HTTP
+        // server): pre-binding health servers would now be
+        // skipped by the allocator occupancy probe.
+        Ok(LaunchCommand {
+            program: "python3".to_string(),
+            args: vec![
+                "-c".to_string(),
+                ENGINE_SCRIPT.to_string(),
+                req.port.to_string(),
+            ],
+            env: Vec::new(),
+            mode: req.mode,
+            container_image: req.container_image.clone(),
+            container_name: None,
+        })
+    }
+}
+
+/// Adapter factory returning a [`ScriptAdapter`] for any Engine.
+#[allow(dead_code)]
+pub fn script_factory() -> AdapterFactory {
+    Arc::new(|engine| Box::new(ScriptAdapter { engine }) as Box<dyn EngineAdapter>)
 }

@@ -18,16 +18,15 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strixd_core::{
-    ArtifactTier, Assignment, Engine, FootprintSource, MemoryBudget, Recipe, RecipeArtifact,
-    RecipeCatalog, RecipeMemory, Route, TierStore, Tune, TuneLaunchOverrides, TuneOverrides,
-    TuneResolver,
+    Assignment, Engine, MemoryBudget, Recipe, RecipeCatalog, Route, TierStore, Tune,
+    TuneLaunchOverrides, TuneOverrides, TuneResolver,
 };
 use strixd_gateway::{
     FIRST_SLOT_PORT, GatewayState, SchedulerBackend, SlotBackend, UnavailableBackend,
 };
 mod common;
 
-use common::MockBackend;
+use common::{ENGINE_SCRIPT, MockBackend, ScriptAdapter, fake_recipe, script_factory};
 use strixd_runtime::{
     EngineAdapter, LaunchCommand, LaunchRequest, ReadinessProbeKind, RuntimeError, TierStoreManager,
 };
@@ -165,95 +164,8 @@ async fn route_created_via_api_survives_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Fake engine: `sleep 30` argv (never exits during the test),
-/// health polled at the scheduler-allocated loopback port.
-struct FakeAdapter {
-    engine: Engine,
-}
-
-impl EngineAdapter for FakeAdapter {
-    fn engine(&self) -> Engine {
-        self.engine
-    }
-
-    fn binary_name(&self) -> &'static str {
-        "sleep"
-    }
-
-    fn health_url(&self, host: &str, port: u16) -> String {
-        format!("http://{host}:{port}/health")
-    }
-
-    fn readiness_probe_kind(&self) -> ReadinessProbeKind {
-        // The fake recipe engine is the verified LlamaCpp, so the
-        // fake adapter declares the S-04 models probe and the
-        // python engine below serves a nonempty `/v1/models`.
-        ReadinessProbeKind::ModelsNonEmpty
-    }
-
-    fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
-        // The child binds the allocated port itself (python HTTP
-        // server): pre-binding health servers would now be
-        // skipped by the allocator occupancy probe (finding 2).
-        Ok(LaunchCommand {
-            program: "python3".to_string(),
-            args: vec![
-                "-c".to_string(),
-                ENGINE_SCRIPT.to_string(),
-                req.port.to_string(),
-            ],
-            env: Vec::new(),
-            mode: req.mode,
-            container_image: req.container_image.clone(),
-            container_name: None,
-        })
-    }
-}
-
-/// Child-process loopback engine for `FakeAdapter`: serves
-/// `/health` and one canned chat completion on the port given
-/// as argv[2]. Test harness only.
-const ENGINE_SCRIPT: &str = r#"
-import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-    def do_GET(self):
-        if self.path.startswith("/v1/models"):
-            body = b'{"object":"list","data":[{"id":"fixture-model","object":"model"}]}'
-            ctype = "application/json"
-        else:
-            body = b"ok"
-            ctype = "text/plain"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        body = (
-            b'{"id":"chatcmpl-fixture","object":"chat.completion","created":0,'
-            b'"model":"fixture-model","choices":[{"index":0,"message":'
-            b'{"role":"assistant","content":"fixture hello"},'
-            b'"finish_reason":"stop"}],"usage":{"prompt_tokens":1,'
-            b'"completion_tokens":1,"total_tokens":2}}'
-        )
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
-"#;
-
-/// Adapter factory returning a `FakeAdapter` that records every
-/// built launch command into `recorded` (container-image test).
+/// Adapter factory returning a `RecordingAdapter` that records
+/// every built launch command into `recorded` (container-image test).
 fn recording_factory(
     recorded: Arc<std::sync::Mutex<Vec<LaunchCommand>>>,
 ) -> strixd_runtime::AdapterFactory {
@@ -286,59 +198,20 @@ impl EngineAdapter for RecordingAdapter {
     fn build_command(&self, req: &LaunchRequest) -> Result<LaunchCommand, RuntimeError> {
         // Records the exact request the scheduler worker built
         // (mode + image from backend config), then execs the
-        // python engine directly so the load completes without a
-        // container runtime on the test host. The real podman
-        // argv wrapping (`finish()`: run/--entrypoint/image) is
-        // covered by strixd-runtime's adapter tests.
-        let command = LaunchCommand {
-            program: "python3".to_string(),
-            args: vec![
-                "-c".to_string(),
-                ENGINE_SCRIPT.to_string(),
-                req.port.to_string(),
-            ],
-            env: Vec::new(),
-            mode: req.mode,
-            container_image: req.container_image.clone(),
-            container_name: Some(req.slot_name.clone()),
-        };
+        // shared python engine directly so the load completes
+        // without a container runtime on the test host. The real
+        // podman argv wrapping (`finish()`: run/--entrypoint/
+        // image) is covered by strixd-runtime's adapter tests.
+        let mut command = ScriptAdapter {
+            engine: self.engine,
+        }
+        .build_command(req)?;
+        command.container_name = Some(req.slot_name.clone());
         self.recorded
             .lock()
             .expect("recorded lock")
             .push(command.clone());
         Ok(command)
-    }
-}
-
-fn fake_factory() -> strixd_runtime::AdapterFactory {
-    Arc::new(|engine| Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>)
-}
-
-fn fake_recipe() -> Recipe {
-    Recipe {
-        schema: "strixd.recipe.v2".to_string(),
-        id: "recipes/test".to_string(),
-        name: "Test Recipe".to_string(),
-        engine: Engine::LlamaCpp,
-        revision: None,
-        sha256: None,
-        memory: RecipeMemory {
-            estimated_ram_gib: 1.0,
-            min_host_ram_gib: 32,
-            context_assumption: None,
-            source: FootprintSource::default(),
-            measured_on: None,
-        },
-        artifacts: vec![RecipeArtifact {
-            kind: "weights".to_string(),
-            tier: ArtifactTier::ModelDir,
-            source: "local://model.gguf".to_string(),
-            revision: None,
-            sha256: None,
-        }],
-        overlays: Vec::new(),
-        drafter: None,
-        vision: None,
     }
 }
 
@@ -462,7 +335,7 @@ fn fake_backend_with_resolver(
             max_bytes,
             reserve_bytes: 0,
         },
-        fake_factory(),
+        script_factory(),
         routes,
         recipes,
         model_paths,
@@ -498,7 +371,7 @@ fn fake_backend_with_watchdog_interval(
             max_bytes,
             reserve_bytes: 0,
         },
-        fake_factory(),
+        script_factory(),
         routes,
         recipes,
         model_paths,
@@ -754,7 +627,7 @@ fn fixture_catalog_backend(
                 max_bytes: 4 * 1024 * 1024 * 1024,
                 reserve_bytes: 0,
             },
-            fake_factory(),
+            script_factory(),
             vec![route.clone()],
             recipes,
             model_paths,
@@ -3049,7 +2922,7 @@ async fn assignment_recipe_swap_leaves_alias_and_model_untouched() {
     let backend = Arc::new(two_recipe_backend(
         routes.clone(),
         assignments_from_store(store.list_assignments().await.expect("list assignments")),
-        fake_factory(),
+        script_factory(),
     ));
     let state = GatewayState::with_store(
         routes.clone(),
@@ -3089,7 +2962,7 @@ async fn assignment_recipe_swap_leaves_alias_and_model_untouched() {
     let backend = Arc::new(two_recipe_backend(
         routes.clone(),
         assignments_from_store(store.list_assignments().await.expect("list assignments")),
-        fake_factory(),
+        script_factory(),
     ));
     let state = GatewayState::with_store(
         routes,
@@ -3124,7 +2997,7 @@ async fn two_aliases_one_assignment_share_one_slot() {
     let builds_in_factory = Arc::clone(&builds);
     let factory: strixd_runtime::AdapterFactory = Arc::new(move |engine| {
         builds_in_factory.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::new(FakeAdapter { engine }) as Box<dyn EngineAdapter>
+        Box::new(ScriptAdapter { engine }) as Box<dyn EngineAdapter>
     });
     let backend =
         SchedulerBackend::with_mode_and_store_and_host_memory_and_assignments_and_resolver(
@@ -3729,7 +3602,7 @@ async fn quarantined_assignment_management_surface_is_structured() {
     let backend = Arc::new(two_recipe_backend(
         routes.clone(),
         assignments,
-        fake_factory(),
+        script_factory(),
     ));
     let reason = "invalid overrides_json: unknown field `bogus`";
     backend
@@ -3810,7 +3683,7 @@ async fn quarantined_assignment_inference_refused_and_rest_served() {
     let backend = Arc::new(two_recipe_backend(
         routes.clone(),
         assignments,
-        fake_factory(),
+        script_factory(),
     ));
     let reason = "invalid overrides_json: unknown field `bogus`";
     backend
@@ -3899,7 +3772,7 @@ async fn add_assignment_clears_quarantine_for_repaired_name() {
     let backend = Arc::new(two_recipe_backend(
         Vec::new(),
         HashMap::new(),
-        fake_factory(),
+        script_factory(),
     ));
     backend
         .set_quarantined_assignments(vec![strixd_gateway::QuarantinedAssignment {
@@ -3956,7 +3829,7 @@ fn lineup_backend(
             max_bytes: 4 * 1024 * 1024 * 1024,
             reserve_bytes: 0,
         },
-        fake_factory(),
+        script_factory(),
         routes,
         recipes,
         model_paths,
