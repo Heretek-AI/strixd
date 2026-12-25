@@ -128,7 +128,13 @@ fn test_assignment(name: &str, tune_ref: &str, overrides: TuneOverrides) -> Assi
 /// Builds a store-backed state whose backend carries `shipped`
 /// as the catalog default, with `tune_load` reconciled rows
 /// applied exactly as boot does (W2-07 load + W2-08 install).
-async fn tuned_state(shipped: Tune, records: Vec<TuneRecord>) -> (Store, GatewayState) {
+/// The single assignment carries `overrides` (sparse per-key
+/// wins over the edited tune — precedence test).
+async fn tuned_state_with(
+    shipped: Tune,
+    records: Vec<TuneRecord>,
+    overrides: TuneOverrides,
+) -> (Store, GatewayState) {
     let store = Store::connect_memory().await.expect("memory store");
     let catalog = vec![(shipped.id.clone(), shipped.clone())];
     let mut resolver = TuneResolver::from_tunes(vec![shipped.clone()]);
@@ -141,7 +147,7 @@ async fn tuned_state(shipped: Tune, records: Vec<TuneRecord>) -> (Store, Gateway
     model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
     let assignments = HashMap::from([(
         "test-assign".to_string(),
-        test_assignment("test-assign", "test-tune", TuneOverrides::default()),
+        test_assignment("test-assign", "test-tune", overrides),
     )]);
     let backend = SchedulerBackend::with_tune_resolver(
         MemoryBudget {
@@ -189,6 +195,11 @@ async fn tuned_state(shipped: Tune, records: Vec<TuneRecord>) -> (Store, Gateway
     )
     .expect("valid state");
     (store, state)
+}
+
+/// Default-overrides convenience wrapper over `tuned_state_with`.
+async fn tuned_state(shipped: Tune, records: Vec<TuneRecord>) -> (Store, GatewayState) {
+    tuned_state_with(shipped, records, TuneOverrides::default()).await
 }
 
 fn edited_record(tune: &Tune, stamp: &str) -> TuneRecord {
@@ -452,7 +463,7 @@ async fn edited_tune_wins_base_keys_assignment_override_still_wins() {
         ..Default::default()
     };
     let record = edited_record(&edited, &shipped.seed_stamp());
-    let (_store2, state2) = tuned_state_with_assignment(shipped, record, overrides).await;
+    let (_store2, state2) = tuned_state_with(shipped, vec![record], overrides).await;
     let (base2, handle2) = spawn_gateway(state2).await;
     let response = client
         .get(format!(
@@ -466,72 +477,4 @@ async fn edited_tune_wins_base_keys_assignment_override_still_wins() {
     assert_eq!(body["context_length"], json!(16_384));
     assert_eq!(body["sources"]["context_length"], json!("assignment"));
     handle2.abort();
-}
-
-async fn tuned_state_with_assignment(
-    shipped: Tune,
-    record: TuneRecord,
-    overrides: TuneOverrides,
-) -> (Store, GatewayState) {
-    let store = Store::connect_memory().await.expect("memory store");
-    let catalog = vec![(shipped.id.clone(), shipped.clone())];
-    let mut resolver = TuneResolver::from_tunes(vec![shipped.clone()]);
-    let outcome =
-        strixd_gateway::load_tunes_from_store(vec![record], &catalog, &mut resolver, Some(&store))
-            .await;
-    let recipe = fake_recipe();
-    let mut recipes = HashMap::new();
-    recipes.insert(recipe.id.clone(), recipe);
-    let mut model_paths = HashMap::new();
-    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
-    let assignments = HashMap::from([(
-        "test-assign".to_string(),
-        test_assignment("test-assign", "test-tune", overrides),
-    )]);
-    let backend = SchedulerBackend::with_tune_resolver(
-        MemoryBudget {
-            max_bytes: 8 * 1024 * 1024 * 1024,
-            reserve_bytes: 0,
-        },
-        fake_factory(),
-        vec![Route {
-            alias: "test-model".to_string(),
-            assignment_name: "test-assign".to_string(),
-            legacy_recipe_ids_json: None,
-        }],
-        recipes,
-        model_paths,
-        strixd_core::ExecutionMode::Native,
-        None,
-        strixd_core::Channel::Nightly,
-        Some(store.clone()),
-        None,
-        strixd_gateway::DEFAULT_WATCHDOG_INTERVAL,
-        strixd_core::budget::HEALTH_TIMEOUT,
-        strixd_core::budget::HEALTH_INTERVAL,
-        assignments,
-        resolver,
-        std::time::Duration::ZERO,
-        PathBuf::from("/nonexistent-strixd-test-sysfs"),
-        Vec::new(),
-        vec![shipped.clone()],
-    );
-    backend
-        .set_tune_state(vec![shipped], outcome)
-        .await
-        .expect("install tune state");
-    let state = GatewayState::with_store(
-        vec![Route {
-            alias: "test-model".to_string(),
-            assignment_name: "test-assign".to_string(),
-            legacy_recipe_ids_json: None,
-        }],
-        Vec::new(),
-        None,
-        "127.0.0.1:8080".parse().expect("bind"),
-        Arc::new(backend),
-        Some(store.clone()),
-    )
-    .expect("valid state");
-    (store, state)
 }
