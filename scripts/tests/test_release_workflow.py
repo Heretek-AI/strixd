@@ -133,10 +133,39 @@ class PolicyCheckoutTests(unittest.TestCase):
 
     def test_build_and_publish_jobs_stay_pinned_to_tag(self):
         # The fix above must not unpin the jobs that build/publish
-        # the requested tag's contents.
+        # the requested tag's contents. Static inputs.tag refs only:
+        # a dynamic step-output ref is CodeQL-tainted as an
+        # untrusted checkout (cache-poisoning rule), so the
+        # dispatch-first flow pushes the tag first and publishes
+        # only from the dispatch (see SignBeforePublishTests).
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("ref: ${{ inputs.tag }}", _build_section(workflow))
         self.assertIn("ref: ${{ inputs.tag }}", _publish_section(workflow))
+
+
+class SignBeforePublishTests(unittest.TestCase):
+    def test_sign_runs_before_publish_and_pair_rides_the_create(self):
+        # Immutable releases reject appended assets (HTTP 422 on
+        # the v0.1.1/v0.2.0 signing dispatches), so dispatch-first
+        # signing must complete before publish and the pair must
+        # travel as an artifact into the same create. Publishing
+        # is dispatch-only: a tag-push run builds but never
+        # publishes unsigned (which would lock the release
+        # without a pair forever).
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        publish = _publish_section(workflow)
+        self.assertIn("needs: [policy, build, sign-channel]", publish)
+        self.assertIn("github.event_name == 'workflow_dispatch'", publish)
+        self.assertIn("name: channel-pair", publish)
+        self.assertIn("signed_mode == 'fresh'", publish)
+        sign = _job_section(workflow, "\n  sign-channel:\n", "\n  verify-published:\n")
+        self.assertIn("needs: [policy, build]", sign)
+        self.assertIn("steps.probe.outputs.mode == 'fresh'", sign)
+        self.assertIn("mode == 'append'", sign)
+        self.assertIn("mode == 'blocked'", sign)
+        self.assertIn("name: channel-pair", sign)
+        # No direct bot commit to main (ruleset requires PRs).
+        self.assertNotIn("packaging/channel", sign.split("outputs:")[1])
 
 
 class ConcurrencyTests(unittest.TestCase):
@@ -300,12 +329,6 @@ class HistoricalPairTests(unittest.TestCase):
         files["SHA256SUMS.txt"] = sums.encode()
         for name, data in files.items():
             (verify_dir / name).write_bytes(data)
-        # The signed pair is committed to packaging/channel/ (not
-        # uploaded to the release); mirror the fixture there too.
-        channel_dir = tmp_path / "packaging" / "channel"
-        channel_dir.mkdir(parents=True, exist_ok=True)
-        for name, data in channel_assets.items():
-            (channel_dir / name).write_bytes(data)
         release = {
             "assets": [
                 {"name": name, "digest": "sha256:" + _sha256(data)}
@@ -324,7 +347,6 @@ class HistoricalPairTests(unittest.TestCase):
             POLICY_CHANNEL="stable",
             POLICY_POINTER="",
             POLICY_POINTER_REASON="older-line",
-            CHANNEL_DIR=str(tmp_path / "packaging" / "channel"),
         )
         env.update(env_overrides)
         return subprocess.run(
