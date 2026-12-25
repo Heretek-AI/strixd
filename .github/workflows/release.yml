@@ -316,20 +316,17 @@ jobs:
       #   * any differing digest, missing/extra asset, missing remote
       #     digest, or non-404 API failure -> FAIL before upload.
       # Assets are never overwritten in place.
-      # S-16 tolerance: the sign-channel job APPENDS this release's
-      # signed channel pair (<channel>.json + .bundle) to an
-      # already-published release after this job runs, so a
-      # re-dispatch of an already-signed release legitimately sees
-      # that pair as remote-only extras. ONLY the pair for THIS
-      # release's policy CHANNEL is tolerated (preview -> nightly,
-      # stable -> stable) — by channel, not by pointer eligibility:
-      # an older-line tag signed while it was current still carries
-      # its historical stable pair after a newer line takes the
-      # pointer, and redispatch must reuse-and-reauthenticate it
-      # (verify-published owns that check), never reject it here.
-      # The other channel's pair still fails here. Toleration is
-      # not generation: sign-channel creates no pair and moves no
-      # pointer for older-line releases.
+      # S-16 tolerance (legacy): releases published in the mutable
+      # era may carry this release's signed channel pair
+      # (<channel>.json + .bundle) as remote-only extras. The pair
+      # is now committed to packaging/channel/ instead (immutable
+      # releases reject appended assets), but a re-dispatch of such
+      # a historical release must not fail here. ONLY the pair for
+      # THIS release's policy CHANNEL is tolerated (preview ->
+      # nightly, stable -> stable) — by channel, not by pointer
+      # eligibility. The other channel's pair still fails here.
+      # Toleration is not generation: sign-channel creates no pair
+      # and moves no pointer for older-line releases.
       - name: Collision preflight (immutable publication)
         id: preflight
         env:
@@ -423,7 +420,7 @@ jobs:
               sys.exit(1)
           if only_remote:
               print(
-                  f"Note: tolerating signed channel asset(s) appended after publish: "
+                  f"Note: tolerating legacy signed channel asset(s) on the release: "
                   f"{sorted(only_remote)}"
               )
           differing = sorted(name for name in local if local[name] != remote[name])
@@ -475,12 +472,18 @@ jobs:
   # (stable.json / nightly.json per scripts/release-manifest.py),
   # signs it keyless with cosign sign-blob --bundle (bundle only,
   # Rekor entry included), self-verifies under the pinned
-  # production identity, appends manifest+bundle to the EXISTING
-  # release (immutable: never overwritten -- an already-present
-  # pair must verify and match byte-for-byte or this job fails),
-  # and commits the pair to packaging/channel/ on main, mirroring
-  # strixd-runners (runners.json + bundle committed beside the
-  # catalog; docs/SIGNING.md there, S-43).
+  # production identity, and commits the pair to
+  # packaging/channel/ on main, mirroring strixd-runners
+  # (runners.json + bundle committed beside the catalog;
+  # docs/SIGNING.md there, S-43).
+  #
+  # The pair is NOT uploaded to the GitHub Release: repository
+  # immutable releases reject post-publication asset uploads
+  # (HTTP 422, observed on the v0.1.1 and v0.2.0 signing
+  # dispatches), so the committed packaging/channel/ pair is the
+  # canonical signed artifact and verify-published authenticates
+  # that copy. Owner decision 2026-12-25 (W2-12): keep immutable
+  # releases; commit-only signing.
   #
   # Ref/subject mechanics (forced by the confirmed identity):
   # cosign keyless identity is the GitHub OIDC claim
@@ -752,48 +755,6 @@ jobs:
             "$manifest"
           echo "signed and self-verified: $CHANNEL_FILE (+ bundle)"
 
-      # Append-only immutable upload: assets are never overwritten. An
-      # already-present pair must authenticate under the pinned
-      # identity and match the regenerated manifest byte-for-byte
-      # (the bundle itself is kept as-is: each signing mints a new
-      # ephemeral certificate/Rekor entry, so bundle bytes differ
-      # per signing by design; the manifest bytes are the identity).
-      - name: Upload manifest and bundle to the release (immutable)
-        if: ${{ steps.decide.outputs.eligible == 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
-          CHANNEL_FILE: ${{ steps.decide.outputs.channel_file }}
-        run: |
-          set -euo pipefail
-          manifest="$RUNNER_TEMP/sign-assets/$CHANNEL_FILE"
-          names="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.assets[].name')"
-          has_manifest="$(printf '%s\n' "$names" | grep -Fxc "$CHANNEL_FILE" || true)"
-          has_bundle="$(printf '%s\n' "$names" | grep -Fxc "$CHANNEL_FILE.bundle" || true)"
-          if [ "$has_manifest" = "0" ] && [ "$has_bundle" = "0" ]; then
-            gh release upload -R "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$manifest" "$manifest.bundle"
-            echo "uploaded $CHANNEL_FILE and $CHANNEL_FILE.bundle to $RELEASE_TAG"
-          elif [ "$has_manifest" = "1" ] && [ "$has_bundle" = "1" ]; then
-            existing_dir="$RUNNER_TEMP/existing-channel"
-            mkdir -p "$existing_dir"
-            gh release download -R "$GITHUB_REPOSITORY" "$RELEASE_TAG" \
-              --pattern "$CHANNEL_FILE" --pattern "$CHANNEL_FILE.bundle" \
-              --dir "$existing_dir"
-            cosign verify-blob --bundle "$existing_dir/$CHANNEL_FILE.bundle" \
-              --certificate-identity 'https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main' \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-              "$existing_dir/$CHANNEL_FILE"
-            if ! cmp -s "$manifest" "$existing_dir/$CHANNEL_FILE"; then
-              echo "::error::Signed channel manifest for ${RELEASE_TAG} already exists but differs from the regenerated manifest; refusing to overwrite an immutable release asset. Investigate before re-signing."
-              exit 1
-            fi
-            echo "::notice::${CHANNEL_FILE} already signed on ${RELEASE_TAG} and byte-identical; keeping the existing published pair (immutable)."
-            cp "$existing_dir/$CHANNEL_FILE.bundle" "$manifest.bundle"
-          else
-            echo "::error::Partial signed channel pair for ${RELEASE_TAG} (manifest count=${has_manifest}, bundle count=${has_bundle}); refusing to guess."
-            exit 1
-          fi
-
       # Committed beside the catalogs, mirroring strixd-runners
       # (runners.json + runners.json.bundle bot-committed to main).
       # GITHUB_TOKEN pushes do not retrigger workflows, and the
@@ -825,13 +786,16 @@ jobs:
   # S-15 read-only post-publish verification: re-downloads the exact
   # release assets BY TAG and recomputes every digest. Holds only
   # contents: read -- it cannot mutate the release it verifies.
-  # S-16: when the release carries a signed channel manifest (the
-  # main-branch dispatch run, after sign-channel), this job also
-  # authenticates it with cosign under the pinned production
-  # identity BEFORE parsing it, then cross-checks the parsed
-  # fields against the tag and the downloaded asset bytes. On a
-  # tag-push run no manifest exists yet (signing pending dispatch)
-  # and the digest verification alone runs.
+  # S-16: when sign-channel has committed a signed channel
+  # manifest to packaging/channel/ on main (the main-branch
+  # dispatch run), this job also authenticates that committed
+  # pair with cosign under the pinned production identity BEFORE
+  # parsing it, then cross-checks the parsed fields against the
+  # tag and the downloaded asset bytes. The pair is committed to
+  # the repo, not uploaded to the release (immutable releases
+  # reject appended assets). On a tag-push run no pair is
+  # committed yet (signing pending dispatch) and the digest
+  # verification alone runs.
   verify-published:
     name: Verify published release
     if: ${{ !cancelled() && (github.event_name == 'push' || !inputs.dry_run) && (needs.publish.result == 'success' || (needs.policy.outputs.release_exists == 'true' && needs.publish.result == 'skipped')) && (needs.sign-channel.result == 'success' || needs.sign-channel.result == 'skipped') }}
@@ -841,6 +805,14 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Checkout gives this job the committed packaging/channel/
+      # pair to authenticate: on a dispatch run the ref is main
+      # (including sign-channel's bot commit from this same run);
+      # on a tag-push run it is the tag, which predates the pair.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Re-download release assets by tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -908,17 +880,15 @@ jobs:
                       errors.append(f"unparsable SHA256SUMS.txt line: {line!r}")
                       continue
                   sums[match.group(2)] = match.group(1)
-          # S-16: THIS release's signed channel pair is appended
-          # after publish and is not listed in SHA256SUMS.txt
-          # (which covers the build assets only); its API digests
-          # are still checked in the loop below, and the pair is
-          # authenticated by the cosign step that follows. The pair
-          # is selected by policy CHANNEL (preview -> nightly,
-          # stable -> stable, including an older-line tag whose
-          # historical pair was signed while it was current): that
-          # exclusion is not trust — a present pair must still
-          # authenticate and cross-check in the next step, and a
-          # partial pair fails there. Only this channel's pair is
+          # S-16: a legacy signed channel pair carried on the
+          # release is not listed in SHA256SUMS.txt (which covers
+          # the build assets only); its API digests are still
+          # checked in the loop below. The pair is selected by
+          # policy CHANNEL (preview -> nightly, stable -> stable):
+          # that exclusion is not trust — the committed
+          # packaging/channel/ pair must still authenticate and
+          # cross-check in the next step, and a partial committed
+          # pair fails there. Only this channel's pair is
           # excluded: the OTHER channel's pair stays in
           # expected_sums and fails the set equality below.
           if os.environ.get("POLICY_CHANNEL") == "preview":
@@ -1000,6 +970,7 @@ jobs:
           POLICY_CHANNEL: ${{ needs.policy.outputs.channel }}
           POLICY_POINTER: ${{ needs.policy.outputs.pointer }}
           POLICY_POINTER_REASON: ${{ needs.policy.outputs.pointer_reason }}
+          CHANNEL_DIR: ${{ github.workspace }}/packaging/channel
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1011,19 +982,22 @@ jobs:
           from pathlib import Path
 
           verify_dir = Path(os.environ["RUNNER_TEMP"]) / "verify-published"
+          channel_dir = Path(os.environ.get("CHANNEL_DIR", "packaging/channel"))
           tag = os.environ["RELEASE_TAG"]
 
           # Expected pair for THIS release, selected by policy
           # CHANNEL (S-16 fix round 2): preview -> nightly pair;
-          # stable -> stable pair. Pointer eligibility decides only
+          # stable -> stable pair. The pair under verification is
+          # the one committed to packaging/channel/ (sign-channel
+          # no longer appends to the release: immutable releases
+          # reject uploads). Pointer eligibility decides only
           # whether sign-channel may CREATE a new pair (older-line:
-          # never — no new pair, no channel-pointer move); it does
-          # not decide whether an already-present pair is allowed.
-          # An older-line release carrying the pair signed while it
-          # was current reuses that historical pair here, but only
-          # after full cosign authentication + field/digest
-          # cross-checks below pass; with no pair present it is a
-          # normal unsigned backport and this step is a notice.
+          # never — no new pair, no channel-pointer move); an
+          # older-line release reuses the pair committed while it
+          # was current, but only after full cosign authentication
+          # + field/digest cross-checks below pass; with no pair
+          # committed it is a normal unsigned backport and this
+          # step is a notice.
           expected_file = None
           if os.environ.get("POLICY_CHANNEL") == "preview":
               expected_file = "nightly.json"
@@ -1044,6 +1018,12 @@ jobs:
           }
           downloaded_names = {p.name for p in verify_dir.iterdir() if p.is_file()}
           unexpected = sorted(downloaded_names & (all_channel_assets - expected_pair))
+          committed_names = (
+              {p.name for p in channel_dir.iterdir() if p.is_file()}
+              if channel_dir.is_dir()
+              else set()
+          )
+          unexpected += sorted(committed_names & (all_channel_assets - expected_pair))
           if unexpected:
               print(
                   f"ERROR: unexpected channel asset(s) {unexpected} for {tag} "
@@ -1057,17 +1037,17 @@ jobs:
                   "expected. Digest verification above stands."
               )
               sys.exit(0)
-          has_manifest = (verify_dir / expected_file).is_file()
-          has_bundle = (verify_dir / (expected_file + ".bundle")).is_file()
+          has_manifest = (channel_dir / expected_file).is_file()
+          has_bundle = (channel_dir / (expected_file + ".bundle")).is_file()
           if not has_manifest and not has_bundle:
               if creation_eligible:
                   print(
-                      "::notice::No signed channel manifest on this release (signing runs in the "
+                      "::notice::No signed channel manifest committed yet (signing runs in the "
                       "main-branch dispatch sign-channel job); digest verification above stands."
                   )
               else:
                   print(
-                      "::notice::Older-line release carries no signed channel manifest "
+                      "::notice::Older-line release has no signed channel manifest committed "
                       "(no new pair is generated and no channel pointer moves); "
                       "digest verification above stands."
                   )
@@ -1080,8 +1060,8 @@ jobs:
               )
               sys.exit(1)
           channel_file = expected_file
-          manifest_path = verify_dir / channel_file
-          bundle_path = verify_dir / (channel_file + ".bundle")
+          manifest_path = channel_dir / channel_file
+          bundle_path = channel_dir / (channel_file + ".bundle")
 
           identity = "https://github.com/Heretek-AI/strixd/.github/workflows/release.yml@refs/heads/main"
           result = subprocess.run(
