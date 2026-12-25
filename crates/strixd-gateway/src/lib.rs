@@ -411,6 +411,38 @@ pub trait SlotBackend: Send + Sync {
     ) -> BackendFuture<Result<Assignment, GatewayError>> {
         Box::pin(async move { Ok(assignment) })
     }
+
+    /// Catalog `Tune` snapshots with edit state (W2-08/ADR-0007),
+    /// sorted by id. Default: empty. A snapshot whose `default`
+    /// is `None` exists only as a persisted orphan row; a
+    /// quarantined row reports `quarantined = Some(reason)` and
+    /// its `active` falls back to the shipped default.
+    fn tunes(&self) -> BackendFuture<Vec<TuneSnapshot>> {
+        Box::pin(async move { Vec::new() })
+    }
+
+    /// Applies one operator edit in memory (W2-08): the edited
+    /// values replace the resolver's values for `tune.id` and the
+    /// id is marked `seeded-edit`. Returns the post-edit snapshot.
+    /// Default: backend error (mock backends hold no catalog).
+    fn apply_tune_edit(&self, _tune: Tune) -> BackendFuture<Result<TuneSnapshot, GatewayError>> {
+        Box::pin(async move {
+            Err(GatewayError::Backend(
+                "tune edits unavailable on this backend".to_string(),
+            ))
+        })
+    }
+
+    /// Restores one `Tune` to its shipped values in memory
+    /// (W2-08) and returns the post-restore snapshot.
+    /// Default: backend error.
+    fn restore_tune(&self, _id: &str) -> BackendFuture<Result<TuneSnapshot, GatewayError>> {
+        Box::pin(async move {
+            Err(GatewayError::Backend(
+                "tune restore unavailable on this backend".to_string(),
+            ))
+        })
+    }
 }
 
 /// Backend that always fails: the default for a bare local gateway
@@ -535,6 +567,30 @@ enum BackendCommand {
     ResolveTune {
         assignment_name: String,
         reply: tokio::sync::oneshot::Sender<Result<Option<EffectiveTune>, GatewayError>>,
+    },
+    /// Tune snapshots for the management API (W2-08).
+    ListTunes {
+        reply: tokio::sync::oneshot::Sender<Vec<TuneSnapshot>>,
+    },
+    /// Apply one operator edit in memory (W2-08).
+    ApplyTuneEdit {
+        tune: Tune,
+        reply: tokio::sync::oneshot::Sender<Result<TuneSnapshot, GatewayError>>,
+    },
+    /// Restore one tune to its shipped values (W2-08).
+    RestoreTune {
+        id: String,
+        reply: tokio::sync::oneshot::Sender<Result<TuneSnapshot, GatewayError>>,
+    },
+    /// Installs the shipped catalog tunes + load outcome at boot
+    /// (W2-08): immutable defaults for snapshots/restores, the
+    /// drifted stamps, quarantined edits, and orphan rows.
+    /// Confirms once applied. Mirrors
+    /// [`BackendCommand::SetQuarantinedAssignments`].
+    SetTuneState {
+        shipped: Vec<Tune>,
+        outcome: TuneLoadOutcome,
+        reply: tokio::sync::oneshot::Sender<()>,
     },
     ValidateAssignment {
         assignment: Assignment,
@@ -869,6 +925,7 @@ impl SchedulerBackend {
             Duration::ZERO,
             PathBuf::from("/sys"),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -918,6 +975,7 @@ impl SchedulerBackend {
             idle_ttl,
             sysfs_root,
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -950,6 +1008,7 @@ impl SchedulerBackend {
         idle_ttl: Duration,
         sysfs_root: PathBuf,
         kits: Vec<strixd_core::CatalogKit>,
+        shipped_tunes: Vec<Tune>,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -1010,6 +1069,13 @@ impl SchedulerBackend {
                         recipes,
                         model_paths,
                         resolver,
+                        shipped_tunes: shipped_tunes
+                            .into_iter()
+                            .map(|tune| (tune.id.clone(), tune))
+                            .collect(),
+                        quarantined_tunes: HashMap::new(),
+                        tune_stamps: HashMap::new(),
+                        orphan_tunes: HashMap::new(),
                         ports: HashMap::new(),
                         next_port: FIRST_SLOT_PORT,
                         mode,
@@ -1054,6 +1120,33 @@ impl SchedulerBackend {
     #[must_use]
     pub fn container_image(&self) -> Option<&str> {
         self.container_image.as_deref()
+    }
+
+    /// Installs the shipped catalog tunes + load outcome at boot
+    /// (W2-08/ADR-0007) and resolves once the worker applied it.
+    /// Mirrors [`Self::set_quarantined_assignments`].
+    pub async fn set_tune_state(
+        &self,
+        shipped: Vec<Tune>,
+        outcome: TuneLoadOutcome,
+    ) -> Result<(), GatewayError> {
+        let Some(sender) = self.sender.clone() else {
+            return Err(GatewayError::Backend(
+                "scheduler backend is shut down".to_string(),
+            ));
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        sender
+            .send(BackendCommand::SetTuneState {
+                shipped,
+                outcome,
+                reply,
+            })
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+        response
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
     }
 
     /// Installs the boot-time quarantined-assignment snapshot
@@ -1236,6 +1329,21 @@ struct SchedulerWorker {
     model_paths: HashMap<String, PathBuf>,
     /// S-26/S-27 tune resolver (catalog tunes + legacy v1 fields).
     resolver: TuneResolver,
+    /// Immutable shipped catalog tunes by id (W2-08/ADR-0007):
+    /// the `default` every snapshot and restore compares
+    /// against. The resolver's copy may carry an applied edit;
+    /// this map never changes after construction.
+    shipped_tunes: HashMap<String, Tune>,
+    /// Quarantined tune edits by id (W2-08): rows refused at
+    /// load or apply; their snapshots report the reason.
+    quarantined_tunes: HashMap<String, String>,
+    /// Stored stamps for ids whose edit-time stamp drifted from
+    /// the current shipped stamp (W2-08): drives
+    /// `default_updated` without re-reading the store.
+    tune_stamps: HashMap<String, String>,
+    /// Dormant edited rows (id absent from the catalog) by id:
+    /// `(values, stamp)` as loaded at boot (W2-08).
+    orphan_tunes: HashMap<String, (Tune, String)>,
     ports: HashMap<String, u16>,
     next_port: u16,
     mode: ExecutionMode,
@@ -1299,6 +1407,25 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
     }
 }
 
+/// Operator-facing view of one catalog `Tune` (W2-08/ADR-0007):
+/// the shipped `default`, the currently `active` values (the
+/// edit when one applies, else the default), and the edit
+/// stamps. `default` is `None` only for a persisted orphan row
+/// whose id left the catalog. `seed_stamp` is the stamp of the
+/// active row (the shipped stamp while unedited).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TuneSnapshot {
+    pub id: String,
+    pub active: Tune,
+    pub default: Option<Tune>,
+    pub edited: bool,
+    pub default_updated: bool,
+    pub seed_stamp: String,
+    /// Quarantine reason when the persisted edit was refused at
+    /// load (the active values then fall back to `default`).
+    pub quarantined: Option<String>,
+}
+
 /// One persisted `Tune` row quarantined at load (W2-07/ADR-0007,
 /// S-63 discipline): excluded from resolution while the rest of
 /// the store keeps serving; naming it surfaces `reason`.
@@ -1325,6 +1452,15 @@ pub struct TuneLoadOutcome {
     /// Edited-row ids absent from the shipped catalog (kept
     /// dormant, never resolved).
     pub orphaned: Vec<String>,
+    /// Stored stamps keyed by tune id for rows whose stamp
+    /// differs from the current shipped stamp (empty while
+    /// nothing drifted). Carried so the backend worker can
+    /// report `default_updated` without re-reading the store.
+    pub stamps: HashMap<String, String>,
+    /// Dormant edited rows (id absent from the catalog) keyed by
+    /// id, values + stamp, so snapshots can report them without
+    /// re-reading the store (W2-08).
+    pub orphan_rows: HashMap<String, (Tune, String)>,
 }
 
 /// Reconciles persisted `Tune` rows against the shipped catalog
@@ -1361,6 +1497,16 @@ pub async fn load_tunes_from_store(
         let Some(shipped_tune) = shipped.get(record.id.as_str()) else {
             if record.edited {
                 outcome.orphaned.push(record.id.clone());
+                // Carry the dormant values for snapshots (W2-08):
+                // parse best-effort — a corrupt orphan stays
+                // unparseable and simply never surfaces a row.
+                if let Ok(tune) = Tune::from_json(&record.tune_json)
+                    && tune.id == record.id
+                {
+                    outcome
+                        .orphan_rows
+                        .insert(record.id.clone(), (tune, record.seed_stamp.clone()));
+                }
             }
             continue;
         };
@@ -1470,6 +1616,9 @@ async fn reconcile_tune_record(
     }
     if record.seed_stamp != shipped_stamp {
         outcome.default_updated.push(record.id.clone());
+        outcome
+            .stamps
+            .insert(record.id.clone(), record.seed_stamp.clone());
     }
     resolver.set_tune_override(stored);
     resolver.mark_edited(&record.id);
@@ -2273,6 +2422,121 @@ impl SchedulerWorker {
         let _ = reply.send(Ok(self.quarantined_assignments_sorted()));
     }
 
+    /// Installs the shipped catalog tunes + load outcome at boot
+    /// (W2-08, mirrors [`Self::replace_quarantine`]): the
+    /// immutable defaults, drifted stamps, quarantined edits,
+    /// and orphan rows snapshots/restores read from.
+    fn install_tune_state(&mut self, shipped: Vec<Tune>, outcome: TuneLoadOutcome) {
+        self.shipped_tunes = shipped
+            .into_iter()
+            .map(|tune| (tune.id.clone(), tune))
+            .collect();
+        self.quarantined_tunes = outcome
+            .quarantined
+            .into_iter()
+            .map(|entry| (entry.id, entry.reason))
+            .collect();
+        self.tune_stamps = outcome.stamps;
+        self.orphan_tunes = outcome.orphan_rows;
+    }
+
+    /// One tune snapshot against current worker state (W2-08).
+    fn tune_snapshot(&self, id: &str) -> Option<TuneSnapshot> {
+        let default = self.shipped_tunes.get(id).cloned();
+        let quarantined = self.quarantined_tunes.get(id).cloned();
+        if let Some((orphan, stamp)) = self.orphan_tunes.get(id) {
+            return Some(TuneSnapshot {
+                id: id.to_string(),
+                active: orphan.clone(),
+                default: None,
+                edited: true,
+                default_updated: false,
+                seed_stamp: stamp.clone(),
+                quarantined,
+            });
+        }
+        let active = self
+            .resolver
+            .tune_by_id(id)
+            .cloned()
+            .or_else(|| default.clone())?;
+        let edited = self.resolver.is_edited(id);
+        let shipped_stamp = default.as_ref().map(Tune::seed_stamp);
+        let default_updated = edited
+            && shipped_stamp.is_some()
+            && self
+                .tune_stamps
+                .get(id)
+                .is_some_and(|stamp| Some(stamp.as_str()) != shipped_stamp.as_deref());
+        Some(TuneSnapshot {
+            id: id.to_string(),
+            seed_stamp: self
+                .tune_stamps
+                .get(id)
+                .cloned()
+                .or_else(|| shipped_stamp.clone())
+                .unwrap_or_default(),
+            active,
+            default,
+            edited,
+            default_updated,
+            quarantined,
+        })
+    }
+
+    /// All tune snapshots sorted by id (W2-08): shipped tunes,
+    /// quarantined edits, and orphan rows.
+    fn tune_snapshots(&self) -> Vec<TuneSnapshot> {
+        let mut ids: Vec<String> = self.shipped_tunes.keys().cloned().collect();
+        for id in self.quarantined_tunes.keys() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        for id in self.orphan_tunes.keys() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids.sort();
+        ids.iter().filter_map(|id| self.tune_snapshot(id)).collect()
+    }
+
+    /// Applies one operator edit (W2-08): refuses unknown ids and
+    /// edits that change identity; everything else replaces the
+    /// resolver values and marks `seeded-edit`. The API layer
+    /// owns screening/persistence; this is the in-memory seam.
+    fn apply_tune_edit(&mut self, tune: &Tune) -> Result<TuneSnapshot, GatewayError> {
+        if !self.shipped_tunes.contains_key(&tune.id) {
+            return Err(GatewayError::Backend(format!(
+                "tune {} not found in catalog",
+                tune.id
+            )));
+        }
+        self.resolver.set_tune_override(tune.clone());
+        self.resolver.mark_edited(&tune.id);
+        self.quarantined_tunes.remove(&tune.id);
+        self.tune_snapshot(&tune.id)
+            .ok_or_else(|| GatewayError::Backend(format!("tune {} snapshot unavailable", tune.id)))
+    }
+
+    /// Restores one tune to its shipped values (W2-08): reinstalls
+    /// the default, clears the edit mark/stamp, and drops any
+    /// quarantine entry for the id.
+    fn restore_tune(&mut self, id: &str) -> Result<TuneSnapshot, GatewayError> {
+        let Some(default) = self.shipped_tunes.get(id).cloned() else {
+            return Err(GatewayError::Backend(format!(
+                "tune {id} not found in catalog"
+            )));
+        };
+        self.resolver.set_tune_override(default);
+        self.resolver.clear_edited(id);
+        self.tune_stamps.remove(id);
+        self.quarantined_tunes.remove(id);
+        self.tune_snapshot(id)
+            .ok_or_else(|| GatewayError::Backend(format!("tune {id} snapshot unavailable")))
+    }
+
     /// S-59 lineup converge: replaces the active assignment and route
     /// maps, unloading Slots whose assignment was removed or whose
     /// binding changed (best-effort; a retained child is logged and
@@ -2379,6 +2643,7 @@ impl SchedulerWorker {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // command dispatch table (S-29 lanes)
     async fn handle(&mut self, command: BackendCommand) {
         match command {
             BackendCommand::MarkInUse { model, reply } => {
@@ -2411,6 +2676,23 @@ impl SchedulerWorker {
                 reply,
             } => {
                 let _ = reply.send(self.resolve_effective_tune(&assignment_name));
+            }
+            BackendCommand::ListTunes { reply } => {
+                let _ = reply.send(self.tune_snapshots());
+            }
+            BackendCommand::ApplyTuneEdit { tune, reply } => {
+                let _ = reply.send(self.apply_tune_edit(&tune));
+            }
+            BackendCommand::RestoreTune { id, reply } => {
+                let _ = reply.send(self.restore_tune(&id));
+            }
+            BackendCommand::SetTuneState {
+                shipped,
+                outcome,
+                reply,
+            } => {
+                self.install_tune_state(shipped, outcome);
+                let _ = reply.send(());
             }
             BackendCommand::ValidateAssignment { assignment, reply } => {
                 let _ = reply.send(self.validate_assignment_binding(assignment));
@@ -3805,6 +4087,63 @@ impl SlotBackend for SchedulerBackend {
             let (reply, response) = tokio::sync::oneshot::channel();
             sender
                 .send(BackendCommand::ListQuarantinedAssignments { reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn tunes(&self) -> BackendFuture<Vec<TuneSnapshot>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Vec::new();
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender
+                .send(BackendCommand::ListTunes { reply })
+                .await
+                .is_err()
+            {
+                return Vec::new();
+            }
+            response.await.unwrap_or_default()
+        })
+    }
+
+    fn apply_tune_edit(&self, tune: Tune) -> BackendFuture<Result<TuneSnapshot, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::ApplyTuneEdit { tune, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn restore_tune(&self, id: &str) -> BackendFuture<Result<TuneSnapshot, GatewayError>> {
+        let sender = self.sender.clone();
+        let id = id.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::RestoreTune { id, reply })
                 .await
                 .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
             response

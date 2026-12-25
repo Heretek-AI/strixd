@@ -515,6 +515,7 @@ fn fake_backend_with_watchdog_interval(
         std::time::Duration::ZERO,
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
+        Vec::new(),
     )
 }
 
@@ -2196,6 +2197,7 @@ fn gated_backend(
         test_resolver(),
         std::time::Duration::ZERO,
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
         Vec::new(),
     ))
 }
@@ -4807,6 +4809,7 @@ async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
         test_resolver(),
         std::time::Duration::ZERO,
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
         Vec::new(),
     ));
     let state = GatewayState::with_store(

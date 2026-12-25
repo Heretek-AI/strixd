@@ -214,6 +214,8 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/benchmarks/{id}",
             "/api/v1/audit",
             "/api/v1/usage",
+            "/api/v1/tunes",
+            "/api/v1/tunes/{id}",
             "/api/v1/lineups/export",
         ],
     },
@@ -249,7 +251,12 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Put,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}", "/api/v1/config"],
+        patterns: &["/api/v1/chats/{id}", "/api/v1/config", "/api/v1/tunes/{id}"],
+    },
+    RouteRun {
+        method: MethodTag::Post,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/tunes/{id}/restore"],
     },
     RouteRun {
         method: MethodTag::Delete,

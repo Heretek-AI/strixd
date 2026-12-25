@@ -6029,3 +6029,50 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   default-updated, quarantine, edit-back/refresh persisted,
   orphaned, absent-catalog seeding). Gates: cargo workspace,
   python 151, drift PASS, web 162, fallow clean.
+
+## W2-08 (#165) — tune-store API/CLI (edit in place, restore, stamps)
+
+- Backend seam (`SlotBackend`): `tunes()` / `apply_tune_edit` /
+  `restore_tune` returning `TuneSnapshot{id, active, default,
+  edited, default_updated, seed_stamp, quarantined}`. The
+  worker keeps the immutable shipped map, drifted stamps,
+  quarantined edits, and orphan rows (installed at boot via
+  `set_tune_state`, mirroring the S-63 quarantine install);
+  snapshots derive `edited`/`default_updated` from resolver
+  marks + stamps, never from a second store read. `TuneResolver`
+  gained `clear_edited` / `tune_by_id` / `edited_ids` /
+  `tune_ids` accessors.
+- API: `GET /api/v1/tunes`, `GET /api/v1/tunes/{id}`,
+  `PUT /api/v1/tunes/{id}`, `POST /api/v1/tunes/{id}/restore`
+  (Management read / ManagementWrite in the route-class table;
+  no DELETE/rename route exists). PUT validates the full
+  document (`Tune::validate`, incl. the S-07 save-time screen
+  over `UNIVERSAL_MANAGED_FLAGS`), refuses id/schema drift
+  from the shipped Tune, then persist-then-apply under the
+  lineup lock (S-28 write seam) with best-effort rollback of
+  the store row on apply failure. Edit-back to the shipped
+  tuple persists as unedited with a fresh stamp. Both
+  mutations are audited (`tune.update` / `tune.restore`).
+- Boot: `persisted_tunes` (CLI) loads rows, reconciles via
+  `load_tunes_from_store` (W2-07 — now also carrying drifted
+  stamps + orphan rows in `TuneLoadOutcome`), and installs
+  shipped tunes + outcome on the backend (`set_tune_state`).
+  `with_tune_resolver` grew a trailing `shipped_tunes` param.
+- Web contract (S-50 trio): `getTunes`/`getTune`/`updateTune`/
+  `restoreTune` + `TuneSnapshot`/`TuneDocument` types, closed
+  `ApiKind` dispatch, `shapes.json` fixtures, `CONTRACTS.md`
+  rows; shapes audit green. `web/src/api/tunes.test.ts`
+  covers URL building.
+- CLI: `strixd tunes list|show|edit|restore`. `edit` loads the
+  snapshot's active document, applies the given flags
+  (`--extra-arg` accepts hyphen values), and PUTs the full
+  document; `--clear-extra-args` empties launch flags.
+  Parse tests pin all four subcommands.
+- Tests: `crates/strixd-gateway/tests/tunes.rs` end-to-end
+  (edit → `edited=true`; edit-back drops + stamp refreshed;
+  shipped-default change → `default_updated=true` with the
+  edit intact; restore → shipped tuple; `--port` screening
+  refusal; rename refusal; audit rows for edit/restore;
+  `seeded-edit` vs `assignment` source precedence on the
+  effective-tune read). Gates: cargo workspace, python 151,
+  drift PASS, web 165, clippy `-D warnings` clean, fallow clean.

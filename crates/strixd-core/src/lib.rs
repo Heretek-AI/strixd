@@ -1829,6 +1829,31 @@ impl TuneResolver {
         self.edited.contains(id)
     }
 
+    /// Clears the persisted-edit mark for `id` (W2-08 restore):
+    /// resolution falls back to the shipped values already
+    /// installed via [`Self::set_tune_override`].
+    pub fn clear_edited(&mut self, id: &str) {
+        self.edited.remove(id);
+    }
+
+    /// The `Tune` currently resolved for `id`, if known (the
+    /// edited values while an edit applies, else the shipped
+    /// catalog values).
+    #[must_use]
+    pub fn tune_by_id(&self, id: &str) -> Option<&Tune> {
+        self.tunes.get(id)
+    }
+
+    /// Ids currently marked as resolved from a persisted edit.
+    pub fn edited_ids(&self) -> impl Iterator<Item = &String> {
+        self.edited.iter()
+    }
+
+    /// Ids of every `Tune` this resolver can currently resolve.
+    pub fn tune_ids(&self) -> impl Iterator<Item = &String> {
+        self.tunes.keys()
+    }
+
     /// Whether a catalog `Tune` with this id is known.
     #[must_use]
     pub fn has_tune(&self, id: &str) -> bool {
