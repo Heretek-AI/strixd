@@ -20,6 +20,7 @@ import { formatBytes } from "../lib/format";
 import { Card } from "../ui/Card";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
+import { Table } from "../ui/Table";
 import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
@@ -567,128 +568,132 @@ function PastBenchmarksPanel() {
         />
       ) : null}
       {benchmarks.length > 0 ? (
-        <div className="mt-4 overflow-x-auto rounded-lg border border-line">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface text-mute">
-              <tr>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Compare
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Engine
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Route
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  TTFT (ms)
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Prefill tok/s
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Decode tok/s
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Peak GTT
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Peak VRAM
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Created
-                </th>
-                <th scope="col" className="px-4 py-2 font-medium">
-                  Delete
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {benchmarks.map((benchmark) => (
-                <tr key={benchmark.id} className="border-t border-line">
-                  <td className="px-4 py-2">
-                    <input
-                      type="checkbox"
-                      aria-label={`Compare benchmark ${benchmark.id}`}
-                      checked={selectedIds.includes(benchmark.id)}
-                      disabled={!selectedIds.includes(benchmark.id) && selectedIds.length >= 2}
-                      onChange={(event) => toggleCompared(benchmark.id, event.target.checked)}
-                      className="h-4 w-4"
-                    />
-                  </td>
-                  <td className="px-4 py-2 text-fg-2">{benchmark.engine}</td>
-                  <td className="px-4 py-2 text-fg-3">{benchmark.route ?? "—"}</td>
-                  <td className="px-4 py-2 text-fg-3">{formatMetric(benchmark.ttft_ms)}</td>
-                  <td className="px-4 py-2 text-fg-3">{formatMetric(benchmark.prefill_tok_s)}</td>
-                  <td className="px-4 py-2 text-fg-3">{formatMetric(benchmark.decode_tok_s)}</td>
-                  <td className="px-4 py-2 text-fg-3">
-                    {formatBytesOrDash(benchmark.peak_gtt_bytes)}
-                  </td>
-                  <td className="px-4 py-2 text-fg-3">
-                    {formatBytesOrDash(benchmark.peak_vram_bytes)}
-                  </td>
-                  <td className="px-4 py-2 text-xs text-mute">
-                    {new Date(benchmark.created_at).toISOString()}
-                  </td>
-                  <td className="px-4 py-2">
-                    <ConfirmButton
-                      label="Delete"
-                      confirmLabel={`Delete benchmark ${benchmark.id}?`}
-                      consequence="Deletes this benchmark record. Undo is available briefly afterwards."
-                      onConfirm={() => onDeleteBenchmark(benchmark)}
-                      className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
-                    />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <Table
+          wrapperClassName="mt-4"
+          rows={benchmarks}
+          keyOf={(benchmark) => benchmark.id}
+          columns={[
+            {
+              key: "compare",
+              header: "Compare",
+              render: (benchmark) => (
+                <input
+                  type="checkbox"
+                  aria-label={`Compare benchmark ${benchmark.id}`}
+                  checked={selectedIds.includes(benchmark.id)}
+                  disabled={!selectedIds.includes(benchmark.id) && selectedIds.length >= 2}
+                  onChange={(event) => toggleCompared(benchmark.id, event.target.checked)}
+                  className="h-4 w-4"
+                />
+              ),
+            },
+            {
+              key: "engine",
+              header: "Engine",
+              cellClassName: "text-fg-2",
+              render: (benchmark) => benchmark.engine,
+            },
+            {
+              key: "route",
+              header: "Route",
+              cellClassName: "text-fg-3",
+              render: (benchmark) => benchmark.route ?? "—",
+            },
+            {
+              key: "ttft-ms",
+              header: "TTFT (ms)",
+              cellClassName: "text-fg-3",
+              render: (benchmark) => formatMetric(benchmark.ttft_ms),
+            },
+            {
+              key: "prefill-tok-s",
+              header: "Prefill tok/s",
+              cellClassName: "text-fg-3",
+              render: (benchmark) => formatMetric(benchmark.prefill_tok_s),
+            },
+            {
+              key: "decode-tok-s",
+              header: "Decode tok/s",
+              cellClassName: "text-fg-3",
+              render: (benchmark) => formatMetric(benchmark.decode_tok_s),
+            },
+            {
+              key: "peak-gtt",
+              header: "Peak GTT",
+              cellClassName: "text-fg-3",
+              render: (benchmark) => formatBytesOrDash(benchmark.peak_gtt_bytes),
+            },
+            {
+              key: "peak-vram",
+              header: "Peak VRAM",
+              cellClassName: "text-fg-3",
+              render: (benchmark) => formatBytesOrDash(benchmark.peak_vram_bytes),
+            },
+            {
+              key: "created",
+              header: "Created",
+              cellClassName: "text-xs text-mute",
+              render: (benchmark) => new Date(benchmark.created_at).toISOString(),
+            },
+            {
+              key: "delete",
+              header: "Delete",
+              render: (benchmark) => (
+                <ConfirmButton
+                  label="Delete"
+                  confirmLabel={`Delete benchmark ${benchmark.id}?`}
+                  consequence="Deletes this benchmark record. Undo is available briefly afterwards."
+                  onConfirm={() => onDeleteBenchmark(benchmark)}
+                  className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
+                />
+              ),
+            },
+          ]}
+        />
       ) : null}
 
       {compared.length === 2 ? (
         <div className="mt-6 rounded-lg border border-line bg-surface p-4">
           <h3 className="font-medium">Side-by-side comparison</h3>
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="text-mute">
-                <tr>
-                  <th scope="col" className="px-4 py-2 font-medium">
-                    Metric
-                  </th>
-                  <th scope="col" className="px-4 py-2 font-medium">
-                    Run A ({compared[0].id})
-                  </th>
-                  <th scope="col" className="px-4 py-2 font-medium">
-                    Run B ({compared[1].id})
-                  </th>
-                  <th scope="col" className="px-4 py-2 font-medium">
-                    Delta (B − A)
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {compareRows.map((row) => (
-                  <tr key={row.label} className="border-t border-line">
-                    <td className="px-4 py-2 text-fg-3">{row.label}</td>
-                    <td className="px-4 py-2 text-fg-2">
-                      {row.bytes
-                        ? formatBytesOrDash(row.pick(compared[0]))
-                        : formatMetric(row.pick(compared[0]))}
-                    </td>
-                    <td className="px-4 py-2 text-fg-2">
-                      {row.bytes
-                        ? formatBytesOrDash(row.pick(compared[1]))
-                        : formatMetric(row.pick(compared[1]))}
-                    </td>
-                    <td className="px-4 py-2 text-fg-2">
-                      {formatDelta(row.pick(compared[0]), row.pick(compared[1]), row.bytes)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <Table
+            framed={false}
+            wrapperClassName="mt-3"
+            rows={compareRows}
+            keyOf={(row) => row.label}
+            columns={[
+              {
+                key: "metric",
+                header: "Metric",
+                cellClassName: "text-fg-3",
+                render: (row) => row.label,
+              },
+              {
+                key: "run-a",
+                header: `Run A (${compared[0].id})`,
+                cellClassName: "text-fg-2",
+                render: (row) =>
+                  row.bytes
+                    ? formatBytesOrDash(row.pick(compared[0]))
+                    : formatMetric(row.pick(compared[0])),
+              },
+              {
+                key: "run-b",
+                header: `Run B (${compared[1].id})`,
+                cellClassName: "text-fg-2",
+                render: (row) =>
+                  row.bytes
+                    ? formatBytesOrDash(row.pick(compared[1]))
+                    : formatMetric(row.pick(compared[1])),
+              },
+              {
+                key: "delta-b-a",
+                header: "Delta (B − A)",
+                cellClassName: "text-fg-2",
+                render: (row) =>
+                  formatDelta(row.pick(compared[0]), row.pick(compared[1]), row.bytes),
+              },
+            ]}
+          />
         </div>
       ) : null}
     </>

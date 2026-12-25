@@ -6549,3 +6549,26 @@ no load path, no supported claim.
   recipe (or an upstream text-LLM NPU option) lands; that tune
   would carry `extra_args = ["--npu"]` behind the gated
   `rocm-gfx1151-npu` configuration + hardware validation.
+
+## W4-06 (#194) — semantic table primitive (S-70 slice)
+
+- `web/src/ui/Table.tsx`: typed `Table<T>` with `keyOf` row
+  identity (routes key by alias, compare rows by label, usage
+  rows by bucket start — no universal `id`), per-column `key`
+  (Biome-safe, no index keys), separate `headerClassName` /
+  `cellClassName` (body colors never leak into `<th>`), sr-only
+  caption support, `framed={false}` for tables already inside a
+  panel, and a `compact` density for the usage chart-data table.
+- Migrated all five surfaces: Benchmarks past-benchmarks +
+  side-by-side comparison, Routes list, API keys, UsagePanel
+  throughput. No `<table>` remains in views.
+- DOM tests (`Table.dom.test.tsx`, 4 cases): scoped headers,
+  header/cell class separation, framed/unframed chrome, compact
+  caption, empty-body rendering.
+- **Pixel-identical**: all 18 screenshot baselines pass
+  unchanged in the Playwright noble container (the primitive
+  reproduces the hand-rolled classes exactly; compact last-
+  column `pr-2` is the only theoretical delta and does not
+  rasterize differently at the baselines' tolerance).
+- S-70 remainder (docs showcase / code-split / Vite 7) stays
+  trigger-gated in #86.
