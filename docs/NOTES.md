@@ -6076,3 +6076,42 @@ criteria; `cd36273` folds into S-75/W2-01 evidence; `295bd2d`,
   `seeded-edit` vs `assignment` source precedence on the
   effective-tune read). Gates: cargo workspace, python 151,
   drift PASS, web 165, clippy `-D warnings` clean, fallow clean.
+
+## W2-09 (#78) — tune editing UI + edit stamps (S-62 acceptance)
+
+- New **Tunes** area (9th nav item after Routes; `route.ts`
+  allowlist + nav registry + copy seam updated in lockstep,
+  areas/route tests pinned). The phone bar is unchanged
+  (its four primaries + More drawer render from the same
+  registry; the drawer expectation gained "Tunes").
+- `TunesView`: snapshot cards with `Edited` /
+  `Default updated` / `Quarantined` badges and the seed stamp
+  (truncated, "(at edit time)" vs "(shipped)"); per-card Edit
+  opens the editor inline. The draft is **keyed-seeded per
+  tune id** (Hal0 3962b63 carryover lesson): switching tunes
+  always re-seeds from that tune's active document, so staged
+  edits never leak across tunes — pinned by a DOM regression
+  test. Refetches do not reseed (staged edits survive polls).
+- Editor: context length, sentinel select, launch flags (one
+  per line, parsed at save), vision/speculation/thinking
+  toggles. Identity fields are never editable. Save is
+  dirty-gated against the loaded baseline (field-by-field
+  document comparison); context-length validation is inline.
+  Save re-seeds from the response snapshot; errors surface
+  inline. Restore uses the shared `ConfirmButton` dialog.
+  Copy notes staged edits apply to new Slot loads only, and
+  editing back to the shipped values clears the stamp.
+- Pure helpers (`draftFromDocument`, `documentFromDraft`,
+  `parseExtraArgs`, `tuneDraftDirty`) exported for unit tests.
+- E2E: canonical `defaultTunes` mock (GET list/item, PUT with
+  edit computation, POST restore) in `mockApi.ts` (handler
+  split into item/put/restore helpers for the complexity
+  budget); `tunes.e2e.ts` asserts listing, stamps, and the
+  dirty gate. Screenshot baselines: 9 views × 2 viewports
+  regenerated in the Playwright 1.66.1 noble container (the
+  nav change re-rendered every view) and verified green with
+  the full 126-test e2e suite.
+- Acceptance (S-62): edited seeded tune shows its stamp ✓;
+  edit-back clears it ✓ (API test + editor re-seed); restore
+  equals the shipped tuple ✓. Hal0 ADR-0071 trigger note in
+  W2-02 applies; trigger met via W2-07/W2-08.

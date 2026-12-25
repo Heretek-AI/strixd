@@ -6,3 +6,4 @@ export { ModelsView } from "./ModelsView";
 export { PromptsView } from "./PromptsView";
 export { RoutesView } from "./RoutesView";
 export { RunnersView } from "./RunnersView";
+export { TunesView } from "./TunesView";

@@ -9,6 +9,7 @@ import {
   PromptsView,
   RoutesView,
   RunnersView,
+  TunesView,
 } from "../views";
 import { viewHref } from "./links";
 import type { ViewName } from "./route";
@@ -28,6 +29,7 @@ export const AREAS = [
   { name: "models", label: COPY.nav.models, View: ModelsView },
   { name: "runners", label: COPY.nav.runners, View: RunnersView },
   { name: "routes", label: COPY.nav.routes, View: RoutesView },
+  { name: "tunes", label: COPY.nav.tunes, View: TunesView },
   { name: "logs", label: COPY.nav.logs, View: LogsView },
   { name: "chat", label: COPY.nav.chat, View: ChatView },
   { name: "prompts", label: COPY.nav.prompts, View: PromptsView },

@@ -10,6 +10,7 @@ const NAV_COPY = {
   models: "Models & Recipes",
   runners: "Runners",
   routes: "Routes & API",
+  tunes: "Tunes",
   logs: "Logs",
   chat: "Chat",
   prompts: "Prompts",

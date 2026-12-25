@@ -18,6 +18,7 @@ describe("AREAS registry", () => {
       "Models & Recipes",
       "Runners",
       "Routes & API",
+      "Tunes",
       "Logs",
       "Chat",
       "Prompts",

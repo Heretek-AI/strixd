@@ -116,6 +116,15 @@ const VIEWS: readonly ViewShot[] = [
     },
   },
   {
+    name: "tunes",
+    hash: "/#/tunes",
+    ready: async (page) => {
+      await expect(page.getByRole("heading", { name: "Tunes", exact: true })).toBeVisible();
+      await expect(page.getByText("smoke-tune").first()).toBeVisible();
+      await expect(page.getByText(/Seed stamp/)).toBeVisible();
+    },
+  },
+  {
     name: "benchmarks",
     hash: "/#/benchmarks",
     ready: async (page) => {
