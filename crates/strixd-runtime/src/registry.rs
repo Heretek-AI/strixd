@@ -413,6 +413,7 @@ mod tests {
         RunnerSupports {
             draft_kinds: vec![],
             min_build,
+            accel: None,
         }
     }
 

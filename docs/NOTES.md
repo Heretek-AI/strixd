@@ -6484,3 +6484,31 @@ no load path, no supported claim.
 - Live GPU-less evidence (dev host): `accel=no; amd-vpu
   module=no; firmware=unknown; iommu cmdline=no; memlock=yes`.
 - Multi-GPU enumeration stays deferred per (a2); S-61 untouched.
+
+## W4-03 (#82) — supports.accel floor + gufo-rocm-gfx1151-npu staging
+
+- Core: `RunnerSupports.accel: Option<String>` (after
+  `min_build`; serde-skipped when `None`, so legacy manifests
+  serialize byte-identically). Validated as a non-empty
+  whitespace-free token in `RunnerSupports::validate`.
+  Advisory-only by construction: selection identity stays
+  engine+configuration (`select_release` untouched); the floor
+  declares what the runner requires, doctor reports what the
+  host has, and neither validates the other (memo §1.6).
+- Runners: publication gate accepts the `accel` key with the
+  same token rule; admission script whitelists it and copies
+  `supports` verbatim. The entry is staged via the established
+  onboarding pattern (`scripts/onboarding-runners.json`,
+  currently `[]`): runners.json cannot carry a null channel
+  under the strict gate, so the nightly matrix builds it, the
+  publish job admits + populates nightly in the same run —
+  expected on the next nightly after merge. `verified` stays
+  `null` (hardware gate as before).
+- `gufo/build.sh` accepts `rocm-gfx1151-npu`: identical image
+  and packages (same nfpm content); the configuration name only
+  namespaces the output tree and OCI tag suffix. Nightly
+  workflow base-wait and `--rocm-version` pinning widened to
+  the new configuration string. Consistency checker derives
+  accepted configurations from build.sh, so the staged entry
+  validates immediately (`6 entries, all configurations
+  buildable` + onboarding target in change matrix).
