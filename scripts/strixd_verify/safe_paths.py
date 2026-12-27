@@ -69,7 +69,10 @@ def ensure_directory(raw: Path | str) -> Path:
     """Resolve or create a directory path, rebuilding it from scan entries."""
     parts = _absolute_parts(raw)
     current = "/"
-    for part in parts:
+    for raw_part in parts:
+        part = os.path.basename(raw_part)
+        if part in ("", ".", ".."):
+            raise ValueError(f"invalid directory component: {raw_part!r}")
         entry_name: str | None = None
         try:
             with os.scandir(current) as entries:
@@ -138,17 +141,20 @@ def commit_output(temporary: str, parent: Path, leaf: str) -> Path:
     The destination name is a validated single path component; the parent
     is a directory already resolved from trusted scan entries.
     """
+    safe_leaf = os.path.basename(leaf)
+    if safe_leaf in ("", ".", "..") or safe_leaf != leaf:
+        raise ValueError(f"invalid output file name: {leaf!r}")
     fd = _open_dir_fd(str(parent))
     try:
         os.rename(
             os.path.basename(temporary),
-            leaf,
+            safe_leaf,
             src_dir_fd=fd,
             dst_dir_fd=fd,
         )
     finally:
         os.close(fd)
-    created = _find_entry(str(parent), leaf)
+    created = _find_entry(str(parent), safe_leaf)
     if created is None:
-        raise FileNotFoundError(2, "No such file or directory", leaf)
+        raise FileNotFoundError(2, "No such file or directory", safe_leaf)
     return Path(created.path)
