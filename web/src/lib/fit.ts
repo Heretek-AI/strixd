@@ -49,7 +49,10 @@ export function provenanceLabel(memory: {
 /// Total unified-memory label: unknown detection is explicit instead
 /// of inventing a total or rendering a misleading percentage.
 export function liveTotalLabel(memory: MemoryStatus | undefined): string {
-  if (memory === undefined || memory.live_total_bytes === null) {
+  if (memory === undefined) {
+    return "Total memory loading…";
+  }
+  if (memory.live_total_bytes === null) {
     return "Total memory unknown (detection failed)";
   }
   return `Live total memory ${gib(memory.live_total_bytes)}`;
@@ -73,8 +76,8 @@ export function fitPreview(
         total,
         detail:
           free === null
-            ? `Fits alongside loaded Slots (${need} needed).`
-            : `Fits alongside loaded Slots without eviction — ${free} safe free (${need} needed).`,
+            ? `Fits in the memory budget (${need} needed); idle unpinned Slots may be evicted.`
+            : `Fits in the memory budget — ${free} reclaimable capacity (${need} needed); idle unpinned Slots may be evicted.`,
       };
     case "tight":
       return {
@@ -82,7 +85,7 @@ export function fitPreview(
         detail:
           free === null
             ? `Tight fit (${need} needed); little headroom left.`
-            : `Tight fit — ${free} safe free for a ${need} model; leaves little headroom.`,
+            : `Tight fit — ${free} reclaimable capacity for a ${need} model; leaves little headroom and may evict idle unpinned Slots.`,
       };
     case "exceeds": {
       if (fit.free_bytes === null) {
@@ -91,7 +94,7 @@ export function fitPreview(
       const shortfall = Math.max(0, fit.need_bytes - fit.free_bytes);
       return {
         total,
-        detail: `Shortfall ${gib(shortfall)} (needs ${need}, safe free ${free}) — loading will evict idle LRU Slots or be refused.`,
+        detail: `Shortfall ${gib(shortfall)} (needs ${need}, reclaimable capacity ${free}) — loading will evict idle LRU Slots or be refused.`,
       };
     }
     default:

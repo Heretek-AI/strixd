@@ -2289,6 +2289,17 @@ impl SchedulerWorker {
         }
     }
 
+    /// Persists fresh Slot rows for restored/rollback starts that had
+    /// no gateway waiter (MB-06 review): refreshes the PID or recreates
+    /// a swept row once the replacement reaches Running.
+    async fn persist_restored_slot_completions(&mut self) {
+        let completions = self.scheduler.take_restored_completions();
+        for slot in completions {
+            let record = slot_record(&slot, now_unix_ms());
+            persist_slot_best_effort(self.store.as_ref(), &record).await;
+        }
+    }
+
     async fn shutdown_all(&mut self) {
         let ids: Vec<String> = self
             .scheduler
@@ -2395,10 +2406,12 @@ impl SchedulerWorker {
                     self.resolve_settled_ensures().await;
                     self.poll_deferred_unloads().await;
                     self.handle(command).await;
+                    self.persist_restored_slot_completions().await;
                 }
                 _ = wake_rx.recv() => {
                     self.resolve_settled_ensures().await;
                     self.poll_deferred_unloads().await;
+                    self.persist_restored_slot_completions().await;
                 }
                 _ = tick.tick() => {
                     self.watchdog_tick().await;
@@ -2412,6 +2425,7 @@ impl SchedulerWorker {
         // get a shutting-down error; starter threads keep their
         // children — the same detach semantics as a Drop-side
         // timeout).
+        self.scheduler.begin_shutdown();
         self.drain_pending_for_shutdown().await;
         self.shutdown_all().await;
         if let Some(ack) = ack {
@@ -2426,6 +2440,7 @@ impl SchedulerWorker {
         // the waiter path (preserving its starter error).
         self.resolve_settled_ensures().await;
         self.poll_deferred_unloads().await;
+        self.persist_restored_slot_completions().await;
         let _recorded_this_tick = self.scheduler.watchdog_tick(now_unix_ms()).await;
         let unacked = self.scheduler.unacked_tombstone_count();
         if unacked > 0 {

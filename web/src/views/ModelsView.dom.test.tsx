@@ -84,8 +84,8 @@ describe("ModelsView fit preview (MB-06)", () => {
       await settle(10);
       const status = view.container.querySelector('[role="status"]');
       expect(status?.textContent).toContain("Total memory unknown (detection failed)");
-      expect(status?.textContent).toContain("Fits alongside loaded Slots without eviction");
-      expect(status?.textContent).toContain("20.0 GiB safe free");
+      expect(status?.textContent).toContain("Fits in the memory budget");
+      expect(status?.textContent).toContain("20.0 GiB reclaimable capacity");
     } finally {
       view.unmount();
     }

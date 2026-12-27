@@ -2204,6 +2204,10 @@ fn validate_doctor_check(value: &Value, index: usize) -> Result<bool> {
         if step.get("id").and_then(Value::as_str).is_none()
             || step.get("label").and_then(Value::as_str).is_none()
             || !matches!(step.get("command"), Some(Value::Null | Value::String(_)))
+            || !matches!(
+                step.get("stdin"),
+                None | Some(Value::Null | Value::String(_))
+            )
         {
             bail!("install report checks[{index}].next_steps entry has invalid shape");
         }
@@ -2233,6 +2237,13 @@ fn validate_install_report(text: &str) -> Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("install report must be a JSON object"))?;
     if object.get("schema").and_then(Value::as_str) != Some("strixd.install-report.v1") {
         bail!("install report schema must be strixd.install-report.v1");
+    }
+    if object
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        bail!("install report missing string field generated_at");
     }
     let strixd_version = object
         .get("strixd_version")
@@ -4221,7 +4232,11 @@ mod tests {
                     "confidence": "high",
                     "detail": "AMD card present",
                     "evidence": ["/sys/class/drm/card1"],
-                    "next_steps": [],
+                    "next_steps": [{
+                        "id": "recheck",
+                        "label": "Re-run doctor",
+                        "command": null
+                    }],
                     "fixable": false
                 }]
             }
@@ -4254,6 +4269,19 @@ mod tests {
         let secret = valid_install_report().replace("AMD card present", "Bearer leaked");
         let err = validate_install_report(&secret).expect_err("secret");
         assert!(err.to_string().contains("secret-shaped"), "{err}");
+
+        let bad_generated = valid_install_report().replace("\"2026-12-27T00:00:00Z\"", "[]");
+        let err = validate_install_report(&bad_generated).expect_err("generated_at type");
+        assert!(err.to_string().contains("generated_at"), "{err}");
+
+        let bad_stdin =
+            valid_install_report().replace("\"command\":null", "\"command\":null,\"stdin\":42");
+        let err = validate_install_report(&bad_stdin).expect_err("stdin type");
+        assert!(err.to_string().contains("next_steps"), "{err}");
+
+        let null_stdin =
+            valid_install_report().replace("\"command\":null", "\"command\":null,\"stdin\":null");
+        validate_install_report(&null_stdin).expect("explicit null stdin is valid");
     }
 
     #[test]

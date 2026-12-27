@@ -58,18 +58,19 @@ describe("fit hover preview (MB-06)", () => {
   });
 
   test("total memory unknown is explicit when detection failed", () => {
-    expect(liveTotalLabel(undefined)).toBe("Total memory unknown (detection failed)");
+    expect(liveTotalLabel(undefined)).toBe("Total memory loading…");
+    expect(fitPreview({ ...base, verdict: "fits" }, undefined).total).toBe("Total memory loading…");
     expect(liveTotalLabel({ ...memory, live_total_bytes: null })).toBe(
       "Total memory unknown (detection failed)",
     );
     expect(liveTotalLabel(memory)).toBe("Live total memory 128.0 GiB");
   });
 
-  test("preview says fits without eviction and names safe free + need", () => {
+  test("preview describes reclaimable capacity and warns idle Slots may be evicted", () => {
     const preview = fitPreview({ ...base, verdict: "fits" }, memory);
     expect(preview.total).toBe("Live total memory 128.0 GiB");
     expect(preview.detail).toBe(
-      "Fits alongside loaded Slots without eviction — 42.0 GiB safe free (8.0 GiB needed).",
+      "Fits in the memory budget — 42.0 GiB reclaimable capacity (8.0 GiB needed); idle unpinned Slots may be evicted.",
     );
   });
 
@@ -80,7 +81,7 @@ describe("fit hover preview (MB-06)", () => {
     );
     expect(preview.detail).toContain("Shortfall 10.0 GiB");
     expect(preview.detail).toContain("needs 30.0 GiB");
-    expect(preview.detail).toContain("safe free 20.0 GiB");
+    expect(preview.detail).toContain("reclaimable capacity 20.0 GiB");
   });
 
   test("preview never claims a fit on unknown counters", () => {

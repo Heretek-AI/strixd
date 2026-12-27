@@ -51,11 +51,20 @@ pub struct ScanEntry {
     pub companions: Vec<ScanCompanion>,
 }
 
+/// One non-fatal scan problem (unreadable directory/metadata) so the
+/// UI can distinguish an empty root from an incomplete scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
 /// Result of scanning the configured local Tier Store roots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalScan {
     pub scan_roots: Vec<ScanRoot>,
     pub entries: Vec<ScanEntry>,
+    pub errors: Vec<ScanError>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,10 +102,21 @@ impl Group {
     }
 }
 
+/// Case-insensitive `.gguf` suffix stripper preserving the original stem.
+fn strip_gguf_suffix(name: &str) -> Option<&str> {
+    let len = name.len();
+    let split = len.checked_sub(5)?;
+    if !name.is_char_boundary(split) {
+        return None;
+    }
+    let (stem, suffix) = name.split_at(split);
+    suffix.eq_ignore_ascii_case(".gguf").then_some(stem)
+}
+
 /// Splits a standard llama.cpp split name (`prefix-00001-of-00003.gguf`)
 /// into `(prefix, index, total)`. Non-split names return `None`.
 fn parse_split_name(name: &str) -> Option<(String, u32, u32)> {
-    let stem = name.strip_suffix(".gguf")?;
+    let stem = strip_gguf_suffix(name)?;
     let (left, total_text) = stem.rsplit_once("-of-")?;
     let (prefix, index_text) = left.rsplit_once('-')?;
     if prefix.is_empty()
@@ -121,14 +141,21 @@ fn parse_split_name(name: &str) -> Option<(String, u32, u32)> {
 #[must_use]
 pub fn classify_role(stem: &str) -> &'static str {
     let lower = stem.to_ascii_lowercase();
-    if lower.contains("mmproj") || lower.contains("projector") {
-        "mmproj"
-    } else if lower.contains("draft")
-        || lower.contains("dflash")
-        || lower.contains("dspark")
-        || lower.contains("mtp")
-        || lower.contains("eagle")
+    let tokens: Vec<&str> = lower
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens
+        .iter()
+        .any(|token| matches!(*token, "mmproj" | "projector"))
     {
+        "mmproj"
+    } else if tokens.iter().any(|token| {
+        matches!(*token, "draft" | "mtp")
+            || token.starts_with("dflash")
+            || token.starts_with("dspark")
+            || token.starts_with("eagle")
+    }) {
         "draft"
     } else {
         "model"
@@ -143,9 +170,10 @@ fn common_prefix_len(left: &str, right: &str) -> usize {
 }
 
 /// Pairing affinity between a companion stem and a candidate main model:
-/// actionable complete mains first, then substring containment, then shared
-/// tokens (`qwen4` matches `mmproj-qwen4-BF16`), then longest common prefix.
-fn companion_affinity(companion_stem: &str, main: &Group) -> (bool, bool, usize, usize) {
+/// filename/identity evidence first (substring containment, shared tokens,
+/// common prefix), then completeness only as a tie-break for otherwise
+/// equivalent candidates.
+fn companion_affinity(companion_stem: &str, main: &Group) -> (bool, usize, usize, bool) {
     let companion_lower = companion_stem.to_ascii_lowercase();
     let main_lower = group_stem(main).to_ascii_lowercase();
     let contained = companion_lower.contains(&main_lower) || main_lower.contains(&companion_lower);
@@ -158,26 +186,49 @@ fn companion_affinity(companion_stem: &str, main: &Group) -> (bool, bool, usize,
         .filter(|token| token.len() >= 3 && companion_tokens.contains(token))
         .count();
     (
-        main.actionable(),
         contained,
         overlap,
         common_prefix_len(&companion_lower, &main_lower),
+        main.actionable(),
     )
 }
 
-fn collect_files(root: &Path, depth: usize, out: &mut Vec<RawFile>) {
+fn collect_files(root: &Path, depth: usize, out: &mut Vec<RawFile>, errors: &mut Vec<ScanError>) {
     if depth > MAX_SCAN_DEPTH {
         return;
     }
-    let Ok(reader) = fs::read_dir(root) else {
-        return;
+    let reader = match fs::read_dir(root) {
+        Ok(reader) => reader,
+        Err(error) => {
+            errors.push(ScanError {
+                path: root.to_path_buf(),
+                message: format!("cannot read directory: {error}"),
+            });
+            return;
+        }
     };
-    let mut entries: Vec<_> = reader.filter_map(Result::ok).collect();
+    let mut entries = Vec::new();
+    for item in reader {
+        match item {
+            Ok(entry) => entries.push(entry),
+            Err(error) => errors.push(ScanError {
+                path: root.to_path_buf(),
+                message: format!("directory entry error: {error}"),
+            }),
+        }
+    }
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                errors.push(ScanError {
+                    path: path.clone(),
+                    message: format!("cannot read metadata: {error}"),
+                });
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
             // Fail closed: never follow symlinked directories (cycles) or
@@ -185,7 +236,7 @@ fn collect_files(root: &Path, depth: usize, out: &mut Vec<RawFile>) {
             continue;
         }
         if meta.is_dir() {
-            collect_files(&path, depth + 1, out);
+            collect_files(&path, depth + 1, out, errors);
             continue;
         }
         if !meta.is_file() {
@@ -242,11 +293,7 @@ fn build_groups(files: Vec<RawFile>) -> Vec<Group> {
         });
     }
     for file in singles {
-        let stem = if file.name.to_ascii_lowercase().ends_with(".gguf") {
-            &file.name[..file.name.len() - 5]
-        } else {
-            file.name.as_str()
-        };
+        let stem = strip_gguf_suffix(&file.name).unwrap_or(file.name.as_str());
         let role = classify_role(stem).to_string();
         out.push(Group {
             name: file.name,
@@ -282,10 +329,11 @@ fn group_stem(group: &Group) -> &str {
 }
 
 /// Scans one existing root directory into entries (grouping + pairing).
-fn scan_one_root(root: &Path) -> Vec<ScanEntry> {
+fn scan_one_root(root: &Path) -> (Vec<ScanEntry>, Vec<ScanError>) {
     let mut entries = Vec::new();
     let mut files = Vec::new();
-    collect_files(root, 0, &mut files);
+    let mut errors = Vec::new();
+    collect_files(root, 0, &mut files, &mut errors);
     let groups = build_groups(files);
     let mut main_indices: Vec<usize> = groups
         .iter()
@@ -365,7 +413,7 @@ fn scan_one_root(root: &Path) -> Vec<ScanEntry> {
             companions: Vec::new(),
         });
     }
-    entries
+    (entries, errors)
 }
 
 /// Runs a bounded scan over the given roots. Each root appears in
@@ -384,16 +432,22 @@ pub fn scan_roots(roots: &[PathBuf]) -> LocalScan {
             exists: root.is_dir(),
         });
     }
-    let mut entries = Vec::new();
+    let mut entries_by_path: BTreeMap<PathBuf, ScanEntry> = BTreeMap::new();
+    let mut errors = Vec::new();
     for root in &seen_roots {
         if root.is_dir() {
-            entries.extend(scan_one_root(root));
+            let (root_entries, root_errors) = scan_one_root(root);
+            for entry in root_entries {
+                entries_by_path.insert(entry.path.clone(), entry);
+            }
+            errors.extend(root_errors);
         }
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let entries: Vec<ScanEntry> = entries_by_path.into_values().collect();
     LocalScan {
         scan_roots,
         entries,
+        errors,
     }
 }
 
@@ -431,6 +485,10 @@ mod tests {
         assert_eq!(parse_split_name("model.gguf"), None);
         assert_eq!(parse_split_name("model-00000-of-00003.gguf"), None);
         assert_eq!(parse_split_name("model-00001-of-0000x.gguf"), None);
+        assert_eq!(
+            parse_split_name("model-00001-of-00002.GGUF"),
+            Some(("model".to_string(), 1, 2))
+        );
     }
 
     #[test]
@@ -441,6 +499,7 @@ mod tests {
         assert_eq!(classify_role("draft-dflash2"), "draft");
         assert_eq!(classify_role("model-MTP"), "draft");
         assert_eq!(classify_role("eagle3-head"), "draft");
+        assert_eq!(classify_role("beagle-7b"), "model");
     }
 
     #[test]
@@ -522,6 +581,48 @@ mod tests {
                 .any(|entry| entry.name == "too-deep.gguf")
         );
         assert!(!scan.entries.iter().any(|entry| entry.name == "notes.txt"));
+        assert_eq!(scan.errors.len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pairing_prefers_matching_identity_over_completeness() {
+        let root = temp_root("pairing-identity");
+        write_file(&root, "qwen-00001-of-00002.gguf", 10);
+        write_file(&root, "llama.gguf", 20);
+        write_file(&root, "mmproj-qwen.gguf", 5);
+        let scan = scan_roots(std::slice::from_ref(&root));
+        let qwen = scan
+            .entries
+            .iter()
+            .find(|entry| entry.name == "qwen.gguf")
+            .expect("incomplete qwen entry");
+        assert!(!qwen.actionable);
+        assert_eq!(qwen.companions.len(), 1);
+        assert_eq!(qwen.companions[0].name, "mmproj-qwen.gguf");
+        let llama = scan
+            .entries
+            .iter()
+            .find(|entry| entry.name == "llama.gguf")
+            .expect("llama entry");
+        assert_eq!(llama.companions.len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uppercase_split_shards_and_overlapping_roots_are_grouped_once() {
+        let root = temp_root("overlap");
+        write_file(&root, "nested/model-00001-of-00002.GGUF", 10);
+        write_file(&root, "nested/model-00002-of-00002.GGUF", 10);
+        let nested = root.join("nested");
+        let scan = scan_roots(&[root.clone(), nested.clone()]);
+        assert_eq!(scan.scan_roots.len(), 2);
+        assert_eq!(scan.entries.len(), 1);
+        let entry = &scan.entries[0];
+        assert_eq!(entry.name, "model.gguf");
+        assert_eq!(entry.shard_total, Some(2));
+        assert_eq!(entry.shards_present, Some(2));
+        assert!(entry.actionable);
         let _ = fs::remove_dir_all(&root);
     }
 

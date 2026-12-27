@@ -1450,6 +1450,32 @@ impl EngineAdapter for FlakyAdapter {
     }
 }
 
+async fn wait_restored_row_pid(backend: &SchedulerBackend, store: &Store) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let live = backend
+            .list_slots()
+            .await
+            .into_iter()
+            .find(|slot| slot.id == "model-a" && slot.state == strixd_core::SlotState::Running);
+        if let Some(live) = live {
+            let stored = store
+                .get_slot("model-a")
+                .await
+                .expect("get restored a row")
+                .expect("restored row present");
+            if stored.pid == live.pid {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restored slot row never refreshed with the new Running PID"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 /// Failed-load transactional restore (MB-06, correcting `MBufo`'s
 /// evict-before-load defect): the scheduler evicts A to make room for B,
 /// then B's spawn fails — A is respawned and its persisted row survives,
@@ -1542,6 +1568,7 @@ async fn failed_load_restores_evicted_slot_row() {
             .any(|slot| slot.id == "model-a"),
         "restored victim must be present in the scheduler"
     );
+    wait_restored_row_pid(&backend, &store).await;
     assert_eq!(
         store.get_slot("model-b").await.expect("get b"),
         None,

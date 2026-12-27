@@ -191,9 +191,15 @@ interface ScanEntry {
   companions: ScanCompanion[];
 }
 
+interface ScanError {
+  path: string;
+  message: string;
+}
+
 interface LocalModelScan {
   scan_roots: ScanRoot[];
   entries: ScanEntry[];
+  errors: ScanError[];
 }
 
 interface SettingsStatus {

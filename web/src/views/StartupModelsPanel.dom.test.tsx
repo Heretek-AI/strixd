@@ -79,4 +79,39 @@ describe("StartupModelsPanel (MB-06)", () => {
       view.unmount();
     }
   });
+
+  test("disables Add until the saved startup list has loaded", async () => {
+    let putCount = 0;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/v1/startup-models")) {
+        if (init?.method === "PUT") {
+          putCount += 1;
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({
+            error: { message: "unavailable", type: "server_error", code: "backend_unavailable" },
+          }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => [] } as Response;
+    }) as unknown as typeof fetch;
+
+    const view = mount(withClient(<StartupModelsPanel />));
+    try {
+      await settle();
+      const add = [...view.container.querySelectorAll("button")].find(
+        (button) => button.textContent === "Add startup model",
+      ) as HTMLButtonElement;
+      expect(add.disabled).toBe(true);
+      click(add);
+      await settle();
+      expect(putCount).toBe(0);
+    } finally {
+      view.unmount();
+    }
+  });
 });

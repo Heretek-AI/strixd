@@ -196,7 +196,7 @@ fn llm_snippets(base: &str, model: &str) -> Vec<Snippet> {
         json_literal(&body_chat)
     );
     let anthropic = format!(
-        "curl -sS {messages_url} \\\n  -H \"x-api-key: $STRIXD_API_KEY\" \\\n  -H \"anthropic-version: 2023-06-01\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        "curl -sS {messages_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"anthropic-version: 2023-06-01\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
         json_literal(&body_messages)
     );
     let openai_sdk = format!(
@@ -204,7 +204,7 @@ fn llm_snippets(base: &str, model: &str) -> Vec<Snippet> {
         json_string(model)
     );
     let anthropic_sdk = format!(
-        "import os\nimport anthropic\n\nclient = anthropic.Anthropic(\n    base_url={anthropic_base},\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nmessage = client.messages.create(\n    model={},\n    max_tokens=256,\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(message.content[0].text)",
+        "import os\nimport anthropic\n\nclient = anthropic.Anthropic(\n    base_url={anthropic_base},\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n    default_headers={{\"Authorization\": f\"Bearer {{os.environ['STRIXD_API_KEY']}}\"}},\n)\nmessage = client.messages.create(\n    model={},\n    max_tokens=256,\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(message.content[0].text)",
         json_string(model)
     );
     vec![
@@ -469,7 +469,21 @@ mod tests {
         assert!(route.snippets[0].text.contains("$STRIXD_API_KEY"));
         assert!(route.snippets[1].text.contains("model=\"fast-chat\""));
         assert!(route.snippets[2].text.contains("/v1/messages"));
+        assert!(
+            route.snippets[2]
+                .text
+                .contains("Authorization: Bearer $STRIXD_API_KEY"),
+            "{}",
+            route.snippets[2].text
+        );
+        assert!(!route.snippets[2].text.contains("x-api-key"));
         assert!(route.snippets[3].text.contains("anthropic.Anthropic"));
+        assert!(
+            route.snippets[3].text.contains("default_headers=")
+                && route.snippets[3].text.contains("Authorization"),
+            "{}",
+            route.snippets[3].text
+        );
     }
 
     #[test]

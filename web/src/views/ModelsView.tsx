@@ -63,6 +63,7 @@ export function LocalModelScanPanel() {
   const scanQuery = useQuery({ queryKey: ["localModelScan"], queryFn: getLocalModelScan });
   const entries = scanQuery.data?.entries ?? [];
   const roots = scanQuery.data?.scan_roots ?? [];
+  const errors = scanQuery.data?.errors ?? [];
   return (
     <section
       className="mt-8 rounded-lg border border-line bg-surface p-4"
@@ -98,6 +99,21 @@ export function LocalModelScanPanel() {
       ) : null}
       {scanQuery.data !== undefined && entries.length === 0 ? (
         <p className="mt-3 text-sm text-fg-3">No GGUF files found under the scan roots.</p>
+      ) : null}
+      {errors.length > 0 ? (
+        <div
+          role="alert"
+          className="mt-3 rounded-md border border-line-strong bg-bg px-3 py-2 text-xs text-warn-fg"
+        >
+          <p>Scan incomplete — {errors.length} path(s) could not be read:</p>
+          <ul className="mt-1 list-disc pl-5">
+            {errors.map((error) => (
+              <li key={`${error.path}:${error.message}`}>
+                <span className="font-mono">{error.path}</span>: {error.message}
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
       {entries.length > 0 ? (
         <ul className="mt-3 grid gap-2">
@@ -169,6 +185,10 @@ export function StartupModelsPanel() {
   const outcomeFor = (model: string) => outcomes.find((outcome) => outcome.model === model);
 
   function addModel() {
+    if (!startupQuery.isSuccess) {
+      setFormError("Load startup models before editing.");
+      return;
+    }
     const trimmed = modelName.trim();
     if (trimmed.length === 0) {
       setFormError("Model id must not be empty.");
@@ -272,7 +292,7 @@ export function StartupModelsPanel() {
         <button
           type="button"
           onClick={addModel}
-          disabled={mutation.isPending}
+          disabled={!startupQuery.isSuccess || mutation.isPending}
           className="rounded-md bg-inverse px-3 py-2 text-sm font-medium text-inverse-fg disabled:opacity-50"
         >
           {mutation.isPending ? "Saving…" : "Add startup model"}
@@ -474,7 +494,7 @@ export function ModelsView() {
               {previewSurface !== undefined ? (
                 <button
                   type="button"
-                  aria-expanded={expandedPreviewId === recipe.id}
+                  aria-expanded={previewOpen}
                   aria-controls={`fit-preview-${recipe.id}`}
                   onClick={() =>
                     setExpandedPreviewId((current) => (current === recipe.id ? null : recipe.id))

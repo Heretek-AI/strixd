@@ -23,9 +23,11 @@ attract loops.
 2. **Omit sampling fields you do not specifically need.** Do not pin
    `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
    `frequency_penalty`, or `repeat_penalty` unless you deliberately want to
-   override the recommended preset. The gateway's default request path is
-   byte-exact pass-through; per-model preset injection is opt-in
-   (`STRIXD_SAMPLING_PRESETS=1`).
+   override the recommended preset. On native OpenAI/Anthropic paths the
+   gateway's default request body is byte-exact pass-through; per-model
+   preset injection is opt-in (`STRIXD_SAMPLING_PRESETS=1`). Engines without
+   native Anthropic support translate `/v1/messages` to Chat Completions
+   (see the translation note below).
 3. **Explicit values always win, including zero.** A client that sends
    `presence_penalty: 0` on every request disables the non-thinking
    anti-repetition preset (`presence_penalty: 1.5` for Qwen non-thinking)
@@ -43,10 +45,14 @@ attract loops.
 
 - Base URL: `http://<host>:<port>/v1`; Anthropic base URL is
   `http://<host>:<port>` (clients append `/v1/messages`).
-- Authentication follows the gateway bind policy: loopback binds pass
-  through; non-loopback binds refuse to start without an API key/UI token
-  and require `Authorization: Bearer $STRIXD_API_KEY` (Anthropic clients may
-  also send `x-api-key`). Management requests from the WebUI store the
+- Authentication follows the listener **bind**, not the client address: a
+  loopback bind (`127.0.0.1`/`::1`) passes through; a non-loopback bind
+  refuses to start without an API key/UI token and requires
+  `Authorization: Bearer $STRIXD_API_KEY` on every request, including
+  requests from `127.0.0.1`. The gateway currently reads only the
+  `Authorization: Bearer` header (not `x-api-key`), so Anthropic SDK clients
+  should send that header explicitly (the generated Anthropic SDK snippet
+  includes `default_headers`). Management requests from the WebUI store the
   bearer token in browser `localStorage` under `strixd-token`. Per-key
   scopes are enforced when configured.
 - Discover served model ids with `GET /v1/models`; the `id` is the
@@ -144,6 +150,13 @@ last unit. The default gateway path is byte-exact pass-through, so this
 transform never runs unless explicitly enabled. The client's stored history
 is untouched; only the upstream prompt copy is washed.
 
+> **Anthropic route translation:** `/v1/messages` passes through byte-exact
+> only for Engines with native Anthropic support. For Engines that speak only
+> Chat Completions, the gateway translates the request: `tools` and
+> `tool_choice` are mapped/transformed and some content blocks (including
+> thinking blocks) may be dropped. Account for this when using `/v1/messages`
+> with non-native engines.
+
 ## Preflight validation and constrained decoding
 
 `STRIXD_PREFLIGHT=1` enables one strict request-contract layer:
@@ -218,7 +231,8 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8080/v1",
-    api_key=os.environ["STRIXD_API_KEY"],
+    # Loopback binds do not require auth; any placeholder works if unset.
+    api_key=os.environ.get("STRIXD_API_KEY", "loopback-placeholder"),
 )
 models = [m.id for m in client.models.list()]
 resp = client.chat.completions.create(
@@ -238,8 +252,8 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"'"$MODEL"'","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Set `MODEL` from `GET /v1/models` or the `model` field in
-`GET /api/v1/connect`.
+Set `MODEL` from `GET /v1/models` or the `routes[].alias` (or
+`assignment_name`) field in `GET /api/v1/connect`.
 
 ### Omit-vs-set quick table
 
@@ -249,7 +263,7 @@ Set `MODEL` from `GET /v1/models` or the `model` field in
 | `presence_penalty`, `frequency_penalty` | Omit unless testing; an explicit `0` overrides Engine defaults and opt-in presets. |
 | `max_tokens` / `max_completion_tokens` | Set a sensible cap for agent turns; this is a client budget, not a sampling preset. |
 | `reasoning_effort`, thinking blocks | Keep constant per conversation; see Thinking control. |
-| `tools` / `tool_choice` | Client-owned; strixd forwards them unchanged. |
+| `tools` / `tool_choice` | Client-owned; forwarded unchanged on native OpenAI paths and native-Anthropic `/v1/messages`; translated for `/v1/messages` when the Engine lacks native Anthropic support. |
 | `stream` | Supported on completions/messages; no gateway-side sampling mutation by default. |
 
 ## Troubleshooting checklist
@@ -259,8 +273,9 @@ Set `MODEL` from `GET /v1/models` or the `model` field in
    have been removed or its assignment quarantined; check the Doctor/API
    error envelope (`error.code`) for the actionable cause.
 2. **401/403 on management calls** — save the bearer token in the WebUI or
-   pass `Authorization: Bearer $STRIXD_API_KEY`; loopback requests need no
-   key, non-loopback requests always do.
+   pass `Authorization: Bearer $STRIXD_API_KEY`; a loopback **bind** needs no
+   key, while a non-loopback bind requires it for every request (even from
+   `127.0.0.1`).
 3. **Repeated tool calls or rambling** — add a client-side repeat guard,
    consider enabling `STRIXD_LOOP_GUARD=1`, and stop pinning sampling
    overrides you did not intend; explicit values beat Engine defaults and
@@ -283,10 +298,13 @@ Set `MODEL` from `GET /v1/models` or the `model` field in
 
 ## What strixd does NOT claim to do
 
-- The default request path is byte-exact pass-through: no gateway-injected
-  sampling presets or repeated-history washing unless explicitly enabled
+- Native OpenAI and native-Anthropic request paths are byte-exact
+  pass-through by default: no gateway-injected sampling presets or
+  repeated-history washing unless explicitly enabled
   (`STRIXD_SAMPLING_PRESETS=1`, `STRIXD_LOOP_GUARD=1`); preflight validation
-  is likewise opt-in (`STRIXD_PREFLIGHT=1`).
+  is likewise opt-in (`STRIXD_PREFLIGHT=1`). Engines without native Anthropic
+  support receive a translated Chat Completions request for `/v1/messages`
+  (tool mapping and content-block drops can apply).
 - No automatic thinking-off presence penalty or model-family sampling
   heuristics outside the documented opt-in presets; those are Engine/Tune
   concerns by default.

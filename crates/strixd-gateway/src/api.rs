@@ -2846,14 +2846,21 @@ fn update_startup_models_inner(state: &GatewayState, body: &Bytes) -> Response {
     };
     let normalized = strixd_core::normalize_startup_models(&request.models);
     let ordered = crate::startup::ordered_startup_models(&normalized);
-    let current = state.config.clone();
+    let store = ConfigStore::new(&path);
+    // Edit base is the current persisted config, not the boot snapshot:
+    // after a successful write the boot snapshot is stale and would make
+    // the next add/remove conflict (409). `write_if_unchanged` still
+    // performs the atomic compare-under-lock against this base.
+    let current = match store.load() {
+        Ok(config) => config,
+        Err(error) => return config_write_error_response(&error),
+    };
     let startup_patch = json!({ "startup_models": normalized });
     let changeset = match compute_changeset(&current, &startup_patch) {
         Ok(changeset) => changeset,
         Err(error) => return settings_invalid_response(&error),
     };
     let requires_restart = changeset.requires_restart();
-    let store = ConfigStore::new(&path);
     match store.write_if_unchanged(&current, changeset.merged()) {
         Ok(applied) => Json(json!({
             "models": ordered,

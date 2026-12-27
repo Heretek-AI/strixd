@@ -2202,6 +2202,29 @@ async fn startup_models_put_normalizes_and_writes_atomically() {
     assert_eq!(list["models"][0]["model"], "beta");
     assert_eq!(list["models"][0]["primary"], true);
 
+    // A second edit (the normal Add/Remove workflow) uses the persisted
+    // config as its base and must not 409 against the stale boot snapshot.
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({
+            "models": [
+                { "model": "beta", "primary": true },
+                { "model": "alpha", "primary": false },
+                { "model": "gamma", "primary": false }
+            ]
+        }))
+        .send()
+        .await
+        .expect("second put startup models");
+    assert_eq!(response.status().as_u16(), 200);
+    let disk = StrixdConfig::load_or_default(&config_path).expect("disk config after second put");
+    let models: Vec<&str> = disk
+        .startup_models
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .collect();
+    assert_eq!(models, vec!["beta", "alpha", "gamma"]);
+
     // Invalid name is validated before write: 400 and disk untouched.
     let before = std::fs::read(&config_path).expect("read before");
     let response = client

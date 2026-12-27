@@ -1028,7 +1028,7 @@ export async function installMockApi(
 
   const handleLocalScan: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/models/scan" && ctx.method === "GET") {
-      await fulfillJson(ctx.route, { scan_roots: [], entries: [] });
+      await fulfillJson(ctx.route, { scan_roots: [], entries: [], errors: [] });
       return true;
     }
     return false;
