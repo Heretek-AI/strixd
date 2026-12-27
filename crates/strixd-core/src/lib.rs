@@ -17,10 +17,14 @@ pub mod pooling;
 pub mod reasoning;
 pub mod redaction;
 pub mod sampling;
+pub mod tool_defaults;
 pub mod validation;
 
 pub use local_scan::{LocalScan, ScanEntry, ScanRoot, scan_roots};
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
+pub use tool_defaults::{
+    McpConfig, ToolCapability, ToolDefaultsEntry, resolve_tool_params, tool_defaults_schema,
+};
 
 /// Schema identifier stamped on every `runners.json` manifest.
 pub const RUNNERS_SCHEMA: &str = "strixd.runners.v1";
@@ -588,6 +592,10 @@ pub struct StrixdConfig {
     /// one streamed response's lifetime. `0` (default) = off.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stream_total_timeout_secs: u64,
+    /// MCP control-plane configuration (`[mcp]`), disabled by
+    /// default (fail closed).
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// Startup auto-load set (PB-09/MB-06): Route aliases or
     /// Assignment names loaded at boot, primary first, with
     /// per-entry failures logged/surfaced non-fatally.
@@ -623,6 +631,7 @@ impl Default for StrixdConfig {
             idle_ttl_secs: 0,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             stream_total_timeout_secs: 0,
+            mcp: McpConfig::default(),
             startup_models: Vec::new(),
         }
     }
@@ -865,6 +874,7 @@ impl StrixdConfig {
                 ));
             }
         }
+        self.mcp.validate()?;
         let mut seen_models = std::collections::BTreeSet::new();
         let mut primaries = 0_usize;
         for entry in &self.startup_models {

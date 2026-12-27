@@ -231,6 +231,8 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/tunes",
             "/api/v1/tunes/{id}",
             "/api/v1/lineups/export",
+            "/api/v1/tool-defaults",
+            "/mcp/admin",
         ],
     },
     // S-28: config preview is compute-only (no mutation), so
@@ -243,7 +245,11 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Post,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/slots/{id}/pin"],
+        patterns: &[
+            "/api/v1/slots/{id}/pin",
+            "/api/v1/tool-defaults",
+            "/mcp/admin",
+        ],
     },
     RouteRun {
         method: MethodTag::Delete,
@@ -269,6 +275,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/chats/{id}",
             "/api/v1/config",
             "/api/v1/tunes/{id}",
+            "/api/v1/tool-defaults",
             "/api/v1/startup-models",
         ],
     },
@@ -280,7 +287,11 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Delete,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}", "/api/v1/keys/{id}"],
+        patterns: &[
+            "/api/v1/chats/{id}",
+            "/api/v1/keys/{id}",
+            "/api/v1/tool-defaults",
+        ],
     },
     RouteRun {
         method: MethodTag::Post,

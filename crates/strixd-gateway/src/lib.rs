@@ -96,6 +96,7 @@ pub mod authz;
 pub mod connect;
 mod liveness;
 pub mod loop_guard;
+pub mod mcp;
 mod metrics;
 mod observability;
 pub mod origin;
@@ -4529,7 +4530,10 @@ pub struct GatewayState {
     backend: Arc<dyn SlotBackend>,
     client: reqwest::Client,
     store: Option<Store>,
-    config: StrixdConfig,
+    config: Arc<std::sync::RwLock<StrixdConfig>>,
+    /// Shared `MCP` visibility policy, operator tool-defaults
+    /// overlay and `tools/list_changed` announcement state.
+    mcp_runtime: Arc<mcp::McpRuntime>,
     /// Effective `Tier Store` for downloads (S-17 system-service
     /// remap of an unset `model_dir`); defaults to
     /// `config.tier_store`. Kept separate from `config` so the
@@ -4676,7 +4680,8 @@ impl GatewayState {
             backend,
             client: upstream_client()?,
             store,
-            config: StrixdConfig::default(),
+            config: Arc::new(std::sync::RwLock::new(StrixdConfig::default())),
+            mcp_runtime: Arc::new(mcp::McpRuntime::default()),
             effective_tier_store: StrixdConfig::default().tier_store,
             config_path: None,
             sysfs_roots: SysfsRoots::default(),
@@ -4739,7 +4744,8 @@ impl GatewayState {
             backend: Arc::clone(&self.backend),
             client: self.client.clone(),
             store: self.store.clone(),
-            config: self.config.clone(),
+            config: Arc::clone(&self.config),
+            mcp_runtime: Arc::clone(&self.mcp_runtime),
             effective_tier_store: self.effective_tier_store.clone(),
             config_path: self.config_path.clone(),
             sysfs_roots: self.sysfs_roots.clone(),
@@ -4786,7 +4792,7 @@ impl GatewayState {
     #[must_use]
     pub fn spawn_startup_models(&self) -> tokio::task::JoinHandle<Vec<StartupOutcome>> {
         let backend = Arc::clone(&self.backend);
-        let entries = self.config.startup_models.clone();
+        let entries = self.config_snapshot().startup_models;
         let outcomes = Arc::clone(&self.startup_outcomes);
         tokio::spawn(async move { startup::load_startup_models(backend, &entries, outcomes).await })
     }
@@ -4797,7 +4803,7 @@ impl GatewayState {
     pub fn maybe_spawn_startup_models(
         &self,
     ) -> Option<tokio::task::JoinHandle<Vec<StartupOutcome>>> {
-        if self.config.startup_models.is_empty() {
+        if self.config_snapshot().startup_models.is_empty() {
             None
         } else {
             Some(self.spawn_startup_models())
@@ -4998,8 +5004,71 @@ impl GatewayState {
     #[must_use]
     pub fn with_config(mut self, config: StrixdConfig) -> Self {
         self.effective_tier_store = config.tier_store.clone();
-        self.config = config;
+        self.mcp_runtime
+            .set_policy(mcp::McpPolicy::from_config(&config.mcp));
+        self.mcp_runtime
+            .set_tool_defaults(config.mcp.tool_defaults.clone());
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
         self
+    }
+
+    /// Snapshot of the in-memory config used by management handlers.
+    #[must_use]
+    pub fn config_snapshot(&self) -> StrixdConfig {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Shared `MCP` runtime state.
+    #[must_use]
+    pub fn mcp_runtime(&self) -> Arc<mcp::McpRuntime> {
+        Arc::clone(&self.mcp_runtime)
+    }
+
+    /// Replaces the in-memory config snapshot after a persisted
+    /// config update. Restart-required runtime switches stay on
+    /// their boot values; only the settings API base and
+    /// read-only projections read this snapshot.
+    pub fn set_config_snapshot(&self, config: StrixdConfig) {
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    /// Current `MCP` visibility policy.
+    #[must_use]
+    pub fn mcp_policy(&self) -> mcp::McpPolicy {
+        self.mcp_runtime.policy()
+    }
+
+    /// Replaces the runtime `MCP` visibility policy (used by
+    /// tests and future hot settings; no restart required).
+    pub fn set_mcp_policy(&self, policy: mcp::McpPolicy) {
+        self.mcp_runtime.set_policy(policy);
+    }
+
+    /// Current operator tool-defaults overlay.
+    #[must_use]
+    pub fn tool_defaults(&self) -> Vec<strixd_core::ToolDefaultsEntry> {
+        self.mcp_runtime.tool_defaults()
+    }
+
+    /// Applies an immediate operator tool-defaults update to the
+    /// runtime overlay and the in-memory config leaf (the on-disk
+    /// write is performed by the caller through `ConfigStore`).
+    pub fn apply_tool_defaults(&self, entries: &[strixd_core::ToolDefaultsEntry]) {
+        self.mcp_runtime.set_tool_defaults(entries.to_vec());
+        self.config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mcp
+            .tool_defaults = entries.to_vec();
     }
 
     /// Overrides the effective `Tier Store` used by downloads
@@ -5846,7 +5915,7 @@ pub(crate) fn attach_guard_to_response(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn proxy_with_model(
+pub(crate) async fn proxy_with_model(
     state: &GatewayState,
     headers: &HeaderMap,
     body: axum::body::Bytes,
@@ -6966,6 +7035,13 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
     let status = Router::new()
         .route("/api/v1/auth/status", get(api::auth_status))
         .with_state(state.clone());
+    // PB-17 / MB-07: deny-by-default MCP surface behind the same
+    // bind-aware auth + Origin middleware and a bounded body limit.
+    let mcp = Router::new()
+        .route("/mcp/admin", get(mcp::sse_stream).post(mcp::rpc_handler))
+        .layer(DefaultBodyLimit::max(mcp::MAX_MCP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .with_state(state.clone());
     // S-10: the request-id + access-log trace stack is the
     // OUTERMOST layer (see `request_id::instrument`): it runs
     // before `require_auth`/`Origin` on the sub-routers, so
@@ -6976,6 +7052,7 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
             .route("/healthz", get(healthz))
             .merge(status)
             .merge(v1)
+            .merge(mcp)
             .merge(api::router(state))
             .fallback(api::spa_fallback),
     )
