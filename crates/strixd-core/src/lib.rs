@@ -10,8 +10,12 @@ pub mod budget;
 pub mod config_store;
 pub mod lineup;
 pub mod redaction;
+pub mod tool_defaults;
 
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
+pub use tool_defaults::{
+    McpConfig, ToolCapability, ToolDefaultsEntry, resolve_tool_params, tool_defaults_schema,
+};
 
 /// Schema identifier stamped on every `runners.json` manifest.
 pub const RUNNERS_SCHEMA: &str = "strixd.runners.v1";
@@ -472,6 +476,10 @@ pub struct StrixdConfig {
     /// one streamed response's lifetime. `0` (default) = off.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stream_total_timeout_secs: u64,
+    /// MCP control-plane configuration (`[mcp]`), disabled by
+    /// default (fail closed).
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 fn default_stream_idle_timeout_secs() -> u64 {
@@ -501,6 +509,7 @@ impl Default for StrixdConfig {
             idle_ttl_secs: 0,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             stream_total_timeout_secs: 0,
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -742,6 +751,7 @@ impl StrixdConfig {
                 ));
             }
         }
+        self.mcp.validate()?;
         Ok(())
     }
 }

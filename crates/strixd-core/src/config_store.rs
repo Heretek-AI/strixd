@@ -73,13 +73,12 @@ const fn settings_field(path: &'static str) -> SettingField {
 
 /// Every `StrixdConfig` leaf, classified (S-28).
 ///
-/// All nine leaves are `RestartRequired`: each is consumed only
-/// at boot / serve construction (verified consumption sites:
-/// `bind_addr` at serve bind, `execution_mode`/`container_image`
-/// at backend build, `catalog_path` at catalog load,
-/// `default_channel` at backend build, `memory_budget.*` at
-/// scheduler build, `tier_store.*` at serve/catalog maps).
-/// Nothing is read per-request, so nothing is `Immediate`.
+/// Boot/serve configuration leaves are `RestartRequired`
+/// (consumed at serve bind, backend build, catalog load,
+/// scheduler build or serve/catalog maps). `mcp.tool_defaults`
+/// is `Immediate`: operator per-model tool defaults are read on
+/// the next MCP tool call and updated through the runtime overlay
+/// by `PUT /api/v1/tool-defaults` / config apply without restart.
 /// The completeness ratchet test in this module flattens a
 /// fully-populated config and asserts set equality with this
 /// table, so a new `StrixdConfig` field without a row fails CI.
@@ -96,6 +95,13 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("idle_ttl_secs"),
     settings_field("stream_idle_timeout_secs"),
     settings_field("stream_total_timeout_secs"),
+    settings_field("mcp.enabled"),
+    settings_field("mcp.expose_organ_tools"),
+    SettingField {
+        path: "mcp.tool_defaults",
+        apply_class: ApplyClass::Immediate,
+        owned_by: Owner::Settings,
+    },
 ];
 
 /// Leaves whose JSON `null` means "remove" (the `Option` fields).
@@ -659,23 +665,44 @@ impl Drop for TempGuard {
     }
 }
 
-fn toml_edit_value(value: &toml::Value) -> toml_edit::Item {
+fn toml_edit_table(map: &toml::map::Map<String, toml::Value>) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    for (key, value) in map {
+        table.insert(key, toml_edit_item(value));
+    }
+    table
+}
+
+fn toml_edit_item(value: &toml::Value) -> toml_edit::Item {
     match value {
         toml::Value::String(text) => toml_edit::Item::Value(text.clone().into()),
         toml::Value::Integer(int) => toml_edit::Item::Value((*int).into()),
         toml::Value::Float(float) => toml_edit::Item::Value(toml_edit::Value::from(*float)),
         toml::Value::Boolean(flag) => toml_edit::Item::Value((*flag).into()),
         toml::Value::Datetime(stamp) => toml_edit::Item::Value(toml_edit::Value::from(*stamp)),
+        toml::Value::Array(items)
+            if items
+                .iter()
+                .any(|item| matches!(item, toml::Value::Table(_))) =>
+        {
+            let mut tables = toml_edit::ArrayOfTables::new();
+            for item in items {
+                if let toml::Value::Table(map) = item {
+                    tables.push(toml_edit_table(map));
+                }
+            }
+            toml_edit::Item::ArrayOfTables(tables)
+        }
         toml::Value::Array(items) => toml_edit::Item::Value(toml_edit::Value::Array(
             items
                 .iter()
-                .map(|item| match toml_edit_value(item) {
-                    toml_edit::Item::Value(inner) => inner,
-                    _ => toml_edit::Value::from(""),
+                .filter_map(|item| match toml_edit_item(item) {
+                    toml_edit::Item::Value(inner) => Some(inner),
+                    _ => None,
                 })
                 .collect(),
         )),
-        toml::Value::Table(_) => toml_edit::Item::None,
+        toml::Value::Table(map) => toml_edit::Item::Table(toml_edit_table(map)),
     }
 }
 
@@ -695,13 +722,17 @@ fn apply_leaf_to_table(
     if rest.is_empty() {
         match new_value {
             Some(value) => {
-                let new_item = toml_edit_value(&value);
+                let new_item = toml_edit_item(&value);
                 // Mutate an existing value item in place: the
                 // key (and its leading comment decor) lives
                 // beside the item, so replacing via `insert`
                 // would strip the operator's comment.
                 match table.get_mut(head) {
-                    Some(item @ toml_edit::Item::Value(_)) => *item = new_item,
+                    Some(item @ toml_edit::Item::Value(_))
+                        if !matches!(new_item, toml_edit::Item::ArrayOfTables(_)) =>
+                    {
+                        *item = new_item;
+                    }
                     _ => {
                         table.insert(head, new_item);
                     }
@@ -1032,6 +1063,18 @@ mod tests {
             idle_ttl_secs: 900,
             stream_idle_timeout_secs: 240,
             stream_total_timeout_secs: 900,
+            mcp: crate::McpConfig {
+                enabled: true,
+                expose_organ_tools: true,
+                tool_defaults: vec![crate::ToolDefaultsEntry {
+                    capability: crate::ToolCapability::Embedding,
+                    model_id: "embed".to_string(),
+                    params: BTreeMap::from([(
+                        "dimensions".to_string(),
+                        crate::tool_defaults::ParamValue::Int(512),
+                    )]),
+                }],
+            },
             ..StrixdConfig::default()
         }
     }
@@ -1047,7 +1090,11 @@ mod tests {
         let table_paths: BTreeSet<&str> = SETTINGS_FIELDS.iter().map(|row| row.path).collect();
         assert_eq!(leaf_paths, table_paths);
         for row in SETTINGS_FIELDS {
-            assert_eq!(row.apply_class, ApplyClass::RestartRequired, "{}", row.path);
+            if row.path == "mcp.tool_defaults" {
+                assert_eq!(row.apply_class, ApplyClass::Immediate, "{}", row.path);
+            } else {
+                assert_eq!(row.apply_class, ApplyClass::RestartRequired, "{}", row.path);
+            }
             assert!(matches!(row.owned_by, Owner::Settings), "{}", row.path);
         }
         for optional in OPTIONAL_SETTING_PATHS {

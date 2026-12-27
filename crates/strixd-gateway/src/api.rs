@@ -143,6 +143,13 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/keys", get(list_keys).post(create_key))
         .route("/api/v1/keys/{id}", delete(delete_key))
         .route("/api/v1/keys/{id}/rotate", post(rotate_key))
+        .route(
+            "/api/v1/tool-defaults",
+            get(get_tool_defaults)
+                .post(upsert_tool_defaults)
+                .put(upsert_tool_defaults)
+                .delete(reset_tool_defaults),
+        )
         .route("/api/v1/config/preview", post(config_preview))
         .route("/api/v1/config", put(update_config))
         .route("/api/v1/lineups/export", get(export_lineup))
@@ -882,7 +889,7 @@ async fn config_preview(State(state): State<GatewayState>, body: Bytes) -> Respo
     // expected-before config, so an external edit diverging
     // disk from this base conflicts there (see
     // `update_config_inner`).
-    let base = state.config.clone();
+    let base = state.config_snapshot();
     match compute_changeset(&base, &request.patch) {
         Ok(changeset) => {
             Json(serde_json::to_value(&changeset).unwrap_or_else(|_| json!({ "changes": [] })))
@@ -908,7 +915,7 @@ async fn update_config(
         || "config.toml".to_string(),
         |path| path.display().to_string(),
     );
-    let before = serde_json::to_value(&state.config).ok();
+    let before = serde_json::to_value(state.config_snapshot()).ok();
     audited(
         state.clone(),
         AuditCtx(actor, request_id),
@@ -949,19 +956,320 @@ fn update_config_inner(state: &GatewayState, body: &Bytes) -> Response {
     // preview used). The writer re-reads disk inside its locks
     // and conflicts if an external edit diverged the file
     // from this expected-before base.
-    let current = state.config.clone();
+    let current = state.config_snapshot();
     let changeset = match compute_changeset(&current, &request.patch) {
         Ok(changeset) => changeset,
         Err(error) => return settings_invalid_response(&error),
     };
     let requires_restart = changeset.requires_restart();
     match store.write_if_unchanged(&current, changeset.merged()) {
-        Ok(applied) => Json(json!({
-            "config": serde_json::to_value(&applied).unwrap_or(Value::Null),
-            "changeset": serde_json::to_value(&changeset).unwrap_or(Value::Null),
-            "requires_restart": requires_restart,
+        Ok(applied) => {
+            if applied.mcp.tool_defaults != current.mcp.tool_defaults {
+                state.apply_tool_defaults(&applied.mcp.tool_defaults);
+            }
+            Json(json!({
+                "config": serde_json::to_value(&applied).unwrap_or(Value::Null),
+                "changeset": serde_json::to_value(&changeset).unwrap_or(Value::Null),
+                "requires_restart": requires_restart,
+            }))
+            .into_response()
+        }
+        Err(error) => config_write_error_response(&error),
+    }
+}
+
+fn tool_param_bad_request(key: Option<&str>, message: &str) -> Response {
+    let loc = key.map_or_else(Vec::new, |key| vec!["params".to_string(), key.to_string()]);
+    bad_request_detailed(
+        message,
+        vec![FieldError::new(loc, message, "validation_error")],
+    )
+}
+
+fn tool_defaults_entry_json(
+    entry: &strixd_core::ToolDefaultsEntry,
+    entries: &[strixd_core::ToolDefaultsEntry],
+) -> Value {
+    let (effective, using_defaults) =
+        strixd_core::resolve_tool_params(entry.capability, &entry.model_id, entries);
+    json!({
+        "capability": entry.capability,
+        "model_id": entry.model_id,
+        "params": entry.params,
+        "effective": effective,
+        "using_defaults": using_defaults,
+    })
+}
+
+/// `GET /api/v1/tool-defaults`: single-source schema for operator
+/// UIs plus current per-model defaults and effective resolution.
+async fn get_tool_defaults(State(state): State<GatewayState>) -> Response {
+    let entries = state.tool_defaults();
+    let schema = strixd_core::tool_defaults_schema();
+    let defaults: Vec<Value> = entries
+        .iter()
+        .map(|entry| tool_defaults_entry_json(entry, &entries))
+        .collect();
+    Json(json!({
+        "schema_version": strixd_core::tool_defaults::TOOL_DEFAULTS_SCHEMA,
+        "operator_only": true,
+        "capabilities": schema.get("capabilities").cloned().unwrap_or(Value::Null),
+        "defaults": defaults,
+        "note": "Operator-owned per-model tool tuning defaults. MCP/LLM callers cannot supply these params; updates apply to the next tool call without restart.",
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolDefaultsRequest {
+    capability: String,
+    model_id: String,
+    params: Value,
+}
+
+fn parse_tool_defaults_request(
+    request: ToolDefaultsRequest,
+) -> Result<strixd_core::ToolDefaultsEntry, Response> {
+    let Some(capability) = strixd_core::ToolCapability::parse(&request.capability) else {
+        return Err(bad_request_field(
+            "capability",
+            "capability must be one of llm, embedding, rerank",
+        ));
+    };
+    if request.model_id.is_empty()
+        || request.model_id.len() > 128
+        || request
+            .model_id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(bad_request_field(
+            "model_id",
+            "model_id must be a non-empty string without whitespace or control characters, at most 128 bytes",
+        ));
+    }
+    let Some(raw_params) = request.params.as_object() else {
+        return Err(tool_param_bad_request(None, "params must be a JSON object"));
+    };
+    let mut params = std::collections::BTreeMap::new();
+    for (key, raw_value) in raw_params {
+        let Some(def) = strixd_core::tool_defaults::params_for(capability)
+            .iter()
+            .find(|def| def.key == key)
+        else {
+            let allowed = strixd_core::tool_defaults::operator_param_keys(capability);
+            let allowed_text = if allowed.is_empty() {
+                "(none)".to_string()
+            } else {
+                allowed.join(", ")
+            };
+            return Err(tool_param_bad_request(
+                Some(key),
+                &format!(
+                    "unknown param '{key}' for {}; allowed: {allowed_text}",
+                    capability.as_str()
+                ),
+            ));
+        };
+        let parsed: strixd_core::tool_defaults::ParamValue =
+            serde_json::from_value(raw_value.clone()).map_err(|_| {
+                tool_param_bad_request(
+                    Some(key),
+                    &format!("param '{key}' does not match the expected type"),
+                )
+            })?;
+        let coerced = strixd_core::tool_defaults::coerce_param(def, &parsed)
+            .map_err(|error| tool_param_bad_request(Some(key), &error.to_string()))?;
+        params.insert(key.clone(), coerced);
+    }
+    let entry = strixd_core::ToolDefaultsEntry {
+        capability,
+        model_id: request.model_id,
+        params,
+    };
+    entry
+        .validate()
+        .map_err(|error| tool_param_bad_request(None, &error.to_string()))?;
+    Ok(entry)
+}
+
+fn sorted_tool_defaults(
+    entries: &[strixd_core::ToolDefaultsEntry],
+) -> Vec<strixd_core::ToolDefaultsEntry> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|left, right| {
+        left.capability
+            .as_str()
+            .cmp(right.capability.as_str())
+            .then_with(|| left.model_id.cmp(&right.model_id))
+    });
+    sorted
+}
+
+/// `POST`/`PUT /api/v1/tool-defaults`: validate one per-model
+/// operator defaults entry against the single schema and persist it
+/// through the atomic config writer; applies to the next tool call
+/// immediately.
+async fn upsert_tool_defaults(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    let before = serde_json::to_value(state.tool_defaults()).ok();
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "tool_defaults.update",
+        "tool_defaults".to_string(),
+        before,
+        |_| {},
+        async move { upsert_tool_defaults_inner(&state, &body) },
+    )
+    .await
+}
+
+fn upsert_tool_defaults_inner(state: &GatewayState, body: &Bytes) -> Response {
+    let request: ToolDefaultsRequest = match parse_json_body(body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let entry = match parse_tool_defaults_request(request) {
+        Ok(entry) => entry,
+        Err(response) => return response,
+    };
+    let Some(path) = state.config_path.clone() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config file path not configured",
+            "server_error",
+            "config_not_configured",
+        );
+    };
+    let current = state.config_snapshot();
+    let mut entries = state.tool_defaults();
+    entries.retain(|existing| {
+        !(existing.capability == entry.capability && existing.model_id == entry.model_id)
+    });
+    entries.push(entry.clone());
+    let entries = sorted_tool_defaults(&entries);
+    let entries_value = serde_json::to_value(&entries).unwrap_or(Value::Null);
+    let changeset =
+        match compute_changeset(&current, &json!({"mcp": {"tool_defaults": entries_value}})) {
+            Ok(changeset) => changeset,
+            Err(error) => return settings_invalid_response(&error),
+        };
+    let store = ConfigStore::new(&path);
+    match store.write_if_unchanged(&current, changeset.merged()) {
+        Ok(_) => {
+            state.apply_tool_defaults(&entries);
+            Json(json!({
+                "entry": tool_defaults_entry_json(&entry, &entries),
+                "changeset": serde_json::to_value(&changeset).unwrap_or(Value::Null),
+                "requires_restart": changeset.requires_restart(),
+            }))
+            .into_response()
+        }
+        Err(error) => config_write_error_response(&error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetToolDefaultsQuery {
+    capability: String,
+    model_id: String,
+}
+
+/// `DELETE /api/v1/tool-defaults?capability=...&model_id=...`:
+/// reset one model card back to the schema defaults.
+async fn reset_tool_defaults(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Query(query): Query<ResetToolDefaultsQuery>,
+) -> Response {
+    let before = serde_json::to_value(state.tool_defaults()).ok();
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "tool_defaults.reset",
+        "tool_defaults".to_string(),
+        before,
+        |_| {},
+        async move { reset_tool_defaults_inner(&state, &query) },
+    )
+    .await
+}
+
+fn reset_tool_defaults_inner(state: &GatewayState, query: &ResetToolDefaultsQuery) -> Response {
+    let Some(capability) = strixd_core::ToolCapability::parse(&query.capability) else {
+        return bad_request_field(
+            "capability",
+            "capability must be one of llm, embedding, rerank",
+        );
+    };
+    let pseudo = strixd_core::ToolDefaultsEntry {
+        capability,
+        model_id: query.model_id.clone(),
+        params: std::collections::BTreeMap::new(),
+    };
+    if let Err(error) = pseudo.validate() {
+        return bad_request_field("model_id", &error.to_string());
+    }
+    let mut entries = state.tool_defaults();
+    let before_len = entries.len();
+    entries.retain(|existing| {
+        !(existing.capability == capability && existing.model_id == query.model_id)
+    });
+    let removed = entries.len() != before_len;
+    let (effective, using_defaults) =
+        strixd_core::resolve_tool_params(capability, &query.model_id, &entries);
+    if !removed {
+        return Json(json!({
+            "removed": false,
+            "entry": {
+                "capability": capability,
+                "model_id": query.model_id,
+                "effective": effective,
+                "using_defaults": using_defaults,
+            },
         }))
-        .into_response(),
+        .into_response();
+    }
+    let Some(path) = state.config_path.clone() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config file path not configured",
+            "server_error",
+            "config_not_configured",
+        );
+    };
+    let current = state.config_snapshot();
+    let entries = sorted_tool_defaults(&entries);
+    let entries_value = serde_json::to_value(&entries).unwrap_or(Value::Null);
+    let changeset =
+        match compute_changeset(&current, &json!({"mcp": {"tool_defaults": entries_value}})) {
+            Ok(changeset) => changeset,
+            Err(error) => return settings_invalid_response(&error),
+        };
+    let store = ConfigStore::new(&path);
+    match store.write_if_unchanged(&current, changeset.merged()) {
+        Ok(_) => {
+            state.apply_tool_defaults(&entries);
+            Json(json!({
+                "removed": true,
+                "entry": {
+                    "capability": capability,
+                    "model_id": query.model_id,
+                    "effective": effective,
+                    "using_defaults": using_defaults,
+                },
+                "changeset": serde_json::to_value(&changeset).unwrap_or(Value::Null),
+                "requires_restart": changeset.requires_restart(),
+            }))
+            .into_response()
+        }
         Err(error) => config_write_error_response(&error),
     }
 }
@@ -1217,7 +1525,7 @@ pub(crate) async fn auth_status(
 // memory, paths) and carries no secret-shaped values today — no
 // redaction applied here; revisit if a field ever echoes
 // user-supplied text.
-async fn doctor(State(state): State<GatewayState>) -> Response {
+pub(crate) async fn doctor(State(state): State<GatewayState>) -> Response {
     // Short synchronous filesystem reads (the same reads the CLI
     // `doctor` command performs); acceptable on a management
     // endpoint and kept off `spawn_blocking` for M9 simplicity.
@@ -1232,7 +1540,7 @@ async fn doctor(State(state): State<GatewayState>) -> Response {
         &roots.proc_status,
         &roots.group,
         &path_dirs,
-        state.config.tier_store.nvme_tier_dir.as_deref(),
+        state.config_snapshot().tier_store.nvme_tier_dir.as_deref(),
     );
     Json(report).into_response()
 }
@@ -1729,7 +2037,7 @@ async fn persisted_failed_slots(state: &GatewayState, live_ids: &[String]) -> Ve
     }
 }
 
-async fn list_slots(State(state): State<GatewayState>) -> Response {
+pub(crate) async fn list_slots(State(state): State<GatewayState>) -> Response {
     // S-05 additive envelope: live `Slot`s under `slots`
     // (each carrying the additive `stalled` flag when hung) plus
     // retained dead-`Slot` tombstones under `tombstones`.
@@ -2000,7 +2308,7 @@ async fn pull_log_lines(
     None
 }
 
-async fn list_recipes(State(state): State<GatewayState>) -> Response {
+pub(crate) async fn list_recipes(State(state): State<GatewayState>) -> Response {
     // S-11 (LOW5): recipe echoes carry free-text arrays
     // (`launch.extra_args` can hold `--api-key …`, artifact `source`
     // a URL with userinfo) under innocent key names — text-scan
@@ -2163,7 +2471,7 @@ async fn list_runners(
         query
             .channel
             .as_deref()
-            .unwrap_or(match state.config.default_channel {
+            .unwrap_or(match state.config_snapshot().default_channel {
                 Channel::Nightly => "nightly",
                 Channel::Verified => "verified",
             });
@@ -2209,7 +2517,7 @@ async fn joined_recipe_id(state: &GatewayState, route: &Route) -> Option<String>
     }
 }
 
-async fn list_routes(State(state): State<GatewayState>) -> Response {
+pub(crate) async fn list_routes(State(state): State<GatewayState>) -> Response {
     let routes = state.routes_snapshot();
     // One assignments read for the whole list (joined recipe_id).
     let mut recipes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -2572,7 +2880,7 @@ async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String
 /// `GET /api/v1/memory` (PB-02): configured/effective memory
 /// ceiling, estimated and live-used bytes. Read-only; classified
 /// `Management` in [`crate::authz::ROUTE_CLASSES`].
-async fn memory_status(State(state): State<GatewayState>) -> Response {
+pub(crate) async fn memory_status(State(state): State<GatewayState>) -> Response {
     match state.backend.memory_status().await {
         Ok(status) => Json(status).into_response(),
         Err(error) => backend_error(&error),
