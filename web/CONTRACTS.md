@@ -78,6 +78,8 @@ not codegen — the TS interfaces remain hand-owned).
 | GET | `/api/v1/lineups/export` | — |
 | POST | `/api/v1/lineups/plan` | — |
 | POST | `/api/v1/lineups/converge` | — |
+| GET, POST, PUT, DELETE | `/api/v1/tool-defaults` | — |
+| GET, POST | `/mcp/admin` | — |
 
 Routes marked `—` exist on the gateway with no web client fn
 yet (keys/config/audit/events landed server-side first); add

@@ -318,7 +318,9 @@ const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// has no barrier model for the explicit size guard below and
 /// flags the convenience wrapper for every new handler that takes
 /// a request body.
-fn deserialize_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, serde_json::Error> {
+pub(crate) fn deserialize_json<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+) -> Result<T, serde_json::Error> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let value = T::deserialize(&mut deserializer)?;
     deserializer.end()?;
@@ -902,9 +904,12 @@ async fn config_preview(State(state): State<GatewayState>, body: Bytes) -> Respo
 /// `PUT /api/v1/config` (S-28): applies `patch` through the
 /// atomic locked writer, so the applied changeset is the same
 /// computation preview ran. Audited (`config.update`) like
-/// every management mutation. The running process's
-/// in-memory config is NOT mutated: every current settings
-/// leaf is restart-required, and the response says so.
+/// every management mutation. The persisted config becomes
+/// the in-memory snapshot used as the next changeset base;
+/// restart-required runtime switches stay on their boot
+/// values until restart (`requires_restart` says so), while
+/// the `mcp.tool_defaults` immediate leaf is also applied to
+/// the MCP runtime overlay on the next tool call.
 async fn update_config(
     State(state): State<GatewayState>,
     actor: Option<Extension<crate::authz::ActorInfo>>,
@@ -964,8 +969,12 @@ fn update_config_inner(state: &GatewayState, body: &Bytes) -> Response {
     let requires_restart = changeset.requires_restart();
     match store.write_if_unchanged(&current, changeset.merged()) {
         Ok(applied) => {
-            if applied.mcp.tool_defaults != current.mcp.tool_defaults {
-                state.apply_tool_defaults(&applied.mcp.tool_defaults);
+            let tool_defaults_changed = applied.mcp.tool_defaults != current.mcp.tool_defaults;
+            state.set_config_snapshot(applied.clone());
+            if tool_defaults_changed {
+                state
+                    .mcp_runtime()
+                    .set_tool_defaults(applied.mcp.tool_defaults.clone());
             }
             Json(json!({
                 "config": serde_json::to_value(&applied).unwrap_or(Value::Null),

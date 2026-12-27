@@ -4740,6 +4740,17 @@ impl GatewayState {
         Arc::clone(&self.mcp_runtime)
     }
 
+    /// Replaces the in-memory config snapshot after a persisted
+    /// config update. Restart-required runtime switches stay on
+    /// their boot values; only the settings API base and
+    /// read-only projections read this snapshot.
+    pub fn set_config_snapshot(&self, config: StrixdConfig) {
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
     /// Current `MCP` visibility policy.
     #[must_use]
     pub fn mcp_policy(&self) -> mcp::McpPolicy {

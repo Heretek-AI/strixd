@@ -1,6 +1,11 @@
 //! MB-07 / PB-17: MCP tool-surface contract, tool-defaults schema,
 //! capability gating and security negative tests.
+//!
+//! Test structure adapted from `MBufo` (`tests/test_params.py`,
+//! `tests/test_list_changed.py`; commit
+//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`, MIT).
 
+// Adapted from MBufo (dardeaw/MBufo commit 235c2736e5a3eb2a1a9e14245f09733e7db81d3b, MIT).
 mod common;
 
 use std::path::PathBuf;
@@ -371,6 +376,20 @@ async fn mcp_disabled_by_default_and_enabled_surface_contract() {
     assert_eq!(invalid_json.status().as_u16(), 400);
     let bad_json_body: Value = invalid_json.json().await.expect("bad json body");
     assert_eq!(bad_json_body["error"]["code"], -32700);
+    for bad_envelope in [
+        json!({"id": 1, "method": "initialize"}),
+        json!({"jsonrpc": "1.0", "id": 1, "method": "initialize"}),
+    ] {
+        let response = client
+            .post(format!("{base}/mcp/admin"))
+            .json(&bad_envelope)
+            .send()
+            .await
+            .expect("bad envelope");
+        assert_eq!(response.status().as_u16(), 400, "{bad_envelope}");
+        let body: Value = response.json().await.expect("envelope error");
+        assert_eq!(body["error"]["code"], -32600, "{bad_envelope}");
+    }
     let (_, unknown_method) = rpc(&client, &base, "resources/read", json!({})).await;
     assert_eq!(unknown_method["error"]["code"], -32601);
     let (_, bad_params) = rpc(&client, &base, "tools/call", json!({"arguments": {}})).await;
@@ -429,6 +448,11 @@ async fn mcp_list_changed_only_on_visibility_change_and_stable_across_slots() {
         enabled: true,
         expose_organ_tools: true,
     });
+    let event = tokio::time::timeout(Duration::from_secs(1), notifications.recv())
+        .await
+        .expect("notification timeout")
+        .expect("notification event on policy change");
+    assert_eq!(event["method"], "notifications/tools/list_changed");
     let (_, toggled) = rpc(&client, &base, "tools/list", json!({})).await;
     let toggled_names: Vec<Value> = toggled["result"]["tools"]
         .as_array()
@@ -437,11 +461,6 @@ async fn mcp_list_changed_only_on_visibility_change_and_stable_across_slots() {
         .map(|tool| tool["name"].clone())
         .collect();
     assert_eq!(toggled_names.len(), 8);
-    let event = tokio::time::timeout(Duration::from_secs(1), notifications.recv())
-        .await
-        .expect("notification timeout")
-        .expect("notification event");
-    assert_eq!(event["method"], "notifications/tools/list_changed");
     // Unchanged repeat emits nothing further.
     let (_, repeat_after) = rpc(&client, &base, "tools/list", json!({})).await;
     assert_eq!(
@@ -1042,6 +1061,101 @@ async fn tool_defaults_crud_validation_injection_and_reset() {
     assert_eq!(noop.status().as_u16(), 200);
     let noop_body: Value = noop.json().await.expect("noop body");
     assert_eq!(noop_body["removed"], false);
+    handle.abort();
+    let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+}
+
+#[tokio::test]
+async fn config_update_snapshot_composes_with_tool_defaults_api() {
+    let path = temp_config_path("tool-defaults-config-seq");
+    std::fs::write(
+        &path,
+        "bind_addr = \"127.0.0.1:8080\"\n\n[mcp]\nenabled = true\nexpose_organ_tools = true\n",
+    )
+    .expect("seed config");
+    let config = StrixdConfig::load_or_default(&path).expect("config loads");
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(MockBackend::empty()),
+    )
+    .expect("state")
+    .with_config(config)
+    .with_config_path(Some(path.clone()));
+    let controller = state.clone();
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // A restart-required config write persists to disk and becomes the
+    // next settings-API base.
+    let response = client
+        .put(format!("{base}/api/v1/config"))
+        .json(&json!({"patch": {"idle_ttl_secs": 60}}))
+        .send()
+        .await
+        .expect("config put");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("config body");
+    assert_eq!(body["requires_restart"], true);
+
+    // The immediate tool-defaults API must still compose after that config
+    // write instead of conflicting on the unrelated idle_ttl_secs leaf.
+    let response = client
+        .put(format!("{base}/api/v1/tool-defaults"))
+        .json(&json!({
+            "capability": "embedding",
+            "model_id": "embed-assignment",
+            "params": {"dimensions": 512}
+        }))
+        .send()
+        .await
+        .expect("tool defaults put after config put");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(controller.tool_defaults().len(), 1);
+
+    // The same immediate leaf is writable through PUT /api/v1/config and
+    // applies to the runtime overlay without restart.
+    let response = client
+        .put(format!("{base}/api/v1/config"))
+        .json(&json!({
+            "patch": {
+                "mcp": {
+                    "tool_defaults": [{
+                        "capability": "embedding",
+                        "model_id": "embed-assignment",
+                        "params": {"dimensions": 256}
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("config mcp tool_defaults put");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("config patch body");
+    assert_eq!(body["requires_restart"], false);
+    let entries = controller.tool_defaults();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].params.get("dimensions"),
+        Some(&strixd_core::tool_defaults::ParamValue::Int(256))
+    );
+    let disk = StrixdConfig::load_or_default(&path).expect("disk config");
+    assert_eq!(disk.mcp.tool_defaults, entries);
+
+    // A follow-up tool-defaults write still succeeds against the updated
+    // snapshot.
+    let response = client
+        .delete(format!(
+            "{base}/api/v1/tool-defaults?capability=embedding&model_id=embed-assignment"
+        ))
+        .send()
+        .await
+        .expect("reset after config tool_defaults put");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(controller.tool_defaults().len(), 0);
     handle.abort();
     let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
 }

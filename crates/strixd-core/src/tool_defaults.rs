@@ -3,13 +3,14 @@
 //! This is the single source of truth shared by the API validation
 //! (`PUT /api/v1/tool-defaults`), the schema endpoint consumed by
 //! operator UIs (`GET /api/v1/tool-defaults`), and the runtime
-//! resolution used by MCP tool handlers. The schema shape and the
-//! "LLM cannot override layer-2 tuning args" contract are adapted
-//! from `MBufo`'s `tools/mbufo-mcp/mbufo_mcp/organs/params.py` and
-//! `tools/mbufo-mcp/params.schema.json` (MIT, Copyright (c) 2026
-//! gufo contributors, pinned at commit
-//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`); see
-//! `THIRD_PARTY_NOTICES.md`.
+//! resolution used by MCP tool handlers. Adapted from `MBufo`
+//! (`dardeaw/MBufo`, commit
+//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`, MIT, Copyright (c) 2026
+//! gufo contributors): the schema shape and the "LLM cannot
+//! override layer-2 tuning args" contract are adapted from
+//! `tools/mbufo-mcp/mbufo_mcp/organs/params.py` and
+//! `tools/mbufo-mcp/params.schema.json`, narrowed to capabilities
+//! strixd actually serves. See `THIRD_PARTY_NOTICES.md`.
 //!
 //! Only capabilities that strixd actually serves today are listed:
 //! `embedding` (`/v1/embeddings`) and `rerank` (`/v1/rerank`,
@@ -19,6 +20,7 @@
 //! with their real gateway routes under #198 rather than fabricated
 //! endpoints.
 
+// Adapted from MBufo (dardeaw/MBufo commit 235c2736e5a3eb2a1a9e14245f09733e7db81d3b, MIT).
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};

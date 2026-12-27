@@ -5,9 +5,10 @@
 //! `Streamable HTTP` JSON-RPC 2.0 on `POST /mcp/admin` and exposes
 //! `notifications/tools/list_changed` on `GET /mcp/admin` (`SSE`).
 //!
-//! Contract highlights (adapted from `MBufo`'s `tools/mbufo-mcp`
-//! under MIT — see `THIRD_PARTY_NOTICES.md`, commit
-//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`):
+//! Contract highlights (Adapted from `MBufo` `dardeaw/MBufo`,
+//! commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`, MIT,
+//! Copyright (c) 2026 gufo contributors; `tools/mbufo-mcp` — see
+//! `THIRD_PARTY_NOTICES.md`):
 //!
 //! * `strixd_status` is always listed and is the cheap
 //!   self-awareness call (what exists, what is loaded, why not).
@@ -30,6 +31,7 @@
 //! * No secrets, config files, raw logs or arbitrary local paths
 //!   are ever exposed or accepted.
 
+// Adapted from MBufo (dardeaw/MBufo commit 235c2736e5a3eb2a1a9e14245f09733e7db81d3b, MIT).
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::{Mutex, RwLock};
@@ -124,12 +126,15 @@ impl McpRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Replaces the runtime visibility policy (no restart).
+    /// Replaces the runtime visibility policy (no restart) and
+    /// announces the change immediately when a previously seeded
+    /// visible set differs.
     pub fn set_policy(&self, policy: McpPolicy) {
         *self
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+        self.refresh_announced(visible_names(policy));
     }
 
     /// Current operator tool defaults overlay.
@@ -260,7 +265,7 @@ impl ToolError {
     pub fn unknown_tool(name: &str) -> Self {
         Self {
             code: ToolErrorCode::UnknownTool,
-            message: format!("unknown tool '{name}'"),
+            message: format!("unknown tool '{}'", truncate_chars(name, 128)),
             hint: Some("call tools/list or strixd_status to see available tools".to_string()),
             retryable: false,
             http_status: None,
@@ -316,7 +321,7 @@ impl ToolError {
                 || format!("HTTP {status} from {route}"),
                 |message| format!("{route}: {}", truncate_chars(message, MAX_ERROR_TEXT_CHARS)),
             );
-        let retryable = matches!(status, 429 | 502 | 503 | 504);
+        let retryable = matches!(status, 408 | 429 | 502 | 503 | 504);
         Self {
             code: if status == 408 || status == 504 {
                 ToolErrorCode::Timeout
@@ -753,7 +758,9 @@ fn type_matches(expected: &str, value: &Value) -> bool {
 /// `anyOf`).
 #[allow(clippy::too_many_lines)]
 fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Result<(), ToolError> {
-    let hint = format!("call tools/list and inspect inputSchema for '{tool}'");
+    let shown_path = truncate_chars(path, 160);
+    let shown_tool = truncate_chars(tool, 128);
+    let hint = format!("call tools/list and inspect inputSchema for '{shown_tool}'");
     if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array) {
         let mut last_error = None;
         for candidate in any_of {
@@ -764,7 +771,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
         }
         return Err(ToolError::invalid_args(
             format!(
-                "argument '{path}' does not match any allowed shape ({})",
+                "argument '{shown_path}' does not match any allowed shape ({})",
                 last_error.map_or_else(|| "schema mismatch".to_string(), |error| error.message)
             ),
             hint,
@@ -785,7 +792,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
                 .map_or_else(|| "allowed type".to_string(), str::to_string);
             return Err(ToolError::invalid_args(
                 format!(
-                    "argument '{path}' must be {expected_name}, got {}",
+                    "argument '{shown_path}' must be {expected_name}, got {}",
                     schema_type_name(value)
                 ),
                 hint,
@@ -796,7 +803,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
         && !allowed.iter().any(|candidate| candidate == value)
     {
         return Err(ToolError::invalid_args(
-            format!("argument '{path}' must be one of the allowed enum values"),
+            format!("argument '{shown_path}' must be one of the allowed enum values"),
             hint,
         ));
     }
@@ -805,7 +812,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
         && number < minimum.as_f64().unwrap_or(f64::MIN)
     {
         return Err(ToolError::invalid_args(
-            format!("argument '{path}' is below the minimum"),
+            format!("argument '{shown_path}' is below the minimum"),
             hint,
         ));
     }
@@ -814,7 +821,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
         && number > maximum.as_f64().unwrap_or(f64::MAX)
     {
         return Err(ToolError::invalid_args(
-            format!("argument '{path}' exceeds the maximum"),
+            format!("argument '{shown_path}' exceeds the maximum"),
             hint,
         ));
     }
@@ -824,7 +831,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
             && length < usize::try_from(min_length).unwrap_or(usize::MAX)
         {
             return Err(ToolError::invalid_args(
-                format!("argument '{path}' is shorter than the minimum length"),
+                format!("argument '{shown_path}' is shorter than the minimum length"),
                 hint,
             ));
         }
@@ -832,7 +839,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
             && length > usize::try_from(max_length).unwrap_or(usize::MAX)
         {
             return Err(ToolError::invalid_args(
-                format!("argument '{path}' exceeds the maximum length"),
+                format!("argument '{shown_path}' exceeds the maximum length"),
                 hint,
             ));
         }
@@ -842,7 +849,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
             && (items.len() as u64) < min_items
         {
             return Err(ToolError::invalid_args(
-                format!("argument '{path}' must contain at least {min_items} item(s)"),
+                format!("argument '{shown_path}' must contain at least {min_items} item(s)"),
                 hint,
             ));
         }
@@ -850,7 +857,7 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
             && (items.len() as u64) > max_items
         {
             return Err(ToolError::invalid_args(
-                format!("argument '{path}' must contain at most {max_items} item(s)"),
+                format!("argument '{shown_path}' must contain at most {max_items} item(s)"),
                 hint,
             ));
         }
@@ -873,12 +880,17 @@ fn validate_schema(schema: &Value, value: &Value, path: &str, tool: &str) -> Res
         }
         let properties = schema.get("properties").and_then(Value::as_object);
         if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-            let mut extra: Vec<&str> = object
+            let mut extra: Vec<String> = object
                 .keys()
                 .filter(|key| properties.is_none_or(|map| !map.contains_key(key.as_str())))
-                .map(String::as_str)
+                .map(|key| truncate_chars(key, 64))
                 .collect();
             extra.sort_unstable();
+            let total_extra = extra.len();
+            if total_extra > 8 {
+                extra.truncate(8);
+                extra.push(format!("+{} more", total_extra - 8));
+            }
             if !extra.is_empty() {
                 return Err(ToolError::invalid_args(
                     format!("unsupported argument(s): {}", extra.join(", ")),
@@ -967,7 +979,7 @@ pub(crate) async fn rpc_handler(State(state): State<GatewayState>, body: Bytes) 
             "request_too_large",
         );
     }
-    let request: Value = match serde_json::from_slice(&body) {
+    let request: Value = match api::deserialize_json(&body) {
         Ok(value) => value,
         Err(_) => {
             return (
@@ -984,6 +996,13 @@ pub(crate) async fn rpc_handler(State(state): State<GatewayState>, body: Bytes) 
         )
             .into_response();
     };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(&Value::Null, -32600, "invalid request")),
+        )
+            .into_response();
+    }
     let id = object.get("id").cloned();
     let Some(method) = object.get("method").and_then(Value::as_str) else {
         let error_id = id.unwrap_or(Value::Null);
@@ -1798,6 +1817,31 @@ mod tests {
                 .as_deref()
                 .is_some_and(|hint| hint.contains("strixd_status"))
         );
+        let timeout = ToolError::from_http("/x", 408, &json!({}));
+        assert_eq!(timeout.code, ToolErrorCode::Timeout);
+        assert!(timeout.retryable, "408 timeout must be retryable");
+    }
+
+    #[test]
+    fn untrusted_names_are_bounded_in_error_text() {
+        let long = "x".repeat(10_000);
+        let unknown = ToolError::unknown_tool(&long);
+        assert!(unknown.render().chars().count() < 300);
+        let closed = json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+        });
+        let extra =
+            validate_schema(&closed, &json!({long.clone(): 1}), "", "t").expect_err("unknown arg");
+        assert!(extra.render().chars().count() < 400);
+        let typed = json!({
+            "type": "object",
+            "properties": {long.clone(): {"type": "string"}},
+        });
+        let mismatch =
+            validate_schema(&typed, &json!({long: 1}), "", "t").expect_err("type mismatch");
+        assert!(mismatch.render().chars().count() < 500);
     }
 
     #[test]

@@ -1,14 +1,24 @@
-# Third-party notices
+# Third-Party Notices
 
 This repository's own code is licensed under Apache-2.0 (see the
-workspace manifest). The following third-party code/contract text is
-adapted into this repository and retains its upstream license and
-copyright notice.
+workspace manifest). This file records third-party code and contract
+text adapted into this repository; the upstream license and copyright
+notice is retained below.
+
+| Component | License | Source | Adapted files |
+| --- | --- | --- | --- |
+| MBufo (`dardeaw/MBufo`) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-core/src/tool_defaults.rs`, `crates/strixd-gateway/src/mcp.rs`, `crates/strixd-gateway/tests/mcp.rs`, `docs/MCP.md` |
+
+No model weights, model-specific engine code, or license-encumbered
+conversion scripts were copied. Unsafe MBufo defaults (default `0.0.0.0`
+bind, optional auth by default, DNS-rebinding protection disabled,
+arbitrary local path reads from LLM arguments, unpinned transitive
+dependencies) were rejected rather than ported.
 
 ## MBufo (`dardeaw/MBufo`) — MIT
 
 - **Source:** `MBufo` (a gufo fork), commit
-  `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3`
+  `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`
 - **Upstream license:** MIT, Copyright (c) 2026 gufo contributors
 - **Adapted into:**
   - `crates/strixd-core/src/tool_defaults.rs` — single-source
@@ -27,10 +37,8 @@ copyright notice.
   - `crates/strixd-gateway/tests/mcp.rs` — offline contract/security
     test structure adapted from `tests/test_params.py` and
     `tests/test_list_changed.py`.
-- **Not copied:** unsafe MBufo defaults (default `0.0.0.0` bind,
-  optional auth by default, DNS-rebinding protection disabled,
-  arbitrary local path reads from LLM arguments, unpinned transitive
-  dependencies) and MBufo-specific model/engine code or weights.
+  - `docs/MCP.md` — documented contract/security checklist shape
+    adapted from `tools/mbufo-mcp/README.md` and the audit findings.
 
 ```text
 MIT License
