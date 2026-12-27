@@ -3609,6 +3609,27 @@ mod tests {
     }
 
     #[test]
+    fn live_guard_reader_matches_host_memory_and_unknown_when_missing() {
+        let root = TestRoot::new("guard-live-read");
+        root.write(
+            "proc/meminfo",
+            "MemTotal:       67108864 kB\nMemFree:        8388608 kB\nMemAvailable:   16777216 kB\nCmaFree:        1048576 kB\n",
+        );
+        root.write(
+            "proc/buddyinfo",
+            "Node 0, zone   Normal        1 1 1 1 1 1 1 1 1 4096\n",
+        );
+        let (gpu_usable, order9) = guard::read_host_guard_fields(&root.path.join("proc"));
+        assert_eq!(gpu_usable, Some(7 * GIB_BYTES));
+        assert_eq!(order9, Some(4096 * guard::ORDER9_BLOCK_BYTES));
+        let missing = TestRoot::new("guard-live-missing");
+        assert_eq!(
+            guard::read_host_guard_fields(&missing.path.join("proc")),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn doctor_host_memory_guard_warns_below_reserve_or_buddy_floor() {
         let fixture = pass_fixture();
         let report = run_doctor(&fixture);

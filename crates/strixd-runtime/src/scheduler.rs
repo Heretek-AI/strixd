@@ -528,6 +528,13 @@ pub struct LiveFootprint {
 /// the assessor reports `Unknown`, never `Fits`.
 pub type LiveProbe = Arc<dyn Fn() -> Option<LiveFootprint> + Send + Sync>;
 
+/// Injected live host-guard probe (MB-08): called on each admission,
+/// fit assessment and memory-status evaluation so thresholds track
+/// the host's current `MemFree - CmaFree` and order-9 buddy blocks
+/// after other Slots load or free memory. Returning a snapshot with
+/// unknown counters keeps the guard inert (unknown never refuses).
+pub type HostGuardProbe = Arc<dyn Fn() -> HostGuardSnapshot + Send + Sync>;
+
 /// Advisory fit verdict for one `Recipe` (S-32 picker surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FitVerdict {
@@ -629,6 +636,9 @@ pub struct SlotScheduler {
     /// `strixd_sysfs::HostMemory`. `None` keeps estimate-only
     /// admission (unknown counters never refuse).
     host_guard: Option<HostGuardSnapshot>,
+    /// Optional live probe (MB-08): when set, read on every guard
+    /// evaluation instead of the static boot snapshot above.
+    host_guard_probe: Option<HostGuardProbe>,
     /// Guard thresholds (default 4 GiB reserve, 512 MiB block margin).
     host_guard_policy: HostGuardPolicy,
     /// Crash-loop breaker state per slot id (S-03), in-memory only.
@@ -721,6 +731,7 @@ impl SlotScheduler {
             idle_ttl: Duration::ZERO,
             live_probe: None,
             host_guard: None,
+            host_guard_probe: None,
             host_guard_policy: HostGuardPolicy::default(),
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
@@ -856,6 +867,16 @@ impl SlotScheduler {
         self
     }
 
+    /// Builder: injects a live host-guard probe (MB-08). When set,
+    /// it is read on every admission, fit and status evaluation
+    /// instead of the static snapshot from [`Self::with_host_guard`]
+    /// (the snapshot then only serves tests/callers without a probe).
+    #[must_use]
+    pub fn with_host_guard_probe(mut self, probe: Option<HostGuardProbe>) -> Self {
+        self.host_guard_probe = probe;
+        self
+    }
+
     /// Builder: overrides host guard thresholds (default 4 GiB
     /// reserve and 512 MiB contiguous-block margin).
     #[must_use]
@@ -870,27 +891,30 @@ impl SlotScheduler {
         self.host_guard_policy
     }
 
-    /// Injected host guard counters, if any.
+    /// Current host guard counters: the live probe's reading when
+    /// one was injected, else the static snapshot. Re-read every
+    /// call so admission follows host memory after loads/unloads.
     #[must_use]
-    pub const fn host_guard_snapshot(&self) -> Option<HostGuardSnapshot> {
-        self.host_guard
+    pub fn host_guard_snapshot(&self) -> Option<HostGuardSnapshot> {
+        match &self.host_guard_probe {
+            Some(probe) => Some(probe()),
+            None => self.host_guard,
+        }
     }
 
     /// Evaluate the host guard for a prospective load; `None` when
-    /// no snapshot was injected.
+    /// no snapshot or probe was injected.
     #[must_use]
     pub fn assess_host_guard(&self, request_bytes: u64) -> Option<HostGuardAssessment> {
-        self.host_guard
-            .as_ref()
+        self.host_guard_snapshot()
             .map(|snapshot| snapshot.assess(self.host_guard_policy, request_bytes))
     }
 
     /// Idle host guard status for status DTOs; `None` when no
-    /// snapshot was injected.
+    /// snapshot or probe was injected.
     #[must_use]
     pub fn host_guard_status(&self) -> Option<HostGuardStatus> {
-        self.host_guard
-            .as_ref()
+        self.host_guard_snapshot()
             .map(|snapshot| snapshot.status(self.host_guard_policy))
     }
 
@@ -1011,7 +1035,8 @@ impl SlotScheduler {
                 None,
             );
         }
-        if let Some(assessment) = self.assess_host_guard(need)
+        let guard_request = need.saturating_add(self.headroom_bytes);
+        if let Some(assessment) = self.assess_host_guard(guard_request)
             && assessment.refuses()
         {
             return base(FitVerdict::Exceeds, assessment.reason(), None);
@@ -8256,5 +8281,61 @@ mod tests {
 
         let plain = scheduler.assess_recipe(&recipe("plain", 4.0));
         assert_eq!(plain.demand_bytes, None);
+    }
+
+    #[test]
+    fn host_guard_probe_is_re_evaluated_after_host_memory_recovers() {
+        let live = Arc::new(std::sync::Mutex::new(HostGuardSnapshot::new(
+            Some(3 * GIB),
+            Some(8 * GIB),
+        )));
+        let probe_live = Arc::clone(&live);
+        // Static boot snapshot is ample, while the live probe starts
+        // below the reserve: the live reading must win.
+        let scheduler = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(32 * GIB), Some(8 * GIB))))
+            .with_host_guard_probe(Some(Arc::new(move || {
+                *probe_live.lock().expect("guard probe lock")
+            })));
+        let refused = scheduler
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("below reserve must refuse on live probe");
+        assert!(matches!(refused, RuntimeError::HostMemoryGuard { .. }));
+        assert_eq!(
+            scheduler.host_guard_status().expect("status").ok,
+            Some(false)
+        );
+
+        // Host memory recovers without restarting the scheduler.
+        *live.lock().expect("guard probe lock") =
+            HostGuardSnapshot::new(Some(8 * GIB), Some(8 * GIB));
+        assert!(
+            scheduler
+                .plan_load(&recipe("small", 1.0))
+                .expect("recovered host admits")
+                .fits
+        );
+        assert_eq!(
+            scheduler.host_guard_status().expect("status").ok,
+            Some(true)
+        );
+        assert_eq!(
+            scheduler
+                .host_guard_snapshot()
+                .expect("snapshot")
+                .gpu_usable_free_bytes,
+            Some(8 * GIB)
+        );
+
+        // Unknown live counters override the stale static snapshot:
+        // unknown never refuses.
+        *live.lock().expect("guard probe lock") = HostGuardSnapshot::default();
+        assert!(
+            scheduler
+                .plan_load(&recipe("small", 1.0))
+                .expect("unknown live counters never refuse")
+                .fits
+        );
+        assert_eq!(scheduler.host_guard_status().expect("status").ok, None);
     }
 }

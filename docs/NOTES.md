@@ -6589,7 +6589,9 @@ Implemented:
   gfx1151 remap TLB hazard note. `strixd-core::host_guard` holds pure policy
   math (default 4 GiB reserve, 512 MiB buddy margin, configurable via
   `[host_guard]` in `config.toml`; `SETTINGS_FIELDS` rows added).
-  `SlotScheduler::with_host_guard`/`with_host_guard_policy` refuse admission
+  `SlotScheduler::with_host_guard`/`with_host_guard_probe`/`with_host_guard_policy`
+  read live `/proc/meminfo`+`/proc/buddyinfo` on every admission/fit/status
+  evaluation (static snapshot fallback for tests/boot warning), refuse admission
   with `RuntimeError::HostMemoryGuard` before any adapter build/eviction and
   make `assess_recipe` return `Exceeds` with the guard reason. Unknown counters
   never refuse; boot logs a warning when the host starts below floor.

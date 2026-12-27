@@ -975,6 +975,7 @@ impl SchedulerBackend {
             Vec::new(),
             Vec::new(),
             HostGuardPolicy::default(),
+            None,
         )
     }
 
@@ -1026,6 +1027,7 @@ impl SchedulerBackend {
             Vec::new(),
             Vec::new(),
             HostGuardPolicy::default(),
+            None,
         )
     }
 
@@ -1060,6 +1062,7 @@ impl SchedulerBackend {
         kits: Vec<strixd_core::CatalogKit>,
         shipped_tunes: Vec<Tune>,
         host_guard_policy: HostGuardPolicy,
+        host_guard_probe: Option<strixd_runtime::HostGuardProbe>,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -1104,6 +1107,7 @@ impl SchedulerBackend {
                         host_ram_gib,
                     )
                     .with_host_guard(host_guard_snapshot)
+                    .with_host_guard_probe(host_guard_probe)
                     .with_host_guard_policy(host_guard_policy)
                     .with_idle_ttl(idle_ttl)
                     .with_live_probe(live_probe_for(sysfs_root));

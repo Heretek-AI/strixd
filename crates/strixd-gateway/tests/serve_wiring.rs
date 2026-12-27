@@ -393,6 +393,7 @@ fn fake_backend_with_watchdog_interval(
         Vec::new(),
         Vec::new(),
         strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     )
 }
 
@@ -2017,6 +2018,7 @@ fn gated_backend(
         Vec::new(),
         Vec::new(),
         strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     ))
 }
 
@@ -3359,6 +3361,94 @@ async fn gateway_pending_join_with_different_tune_is_refused() {
 }
 
 #[tokio::test]
+async fn host_guard_probe_is_re_evaluated_for_fit_and_memory_status() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let recipe = fake_recipe();
+    let mut recipes = HashMap::new();
+    recipes.insert(recipe.id.clone(), recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    let routes = vec![Route {
+        alias: "fake-model".to_string(),
+        assignment_name: "fake-model".to_string(),
+        legacy_recipe_ids_json: None,
+    }];
+    let assignments = assignments_for_routes(&routes, "recipes/test");
+    let gib = 1024 * 1024 * 1024_u64;
+    let live = Arc::new(std::sync::Mutex::new(
+        strixd_core::host_guard::HostGuardSnapshot::new(Some(gib), Some(0)),
+    ));
+    let probe_live = Arc::clone(&live);
+    let backend = SchedulerBackend::with_tune_resolver(
+        MemoryBudget {
+            max_bytes: 32 * gib,
+            reserve_bytes: 0,
+        },
+        script_factory(),
+        routes,
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        strixd_gateway::DEFAULT_WATCHDOG_INTERVAL,
+        strixd_core::budget::HEALTH_TIMEOUT,
+        strixd_core::budget::HEALTH_INTERVAL,
+        assignments,
+        test_resolver(),
+        std::time::Duration::ZERO,
+        PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
+        Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        Some(Arc::new(move || {
+            *probe_live.lock().expect("guard probe lock")
+        })),
+    );
+    let refused = backend
+        .assess_fit("recipes/test")
+        .await
+        .expect("assess succeeds");
+    assert_eq!(refused.verdict.as_str(), "exceeds");
+    assert!(
+        refused.reason.contains("host memory guard"),
+        "{}",
+        refused.reason
+    );
+    assert_eq!(
+        backend
+            .memory_status()
+            .await
+            .expect("memory status")
+            .host_guard
+            .expect("host guard status")
+            .ok,
+        Some(false)
+    );
+
+    *live.lock().expect("guard probe lock") =
+        strixd_core::host_guard::HostGuardSnapshot::new(Some(32 * gib), Some(8 * gib));
+    let recovered = backend
+        .assess_fit("recipes/test")
+        .await
+        .expect("assess succeeds");
+    assert_eq!(recovered.verdict.as_str(), "unknown");
+    assert_eq!(
+        backend
+            .memory_status()
+            .await
+            .expect("memory status")
+            .host_guard
+            .expect("host guard status")
+            .ok,
+        Some(true)
+    );
+    drop(backend);
+}
+
+#[tokio::test]
 async fn assess_fit_reports_unknown_without_live_counters() {
     // S-32: fake_backend injects a nonexistent sysfs root, so
     // the live probe returns None and the assessor reports
@@ -4628,6 +4718,7 @@ async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
         Vec::new(),
         Vec::new(),
         strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     ));
     let state = GatewayState::with_store(
         routes,

@@ -66,12 +66,17 @@ check still applies, and with neither counter known the guard is inert.
   shortfall, or `Warn` with Medium confidence when counters are unreadable.
   Evidence always includes the gfx1151 remap TLB hazard warning; the check
   never writes or changes host state.
-- **Load admission**: the gateway builds a `HostGuardSnapshot` from
-  `HostMemory` and injects it into `SlotScheduler::with_host_guard`; the
-  configured `[host_guard]` policy is passed to `with_host_guard_policy`.
-  `plan_load` and `ensure_loaded` refuse with
+- **Load admission**: the gateway installs a live `HostGuardProbe`
+  (`SlotScheduler::with_host_guard_probe`) that reads `/proc/meminfo` and
+  `/proc/buddyinfo` on every admission, fit and memory-status evaluation, so
+  the guard tracks host memory after Slots load, unload or other processes
+  change it without restarting strixd. The boot `HostMemory` snapshot
+  (`with_host_guard`) remains the fallback for tests/static callers and drives
+  the startup warning; the configured `[host_guard]` policy is passed to
+  `with_host_guard_policy`. `plan_load` and `ensure_loaded` refuse with
   `RuntimeError::HostMemoryGuard` before any adapter build or eviction.
-  `assess_recipe` returns `FitVerdict::Exceeds` with the guard reason.
+  `assess_recipe` returns `FitVerdict::Exceeds` with the guard reason
+  (request includes admission headroom, matching the load gate).
 - **`GET /api/v1/memory`**: additive fields `host_guard` (measured counters,
   thresholds, after-reserve/after-margin values, `ok`) and
   `outstanding_promised_bytes` (promised slot estimate minus live used when
@@ -151,4 +156,5 @@ threshold claim.
 - `strixd-core::host_guard`: floor/request boundaries, unknown counters,
   custom policy, saturation, status serialization.
 - `strixd-runtime::scheduler`: refusal below floor/fragmented/request overflow,
-  unknown/custom policy, fit reason; `strixd-gateway` API fixture tests.
+  unknown/custom policy, live probe recovery after host memory changes, fit
+  reason; `strixd-gateway` API and probe-wiring fixture tests.

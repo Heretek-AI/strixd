@@ -80,6 +80,26 @@ pub fn parse_meminfo_available_minus_cma(content: &str) -> Option<u64> {
         .map(|available| available.saturating_sub(counters.cma_free_bytes.unwrap_or(0)))
 }
 
+/// Read `MemFree - CmaFree` and order-9 free block bytes from a
+/// `/proc`-style directory (`meminfo`, `buddyinfo`). Missing or
+/// unreadable counters stay `None`; this is the lightweight live read
+/// used by load-admission probes.
+#[must_use]
+pub fn read_host_guard_fields(proc_root: &std::path::Path) -> (Option<u64>, Option<u64>) {
+    let meminfo = std::fs::read_to_string(proc_root.join("meminfo")).ok();
+    let counters = meminfo
+        .as_deref()
+        .map(parse_meminfo_guard_counters)
+        .unwrap_or_default();
+    let gpu_usable_free_bytes = counters
+        .mem_free_bytes
+        .map(|free| free.saturating_sub(counters.cma_free_bytes.unwrap_or(0)));
+    let order9_free_bytes = std::fs::read_to_string(proc_root.join("buddyinfo"))
+        .ok()
+        .and_then(|content| parse_buddyinfo_order9_bytes(&content));
+    (gpu_usable_free_bytes, order9_free_bytes)
+}
+
 /// Bytes in free blocks of order >= 9 over every zone in `/proc/buddyinfo`
 /// text. Returns `None` when no zone line is present; malformed count tokens
 /// stop that zone's count list (the parser never panics or wraps).
