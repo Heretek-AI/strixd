@@ -16,6 +16,7 @@
 // - Downloads rows: `download_json` in crates/strixd-gateway/src/api.rs.
 // - Error envelope `{error:{message,type,code}}`: `api_error` in api.rs.
 
+import { notifyUnauthorized } from "./lib/authEvents";
 import { type CompletionMessage, completionContentFromJson } from "./lib/chatStream";
 import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
 import { SseDeltaParser } from "./lib/sse";
@@ -49,6 +50,12 @@ export interface DoctorReport {
   checks: DoctorCheck[];
   ok: boolean;
   amd_card: string | null;
+}
+
+export interface AuthStatus {
+  bind_loopback: boolean;
+  auth_required: boolean;
+  presented_tier: string;
 }
 
 export type DoctorSeverity = "ok" | "warn" | "fail";
@@ -396,6 +403,7 @@ export function assertSameOriginPath(path: string): void {
 
 type ApiKind =
   | "doctor"
+  | "authStatus"
   | "slots"
   | "slotPin"
   | "slotUnload"
@@ -495,6 +503,11 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
   const origin = trustedGatewayOrigin();
   const response = await (async (): Promise<Response> => {
     switch (kind) {
+      case "authStatus": {
+        const url = new URL("/api/v1/auth/status", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
       case "doctor": {
         const url = new URL("/api/v1/doctor", origin);
         assertTrustedOrigin(url);
@@ -638,6 +651,9 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
     throw networkApiError(error);
   });
   if (!response.ok) {
+    if (response.status === 401) {
+      notifyUnauthorized();
+    }
     let body: unknown = null;
     try {
       body = await response.json();
@@ -647,6 +663,10 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
     throw apiErrorFromEnvelope(response.status, body);
   }
   return (await response.json()) as T;
+}
+
+export function getAuthStatus(): Promise<AuthStatus> {
+  return request<AuthStatus>("authStatus", []);
 }
 
 export function getDoctor(): Promise<DoctorReport> {

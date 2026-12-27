@@ -1,9 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
-import { type ComponentType, useEffect } from "react";
-import { type DoctorReport, getDoctor } from "./api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type ComponentType, useEffect, useState } from "react";
+import { type AuthStatus, type DoctorReport, getAuthStatus, getDoctor } from "./api";
 import { AREAS, NavList, PhoneBar } from "./app/areas";
 import { useRoute } from "./app/route";
+import { subscribeUnauthorized } from "./lib/authEvents";
 import { doctorSeverity } from "./lib/format";
+import { AuthGate } from "./ui/AuthGate";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { ToastViewport } from "./ui/Toasts";
 import { ChatView } from "./views";
@@ -39,6 +41,35 @@ export function doctorHeaderWord(query: {
   return "Gateway · checks pass";
 }
 
+export function authHeaderWord(status: AuthStatus | undefined, isPending: boolean): string {
+  if (status === undefined) {
+    return isPending ? "Checking…" : "Auth unknown";
+  }
+  if (!status.auth_required) {
+    return "Local access";
+  }
+  switch (status.presented_tier) {
+    case "ui_token":
+      return "Signed in";
+    case "api_key":
+      return "API key";
+    case "api_key_admin":
+      return "Admin key";
+    default:
+      return "Sign in";
+  }
+}
+
+function authDotClass(status: AuthStatus | undefined): string {
+  if (status === undefined) {
+    return "bg-hover-strong";
+  }
+  if (status.auth_required && status.presented_tier === "unauthenticated") {
+    return "bg-err-fill";
+  }
+  return "bg-ok-fill";
+}
+
 function statusDotClass(report: DoctorReport | undefined, isError: boolean): string {
   if (isError) {
     return "bg-err-fill";
@@ -58,7 +89,25 @@ function statusDotClass(report: DoctorReport | undefined, isError: boolean): str
 
 export function App() {
   const [route, navigate] = useRoute();
+  const queryClient = useQueryClient();
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
+  const authQuery = useQuery({ queryKey: ["authStatus"], queryFn: getAuthStatus, retry: false });
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authExpired, setAuthExpired] = useState(false);
+
+  // PB-01: any 401 from a live request opens the single auth gate
+  // instead of letting every query render its own "Token required"
+  // error box.
+  useEffect(() => subscribeUnauthorized(() => setAuthExpired(true)), []);
+
+  const auth = authQuery.data;
+  const authRejected =
+    authExpired || (auth?.auth_required === true && auth.presented_tier === "unauthenticated");
+  const recheckAuth = () => {
+    setAuthExpired(false);
+    void authQuery.refetch();
+    void queryClient.invalidateQueries();
+  };
 
   // Unknown view / extra segments parse to a dashboard fallback:
   // clean the URL to #/dashboard with replaceState so no junk
@@ -73,6 +122,27 @@ export function App() {
   // ChatView is special-cased below with its route props; every
   // other registry View takes no props.
   const ActiveView = activeArea?.View as unknown as ComponentType | undefined;
+
+  // Do not mount authenticated views before the access posture is
+  // known (or while the gate is required): that is what produced a
+  // page full of 401 QueryErrors on a LAN/Tailnet bind.
+  if (authQuery.isPending && auth === undefined) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-bg text-fg">
+        <p className="label-mono">Checking gateway access…</p>
+      </div>
+    );
+  }
+  if (authRejected) {
+    return (
+      <AuthGate
+        status={auth}
+        expired={authExpired}
+        onAuthenticated={recheckAuth}
+        onCleared={recheckAuth}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-bg text-fg">
@@ -109,13 +179,28 @@ export function App() {
               <p className="label-mono hidden md:block">
                 AMD Strix Halo <span className="text-fg-2">gfx1151</span> · Inference Control Plane
               </p>
-              <p className="flex items-center gap-2 rounded-sm border border-line bg-surface px-2.5 py-1 font-mono text-xs text-fg-2">
-                <span
-                  className={`inline-block h-2 w-2 rounded-full ${statusDotClass(doctorQuery.data, doctorQuery.isError)}`}
-                  aria-hidden="true"
-                />
-                <span>{doctorHeaderWord(doctorQuery)}</span>
-              </p>
+              <div className="flex items-center gap-2">
+                <p className="flex items-center gap-2 rounded-sm border border-line bg-surface px-2.5 py-1 font-mono text-xs text-fg-2">
+                  <span
+                    className={`inline-block h-2 w-2 rounded-full ${statusDotClass(doctorQuery.data, doctorQuery.isError)}`}
+                    aria-hidden="true"
+                  />
+                  <span>{doctorHeaderWord(doctorQuery)}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  aria-label="Change token"
+                  title="Change authentication token"
+                  className="flex items-center gap-1.5 rounded-sm border border-line bg-surface px-2.5 py-1 font-mono text-[10px] tracking-[0.08em] text-fg-3 uppercase transition-colors hover:border-line-strong hover:text-fg"
+                >
+                  <span
+                    className={`inline-block h-1.5 w-1.5 rounded-full ${authDotClass(auth)}`}
+                    aria-hidden="true"
+                  />
+                  <span>{authHeaderWord(auth, authQuery.isPending)}</span>
+                </button>
+              </div>
             </div>
           </header>
 
@@ -145,6 +230,21 @@ export function App() {
         </div>
       </div>
       <PhoneBar currentView={route.view} />
+      {authModalOpen ? (
+        <AuthGate
+          status={auth}
+          variant="modal"
+          onAuthenticated={() => {
+            setAuthModalOpen(false);
+            recheckAuth();
+          }}
+          onClose={() => setAuthModalOpen(false)}
+          onCleared={() => {
+            setAuthModalOpen(false);
+            recheckAuth();
+          }}
+        />
+      ) : null}
       {/* W2-10 (#166): single toast viewport for the whole shell;
           destructive deletes settle through its Undo/Dismiss. */}
       <ToastViewport />
