@@ -29,6 +29,8 @@ fn shipped_tune() -> Tune {
         launch: TuneLaunch::default(),
         vision: false,
         speculation: false,
+        speculation_mode: None,
+        kv_cache_quant: None,
         enable_thinking: false,
     }
 }

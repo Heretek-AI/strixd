@@ -16,9 +16,10 @@ mod supervisor;
 mod tier_store;
 
 pub use adapters::{
-    ContainerRuntime, CrucibleAdapter, EngineAdapter, GufoAdapter, LaunchCommand, LaunchRequest,
-    LibosmosAdapter, LlamaCppAdapter, ProjectMayaAdapter, ReadinessProbeKind, adapter_for,
-    crucible_adapter, gufo_adapter, libosmos_adapter, llama_cpp_adapter, project_maya_adapter,
+    ContainerRuntime, CrucibleAdapter, EngineAdapter, GufoAdapter, LaunchCommand, LaunchComponents,
+    LaunchRequest, LibosmosAdapter, LlamaCppAdapter, ProjectMayaAdapter, ReadinessProbeKind,
+    ResolvedOverlay, adapter_for, crucible_adapter, gufo_adapter, libosmos_adapter,
+    llama_cpp_adapter, project_maya_adapter,
 };
 pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
 pub use error::RuntimeError;
@@ -29,7 +30,7 @@ pub use scheduler::{
     PendingUnloadSchedule, SlotScheduler, estimated_bytes,
 };
 pub use supervisor::{SlotLaunch, SlotSupervisor};
-pub use tier_store::{TierStoreManager, final_path, part_path};
+pub use tier_store::{MigrationOutcome, TierStoreManager, final_path, part_path};
 
 use strixd_core::Engine;
 

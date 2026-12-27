@@ -89,12 +89,12 @@ use strixd_core::host_guard::{
     HostGuardAssessment, HostGuardPolicy, HostGuardSnapshot, HostGuardStatus,
 };
 use strixd_core::{
-    ContextEnvelope, Engine, ExecutionMode, KV_MIB_PER_1K_TOKENS, MemoryBudget, Recipe, Slot,
-    SlotBreakerState, SlotState, SlotTombstone, Tune, assess_context_envelope, kv_bytes_for,
+    ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotBreakerState,
+    SlotState, SlotTombstone, Tune, assess_context_envelope, effective_kv_mib_per_1k, kv_bytes_for,
 };
 use tracing::{info, warn};
 
-use crate::adapters::{EngineAdapter, LaunchRequest};
+use crate::adapters::{EngineAdapter, LaunchComponents, LaunchRequest};
 use crate::error::RuntimeError;
 use crate::supervisor::{SlotLaunch, SlotSupervisor};
 
@@ -162,6 +162,7 @@ struct LaunchSpec {
     recipe: Recipe,
     tune: Tune,
     model_path: PathBuf,
+    components: LaunchComponents,
     host: String,
     port: u16,
     mode: ExecutionMode,
@@ -181,6 +182,7 @@ fn make_launch_spec(
     recipe: &Recipe,
     tune: &Tune,
     model_path: &std::path::Path,
+    components: LaunchComponents,
     host: &str,
     port: u16,
     mode: ExecutionMode,
@@ -194,6 +196,7 @@ fn make_launch_spec(
         recipe: recipe.clone(),
         tune: tune.clone(),
         model_path: model_path.to_path_buf(),
+        components,
         host: host.to_string(),
         port,
         mode,
@@ -576,10 +579,15 @@ pub struct FitAssessment {
     /// warn paths carry the missing-assumption warning).
     pub context_advisory: Option<ContextEnvelope>,
     /// Demand-mapped KV bytes derived from the declared
-    /// `context_assumption` at the coarse [`KV_MIB_PER_1K_TOKENS`]
-    /// rate, clamped to `need_bytes`; `None` without an assumption.
-    /// Feeds `FitSessions` session accounting in the fit API.
+    /// `context_assumption` at the effective KV rate (recipe override
+    /// else the coarse fallback), clamped to `need_bytes`; `None`
+    /// without an assumption. Feeds `FitSessions` session accounting.
     pub demand_bytes: Option<u64>,
+    /// Declared `memory.context_assumption` used for the KV budget.
+    pub context_assumption: Option<u64>,
+    /// Effective KV-cache rate (MiB per 1K tokens) used by the fit
+    /// math: recipe override else the labelled fallback.
+    pub kv_mib_per_1k_tokens: u64,
 }
 
 /// Result of [`SlotScheduler::schedule_pending_unload`].
@@ -683,6 +691,19 @@ pub struct SlotScheduler {
     /// closed channel drops the wake (reconcile on later entry
     /// points still applies the buffered outcome).
     completion_wake: Option<tokio::sync::mpsc::Sender<()>>,
+    /// Resolved optional recipe component paths keyed by recipe id
+    /// (drafter/vision/overlays). Populated by boot catalog wiring;
+    /// empty means launches have no resolved components.
+    component_paths: HashMap<String, LaunchComponents>,
+}
+
+/// Demand-mapped KV bytes for `FitSessions`: the declared
+/// `context_assumption` at the effective KV rate for the recipe,
+/// clamped to the slot estimate. `None` without a context assumption.
+fn recipe_demand_bytes(recipe: &Recipe, need: u64) -> Option<u64> {
+    recipe.memory.context_assumption.map(|assumption| {
+        kv_bytes_for(assumption, effective_kv_mib_per_1k(&recipe.memory, 0)).min(need)
+    })
 }
 
 impl SlotScheduler {
@@ -746,7 +767,15 @@ impl SlotScheduler {
                 .expect("watchdog health client build (bounded timeouts are required)"),
             probe_timeout: WATCHDOG_PROBE_TIMEOUT,
             completion_wake: None,
+            component_paths: HashMap::new(),
         }
+    }
+
+    /// Installs resolved optional `Recipe` component paths keyed by
+    /// recipe id (boot catalog wiring). Components are attached to
+    /// every `LaunchRequest` built for that recipe.
+    pub fn set_component_paths(&mut self, component_paths: HashMap<String, LaunchComponents>) {
+        self.component_paths = component_paths;
     }
 
     /// Registers a best-effort wake fired by detached starter
@@ -998,6 +1027,8 @@ impl SlotScheduler {
                     free_bytes: None,
                     allocatable_bytes: allocatable,
                     context_advisory: None,
+                    context_assumption: recipe.memory.context_assumption,
+                    kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
                     demand_bytes: None,
                 };
             }
@@ -1009,10 +1040,8 @@ impl SlotScheduler {
         let context_advisory = recipe.memory.context_assumption.map(|assumption| {
             assess_context_envelope(&recipe.memory, assumption, allocatable, need, 0)
         });
-        let demand_bytes = recipe
-            .memory
-            .context_assumption
-            .map(|assumption| kv_bytes_for(assumption, KV_MIB_PER_1K_TOKENS).min(need));
+        let kv_rate = effective_kv_mib_per_1k(&recipe.memory, 0);
+        let demand_bytes = recipe_demand_bytes(recipe, need);
         let base = |verdict: FitVerdict, reason: String, free_bytes: Option<u64>| FitAssessment {
             recipe_id: recipe.id.clone(),
             verdict,
@@ -1021,6 +1050,8 @@ impl SlotScheduler {
             free_bytes,
             allocatable_bytes: allocatable,
             context_advisory: context_advisory.clone(),
+            context_assumption: recipe.memory.context_assumption,
+            kv_mib_per_1k_tokens: kv_rate,
             demand_bytes,
         };
         if let Some(host_gib) = self.host_ram_gib
@@ -1378,7 +1409,7 @@ impl SlotScheduler {
     /// and eviction-stop `TerminationUnconfirmed`. Spawn/health
     /// failures are NOT returned here — they arrive via
     /// [`Self::poll_pending_outcome`].
-    #[allow(clippy::too_many_arguments)] // Flat launch parameters mandated by the M6 API.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Flat launch parameters mandated by the M6 API.
     pub async fn begin_load(
         &mut self,
         slot_id: &str,
@@ -1476,11 +1507,17 @@ impl SlotScheduler {
         } else {
             0
         };
+        let components = self
+            .component_paths
+            .get(&recipe.id)
+            .cloned()
+            .unwrap_or_default();
         let launch_spec = make_launch_spec(
             slot_id,
             recipe,
             tune,
             &model_path,
+            components.clone(),
             &host,
             port,
             mode,
@@ -1493,7 +1530,17 @@ impl SlotScheduler {
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
         let (health_url, readiness_url, command, mut provisional) = self.build_validated_launch(
-            slot_id, recipe, tune, model_path, host, port, mode, image, new_need, now_ms,
+            slot_id,
+            recipe,
+            tune,
+            model_path,
+            &components,
+            host,
+            port,
+            mode,
+            image,
+            new_need,
+            now_ms,
         )?;
         if replacing {
             provisional.pinned = old_pinned;
@@ -1766,6 +1813,7 @@ impl SlotScheduler {
         recipe: &Recipe,
         tune: &Tune,
         model_path: PathBuf,
+        components: &LaunchComponents,
         host: String,
         port: u16,
         mode: ExecutionMode,
@@ -1782,6 +1830,7 @@ impl SlotScheduler {
         request.mode = mode;
         request.container_image = image;
         request.slot_name = sanitize_slot_name(slot_id);
+        request.components = components.clone();
         let command = adapter.build_command(&request)?;
         let provisional = Slot {
             id: slot_id.to_string(),
@@ -2228,6 +2277,7 @@ impl SlotScheduler {
             &old.recipe,
             &old.tune,
             old.model_path.clone(),
+            &old.components,
             old.host.clone(),
             old.port,
             old.mode,
@@ -3933,6 +3983,7 @@ mod tests {
                 estimated_ram_gib,
                 min_host_ram_gib: 32,
                 context_assumption: None,
+                kv_mib_per_1k_tokens: None,
                 source: FootprintSource::default(),
                 measured_on: None,
             },
@@ -3959,6 +4010,8 @@ mod tests {
             launch: TuneLaunch::default(),
             vision: false,
             speculation: false,
+            speculation_mode: None,
+            kv_cache_quant: None,
             enable_thinking: false,
         }
     }
@@ -3975,7 +4028,7 @@ mod tests {
         big_ctx.context_length = 262_144;
         match scheduler.assess_context(&with_assumption, &big_ctx) {
             ContextEnvelope::OverEnvelope { affordable, .. } => {
-                assert_eq!(affordable, 128_000);
+                assert_eq!(affordable, 259_072);
             }
             other => panic!("expected OverEnvelope, got {other:?}"),
         }
@@ -3987,12 +4040,18 @@ mod tests {
                 context_length: 262_144
             }
         ));
-        // Fit assessment carries the advisory when declared.
+        // Fit assessment carries the advisory when declared; the
+        // declared assumption now fits its own budget when the
+        // envelope covers the footprint.
         let assessment = scheduler.assess_recipe(&with_assumption);
         assert!(matches!(
             assessment.context_advisory,
-            Some(ContextEnvelope::OverEnvelope { .. })
+            Some(ContextEnvelope::WithinEnvelope {
+                affordable: 259_072
+            })
         ));
+        assert_eq!(assessment.context_assumption, Some(131_072));
+        assert_eq!(assessment.kv_mib_per_1k_tokens, 8);
         let bare = scheduler.assess_recipe(&no_assumption);
         assert!(bare.context_advisory.is_none());
     }
@@ -5037,6 +5096,7 @@ mod tests {
                 recipe: recipe("p", 10.0),
                 tune: tune(),
                 model_path: PathBuf::new(),
+                components: LaunchComponents::default(),
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mode: ExecutionMode::Native,
@@ -8275,9 +8335,27 @@ mod tests {
         with_context.memory.context_assumption = Some(65_536);
         let scheduler = SlotScheduler::new(budget(32 * GIB), fake_factory());
         let assessment = scheduler.assess_recipe(&with_context);
-        let expected_demand = strixd_core::kv_bytes_for(65_536, KV_MIB_PER_1K_TOKENS);
+        let expected_rate = strixd_core::effective_kv_mib_per_1k(&with_context.memory, 0);
+        assert_eq!(expected_rate, strixd_core::KV_MIB_PER_1K_TOKENS);
+        let expected_demand = strixd_core::kv_bytes_for(65_536, expected_rate);
         assert_eq!(assessment.demand_bytes, Some(expected_demand));
         assert!(expected_demand < assessment.need_bytes);
+        assert_eq!(
+            assessment.kv_mib_per_1k_tokens,
+            strixd_core::KV_MIB_PER_1K_TOKENS
+        );
+
+        // MB-03 per-recipe KV rate feeds MB-08 demand bytes.
+        let mut rated = recipe("rated", 4.0);
+        rated.memory.context_assumption = Some(65_536);
+        rated.memory.kv_mib_per_1k_tokens = Some(4);
+        let rated_assessment = scheduler.assess_recipe(&rated);
+        assert_eq!(rated_assessment.kv_mib_per_1k_tokens, 4);
+        assert_eq!(
+            rated_assessment.demand_bytes,
+            Some(strixd_core::kv_bytes_for(65_536, 4))
+        );
+        assert_eq!(rated_assessment.context_assumption, Some(65_536));
 
         let plain = scheduler.assess_recipe(&recipe("plain", 4.0));
         assert_eq!(plain.demand_bytes, None);
@@ -8337,5 +8415,63 @@ mod tests {
                 .fits
         );
         assert_eq!(scheduler.host_guard_status().expect("status").ok, None);
+    }
+
+    #[tokio::test]
+    async fn component_paths_are_attached_to_launch_requests() {
+        struct CaptureAdapter {
+            seen: Arc<std::sync::Mutex<Vec<LaunchComponents>>>,
+        }
+        impl EngineAdapter for CaptureAdapter {
+            fn engine(&self) -> Engine {
+                Engine::LlamaCpp
+            }
+            fn binary_name(&self) -> &'static str {
+                "sleep"
+            }
+            fn health_url(&self, host: &str, port: u16) -> String {
+                format!("http://{host}:{port}/health")
+            }
+            fn build_command(
+                &self,
+                req: &LaunchRequest,
+            ) -> Result<crate::LaunchCommand, RuntimeError> {
+                self.seen
+                    .lock()
+                    .expect("capture lock")
+                    .push(req.components.clone());
+                Ok(crate::LaunchCommand {
+                    program: "sleep".to_string(),
+                    args: vec!["30".to_string()],
+                    env: Vec::new(),
+                    mode: req.mode,
+                    container_image: req.container_image.clone(),
+                    container_name: None,
+                })
+            }
+        }
+        let (port, server) = spawn_health_server().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let factory: AdapterFactory = Arc::new(move |_engine| {
+            Box::new(CaptureAdapter {
+                seen: Arc::clone(&recorded),
+            }) as Box<dyn EngineAdapter>
+        });
+        let mut scheduler = SlotScheduler::new(budget(4 * GIB), factory);
+        let components = LaunchComponents {
+            drafter_path: Some(PathBuf::from("/tier/gufo%2Ftest/drafter.gguf")),
+            vision_path: Some(PathBuf::from("/tier/gufo%2Ftest/mmproj.gguf")),
+            overlays: vec![crate::ResolvedOverlay {
+                kind: "overlay".to_string(),
+                path: PathBuf::from("/tier/gufo%2Ftest/overlay.gguf"),
+            }],
+        };
+        scheduler.set_component_paths(HashMap::from([("test/a".to_string(), components.clone())]));
+        load_ok(&mut scheduler, "a", 1.0, 1000, port).await;
+        let recorded = seen.lock().expect("capture lock").clone();
+        assert_eq!(recorded, vec![components]);
+        unload_all(&mut scheduler).await;
+        server.abort();
     }
 }

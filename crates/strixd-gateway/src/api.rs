@@ -2572,6 +2572,8 @@ async fn get_recipe_fit(
                 "free_bytes": assessment.free_bytes,
                 "allocatable_bytes": assessment.allocatable_bytes,
                 "demand_bytes": assessment.demand_bytes,
+                "context_assumption": assessment.context_assumption,
+                "kv_mib_per_1k_tokens": assessment.kv_mib_per_1k_tokens,
                 // S-36 advisory (additive): context-envelope verdict
                 // + reason when the recipe declares an assumption.
                 "context_advisory": assessment.context_advisory.as_ref().map(|advisory| json!({
@@ -3537,6 +3539,7 @@ async fn create_download(
     .await
 }
 
+#[allow(clippy::too_many_lines)] // download path validation + scoped resolution
 async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let request: DownloadRequest = match parse_json_body(&body) {
         Ok(request) => request,
@@ -3573,9 +3576,21 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let manager = TierStoreManager::new(state.effective_tier_store.clone());
     // Explicit dest_path resolves LITERALLY (`model.gguf@v2` stays
     // `model.gguf@v2`); source-name parsing (incl. `@revision`
-    // stripping) applies only when dest_path is absent.
+    // stripping) applies only when dest_path is absent. When the
+    // request names a recipe_id, downloads land in that recipe's
+    // sanitized subdir inside the Tier Store (F-M6-07); the legacy
+    // flat layout remains for anonymous downloads.
+    let recipe_id = request
+        .recipe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
     let dest_result = if let Some(file_name) = &request.dest_path {
-        manager.resolve_literal(tier, file_name)
+        if let Some(recipe_id) = recipe_id {
+            manager.resolve_recipe_literal(recipe_id, tier, file_name)
+        } else {
+            manager.resolve_literal(tier, file_name)
+        }
     } else {
         let artifact = RecipeArtifact {
             kind: "weights".to_string(),
@@ -3584,7 +3599,11 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
             revision: None,
             sha256: request.sha256.clone(),
         };
-        manager.resolve(&artifact)
+        if let Some(recipe_id) = recipe_id {
+            manager.resolve_recipe_download(recipe_id, &artifact)
+        } else {
+            manager.resolve(&artifact)
+        }
     };
     let dest = match dest_result {
         Ok(dest) => dest,

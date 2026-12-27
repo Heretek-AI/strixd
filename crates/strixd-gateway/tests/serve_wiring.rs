@@ -283,6 +283,8 @@ fn test_tune() -> Tune {
         launch: strixd_core::TuneLaunch::default(),
         vision: false,
         speculation: false,
+        speculation_mode: None,
+        kv_cache_quant: None,
         enable_thinking: false,
     }
 }
