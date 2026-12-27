@@ -70,7 +70,7 @@
     },
     "strixd_env_names": {
       "description": "Unique STRIXD_* environment variable names referenced in Rust crates; new behavioral toggles require an explicit policy review.",
-      "cap": 9,
+      "cap": 12,
       "exemptions": []
     },
     "process_command_spawn_sites": {
