@@ -112,6 +112,13 @@ fn anthropic_failure(failure: &PreflightFailure) -> Response {
 /// Extracts `model`/`stream` (and the parsed body, reused by the
 /// translator) without reserializing for the native path.
 fn anthropic_meta(raw: &Bytes) -> Result<(String, bool, Value), Response> {
+    if raw.len() > crate::MAX_PROXY_BODY_BYTES {
+        return Err(anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "request body exceeds 32 MiB limit",
+        ));
+    }
     let value: Value = serde_json::from_slice(raw).map_err(|error| {
         anthropic_error(
             StatusCode::BAD_REQUEST,
