@@ -56,6 +56,7 @@ fn sample_recipe() -> Recipe {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
             context_assumption: None,
+            kv_mib_per_1k_tokens: None,
             source: FootprintSource::default(),
             measured_on: None,
         },
@@ -197,6 +198,17 @@ async fn health_endpoint_shape() {
     handle.abort();
 }
 
+fn seed_host_guard_fixture(root: &TempRoot) {
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       67108864 kB\nMemFree:        50331648 kB\nMemAvailable:   52428800 kB\nCmaFree:        0 kB\n",
+    );
+    root.write(
+        "proc/buddyinfo",
+        "Node 0, zone   Normal        1 1 1 1 1 1 1 1 1 4096\n",
+    );
+}
+
 #[tokio::test]
 async fn doctor_endpoint_pass_and_fail_fixtures() {
     let root = TempRoot::new("doctor-pass");
@@ -213,6 +225,7 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
     root.write("dev/dri/renderD128", "");
     root.write("proc/sys/kernel/osrelease", "6.12.0-test\n");
     root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
+    seed_host_guard_fixture(&root);
     root.write(
         "etc/group",
         "john:x:1000:\nrender:x:105:john\nvideo:x:39:john\n",
@@ -253,6 +266,7 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
             "amd_gpu_card",
             "ttm_pages_limit",
             "host_memory",
+            "host_memory_guard",
             "kernel_string",
             "dev_kfd",
             "dev_dri_render",
@@ -1129,6 +1143,7 @@ async fn routes_create_assignment_paths_store_backed() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // anonymous + recipe-scoped download end-to-end
 async fn downloads_503_without_store_and_kickoff_completes_with_store() {
     // No store: both verbs are `503` with the error envelope.
     let state = loopback_state(
@@ -1209,6 +1224,41 @@ async fn downloads_503_without_store_and_kickoff_completes_with_store() {
     let dest = Path::new(completed["dest_path"].as_str().expect("dest path"));
     let on_disk = std::fs::read(dest).expect("downloaded file on disk");
     assert_eq!(on_disk, payload);
+
+    // Recipe-scoped download: a supplied recipe_id lands in the
+    // sanitized per-recipe subdir inside the tier root (F-M6-07).
+    let response = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&json!({ "source": source, "recipe_id": "gufo/qwen4-test" }))
+        .send()
+        .await
+        .expect("post scoped download");
+    assert_eq!(response.status().as_u16(), 201);
+    let scoped: Value = response.json().await.expect("scoped download json");
+    let scoped_id = scoped["id"].as_str().expect("scoped id").to_string();
+    let mut scoped_completed: Option<Value> = None;
+    for _ in 0..50 {
+        let (_, list) = get_json(&client, &format!("{base}/api/v1/downloads")).await;
+        if let Some(row) = list
+            .as_array()
+            .expect("downloads array")
+            .iter()
+            .find(|row| row["id"] == scoped_id)
+            && row["state"] == "complete"
+        {
+            scoped_completed = Some(row.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let scoped_completed = scoped_completed.expect("scoped download reaches complete");
+    let scoped_dest = Path::new(scoped_completed["dest_path"].as_str().expect("dest path"));
+    assert!(
+        scoped_dest.ends_with("gufo%2Fqwen4-test/model.gguf"),
+        "scoped dest path: {}",
+        scoped_dest.display()
+    );
+    assert_eq!(std::fs::read(scoped_dest).expect("scoped file"), payload);
     handle.abort();
     mock.stop();
 }
@@ -1808,5 +1858,655 @@ async fn memory_endpoint_returns_503_for_backend_without_memory_status() {
         .await
         .expect("memory request");
     assert_eq!(response.status().as_u16(), 503);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn connect_endpoint_generates_per_route_snippets_and_ignores_bad_origin() {
+    use strixd_core::{Assignment, FootprintSource, RecipeMemory, RecipeTask, TuneOverrides};
+    let llm = sample_recipe();
+    let mut embed = sample_recipe();
+    embed.id = "recipes/embed".to_string();
+    embed.name = "Embed Recipe".to_string();
+    embed.task = RecipeTask::Embedding;
+    embed.memory = RecipeMemory {
+        estimated_ram_gib: 1.0,
+        min_host_ram_gib: 16,
+        context_assumption: None,
+        kv_mib_per_1k_tokens: None,
+        source: FootprintSource::Measured,
+        measured_on: Some("2026-12-01".to_string()),
+    };
+    let assignments = vec![
+        Assignment {
+            name: "fast-chat".to_string(),
+            recipe_id: llm.id.clone(),
+            tune_ref: None,
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+            max_inflight: None,
+        },
+        Assignment {
+            name: "embed".to_string(),
+            recipe_id: embed.id.clone(),
+            tune_ref: None,
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+            max_inflight: None,
+        },
+    ];
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_recipes(vec![llm, embed])
+            .with_assignments(assignments),
+    );
+    let state = loopback_state(
+        vec![test_route("fast-chat"), test_route("embed")],
+        backend,
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/connect?origin=http%3A%2F%2Fgateway.local%3A8080"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["base_url"], "http://gateway.local:8080");
+    let routes = body["routes"].as_array().expect("routes");
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0]["alias"], "fast-chat");
+    assert_eq!(routes[0]["task"], "llm");
+    assert_eq!(routes[0]["openai_base_url"], "http://gateway.local:8080/v1");
+    let curl = routes[0]["snippets"][0]["text"].as_str().expect("curl");
+    assert!(curl.contains("/v1/chat/completions"), "{curl}");
+    assert!(curl.contains("\"model\":\"fast-chat\""), "{curl}");
+    assert!(!curl.contains("secret"), "no credentials embedded: {curl}");
+    assert_eq!(routes[1]["task"], "embedding");
+    let embed_curl = routes[1]["snippets"][0]["text"].as_str().expect("curl");
+    assert!(embed_curl.contains("/v1/embeddings"), "{embed_curl}");
+
+    // Invalid origin values are never echoed into generated commands.
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/connect?origin=javascript%3Aalert(1)"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["base_url"], "http://127.0.0.1:8080");
+    assert!(!body.to_string().contains("javascript:"), "{body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn settings_status_reports_ports_restart_flag_and_secret_booleans_only() {
+    let root = TempRoot::new("settings-status");
+    let config_path = root.path.join("config.toml");
+    std::fs::write(&config_path, "bind_addr = \"127.0.0.1:9090\"\n").expect("write config");
+    let boot_config = StrixdConfig {
+        bind_addr: "127.0.0.1:8080".to_string(),
+        ..StrixdConfig::default()
+    };
+    let keys = api_keys_from_plaintext(&["super-secret-env-key".to_string()]);
+    let state = GatewayState::new(
+        Vec::new(),
+        keys,
+        Some("ui-token-secret".to_string()),
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("state")
+    .with_config(boot_config)
+    .with_config_path(Some(config_path.clone()));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["running_port"], 8080);
+    assert_eq!(body["configured_port"], 9090);
+    assert_eq!(body["restart_required"], true);
+    assert_eq!(body["config_readable"], true);
+    assert_eq!(body["secrets"]["ui_token_set"], true);
+    assert_eq!(body["secrets"]["api_key_set"], true);
+    let text = body.to_string();
+    assert!(!text.contains("ui-token-secret"), "{text}");
+    assert!(!text.contains("super-secret-env-key"), "{text}");
+    assert!(!text.contains("key_hash"), "{text}");
+
+    // Editing the on-disk config back to the running port clears
+    // restart_required without restarting the process.
+    std::fs::write(&config_path, "bind_addr = \"127.0.0.1:8080\"\n").expect("rewrite config");
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["configured_port"], 8080);
+    assert_eq!(body["restart_required"], false);
+
+    // Missing/illegal config path content (jam invalid TOML) reports
+    // unreadable/unknown without leaking file contents or secrets.
+    std::fs::write(&config_path, "bind_addr = [\nnot-valid-toml").expect("write broken");
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["config_readable"], false);
+    assert_eq!(body["configured_port"], Value::Null);
+    assert!(!body.to_string().contains("not-valid-toml"), "{body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn settings_status_without_secrets_reports_false_booleans() {
+    let state = loopback_state(Vec::new(), Arc::new(UnavailableBackend), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["secrets"]["ui_token_set"], false);
+    assert_eq!(body["secrets"]["api_key_set"], false);
+    assert_eq!(body["running_port"], 8080);
+    assert_eq!(body["configured_port"], 8080);
+    assert_eq!(body["restart_required"], false);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn unload_refuses_in_use_slot_with_409_and_keeps_it_loaded() {
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![sample_slot("busy", false)])
+            .with_in_use(2),
+    );
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .delete(format!("{base}/api/v1/slots/busy"))
+        .send()
+        .await
+        .expect("unload request");
+    assert_eq!(response.status().as_u16(), 409);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "slot_in_use");
+    assert_eq!(body["error"]["details"]["in_use"], 2);
+    let (_, slots) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(slots["slots"].as_array().expect("slots").len(), 1);
+    handle.abort();
+
+    // Once drained (in_use == 0) the same unload succeeds.
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![sample_slot("busy", false)])
+            .with_in_use(0),
+    );
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let response = client
+        .delete(format!("{base}/api/v1/slots/busy"))
+        .send()
+        .await
+        .expect("unload request");
+    assert_eq!(response.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_models_restore_loads_primary_first_and_failures_are_non_fatal() {
+    use strixd_core::StartupModel;
+    let backend = Arc::new(MockBackend::with_target(
+        "http://127.0.0.1:1".to_string(),
+        Engine::LlamaCpp,
+    ));
+    let config = StrixdConfig {
+        startup_models: vec![
+            StartupModel {
+                model: "alpha".to_string(),
+                primary: false,
+            },
+            StartupModel {
+                model: "beta".to_string(),
+                primary: true,
+            },
+            StartupModel {
+                model: "gamma".to_string(),
+                primary: false,
+            },
+        ],
+        ..StrixdConfig::default()
+    };
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+    )
+    .expect("state")
+    .with_config(config);
+    let outcomes = state.spawn_startup_models().await.expect("join");
+    let order: Vec<&str> = outcomes.iter().map(|o| o.model.as_str()).collect();
+    assert_eq!(order, vec!["beta", "alpha", "gamma"]);
+    assert!(outcomes[0].primary);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o.status == strixd_gateway::StartupOutcomeStatus::Loaded)
+    );
+    assert_eq!(backend.ensure_calls(), vec!["beta", "alpha", "gamma"]);
+
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/startup-models")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["models"][0]["model"], "beta");
+    assert_eq!(body["models"][0]["primary"], true);
+    assert_eq!(body["outcomes"][0]["status"], "loaded");
+    handle.abort();
+
+    // Per-entry failure is recorded and boot/gateway stays healthy.
+    let failing = Arc::new(MockBackend::failing("slot adapter unavailable"));
+    let config = StrixdConfig {
+        startup_models: vec![StartupModel {
+            model: "broken".to_string(),
+            primary: true,
+        }],
+        ..StrixdConfig::default()
+    };
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        failing,
+    )
+    .expect("state")
+    .with_config(config);
+    let outcomes = state.spawn_startup_models().await.expect("join");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        outcomes[0].status,
+        strixd_gateway::StartupOutcomeStatus::Failed
+    );
+    assert!(
+        outcomes[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("unavailable"))
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/health")).await;
+    assert_eq!(status, 200, "health body: {body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_models_put_normalizes_and_writes_atomically() {
+    use strixd_core::StartupModel;
+    let root = TempRoot::new("startup-put");
+    let config_path = root.path.join("config.toml");
+    std::fs::write(&config_path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed config");
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("state")
+    .with_config(StrixdConfig::default())
+    .with_config_path(Some(config_path.clone()));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({
+            "models": [
+                { "model": " beta ", "primary": false },
+                { "model": "alpha", "primary": false },
+                { "model": "beta", "primary": false }
+            ]
+        }))
+        .send()
+        .await
+        .expect("put startup models");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(
+        body["models"],
+        json!([
+            { "model": "beta", "primary": true },
+            { "model": "alpha" }
+        ])
+    );
+    assert_eq!(body["requires_restart"], true);
+    let disk = StrixdConfig::load_or_default(&config_path).expect("disk config");
+    assert_eq!(
+        disk.startup_models,
+        vec![
+            StartupModel {
+                model: "beta".to_string(),
+                primary: true,
+            },
+            StartupModel {
+                model: "alpha".to_string(),
+                primary: false,
+            }
+        ]
+    );
+
+    let (status, list) = get_json(&client, &format!("{base}/api/v1/startup-models")).await;
+    assert_eq!(status, 200, "list body: {list}");
+    assert_eq!(list["models"][0]["model"], "beta");
+    assert_eq!(list["models"][0]["primary"], true);
+
+    // A second edit (the normal Add/Remove workflow) uses the persisted
+    // config as its base and must not 409 against the stale boot snapshot.
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({
+            "models": [
+                { "model": "beta", "primary": true },
+                { "model": "alpha", "primary": false },
+                { "model": "gamma", "primary": false }
+            ]
+        }))
+        .send()
+        .await
+        .expect("second put startup models");
+    assert_eq!(response.status().as_u16(), 200);
+    let disk = StrixdConfig::load_or_default(&config_path).expect("disk config after second put");
+    let models: Vec<&str> = disk
+        .startup_models
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .collect();
+    assert_eq!(models, vec!["beta", "alpha", "gamma"]);
+
+    // Invalid name is validated before write: 400 and disk untouched.
+    let before = std::fs::read(&config_path).expect("read before");
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({ "models": [{ "model": "bad name", "primary": false }] }))
+        .send()
+        .await
+        .expect("invalid put");
+    assert_eq!(response.status().as_u16(), 400);
+    let error: Value = response.json().await.expect("error json");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(std::fs::read(&config_path).expect("read after"), before);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_models_put_without_config_path_is_503() {
+    let state = loopback_state(Vec::new(), Arc::new(UnavailableBackend), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({ "models": [] }))
+        .send()
+        .await
+        .expect("put");
+    assert_eq!(response.status().as_u16(), 503);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "config_not_configured");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn local_model_scan_pairs_companions_and_reports_incomplete_split() {
+    let root = TempRoot::new("local-scan");
+    let models = root.path.join("models");
+    std::fs::create_dir_all(models.join("qwen4")).expect("mkdir");
+    std::fs::write(models.join("qwen4/qwen4-00001-of-00002.gguf"), b"12345").expect("shard1");
+    std::fs::write(models.join("qwen4/qwen4-00002-of-00002.gguf"), b"67").expect("shard2");
+    std::fs::write(models.join("qwen4/partial-00001-of-00003.gguf"), b"x").expect("partial");
+    std::fs::write(models.join("qwen4/mmproj-qwen4-BF16.gguf"), b"mm").expect("mmproj");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir: models.clone(),
+            nvme_tier_dir: None,
+        },
+        ..StrixdConfig::default()
+    };
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("state")
+    .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/models/scan")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["scan_roots"][0]["exists"], true);
+    let entries = body["entries"].as_array().expect("entries");
+    let complete = entries
+        .iter()
+        .find(|entry| entry["name"] == "qwen4.gguf")
+        .expect("complete main entry");
+    assert_eq!(complete["actionable"], true);
+    assert_eq!(complete["shard_total"], 2);
+    assert_eq!(complete["shards_present"], 2);
+    let companions = complete["companions"].as_array().expect("companions");
+    assert_eq!(companions.len(), 1);
+    assert_eq!(companions[0]["role"], "mmproj");
+    let partial = entries
+        .iter()
+        .find(|entry| entry["name"] == "partial.gguf")
+        .expect("incomplete entry");
+    assert_eq!(partial["actionable"], false);
+    assert_eq!(
+        partial["reason"],
+        "incomplete split GGUF: 1 of 3 shards present"
+    );
+    assert!(!body.to_string().contains("Runtime Only"));
+    handle.abort();
+}
+
+/// Minimal backend exposing only fit/memory fixtures for MB-08 API tests.
+struct StatusBackend {
+    fit: strixd_runtime::FitAssessment,
+    memory: strixd_gateway::MemoryStatus,
+}
+
+impl strixd_gateway::SlotBackend for StatusBackend {
+    fn ensure_loaded(
+        &self,
+        _alias: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_gateway::UpstreamTarget, strixd_gateway::GatewayError>,
+                > + Send,
+        >,
+    > {
+        Box::pin(async {
+            Err(strixd_gateway::GatewayError::Backend(
+                "fixture backend".to_string(),
+            ))
+        })
+    }
+
+    fn touch(
+        &self,
+        _alias: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+
+    fn assess_fit(
+        &self,
+        recipe_id: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_runtime::FitAssessment, strixd_gateway::GatewayError>,
+                > + Send,
+        >,
+    > {
+        let recipe_id = recipe_id.to_string();
+        let fit = self.fit.clone();
+        Box::pin(async move {
+            if fit.recipe_id == recipe_id {
+                Ok(fit)
+            } else {
+                Err(strixd_gateway::GatewayError::Backend(
+                    "recipe not found".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn memory_status(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_gateway::MemoryStatus, strixd_gateway::GatewayError>,
+                > + Send,
+        >,
+    > {
+        let memory = self.memory;
+        Box::pin(async move { Ok(memory) })
+    }
+}
+
+fn status_backend() -> Arc<StatusBackend> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    Arc::new(StatusBackend {
+        fit: strixd_runtime::FitAssessment {
+            recipe_id: "test".to_string(),
+            verdict: strixd_runtime::FitVerdict::Unknown,
+            reason: "fixture fit".to_string(),
+            need_bytes: 100 * GIB,
+            free_bytes: None,
+            allocatable_bytes: 250 * GIB,
+            context_advisory: None,
+            memory_source: strixd_core::FootprintSource::default(),
+            measured_on: None,
+            context_assumption: None,
+            kv_mib_per_1k_tokens: 8,
+            demand_bytes: Some(75 * GIB),
+        },
+        memory: strixd_gateway::MemoryStatus {
+            configured_max_bytes: 128 * GIB,
+            configured_reserve_bytes: 8 * GIB,
+            configured_allocatable_bytes: 120 * GIB,
+            live_pool_bytes: Some(120 * GIB),
+            effective_allocatable_bytes: 120 * GIB,
+            estimated_used_bytes: 40 * GIB,
+            live_used_bytes: Some(28 * GIB),
+            live_total_bytes: Some(120 * GIB),
+            host_ram_gib: Some(128),
+            headroom_bytes: 0,
+            outstanding_promised_bytes: Some(12 * GIB),
+            host_guard: Some(strixd_core::host_guard::HostGuardStatus {
+                gpu_usable_free_bytes: Some(32 * GIB),
+                order9_free_bytes: Some(16 * GIB),
+                reserve_bytes: 4 * GIB,
+                buddy_margin_bytes: 512 * 1024 * 1024,
+                gpu_usable_after_reserve_bytes: Some(28 * GIB),
+                contiguous_after_margin_bytes: Some(16 * GIB - 512 * 1024 * 1024),
+                ok: Some(true),
+            }),
+        },
+    })
+}
+
+#[test]
+fn host_guard_constants_match_between_sysfs_and_core() {
+    assert_eq!(
+        strixd_sysfs::guard::DEFAULT_HOST_RESERVE_BYTES,
+        strixd_core::host_guard::DEFAULT_HOST_RESERVE_BYTES
+    );
+    assert_eq!(
+        strixd_sysfs::guard::DEFAULT_BUDDY_MARGIN_BYTES,
+        strixd_core::host_guard::DEFAULT_BUDDY_MARGIN_BYTES
+    );
+    assert_eq!(
+        strixd_sysfs::guard::ORDER9_BLOCK_BYTES,
+        strixd_core::host_guard::ORDER9_BLOCK_BYTES
+    );
+}
+
+#[tokio::test]
+async fn recipe_fit_sessions_query_returns_demand_mapped_session_fit() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let backend = status_backend();
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/recipes/test/fit")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["demand_bytes"], json!(75 * GIB));
+    assert!(
+        body.get("session_fit").is_none(),
+        "no sessions query: {body}"
+    );
+
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/recipes/test/fit?sessions=4"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    let fit = &body["session_fit"];
+    assert_eq!(fit["kind"], "shared", "fit: {fit}");
+    assert_eq!(fit["full_sessions"], 2);
+    assert_eq!(fit["cap_bytes"], json!(100 * GIB));
+    assert_eq!(fit["sessions"], 4);
+    assert_eq!(fit["session_bytes"], json!(100 * GIB));
+    assert_eq!(fit["demand_bytes"], json!(75 * GIB));
+    assert_eq!(fit["capacity_bytes"], json!(250 * GIB));
+
+    // Zero-session edge returns fits/full_sessions 0/cap 0 as coded.
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/recipes/test/fit?sessions=0"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["session_fit"]["kind"], "fits");
+    assert_eq!(body["session_fit"]["full_sessions"], 0);
+    assert_eq!(body["session_fit"]["cap_bytes"], 0);
+
+    let response = client
+        .get(format!("{base}/api/v1/recipes/test/fit?sessions=abc"))
+        .send()
+        .await
+        .expect("invalid sessions request");
+    assert_eq!(response.status().as_u16(), 400);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn memory_endpoint_serializes_host_guard_and_promised_vs_mapped() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let backend = status_backend();
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/memory")).await;
+    assert_eq!(status, 200, "body: {body}");
+    // PB-02 fields remain present (additive serialization).
+    assert_eq!(body["configured_max_bytes"], json!(128 * GIB));
+    assert_eq!(body["estimated_used_bytes"], json!(40 * GIB));
+    assert_eq!(body["live_used_bytes"], json!(28 * GIB));
+    assert_eq!(body["outstanding_promised_bytes"], json!(12 * GIB));
+    let guard = &body["host_guard"];
+    assert_eq!(guard["gpu_usable_free_bytes"], json!(32 * GIB));
+    assert_eq!(guard["order9_free_bytes"], json!(16 * GIB));
+    assert_eq!(guard["reserve_bytes"], json!(4 * GIB));
+    assert_eq!(guard["buddy_margin_bytes"], json!(512 * 1024 * 1024));
+    assert_eq!(guard["ok"], true);
     handle.abort();
 }

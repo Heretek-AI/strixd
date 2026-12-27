@@ -179,7 +179,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Get,
         class: RouteClass::Inference,
-        patterns: &["/v1/models"],
+        patterns: &["/v1/models", "/v1/slots", "/props", "/slots"],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -191,6 +191,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/v1/rerank",
             "/v2/rerank",
             "/v1/messages",
+            "/v1/messages/count_tokens",
         ],
     },
     RouteRun {
@@ -199,12 +200,17 @@ static ROUTE_RUNS: &[RouteRun] = &[
         patterns: &[
             "/api/v1/health",
             "/api/v1/doctor",
+            "/metrics",
             "/api/v1/telemetry/stream",
             "/api/v1/slots",
             "/api/v1/slots/{id}/logs",
             "/api/v1/recipes",
             "/api/v1/recipes/{id}/fit",
             "/api/v1/memory",
+            "/api/v1/connect",
+            "/api/v1/settings/status",
+            "/api/v1/startup-models",
+            "/api/v1/models/scan",
             "/api/v1/keys",
             "/api/v1/events",
             "/api/v1/runners",
@@ -225,6 +231,8 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/tunes",
             "/api/v1/tunes/{id}",
             "/api/v1/lineups/export",
+            "/api/v1/tool-defaults",
+            "/mcp/admin",
         ],
     },
     // S-28: config preview is compute-only (no mutation), so
@@ -237,7 +245,11 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Post,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/slots/{id}/pin"],
+        patterns: &[
+            "/api/v1/slots/{id}/pin",
+            "/api/v1/tool-defaults",
+            "/mcp/admin",
+        ],
     },
     RouteRun {
         method: MethodTag::Delete,
@@ -259,7 +271,13 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Put,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}", "/api/v1/config", "/api/v1/tunes/{id}"],
+        patterns: &[
+            "/api/v1/chats/{id}",
+            "/api/v1/config",
+            "/api/v1/tunes/{id}",
+            "/api/v1/tool-defaults",
+            "/api/v1/startup-models",
+        ],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -269,7 +287,11 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Delete,
         class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}", "/api/v1/keys/{id}"],
+        patterns: &[
+            "/api/v1/chats/{id}",
+            "/api/v1/keys/{id}",
+            "/api/v1/tool-defaults",
+        ],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -577,6 +599,16 @@ mod tests {
             classify(&Method::POST, "/v1/messages"),
             RouteClass::Inference
         );
+        assert_eq!(
+            classify(&Method::POST, "/v1/messages/count_tokens"),
+            RouteClass::Inference
+        );
+        // MB-05 observability compatibility surfaces: inference
+        // metadata probes are Inference; /metrics is admin-only.
+        assert_eq!(classify(&Method::GET, "/props"), RouteClass::Inference);
+        assert_eq!(classify(&Method::GET, "/slots"), RouteClass::Inference);
+        assert_eq!(classify(&Method::GET, "/v1/slots"), RouteClass::Inference);
+        assert_eq!(classify(&Method::GET, "/metrics"), RouteClass::Management);
     }
 
     #[test]

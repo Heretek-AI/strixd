@@ -85,13 +85,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
+use strixd_core::host_guard::{
+    HostGuardAssessment, HostGuardPolicy, HostGuardSnapshot, HostGuardStatus,
+};
 use strixd_core::{
     ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotBreakerState,
-    SlotState, SlotTombstone, Tune, assess_context_envelope,
+    SlotState, SlotTombstone, Tune, assess_context_envelope, effective_kv_mib_per_1k, kv_bytes_for,
 };
 use tracing::{info, warn};
 
-use crate::adapters::{EngineAdapter, LaunchRequest};
+use crate::adapters::{EngineAdapter, LaunchComponents, LaunchRequest};
 use crate::error::RuntimeError;
 use crate::supervisor::{SlotLaunch, SlotSupervisor};
 
@@ -159,6 +162,7 @@ struct LaunchSpec {
     recipe: Recipe,
     tune: Tune,
     model_path: PathBuf,
+    components: LaunchComponents,
     host: String,
     port: u16,
     mode: ExecutionMode,
@@ -178,6 +182,7 @@ fn make_launch_spec(
     recipe: &Recipe,
     tune: &Tune,
     model_path: &std::path::Path,
+    components: LaunchComponents,
     host: &str,
     port: u16,
     mode: ExecutionMode,
@@ -191,6 +196,7 @@ fn make_launch_spec(
         recipe: recipe.clone(),
         tune: tune.clone(),
         model_path: model_path.to_path_buf(),
+        components,
         host: host.to_string(),
         port,
         mode,
@@ -290,6 +296,14 @@ struct ManagedSlot {
     /// rollback can be respawned without overcommitting the budget
     /// (S-27 review). Released when the replacement settles.
     held_reserve_bytes: u64,
+    /// LRU victims evicted for this pending load (MB-06 transactional
+    /// hot-load): restored on post-spawn failure so a failed load never
+    /// leaves previously working Slots evicted.
+    evicted_victims: Vec<LaunchSpec>,
+    /// True when this record was spawned by the rollback/victim-restore
+    /// path (no gateway waiter owns its startup completion), so the
+    /// gateway persists the replacement PID/row when it becomes Running.
+    restored: bool,
 }
 
 /// Commands understood by a starter-owned Slot thread.
@@ -525,6 +539,13 @@ pub struct LiveFootprint {
 /// the assessor reports `Unknown`, never `Fits`.
 pub type LiveProbe = Arc<dyn Fn() -> Option<LiveFootprint> + Send + Sync>;
 
+/// Injected live host-guard probe (MB-08): called on each admission,
+/// fit assessment and memory-status evaluation so thresholds track
+/// the host's current `MemFree - CmaFree` and order-9 buddy blocks
+/// after other Slots load or free memory. Returning a snapshot with
+/// unknown counters keeps the guard inert (unknown never refuses).
+pub type HostGuardProbe = Arc<dyn Fn() -> HostGuardSnapshot + Send + Sync>;
+
 /// Advisory fit verdict for one `Recipe` (S-32 picker surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FitVerdict {
@@ -565,6 +586,21 @@ pub struct FitAssessment {
     /// `None` when no assumption is declared (the doctor/load
     /// warn paths carry the missing-assumption warning).
     pub context_advisory: Option<ContextEnvelope>,
+    /// Provenance of the recipe's `estimated_ram_gib` (PB-02/MB-06):
+    /// lets the UI distinguish measured footprints from estimates.
+    pub memory_source: strixd_core::FootprintSource,
+    /// ISO date the footprint was measured at, when declared.
+    pub measured_on: Option<String>,
+    /// Demand-mapped KV bytes derived from the declared
+    /// `context_assumption` at the effective KV rate (recipe override
+    /// else the coarse fallback), clamped to `need_bytes`; `None`
+    /// without an assumption. Feeds `FitSessions` session accounting.
+    pub demand_bytes: Option<u64>,
+    /// Declared `memory.context_assumption` used for the KV budget.
+    pub context_assumption: Option<u64>,
+    /// Effective KV-cache rate (MiB per 1K tokens) used by the fit
+    /// math: recipe override else the labelled fallback.
+    pub kv_mib_per_1k_tokens: u64,
 }
 
 /// Result of [`SlotScheduler::schedule_pending_unload`].
@@ -616,6 +652,16 @@ pub struct SlotScheduler {
     /// reconciliation (estimate-only admission, assessor
     /// reports `Unknown`).
     live_probe: Option<LiveProbe>,
+    /// Host memory guard snapshot (MB-08): `MemFree - CmaFree` and
+    /// order-9 buddy blocks injected by the gateway from
+    /// `strixd_sysfs::HostMemory`. `None` keeps estimate-only
+    /// admission (unknown counters never refuse).
+    host_guard: Option<HostGuardSnapshot>,
+    /// Optional live probe (MB-08): when set, read on every guard
+    /// evaluation instead of the static boot snapshot above.
+    host_guard_probe: Option<HostGuardProbe>,
+    /// Guard thresholds (default 4 GiB reserve, 512 MiB block margin).
+    host_guard_policy: HostGuardPolicy,
     /// Crash-loop breaker state per slot id (S-03), in-memory only.
     /// Keyed by the same stable slot id `ensure_loaded` receives
     /// (the gateway derives it injectively from the route alias),
@@ -650,6 +696,20 @@ pub struct SlotScheduler {
     health_client: reqwest::Client,
     /// Watchdog probe timeout (S-05); sanitized nonzero.
     probe_timeout: Duration,
+    /// Evicted LRU victims that could not be restored immediately
+    /// after a retained-child load failure because the retained
+    /// child still occupies the budget (MB-06 transactional load).
+    /// Retried whenever capacity frees (slot removals/prunes) so
+    /// victims are never silently lost while their slot ids remain
+    /// unreclaimed.
+    deferred_evicted_victims: Vec<LaunchSpec>,
+    /// Shutdown latch (MB-06 review): set before draining/stopping
+    /// slots so victim restoration/rollback never spawns a new Engine
+    /// after shutdown captured its slot snapshot.
+    shutting_down: bool,
+    /// Successful restored/rollback starts not owned by a gateway
+    /// waiter, drained by the gateway worker to persist fresh rows.
+    restored_completions: Vec<Slot>,
     /// Optional completion wake (S-29): the detached starter
     /// thread best-effort `try_send`s on this channel after
     /// parking its outcome, so a caller looping on commands (the
@@ -658,6 +718,19 @@ pub struct SlotScheduler {
     /// closed channel drops the wake (reconcile on later entry
     /// points still applies the buffered outcome).
     completion_wake: Option<tokio::sync::mpsc::Sender<()>>,
+    /// Resolved optional recipe component paths keyed by recipe id
+    /// (drafter/vision/overlays). Populated by boot catalog wiring;
+    /// empty means launches have no resolved components.
+    component_paths: HashMap<String, LaunchComponents>,
+}
+
+/// Demand-mapped KV bytes for `FitSessions`: the declared
+/// `context_assumption` at the effective KV rate for the recipe,
+/// clamped to the slot estimate. `None` without a context assumption.
+fn recipe_demand_bytes(recipe: &Recipe, need: u64) -> Option<u64> {
+    recipe.memory.context_assumption.map(|assumption| {
+        kv_bytes_for(assumption, effective_kv_mib_per_1k(&recipe.memory, 0)).min(need)
+    })
 }
 
 impl SlotScheduler {
@@ -705,6 +778,9 @@ impl SlotScheduler {
             headroom_bytes: 0,
             idle_ttl: Duration::ZERO,
             live_probe: None,
+            host_guard: None,
+            host_guard_probe: None,
+            host_guard_policy: HostGuardPolicy::default(),
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
@@ -717,8 +793,19 @@ impl SlotScheduler {
                 .build()
                 .expect("watchdog health client build (bounded timeouts are required)"),
             probe_timeout: WATCHDOG_PROBE_TIMEOUT,
+            deferred_evicted_victims: Vec::new(),
+            shutting_down: false,
+            restored_completions: Vec::new(),
             completion_wake: None,
+            component_paths: HashMap::new(),
         }
+    }
+
+    /// Installs resolved optional `Recipe` component paths keyed by
+    /// recipe id (boot catalog wiring). Components are attached to
+    /// every `LaunchRequest` built for that recipe.
+    pub fn set_component_paths(&mut self, component_paths: HashMap<String, LaunchComponents>) {
+        self.component_paths = component_paths;
     }
 
     /// Registers a best-effort wake fired by detached starter
@@ -729,6 +816,20 @@ impl SlotScheduler {
     /// need it.
     pub fn set_completion_wake(&mut self, wake: tokio::sync::mpsc::Sender<()>) {
         self.completion_wake = Some(wake);
+    }
+
+    /// Latches shutdown before the gateway drains/stops slots: victim
+    /// restoration and rollback spawns become no-ops so no new Engine
+    /// can start after the shutdown snapshot.
+    pub fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+    }
+
+    /// Drains completed restored/rollback slots so the gateway can
+    /// persist their fresh PID/state rows.
+    #[must_use]
+    pub fn take_restored_completions(&mut self) -> Vec<Slot> {
+        std::mem::take(&mut self.restored_completions)
     }
 
     /// Estimated unified-RAM bytes a `Recipe` with `ram_gib` needs.
@@ -829,6 +930,67 @@ impl SlotScheduler {
         self.live_probe.as_ref().and_then(|probe| probe())
     }
 
+    /// Builder: injects host memory guard counters (MB-08). A
+    /// snapshot with unknown counters never refuses; a measured
+    /// shortfall refuses admission with
+    /// [`RuntimeError::HostMemoryGuard`].
+    #[must_use]
+    pub fn with_host_guard(mut self, snapshot: Option<HostGuardSnapshot>) -> Self {
+        self.host_guard = snapshot;
+        self
+    }
+
+    /// Builder: injects a live host-guard probe (MB-08). When set,
+    /// it is read on every admission, fit and status evaluation
+    /// instead of the static snapshot from [`Self::with_host_guard`]
+    /// (the snapshot then only serves tests/callers without a probe).
+    #[must_use]
+    pub fn with_host_guard_probe(mut self, probe: Option<HostGuardProbe>) -> Self {
+        self.host_guard_probe = probe;
+        self
+    }
+
+    /// Builder: overrides host guard thresholds (default 4 GiB
+    /// reserve and 512 MiB contiguous-block margin).
+    #[must_use]
+    pub fn with_host_guard_policy(mut self, policy: HostGuardPolicy) -> Self {
+        self.host_guard_policy = policy;
+        self
+    }
+
+    /// Configured host guard thresholds.
+    #[must_use]
+    pub const fn host_guard_policy(&self) -> HostGuardPolicy {
+        self.host_guard_policy
+    }
+
+    /// Current host guard counters: the live probe's reading when
+    /// one was injected, else the static snapshot. Re-read every
+    /// call so admission follows host memory after loads/unloads.
+    #[must_use]
+    pub fn host_guard_snapshot(&self) -> Option<HostGuardSnapshot> {
+        match &self.host_guard_probe {
+            Some(probe) => Some(probe()),
+            None => self.host_guard,
+        }
+    }
+
+    /// Evaluate the host guard for a prospective load; `None` when
+    /// no snapshot or probe was injected.
+    #[must_use]
+    pub fn assess_host_guard(&self, request_bytes: u64) -> Option<HostGuardAssessment> {
+        self.host_guard_snapshot()
+            .map(|snapshot| snapshot.assess(self.host_guard_policy, request_bytes))
+    }
+
+    /// Idle host guard status for status DTOs; `None` when no
+    /// snapshot or probe was injected.
+    #[must_use]
+    pub fn host_guard_status(&self) -> Option<HostGuardStatus> {
+        self.host_guard_snapshot()
+            .map(|snapshot| snapshot.status(self.host_guard_policy))
+    }
+
     /// Configured admission headroom in bytes (S-19); default 0.
     #[must_use]
     pub const fn headroom_bytes(&self) -> u64 {
@@ -900,17 +1062,7 @@ impl SlotScheduler {
         let allocatable = self.allocatable();
         let need = match Self::estimated_bytes(recipe.memory.estimated_ram_gib) {
             Ok(need) => need,
-            Err(error) => {
-                return FitAssessment {
-                    recipe_id: recipe.id.clone(),
-                    verdict: FitVerdict::Unknown,
-                    reason: format!("invalid recipe estimate: {error}"),
-                    need_bytes: 0,
-                    free_bytes: None,
-                    allocatable_bytes: allocatable,
-                    context_advisory: None,
-                };
-            }
+            Err(error) => return Self::invalid_estimate_fit(recipe, &error, allocatable),
         };
         // Assumption-declared context only (not tune context):
         // the load path warns on the full tune context via
@@ -919,6 +1071,8 @@ impl SlotScheduler {
         let context_advisory = recipe.memory.context_assumption.map(|assumption| {
             assess_context_envelope(&recipe.memory, assumption, allocatable, need, 0)
         });
+        let kv_rate = effective_kv_mib_per_1k(&recipe.memory, 0);
+        let demand_bytes = recipe_demand_bytes(recipe, need);
         let base = |verdict: FitVerdict, reason: String, free_bytes: Option<u64>| FitAssessment {
             recipe_id: recipe.id.clone(),
             verdict,
@@ -927,6 +1081,11 @@ impl SlotScheduler {
             free_bytes,
             allocatable_bytes: allocatable,
             context_advisory: context_advisory.clone(),
+            memory_source: recipe.memory.source,
+            measured_on: recipe.memory.measured_on.clone(),
+            context_assumption: recipe.memory.context_assumption,
+            kv_mib_per_1k_tokens: kv_rate,
+            demand_bytes,
         };
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
@@ -939,6 +1098,12 @@ impl SlotScheduler {
                 ),
                 None,
             );
+        }
+        let guard_request = need.saturating_add(self.headroom_bytes);
+        if let Some(assessment) = self.assess_host_guard(guard_request)
+            && assessment.refuses()
+        {
+            return base(FitVerdict::Exceeds, assessment.reason(), None);
         }
         let Some(fp) = self.live_footprint().filter(|fp| fp.total_bytes > 0) else {
             return base(
@@ -985,6 +1150,27 @@ impl SlotScheduler {
                 ),
                 Some(free),
             )
+        }
+    }
+
+    fn invalid_estimate_fit(
+        recipe: &Recipe,
+        error: &RuntimeError,
+        allocatable: u64,
+    ) -> FitAssessment {
+        FitAssessment {
+            recipe_id: recipe.id.clone(),
+            verdict: FitVerdict::Unknown,
+            reason: format!("invalid recipe estimate: {error}"),
+            need_bytes: 0,
+            free_bytes: None,
+            allocatable_bytes: allocatable,
+            context_advisory: None,
+            memory_source: recipe.memory.source,
+            measured_on: recipe.memory.measured_on.clone(),
+            context_assumption: recipe.memory.context_assumption,
+            kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
+            demand_bytes: None,
         }
     }
 
@@ -1277,7 +1463,7 @@ impl SlotScheduler {
     /// and eviction-stop `TerminationUnconfirmed`. Spawn/health
     /// failures are NOT returned here — they arrive via
     /// [`Self::poll_pending_outcome`].
-    #[allow(clippy::too_many_arguments)] // Flat launch parameters mandated by the M6 API.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Flat launch parameters mandated by the M6 API.
     pub async fn begin_load(
         &mut self,
         slot_id: &str,
@@ -1375,11 +1561,17 @@ impl SlotScheduler {
         } else {
             0
         };
+        let components = self
+            .component_paths
+            .get(&recipe.id)
+            .cloned()
+            .unwrap_or_default();
         let launch_spec = make_launch_spec(
             slot_id,
             recipe,
             tune,
             &model_path,
+            components.clone(),
             &host,
             port,
             mode,
@@ -1392,19 +1584,29 @@ impl SlotScheduler {
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
         let (health_url, readiness_url, command, mut provisional) = self.build_validated_launch(
-            slot_id, recipe, tune, model_path, host, port, mode, image, new_need, now_ms,
+            slot_id,
+            recipe,
+            tune,
+            model_path,
+            &components,
+            host,
+            port,
+            mode,
+            image,
+            new_need,
+            now_ms,
         )?;
         if replacing {
             provisional.pinned = old_pinned;
         }
 
-        if replacing {
-            self.evict_and_stop_replaced(&evaluation, slot_id).await?;
+        let evicted_victims = if replacing {
+            self.evict_and_stop_replaced(&evaluation, slot_id).await?
         } else {
-            self.evict_until_fits(&evaluation).await?;
-        }
+            self.evict_until_fits(&evaluation).await?
+        };
 
-        self.register_and_spawn_pending(
+        let index = self.register_and_spawn_pending(
             provisional,
             tune.clone(),
             command,
@@ -1420,6 +1622,7 @@ impl SlotScheduler {
             held_reserve_bytes,
             load_baseline,
         );
+        self.slots[index].evicted_victims = evicted_victims;
         Ok(BeginLoad::Pending)
     }
 
@@ -1517,6 +1720,20 @@ impl SlotScheduler {
         }
         let raw_need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
         let reserved_need = raw_need.max(min_need);
+        let guard_request = reserved_need.saturating_add(self.headroom_bytes);
+        if let Some(assessment) = self.assess_host_guard(guard_request)
+            && assessment.refuses()
+        {
+            return Err(RuntimeError::HostMemoryGuard {
+                recipe_id: recipe.id.clone(),
+                detail: assessment.reason(),
+                needed_bytes: guard_request,
+                gpu_usable_free_bytes: assessment.gpu_usable_free_bytes,
+                reserve_bytes: assessment.reserve_bytes,
+                order9_free_bytes: assessment.order9_free_bytes,
+                buddy_margin_bytes: assessment.buddy_margin_bytes,
+            });
+        }
         Ok(self.admission_snapshot_excluding(
             raw_need,
             reserved_need,
@@ -1651,6 +1868,7 @@ impl SlotScheduler {
         recipe: &Recipe,
         tune: &Tune,
         model_path: PathBuf,
+        components: &LaunchComponents,
         host: String,
         port: u16,
         mode: ExecutionMode,
@@ -1667,6 +1885,7 @@ impl SlotScheduler {
         request.mode = mode;
         request.container_image = image;
         request.slot_name = sanitize_slot_name(slot_id);
+        request.components = components.clone();
         let command = adapter.build_command(&request)?;
         let provisional = Slot {
             id: slot_id.to_string(),
@@ -1691,26 +1910,29 @@ impl SlotScheduler {
 
     /// Evicts LRU victims (confirming exit before each removal)
     /// until the evaluation's effective need fits the allocatable
-    /// budget. Victim choice comes from the same ordered candidate
-    /// list the admission evaluation built (via
-    /// `lru_victim_index` → `evictable_candidates`), so the
-    /// evicted sequence is the planned prefix, in order.
+    /// budget, returning the evicted victims' launch specs so a failed
+    /// new load can restore them. Victim choice comes from the same
+    /// ordered candidate list the admission evaluation built (via
+    /// `lru_victim_index` → `evictable_candidates`), so the evicted
+    /// sequence is the planned prefix, in order.
     async fn evict_until_fits(
         &mut self,
         evaluation: &AdmissionEvaluation,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Vec<LaunchSpec>, RuntimeError> {
         self.evict_until_fits_excluding(evaluation, None).await
     }
 
     /// [`Self::evict_until_fits`] excluding one slot id from the
     /// accounting and victim candidates (S-27 replacement: evict
     /// victims before stopping the old slot; a victim failure leaves
-    /// the old process running).
+    /// the old process running). Victims evicted before a failure are
+    /// respawned before returning the error.
     async fn evict_until_fits_excluding(
         &mut self,
         evaluation: &AdmissionEvaluation,
         exclude_slot_id: Option<&str>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Vec<LaunchSpec>, RuntimeError> {
+        let mut evicted: Vec<LaunchSpec> = Vec::new();
         while evaluation.effective_need_bytes
             > evaluation
                 .allocatable_bytes
@@ -1721,8 +1943,8 @@ impl SlotScheduler {
                 // preflight evaluation passed over the same map):
                 // re-evidence the refusal over the current map
                 // through the shared snapshot instead of a stale
-                // pre-eviction one.
-                return Err(self
+                // pre-eviction one. Restore anything evicted so far.
+                let error = self
                     .admission_snapshot_excluding(
                         evaluation.need_bytes,
                         evaluation
@@ -1731,44 +1953,122 @@ impl SlotScheduler {
                         evaluation.allocatable_bytes,
                         exclude_slot_id,
                     )
-                    .budget_exceeded());
+                    .budget_exceeded();
+                self.restore_evicted_victims(evicted);
+                return Err(error);
             };
+            let victim_spec = self.victim_launch_spec(index);
             // Confirm exit BEFORE removal: stop() errors with
             // TerminationUnconfirmed while retaining the child, and
-            // the `?` propagates with the victim (and its memory
-            // reservation) still tracked here for retry via unload().
-            self.stop_managed(index).await?;
+            // any earlier victims are restored before returning.
+            if let Err(error) = self.stop_managed(index).await {
+                self.restore_evicted_victims(evicted);
+                return Err(error);
+            }
             // Capacity eviction is a deliberate stop, not a death
             // (S-05): no tombstone. (A victim discovered dead by
             // the entry-point prune is tombstoned there instead.)
             self.slots.remove(index);
+            evicted.push(victim_spec);
         }
-        Ok(())
+        Ok(evicted)
     }
 
     /// Victim evictions run first (with the old slot excluded from
     /// accounting): a victim `TerminationUnconfirmed` then leaves the
     /// old process running. Only after eviction succeeds is the old
-    /// slot stopped and removed (S-27 replacement ordering).
+    /// slot stopped and removed (S-27 replacement ordering). Returns
+    /// the evicted victims for transactional restoration on failure.
     async fn evict_and_stop_replaced(
         &mut self,
         evaluation: &AdmissionEvaluation,
         slot_id: &str,
-    ) -> Result<(), RuntimeError> {
-        self.evict_until_fits_excluding(evaluation, Some(slot_id))
+    ) -> Result<Vec<LaunchSpec>, RuntimeError> {
+        let evicted = self
+            .evict_until_fits_excluding(evaluation, Some(slot_id))
             .await?;
-        let index = self
+        let Some(index) = self
             .slots
             .iter()
             .position(|managed| managed.slot.id == slot_id)
-            .ok_or_else(|| {
-                RuntimeError::InvalidLaunch(format!(
-                    "slot {slot_id} disappeared during replacement"
-                ))
-            })?;
-        self.stop_managed(index).await?;
-        self.slots.remove(index);
-        Ok(())
+        else {
+            self.restore_evicted_victims(evicted);
+            return Err(RuntimeError::InvalidLaunch(format!(
+                "slot {slot_id} disappeared during replacement"
+            )));
+        };
+        if let Err(error) = self.stop_managed(index).await {
+            self.restore_evicted_victims(evicted);
+            return Err(error);
+        }
+        let removed = self.slots.remove(index);
+        if !removed.evicted_victims.is_empty() {
+            self.deferred_evicted_victims
+                .extend(removed.evicted_victims);
+        }
+        Ok(evicted)
+    }
+
+    /// Captures a victim's launch spec before eviction (pin state kept
+    /// with the slot, not the original launch snapshot).
+    fn victim_launch_spec(&self, index: usize) -> LaunchSpec {
+        let mut spec = self.slots[index].launch.clone();
+        spec.pinned = self.slots[index].slot.pinned;
+        spec
+    }
+
+    /// Transactional restore of evicted victims after a failed,
+    /// refused, cancelled or unloaded load: victims are queued and
+    /// restored in order while capacity allows and their slot id is
+    /// still unreclaimed; otherwise they remain deferred for retry.
+    fn restore_evicted_victims(&mut self, victims: Vec<LaunchSpec>) {
+        if self.shutting_down {
+            return;
+        }
+        self.deferred_evicted_victims.extend(victims);
+        self.try_restore_deferred_victims();
+    }
+
+    /// Retries victims deferred by a retained-child failure once
+    /// capacity frees. Restores only victims that fit the current
+    /// allocatable budget and whose slot id has not been reclaimed by
+    /// a newer load; non-fitting victims stay queued.
+    fn try_restore_deferred_victims(&mut self) {
+        if self.shutting_down || self.deferred_evicted_victims.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred_evicted_victims);
+        let mut remaining = Vec::new();
+        for victim in pending {
+            if self
+                .slots
+                .iter()
+                .any(|managed| managed.slot.id == victim.slot_id)
+            {
+                warn!(
+                    slot_id = %victim.slot_id,
+                    "dropping deferred evicted victim: slot id has been reclaimed by a newer load"
+                );
+                continue;
+            }
+            let Ok(need) = Self::estimated_bytes(victim.recipe.memory.estimated_ram_gib) else {
+                warn!(
+                    slot_id = %victim.slot_id,
+                    "dropping deferred evicted victim: launch estimate failed"
+                );
+                continue;
+            };
+            if self
+                .used_bytes_unpruned_excluding(None)
+                .saturating_add(need)
+                <= self.allocatable()
+            {
+                self.spawn_launch(victim, None);
+            } else {
+                remaining.push(victim);
+            }
+        }
+        self.deferred_evicted_victims.extend(remaining);
     }
 
     /// Registers the Pending reservation and spawns the detached
@@ -1839,6 +2139,8 @@ impl SlotScheduler {
             rollback,
             rejected_tune,
             held_reserve_bytes,
+            evicted_victims: Vec::new(),
+            restored: false,
         });
         // Detached starter owns the real supervisor on a dedicated
         // current-thread runtime thread (the supervisor is `!Send`:
@@ -1987,6 +2289,7 @@ impl SlotScheduler {
         if let Some(spec) = rollback.as_mut() {
             spec.pinned = current_pinned;
         }
+        let evicted_victims = std::mem::take(&mut self.slots[index].evicted_victims);
         self.slots[index].held_reserve_bytes = 0;
         match outcome.result {
             Ok(()) => {
@@ -2018,6 +2321,11 @@ impl SlotScheduler {
                 slot.pinned = self.slots[index].slot.pinned;
                 self.slots[index].slot = slot.clone();
                 self.slots[index].supervisor = None;
+                if self.slots[index].restored {
+                    self.slots[index].restored = false;
+                    self.restored_completions.push(slot.clone());
+                }
+                self.try_restore_deferred_victims();
                 Ok(slot)
             }
             Err(error) => {
@@ -2051,14 +2359,21 @@ impl SlotScheduler {
                     self.slots[index].supervisor = None;
                     // Keep the rollback spec for a later manual unload;
                     // a retained child still holds the port, so an
-                    // immediate rollback respawn is not safe.
+                    // immediate rollback respawn is not safe. Restore
+                    // evicted victims when their memory fits alongside
+                    // the retained child; otherwise defer them until a
+                    // later removal/prune frees capacity (never silently
+                    // pretend restored).
                     self.slots[index].rollback = rollback;
+                    self.restore_evicted_victims(evicted_victims);
                 } else {
                     self.slots[index].control = None;
                     self.slots.remove(index);
                     if let Some(old_launch) = rollback {
                         self.spawn_rollback(old_launch, failed_tune);
                     }
+                    self.restore_evicted_victims(evicted_victims);
+                    self.try_restore_deferred_victims();
                 }
                 Err(error)
             }
@@ -2081,11 +2396,14 @@ impl SlotScheduler {
             self.slots[index].started_at_ms,
             self.slots[index].started_instant,
         );
+        let evicted_victims = std::mem::take(&mut self.slots[index].evicted_victims);
         self.record_crash_loop_failure(&failed_slot_id, failure_ms);
         self.slots.remove(index);
         if let Some(old_launch) = rollback {
             self.spawn_rollback(old_launch, failed_tune);
         }
+        self.restore_evicted_victims(evicted_victims);
+        self.try_restore_deferred_victims();
         RuntimeError::InvalidLaunch("slot start task terminated without outcome".to_string())
     }
 
@@ -2094,6 +2412,20 @@ impl SlotScheduler {
     /// replacement tune so repeat requests reuse it instead of
     /// immediately reapplying the failing tune (S-27 rollback).
     fn spawn_rollback(&mut self, old: LaunchSpec, failed_tune: Tune) {
+        self.spawn_launch(old, Some(failed_tune));
+    }
+
+    /// Shared rollback/eviction-restore launcher: rebuilds the launch
+    /// from its previous spec and registers a pending slot (no budget
+    /// gate — the caller already holds/restores existing reservations).
+    fn spawn_launch(&mut self, old: LaunchSpec, rejected_tune: Option<Tune>) {
+        if self.shutting_down {
+            warn!(
+                slot_id = %old.slot_id,
+                "shutdown latched; suppressing rollback/victim respawn"
+            );
+            return;
+        }
         let slot_id = old.slot_id.clone();
         let need = match Self::estimated_bytes(old.recipe.memory.estimated_ram_gib) {
             Ok(need) => need,
@@ -2113,6 +2445,7 @@ impl SlotScheduler {
             &old.recipe,
             &old.tune,
             old.model_path.clone(),
+            &old.components,
             old.host.clone(),
             old.port,
             old.mode,
@@ -2127,7 +2460,7 @@ impl SlotScheduler {
                 let engine = old.recipe.engine;
                 let health_timeout = old.health_timeout;
                 let health_interval = old.health_interval;
-                self.register_and_spawn_pending(
+                let index = self.register_and_spawn_pending(
                     provisional,
                     tune,
                     command,
@@ -2139,10 +2472,11 @@ impl SlotScheduler {
                     engine,
                     old,
                     None,
-                    Some(failed_tune),
+                    rejected_tune,
                     0,
                     load_baseline,
                 );
+                self.slots[index].restored = true;
             }
             Err(error) => warn!(
                 slot_id = %slot_id,
@@ -2248,9 +2582,12 @@ impl SlotScheduler {
             match ack {
                 Some(Ok(true)) => {
                     let removed = self.slots.remove(index);
-                    let slot_id = removed.slot.id;
+                    let slot_id = removed.slot.id.clone();
                     self.crash_loops.remove(&slot_id);
                     self.flap_counts.remove(&slot_id);
+                    // Pending load was cancelled before it could settle;
+                    // restore any LRU victims it had evicted.
+                    self.restore_evicted_victims(removed.evicted_victims);
                     events.push(PendingUnloadEvent::Confirmed { slot_id });
                 }
                 Some(Ok(false)) => {
@@ -2282,9 +2619,10 @@ impl SlotScheduler {
                             // Starter gone without an outcome: no child
                             // handle survived.
                             let removed = self.slots.remove(index);
-                            let slot_id = removed.slot.id;
+                            let slot_id = removed.slot.id.clone();
                             self.crash_loops.remove(&slot_id);
                             self.flap_counts.remove(&slot_id);
+                            self.restore_evicted_victims(removed.evicted_victims);
                             events.push(PendingUnloadEvent::Confirmed { slot_id });
                             continue;
                         }
@@ -2299,9 +2637,10 @@ impl SlotScheduler {
                                 // Synthetic ownerless record: nothing to
                                 // terminate.
                                 let removed = self.slots.remove(index);
-                                let slot_id = removed.slot.id;
+                                let slot_id = removed.slot.id.clone();
                                 self.crash_loops.remove(&slot_id);
                                 self.flap_counts.remove(&slot_id);
+                                self.restore_evicted_victims(removed.evicted_victims);
                                 events.push(PendingUnloadEvent::Confirmed { slot_id });
                                 continue;
                             }
@@ -2323,11 +2662,13 @@ impl SlotScheduler {
                         // Confirmed-cleanup failure: the starter already
                         // stopped/reaped its child. Drop the reservation
                         // without a rollback respawn (the converged lineup
-                        // no longer wants this binding).
+                        // no longer wants this binding), but restore the
+                        // LRU victims the cancelled load evicted.
                         let removed = self.slots.remove(index);
-                        let slot_id = removed.slot.id;
+                        let slot_id = removed.slot.id.clone();
                         self.crash_loops.remove(&slot_id);
                         self.flap_counts.remove(&slot_id);
+                        self.restore_evicted_victims(removed.evicted_victims);
                         events.push(PendingUnloadEvent::Confirmed { slot_id });
                     } else {
                         // Starter exited without acking Stop while its
@@ -2349,6 +2690,7 @@ impl SlotScheduler {
                 }
             }
         }
+        self.try_restore_deferred_victims();
         events
     }
 
@@ -2774,7 +3116,7 @@ impl SlotScheduler {
             });
         }
         self.stop_managed(index).await?;
-        self.slots.remove(index);
+        let removed = self.slots.remove(index);
         // Confirmed stop: clear the breaker (S-03). A failed stop
         // propagates above and keeps both record and breaker.
         // Explicit unload of a live `Slot` is an operator action,
@@ -2786,6 +3128,11 @@ impl SlotScheduler {
         // and this stop is the deliberate cause of exit.)
         self.crash_loops.remove(slot_id);
         self.flap_counts.remove(slot_id);
+        // Unload can cancel a pending load or clear a retained-failure
+        // reservation before its evicted LRU victims were restored;
+        // restore them now that capacity is freed.
+        self.restore_evicted_victims(removed.evicted_victims);
+        self.try_restore_deferred_victims();
         Ok(true)
     }
 
@@ -2953,6 +3300,7 @@ impl SlotScheduler {
             }
             self.slots.remove(index);
         }
+        self.try_restore_deferred_victims();
         recorded
     }
 
@@ -3818,6 +4166,7 @@ mod tests {
                 estimated_ram_gib,
                 min_host_ram_gib: 32,
                 context_assumption: None,
+                kv_mib_per_1k_tokens: None,
                 source: FootprintSource::default(),
                 measured_on: None,
             },
@@ -3844,6 +4193,8 @@ mod tests {
             launch: TuneLaunch::default(),
             vision: false,
             speculation: false,
+            speculation_mode: None,
+            kv_cache_quant: None,
             enable_thinking: false,
         }
     }
@@ -3860,7 +4211,7 @@ mod tests {
         big_ctx.context_length = 262_144;
         match scheduler.assess_context(&with_assumption, &big_ctx) {
             ContextEnvelope::OverEnvelope { affordable, .. } => {
-                assert_eq!(affordable, 128_000);
+                assert_eq!(affordable, 259_072);
             }
             other => panic!("expected OverEnvelope, got {other:?}"),
         }
@@ -3872,12 +4223,18 @@ mod tests {
                 context_length: 262_144
             }
         ));
-        // Fit assessment carries the advisory when declared.
+        // Fit assessment carries the advisory when declared; the
+        // declared assumption now fits its own budget when the
+        // envelope covers the footprint.
         let assessment = scheduler.assess_recipe(&with_assumption);
         assert!(matches!(
             assessment.context_advisory,
-            Some(ContextEnvelope::OverEnvelope { .. })
+            Some(ContextEnvelope::WithinEnvelope {
+                affordable: 259_072
+            })
         ));
+        assert_eq!(assessment.context_assumption, Some(131_072));
+        assert_eq!(assessment.kv_mib_per_1k_tokens, 8);
         let bare = scheduler.assess_recipe(&no_assumption);
         assert!(bare.context_advisory.is_none());
     }
@@ -4922,6 +5279,7 @@ mod tests {
                 recipe: recipe("p", 10.0),
                 tune: tune(),
                 model_path: PathBuf::new(),
+                components: LaunchComponents::default(),
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mode: ExecutionMode::Native,
@@ -4934,6 +5292,8 @@ mod tests {
             rollback: None,
             rejected_tune: None,
             held_reserve_bytes: 0,
+            evicted_victims: Vec::new(),
+            restored: false,
         });
         let before = retained_snapshot(&scheduler);
 
@@ -7865,6 +8225,369 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_load_after_eviction_restores_lru_victims() {
+        // MB-06 transactional hot-load regression: a new load that
+        // evicts LRU victims and then fails must restore those victims
+        // instead of leaving them evicted (MBufo HandleLoad defect).
+        let (port, server) = spawn_health_server().await;
+        let (factory, builds) = flaky_recording_factory(8192);
+        let mut scheduler = SlotScheduler::new(budget(25 * GIB), factory);
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "a",
+            &recipe("a", 10.0),
+            &tune(),
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("victim a");
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "b",
+            &recipe("b", 10.0),
+            &tune(),
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("victim b");
+        scheduler.touch("a", t0 + 2);
+        assert_eq!(scheduler.used_bytes(), 20 * GIB);
+
+        let mut failing_tune = tune();
+        failing_tune.context_length = 8192;
+        let error = load_recipe_result_with_tune(
+            &mut scheduler,
+            "c",
+            &recipe("c", 10.0),
+            &failing_tune,
+            t0 + 3,
+            port,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("spawn failure must surface");
+        assert!(matches!(error, RuntimeError::Io(_)), "{error:?}");
+
+        // The LRU victim `b` was evicted to admit `c`; after `c` failed,
+        // `b` must be respawned and become dispatch-ready again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            scheduler.reconcile_pending();
+            let slots = scheduler.list_slots();
+            let b_running = slots
+                .iter()
+                .any(|slot| slot.id == "b" && slot.state == SlotState::Running);
+            let c_gone = !slots.iter().any(|slot| slot.id == "c");
+            if b_running && c_gone {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "victim b was not restored after failed load: {slots:?} builds={:?}",
+                builds.lock().expect("builds")
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ids = slot_ids(&mut scheduler);
+        assert!(
+            ids.contains(&"a".to_string()),
+            "untouched victim a stays: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"b".to_string()),
+            "evicted victim b restored: {ids:?}"
+        );
+        assert!(
+            builds
+                .lock()
+                .expect("builds")
+                .iter()
+                .any(|(context_length, _)| *context_length == 32_768),
+            "restored victim built with its previous tune"
+        );
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_unload_restores_evicted_lru_victims() {
+        // MB-06 transactional hot-load regression: cancelling a
+        // pending load through the deferred unload path must restore
+        // the LRU victims it evicted, not drop them with the record.
+        let (port, server) = spawn_health_server().await;
+        let (gated_port, gate, gated_server) = spawn_gated_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(25 * GIB), fake_factory());
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "a",
+            &recipe("a", 10.0),
+            &tune(),
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("victim a");
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "b",
+            &recipe("b", 10.0),
+            &tune(),
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("victim b");
+        scheduler.touch("a", t0 + 2);
+        assert_eq!(scheduler.used_bytes(), 20 * GIB);
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(150),
+            load_recipe_result_with_tune(
+                &mut scheduler,
+                "c",
+                &recipe("c", 10.0),
+                &tune(),
+                t0 + 3,
+                gated_port,
+                Duration::from_secs(10),
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "c must stay pending behind the gate");
+        assert!(scheduler.load_pending("c"));
+        let live = scheduler.list_slots();
+        assert!(
+            live.iter().any(|slot| slot.id == "c"),
+            "pending c reserved: {live:?}"
+        );
+        assert!(
+            !live.iter().any(|slot| slot.id == "b"),
+            "victim b was evicted for pending c: {live:?}"
+        );
+        assert_eq!(
+            scheduler.schedule_pending_unload("c"),
+            PendingUnloadSchedule::Scheduled
+        );
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut confirmed = false;
+        while Instant::now() < deadline {
+            if scheduler
+                .poll_pending_unloads()
+                .iter()
+                .any(|event| matches!(event, PendingUnloadEvent::Confirmed { slot_id } if slot_id == "c"))
+            {
+                confirmed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(confirmed, "deferred pending unload must confirm");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let slots = scheduler.list_slots();
+            let b_running = slots
+                .iter()
+                .any(|slot| slot.id == "b" && slot.state == SlotState::Running);
+            let c_gone = !slots.iter().any(|slot| slot.id == "c");
+            if b_running && c_gone {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "victim b was not restored after pending unload: {slots:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ids = slot_ids(&mut scheduler);
+        assert!(ids.contains(&"a".to_string()), "a stays: {ids:?}");
+        assert!(ids.contains(&"b".to_string()), "b restored: {ids:?}");
+        assert!(!ids.contains(&"c".to_string()), "c removed: {ids:?}");
+        assert_eq!(scheduler.used_bytes(), 20 * GIB);
+        unload_all(&mut scheduler).await;
+        server.abort();
+        gated_server.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_evicted_victim_restored_when_capacity_frees() {
+        // A retained-child failure can leave an evicted victim queued
+        // because the retained failed reservation still holds memory.
+        // Once that reservation is removed, the deferred victim must
+        // be restored rather than leaked in the queue.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(25 * GIB), fake_factory());
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "a",
+            &recipe("a", 10.0),
+            &tune(),
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a");
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "b",
+            &recipe("b", 10.0),
+            &tune(),
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("b");
+        let b_index = scheduler
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == "b")
+            .expect("b loaded");
+        let b_spec = scheduler.victim_launch_spec(b_index);
+        assert!(scheduler.unload("b").await.expect("unload b"));
+        scheduler.deferred_evicted_victims.push(b_spec);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let slots = scheduler.list_slots();
+            let b_running = slots
+                .iter()
+                .any(|slot| slot.id == "b" && slot.state == SlotState::Running);
+            if b_running {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "deferred victim b never restored: {slots:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 0);
+        let ids = slot_ids(&mut scheduler);
+        assert!(ids.contains(&"a".to_string()), "a stays: {ids:?}");
+        assert!(ids.contains(&"b".to_string()), "b restored: {ids:?}");
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn victim_restore_respects_capacity_and_reclaimed_ids() {
+        // Review findings: restoration must not overcommit the budget
+        // when another load consumed the freed capacity, and must not
+        // append a duplicate record when a newer load owns the id.
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let t0 = 1_700_000_000_000_i64;
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "a",
+            &recipe("a", 20.0),
+            &tune(),
+            t0,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a");
+        let a_index = scheduler
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == "a")
+            .expect("a loaded");
+        let a_spec = scheduler.victim_launch_spec(a_index);
+        assert!(scheduler.unload("a").await.expect("unload a"));
+        load_recipe_result_with_tune(
+            &mut scheduler,
+            "c",
+            &recipe("c", 15.0),
+            &tune(),
+            t0 + 1,
+            port,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("c");
+        // 15 + 20 > 30: a must stay deferred, not overcommit.
+        scheduler.restore_evicted_victims(vec![a_spec.clone()]);
+        let slots = scheduler.list_slots();
+        assert!(!slots.iter().any(|slot| slot.id == "a"), "{slots:?}");
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 1);
+        assert_eq!(scheduler.used_bytes(), 15 * GIB);
+        // Freeing c lets the deferred victim restore.
+        assert!(scheduler.unload("c").await.expect("unload c"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let slots = scheduler.list_slots();
+            if slots
+                .iter()
+                .any(|slot| slot.id == "a" && slot.state == SlotState::Running)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "deferred victim never restored: {slots:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 0);
+        assert_eq!(scheduler.used_bytes(), 20 * GIB);
+        // Re-restoring a while its id is live must be skipped.
+        let a_live_index = scheduler
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == "a")
+            .expect("a live");
+        let live_spec = scheduler.victim_launch_spec(a_live_index);
+        scheduler.restore_evicted_victims(vec![live_spec]);
+        let a_count = scheduler
+            .slots
+            .iter()
+            .filter(|managed| managed.slot.id == "a")
+            .count();
+        assert_eq!(a_count, 1, "duplicate slot id must not be registered");
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 0);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_suppresses_victim_restoration() {
+        let (port, server) = spawn_health_server().await;
+        let mut scheduler = SlotScheduler::new(budget(30 * GIB), fake_factory());
+        let t0 = 1_700_000_000_000_i64;
+        load_ok(&mut scheduler, "a", 10.0, t0, port).await;
+        load_ok(&mut scheduler, "b", 10.0, t0 + 1, port).await;
+        let a_index = scheduler
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == "a")
+            .expect("a loaded");
+        let a_spec = scheduler.victim_launch_spec(a_index);
+        assert!(scheduler.unload("a").await.expect("unload a"));
+        scheduler.deferred_evicted_victims.push(a_spec);
+        scheduler.begin_shutdown();
+        assert!(scheduler.unload("b").await.expect("unload b"));
+        let slots = scheduler.list_slots();
+        assert!(
+            slots.is_empty(),
+            "no victim may start after shutdown: {slots:?}"
+        );
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn eviction_plan_orders_by_priority_then_lru() {
         // S-31: lower priority tier evicts first regardless of
         // recency; equal tiers fall back to LRU then slot id.
@@ -8065,6 +8788,238 @@ mod tests {
         );
         unload_all(&mut plain).await;
         unload_all(&mut probed).await;
+        server.abort();
+    }
+
+    #[test]
+    fn host_guard_refuses_loads_below_reserve_or_fragmented_blocks() {
+        // 3 GiB usable free is below the default 4 GiB reserve.
+        let below_floor = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(3 * GIB), Some(8 * GIB))));
+        let error = below_floor
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("below floor must refuse");
+        match error {
+            RuntimeError::HostMemoryGuard {
+                recipe_id,
+                needed_bytes,
+                gpu_usable_free_bytes,
+                reserve_bytes,
+                ..
+            } => {
+                assert_eq!(recipe_id, "test/small");
+                assert_eq!(needed_bytes, GIB);
+                assert_eq!(gpu_usable_free_bytes, Some(3 * GIB));
+                assert_eq!(reserve_bytes, 4 * GIB);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let assessment = below_floor.assess_recipe(&recipe("small", 1.0));
+        assert_eq!(assessment.verdict, FitVerdict::Exceeds);
+        assert!(
+            assessment.reason.contains("host memory guard"),
+            "{}",
+            assessment.reason
+        );
+
+        // 6 GiB free covers the reserve but not a 3 GiB load.
+        let tight = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(6 * GIB), Some(8 * GIB))));
+        assert!(matches!(
+            tight.plan_load(&recipe("too-big", 3.0)),
+            Err(RuntimeError::HostMemoryGuard { .. })
+        ));
+        assert!(
+            tight
+                .plan_load(&recipe("fits", 2.0))
+                .expect("2 GiB fits")
+                .fits
+        );
+
+        // Fragmentation refuses even with ample free pages.
+        let fragmented =
+            SlotScheduler::new(budget(32 * GIB), fake_factory()).with_host_guard(Some(
+                HostGuardSnapshot::new(Some(32 * GIB), Some(256 * 1024 * 1024)),
+            ));
+        let error = fragmented
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("low order-9 blocks must refuse");
+        assert!(error.to_string().contains("order-9"), "{error}");
+        assert_eq!(
+            fragmented.host_guard_status().expect("status").ok,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn host_guard_unknown_counters_and_custom_policy_follow_config() {
+        let unknown = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(None, None)));
+        assert!(
+            unknown
+                .plan_load(&recipe("small", 1.0))
+                .expect("unknown guard does not refuse")
+                .fits
+        );
+        assert_eq!(unknown.host_guard_status().expect("status").ok, None);
+
+        // Custom 2 GiB reserve lets a 3 GiB free host admit a 1 GiB load.
+        let custom = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(3 * GIB), Some(8 * GIB))))
+            .with_host_guard_policy(HostGuardPolicy::new(2 * GIB, 512 * 1024 * 1024));
+        assert_eq!(custom.host_guard_policy().reserve_bytes, 2 * GIB);
+        assert!(custom.plan_load(&recipe("small", 1.0)).expect("fits").fits);
+        assert_eq!(custom.host_guard_status().expect("status").ok, Some(true));
+
+        // No snapshot keeps PB-02 behaviour untouched.
+        let none = SlotScheduler::new(budget(32 * GIB), fake_factory());
+        assert!(none.host_guard_snapshot().is_none());
+        assert!(none.plan_load(&recipe("small", 1.0)).expect("fits").fits);
+    }
+
+    #[test]
+    fn fit_assessment_exposes_demand_bytes_for_context_assumption() {
+        let mut with_context = recipe("ctx", 4.0);
+        with_context.memory.context_assumption = Some(65_536);
+        let scheduler = SlotScheduler::new(budget(32 * GIB), fake_factory());
+        let assessment = scheduler.assess_recipe(&with_context);
+        let expected_rate = strixd_core::effective_kv_mib_per_1k(&with_context.memory, 0);
+        assert_eq!(expected_rate, strixd_core::KV_MIB_PER_1K_TOKENS);
+        let expected_demand = strixd_core::kv_bytes_for(65_536, expected_rate);
+        assert_eq!(assessment.demand_bytes, Some(expected_demand));
+        assert!(expected_demand < assessment.need_bytes);
+        assert_eq!(
+            assessment.kv_mib_per_1k_tokens,
+            strixd_core::KV_MIB_PER_1K_TOKENS
+        );
+
+        // MB-03 per-recipe KV rate feeds MB-08 demand bytes.
+        let mut rated = recipe("rated", 4.0);
+        rated.memory.context_assumption = Some(65_536);
+        rated.memory.kv_mib_per_1k_tokens = Some(4);
+        let rated_assessment = scheduler.assess_recipe(&rated);
+        assert_eq!(rated_assessment.kv_mib_per_1k_tokens, 4);
+        assert_eq!(
+            rated_assessment.demand_bytes,
+            Some(strixd_core::kv_bytes_for(65_536, 4))
+        );
+        assert_eq!(rated_assessment.context_assumption, Some(65_536));
+
+        let plain = scheduler.assess_recipe(&recipe("plain", 4.0));
+        assert_eq!(plain.demand_bytes, None);
+    }
+
+    #[test]
+    fn host_guard_probe_is_re_evaluated_after_host_memory_recovers() {
+        let live = Arc::new(std::sync::Mutex::new(HostGuardSnapshot::new(
+            Some(3 * GIB),
+            Some(8 * GIB),
+        )));
+        let probe_live = Arc::clone(&live);
+        // Static boot snapshot is ample, while the live probe starts
+        // below the reserve: the live reading must win.
+        let scheduler = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(32 * GIB), Some(8 * GIB))))
+            .with_host_guard_probe(Some(Arc::new(move || {
+                *probe_live.lock().expect("guard probe lock")
+            })));
+        let refused = scheduler
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("below reserve must refuse on live probe");
+        assert!(matches!(refused, RuntimeError::HostMemoryGuard { .. }));
+        assert_eq!(
+            scheduler.host_guard_status().expect("status").ok,
+            Some(false)
+        );
+
+        // Host memory recovers without restarting the scheduler.
+        *live.lock().expect("guard probe lock") =
+            HostGuardSnapshot::new(Some(8 * GIB), Some(8 * GIB));
+        assert!(
+            scheduler
+                .plan_load(&recipe("small", 1.0))
+                .expect("recovered host admits")
+                .fits
+        );
+        assert_eq!(
+            scheduler.host_guard_status().expect("status").ok,
+            Some(true)
+        );
+        assert_eq!(
+            scheduler
+                .host_guard_snapshot()
+                .expect("snapshot")
+                .gpu_usable_free_bytes,
+            Some(8 * GIB)
+        );
+
+        // Unknown live counters override the stale static snapshot:
+        // unknown never refuses.
+        *live.lock().expect("guard probe lock") = HostGuardSnapshot::default();
+        assert!(
+            scheduler
+                .plan_load(&recipe("small", 1.0))
+                .expect("unknown live counters never refuse")
+                .fits
+        );
+        assert_eq!(scheduler.host_guard_status().expect("status").ok, None);
+    }
+
+    #[tokio::test]
+    async fn component_paths_are_attached_to_launch_requests() {
+        struct CaptureAdapter {
+            seen: Arc<std::sync::Mutex<Vec<LaunchComponents>>>,
+        }
+        impl EngineAdapter for CaptureAdapter {
+            fn engine(&self) -> Engine {
+                Engine::LlamaCpp
+            }
+            fn binary_name(&self) -> &'static str {
+                "sleep"
+            }
+            fn health_url(&self, host: &str, port: u16) -> String {
+                format!("http://{host}:{port}/health")
+            }
+            fn build_command(
+                &self,
+                req: &LaunchRequest,
+            ) -> Result<crate::LaunchCommand, RuntimeError> {
+                self.seen
+                    .lock()
+                    .expect("capture lock")
+                    .push(req.components.clone());
+                Ok(crate::LaunchCommand {
+                    program: "sleep".to_string(),
+                    args: vec!["30".to_string()],
+                    env: Vec::new(),
+                    mode: req.mode,
+                    container_image: req.container_image.clone(),
+                    container_name: None,
+                })
+            }
+        }
+        let (port, server) = spawn_health_server().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let factory: AdapterFactory = Arc::new(move |_engine| {
+            Box::new(CaptureAdapter {
+                seen: Arc::clone(&recorded),
+            }) as Box<dyn EngineAdapter>
+        });
+        let mut scheduler = SlotScheduler::new(budget(4 * GIB), factory);
+        let components = LaunchComponents {
+            drafter_path: Some(PathBuf::from("/tier/gufo%2Ftest/drafter.gguf")),
+            vision_path: Some(PathBuf::from("/tier/gufo%2Ftest/mmproj.gguf")),
+            overlays: vec![crate::ResolvedOverlay {
+                kind: "overlay".to_string(),
+                path: PathBuf::from("/tier/gufo%2Ftest/overlay.gguf"),
+            }],
+        };
+        scheduler.set_component_paths(HashMap::from([("test/a".to_string(), components.clone())]));
+        load_ok(&mut scheduler, "a", 1.0, 1000, port).await;
+        let recorded = seen.lock().expect("capture lock").clone();
+        assert_eq!(recorded, vec![components]);
+        unload_all(&mut scheduler).await;
         server.abort();
     }
 }

@@ -69,6 +69,18 @@ export interface MemoryStatus {
   live_total_bytes: number | null;
   host_ram_gib: number | null;
   headroom_bytes: number;
+  /// MB-08: promised-but-unwritten slot bytes (estimated promise minus live used).
+  outstanding_promised_bytes?: number | null;
+  /// MB-08: host memory guard status (null when no host snapshot was injected).
+  host_guard?: {
+    gpu_usable_free_bytes: number | null;
+    order9_free_bytes: number | null;
+    reserve_bytes: number;
+    buddy_margin_bytes: number;
+    gpu_usable_after_reserve_bytes: number | null;
+    contiguous_after_margin_bytes: number | null;
+    ok: boolean | null;
+  } | null;
 }
 
 export interface RecipeFit {
@@ -78,7 +90,132 @@ export interface RecipeFit {
   need_bytes: number;
   free_bytes: number | null;
   allocatable_bytes: number;
+  memory_source?: "measured" | "vendor" | "estimated";
+  measured_on?: string | null;
   context_advisory: { reason: string; over_envelope: boolean } | null;
+  /// MB-08: demand-mapped KV bytes derived from context_assumption (null without).
+  demand_bytes?: number | null;
+  /// MB-08: present when GET fit is called with ?sessions=N.
+  session_fit?: {
+    sessions: number;
+    session_bytes: number;
+    demand_bytes: number;
+    capacity_bytes: number;
+    kind: "fits" | "shared" | "refused";
+    full_sessions: number;
+    cap_bytes: number;
+  } | null;
+}
+
+interface ConnectSnippet {
+  id: string;
+  label: string;
+  language: string;
+  text: string;
+}
+
+interface ConnectEndpoints {
+  models: string;
+  chat_completions: string;
+  responses: string;
+  messages: string;
+  embeddings: string;
+  rerank: string;
+}
+
+export interface ConnectRoute {
+  alias: string;
+  assignment_name: string;
+  recipe_id: string | null;
+  engine: string | null;
+  task: string | null;
+  openai_base_url: string;
+  anthropic_base_url: string;
+  endpoints: ConnectEndpoints;
+  snippets: ConnectSnippet[];
+}
+
+interface ConnectResponse {
+  base_url: string;
+  endpoints: ConnectEndpoints;
+  routes: ConnectRoute[];
+}
+
+export interface StartupModel {
+  model: string;
+  primary?: boolean;
+}
+
+interface StartupOutcome {
+  model: string;
+  primary: boolean;
+  status: "pending" | "loaded" | "failed";
+  error: string | null;
+}
+
+interface StartupModelsResponse {
+  models: StartupModel[];
+  outcomes: StartupOutcome[];
+}
+
+interface StartupModelsUpdateResponse {
+  models: StartupModel[];
+  requires_restart: boolean;
+}
+
+interface ScanRoot {
+  path: string;
+  exists: boolean;
+}
+
+interface ScanCompanion {
+  name: string;
+  path: string;
+  role: string;
+  size_bytes: number;
+  shard_total: number | null;
+  shards_present: number | null;
+  actionable: boolean;
+  reason: string | null;
+}
+
+interface ScanEntry {
+  name: string;
+  path: string;
+  role: string;
+  size_bytes: number;
+  shard_total: number | null;
+  shards_present: number | null;
+  actionable: boolean;
+  reason: string | null;
+  companions: ScanCompanion[];
+}
+
+interface ScanError {
+  path: string;
+  message: string;
+}
+
+interface LocalModelScan {
+  scan_roots: ScanRoot[];
+  entries: ScanEntry[];
+  errors: ScanError[];
+}
+
+interface SettingsStatus {
+  config_path: string | null;
+  config_readable: boolean;
+  running_port: number;
+  configured_port: number | null;
+  restart_required: boolean;
+  secrets: {
+    ui_token_set: boolean;
+    api_key_set: boolean;
+  };
+  auth: {
+    bind_loopback: boolean;
+    auth_required: boolean;
+  };
 }
 
 export type DoctorSeverity = "ok" | "warn" | "fail";
@@ -434,6 +571,10 @@ type ApiKind =
   | "recipes"
   | "recipeFit"
   | "memory"
+  | "connect"
+  | "settingsStatus"
+  | "startupModels"
+  | "localModelScan"
   | "runners"
   | "routes"
   | "downloads"
@@ -570,6 +711,30 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
       }
       case "memory": {
         const url = new URL("/api/v1/memory", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "connect": {
+        const url = new URL("/api/v1/connect", origin);
+        const originParam = segments[0] ?? "";
+        if (originParam.length > 0) {
+          url.searchParams.set("origin", originParam);
+        }
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "settingsStatus": {
+        const url = new URL("/api/v1/settings/status", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "startupModels": {
+        const url = new URL("/api/v1/startup-models", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "localModelScan": {
+        const url = new URL("/api/v1/models/scan", origin);
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
@@ -805,6 +970,29 @@ export function getRecipeFit(id: string): Promise<RecipeFit> {
 
 export function getMemoryStatus(): Promise<MemoryStatus> {
   return request<MemoryStatus>("memory", []);
+}
+
+export function getConnect(origin?: string): Promise<ConnectResponse> {
+  return request<ConnectResponse>("connect", [origin ?? ""]);
+}
+
+export function getSettingsStatus(): Promise<SettingsStatus> {
+  return request<SettingsStatus>("settingsStatus", []);
+}
+
+export function getStartupModels(): Promise<StartupModelsResponse> {
+  return request<StartupModelsResponse>("startupModels", []);
+}
+
+export function getLocalModelScan(): Promise<LocalModelScan> {
+  return request<LocalModelScan>("localModelScan", []);
+}
+
+export function updateStartupModels(models: StartupModel[]): Promise<StartupModelsUpdateResponse> {
+  return request<StartupModelsUpdateResponse>("startupModels", [], {
+    method: "PUT",
+    body: JSON.stringify({ models }),
+  });
 }
 
 /// Normalize a `GET /api/v1/recipes` response (bare array or

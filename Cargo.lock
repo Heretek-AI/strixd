@@ -1990,6 +1990,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "strixd-core",
  "strixd-gateway",
  "strixd-runtime",

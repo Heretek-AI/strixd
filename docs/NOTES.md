@@ -6573,6 +6573,248 @@ no load path, no supported claim.
 - S-70 remainder (docs showcase / code-split / Vite 7) stays
   trigger-gated in #86.
 
+## MB-04 — reasoning/sampling contract, API fidelity, loop guard & preflight
+
+- **Reasoning capability contract** (`crates/strixd-core/src/reasoning.rs`,
+  adapted from MBufo `src/core/reasoning.hpp` at `235c2736` under MIT; see
+  `THIRD_PARTY_NOTICES.md`): `ReasoningEffort`, `ThinkingSupport`,
+  `ReasoningCapability`, `ReasoningFamily`, `capability_for_family`
+  (Qwen/Flash-Next, Qwen4, DeepSeek, GPT-OSS, Inkling, Laguna, Llama,
+  Glimmer, Gemma4, LFM3, Hy4-Flash, NemoChonk), and fail-fast
+  `resolve_effective_reasoning` (default fill, explicit-off refusal on
+  always-on families, off-means-lowest-effort, effort collapse, budget
+  clamp/unsupported-budget absence). Dialect parsers cover Chat
+  (`thinking`, `reasoning_effort`, `chat_template_kwargs`,
+  canonical/legacy budgets), Responses (`reasoning.effort`), and Anthropic
+  (`thinking.type`/`budget_tokens`/`display`, `output_config.effort`).
+  `GET /v1/models` now emits additive `reasoning` + models.dev-shaped
+  `reasoning_options` and `sampling_defaults` metadata; unmapped families
+  stay `support: "unknown"` (pass-through).
+- **Sampling presets** (`crates/strixd-core/src/sampling.rs`, adapted from
+  MBufo `text_sampling_defaults.hpp`): presence-aware `SamplingOverrides`
+  (explicit zero wins), thinking-aware Qwen presets and per-family presets,
+  deterministic filter order (penalties → temperature → top-k → top-p →
+  min-p), resolved defaults metadata, and opt-in `STRIXD_SAMPLING_PRESETS=1`
+  injection on `/v1/chat/completions` (default path remains byte-exact
+  pass-through). See `docs/AGENT_CLIENTS.md`.
+- **Anthropic/Responses fidelity** (`crates/strixd-gateway/src/anthropic.rs`,
+  `responses.rs`): translated `/v1/messages` now preserves `thinking`
+  (`enable_thinking`), `budget_tokens` (`reasoning_budget_tokens`),
+  `output_config.effort` (`reasoning_effort`), `top_k`, validated
+  `stop_sequences` (≤64), and maps `stop_sequence` stop reasons; mapped
+  families fail fast with the Anthropic envelope and echo
+  `X-Strixd-Reasoning-Applied`. `/v1/responses` streams are normalized to
+  typed `event:` frames with monotonic `sequence_number` (valid frames stay
+  byte-exact). New `POST /v1/messages/count_tokens` is zero-side-effect
+  (no load/LRU/admission/usage; 501 when unsupported/unloaded) and has a
+  matching `Inference` route-class row.
+- **Repeated-history loop guard** (`crates/strixd-gateway/src/loop_guard.rs`,
+  adapted from MBufo `CollapseConsecutiveRepeatedHistory`): opt-in
+  `STRIXD_LOOP_GUARD=1` wash of consecutive repeated tool-call/result units
+  (period-1 and A-B-A-B cycles, signature ignores ids/argument order/
+  `description`/trailing whitespace; system/developer/image units never
+  collapsed; end-of-history keeps first+last). Default pass-through bytes
+  are never parsed or mutated.
+- **Preflight + error taxonomy** (`crates/strixd-gateway/src/preflight.rs`,
+  `crates/strixd-core/src/validation.rs`): opt-in `STRIXD_PREFLIGHT=1`
+  shared request validator (token-field spelling, stop limits, sampling
+  ranges incl. neutral `mirostat=0`/`typical_p=1`, `response_format`/
+  Responses `text.format` envelope + bounded schema keyword/depth/size
+  checks, reasoning resolution, embeddings/rerank request shapes) and
+  stable `ErrorCode` table (status/Retry-After/Anthropic type). No C++
+  constraint engine copied; engine constrained decoding stays
+  capability-gated. Pooling/rerank scoring helpers live in
+  `crates/strixd-core/src/pooling.rs` (GGUF pooling mapping 1/2/3,
+  shape-safe pooling, L2 norm refusal, sigmoid/yes-no/sequence head NaN on
+  degenerate input, stable descending rank ties); gateway response
+  validation remains a noted follow-up.
+
+
+## MB-08 — Strix Halo UMA host guard, session accounting, cache contracts & NPU playbook
+
+Sources: MBufo audit findings F-M3-03/04/05/06/08/14 and F-M4-11, pinned
+commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; attribution in
+`THIRD_PARTY_NOTICES.md` and `licenses/MBufo-MIT.txt`).
+
+Implemented:
+
+- **Host guard**: `strixd-sysfs::guard` parses `/proc/meminfo` guards
+  (`MemFree - CmaFree`, `MemAvailable - CmaFree`) and `/proc/buddyinfo`
+  order >= 9 free blocks; `HostMemory` carries the new optional counters (serde
+  defaulted, additive). `host_memory_guard` doctor check (Pass/Warn, never
+  Fail; frozen id list updated in sysfs + gateway API tests) includes the
+  gfx1151 remap TLB hazard note. `strixd-core::host_guard` holds pure policy
+  math (default 4 GiB reserve, 512 MiB buddy margin, configurable via
+  `[host_guard]` in `config.toml`; `SETTINGS_FIELDS` rows added).
+  `SlotScheduler::with_host_guard`/`with_host_guard_probe`/`with_host_guard_policy`
+  read live `/proc/meminfo`+`/proc/buddyinfo` on every admission/fit/status
+  evaluation (static snapshot fallback for tests/boot warning), refuse admission
+  with `RuntimeError::HostMemoryGuard` before any adapter build/eviction and
+  make `assess_recipe` return `Exceeds` with the guard reason. Unknown counters
+  never refuse; boot logs a warning when the host starts below floor.
+- **Session accounting**: `strixd-core::accounting::{fit_sessions, SessionFit,
+  StateLedger, PromisedVsMapped}` implements MBufo `FitSessions` including the
+  zero-session/zero-session_bytes edges, clamping, refusal rules and
+  saturating promised-vs-mapped arithmetic. `FitAssessment` exposes additive
+  `demand_bytes`; `GET /api/v1/recipes/{id}/fit?sessions=N` adds `session_fit`
+  (shared cap/full sessions). `GET /api/v1/memory` adds additive
+  `outstanding_promised_bytes` and `host_guard`; existing PB-02 fields remain.
+- **Cache contracts**: `strixd-core::cache_contracts` defines component
+  descriptor/position/capability types, `PromptCacheCapabilities` validated in
+  `RunnerSupports.prompt_cache` (modes non-empty/unique, disk requires
+  `identity_scoped`, component geometry), retention action/reason/event schema
+  with 128-record limit and content-free events, and reference manifest
+  validation/encoding/decoding with `CRC-64/ECMA-182`, SHA-256 trailer,
+  size/reference bounds and `publish_cache_manifest` (exclusive temp write,
+  fsync, no-replace atomic hard link, dir fsync). Docs cover retention order,
+  disk publish/crash/quarantine invariants and live gufo 0.45 flags. No full
+  disk cache engine was built.
+- **Docs / contracts**: `docs/strix-halo-memory-guard.md`,
+  `docs/cache-contracts.md`, `docs/lossless-speculation.md`,
+  `docs/npu-heterogeneous-playbook.md`, `docs/README.md`; web contracts/types
+  updated additively (`web/CONTRACTS.md`, `web/src/api.ts`).
+
+Live checks on LXC 156:
+
+- `/opt/strixd/runners/gufo/bin/gufo` (gufo version 0.45.0) help check
+  (`gufo serve llm --help`): confirmed `--cache-ram-bytes`,
+  `--cache-ram-reserve-bytes` (default 4294967296), `--cache-disk DIR`,
+  `--cache-disk-bytes`, `--cache-disk-staging-bytes` (Flash-Next default 0 =
+  8 MiB), `--cache-disk-max-age`, `--cache-events` (`GET /cache` listing and
+  `GET /cache/events` stream), and `--speculative <MODE>`.
+- `cargo run -p strixd-cli -- doctor --json` live: `host_memory_guard` warned
+  with High confidence because measured order-9 free blocks were 467664896
+  bytes (< 536870912 margin) while `MemFree-CmaFree` was 33057370112 bytes;
+  evidence included the gfx1151 remap TLB hazard note. Earlier snapshots on
+  the same dynamic host showed 390 MiB and 532 MiB of order-9 blocks, so the
+  reading is calibration only.
+- `gufo` is not on the default `PATH` in LXC 156; the pinned runner binary
+  `/opt/strixd/runners/gufo/bin/gufo` (v0.45.0) was inspected directly.
+
+Verification commands (LXC 156):
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo test --workspace -- --skip writer_readonly_dir_failure_leaves_original_byte_identical --skip occupied_first_slot_port_is_skipped_by_allocator`
+  — all suites passed (29 api, 136 core passed / 1 root-only filtered, 89 gateway, 138 runtime, 52 sysfs plus
+  store/cli suites). Two skipped at invocation: (1)
+  `writer_readonly_dir_failure_leaves_original_byte_identical` is a
+  pre-existing root-only failure in this LXC (root bypasses chmod 0o500);
+  (2) `occupied_first_slot_port_is_skipped_by_allocator` transiently failed
+  because sibling agent processes were listening on 127.0.0.1:19000 (`osmos-api`)
+  / 19001–19002 (`gufo`), so its fixture could not bind port 19000.
+- `cd web && bun test` — 200 pass, 0 fail; `bunx --bun @biomejs/biome check src/api.ts CONTRACTS.md`
+  — clean; `bun run build` — `tsc --noEmit` + vite build passed.
+- `python3 scripts/check-drift.py --ci` — PASS glossary/engines/adr-refs/recipe-schema/lineup-schema.
+
+## MB-03 (#214) — recipe components, scoped Tier Store, KV budget
+
+- **Live gufo v0.45.0 verification (LXC 156, `/opt/strixd/runners/gufo/bin/gufo`):**
+  - `gufo serve llm --help` exposes `--mmproj <PATH>`,
+    `--speculative <MODE>` (`dspark`, `dflash2`, `mtp`, `off`),
+    `--dflash-model <PATH>`, `--dspark-model <PATH>`,
+    `--mtp-model <PATH>`, and `--lora <PATH>`.
+  - `gufo serve llm --kv-quant q8 --help` -> `error: unexpected argument
+    '--kv-quant' found`; `gufo serve llm --dflash2 --help` -> `error:
+    unexpected argument '--dflash2' found`. Adapters therefore emit
+    `--speculative <mode>` (+ mode-specific draft path) only where
+    verified and fail closed for `kv_cache_quant` until a runner proves
+    `--kv-quant` support.
+  - libosmos v0.38.0 `osmos-serve --help` exposes `--drafter`, `--overlay`,
+    `--kv-q8`, `--kv-q4` on the internal serve binary; the `osmos-api`
+    adapter keeps its verified `--config` pack shape and rejects unverified
+    component/quant flags rather than guessing.
+- **Typed Tune controls:** additive `speculation_mode` (`off|auto|dspark|
+  dflash2|mtp`) and `kv_cache_quant` (`f16|q8|k8v4|k4v8|q4`) fields on
+  `Tune`; legacy `speculation: bool` still parses (`true` -> `auto`) and
+  absent fields serialize away so existing seed stamps are unchanged.
+  Named modes require `Recipe.drafter`, `vision = true` requires
+  `Recipe.vision`, and named modes are gated by
+  `RunnerSupports.draft_kinds`. `kv_cache_quant` is currently gated off
+  on all five engines (gufo 0.45 rejects `--kv-quant`; MBufo-only until a
+  verified runner lands), with explicit errors rather than silent drops.
+- **Component launch wiring:** `LaunchRequest` carries resolved
+  `drafter_path`/`vision_path`/`overlays`; gufo maps to `--mmproj`,
+  `--speculative <mode>` + `--dflash-model`/`--dspark-model`/
+  `--mtp-model`, and `--lora`; llama.cpp maps to `--mmproj`,
+  `--model-draft`, `--lora`. Native host paths and container
+  `/models`/`/nvme` mappings are covered by adapter and scheduler tests.
+  Unsupported engines fail closed when components are requested.
+- **Per-recipe artifact subdirs:** `TierStoreManager` now resolves
+  downloads/launches/components under
+  `<tier>/<sanitized-recipe-id>/<basename>` (sanitization is injective
+  percent-escaping, e.g. `gufo/qwen4-35b-a3b` ->
+  `gufo%2Fqwen4-35b-a3b`), with symlink/traversal containment; legacy
+  flat paths remain readable for launch fallback, and
+  `migrate_legacy_artifact` atomically renames flat files into scoped
+  dirs (Moved/AlreadyScoped/Missing/Conflict). The gateway download API
+  uses the scoped path when `recipe_id` is supplied.
+- **KV/context budget:** `RecipeMemory` gains optional
+  `kv_mib_per_1k_tokens`; `assess_context_envelope` now honors
+  `context_assumption` by subtracting the assumption's KV cost from the
+  estimated footprint before computing affordable context, uses the
+  recipe rate when present, and reports `context_assumption` +
+  `kv_mib_per_1k_tokens` on `/api/v1/recipes/{id}/fit`. All 22 recipes
+  in `strixd-recipes` declare `context_assumption` equal to their
+  derived Tune's `context_length` (kept `source = "estimated"`), and the
+  stale `--dflash2`/bare `--speculative` tune flags were removed;
+  `gufo-qwen4-35b-a3b-dflash2` now uses `speculation_mode = "dflash2"`.
+- **Attribution:** KV-rate reference math (Flash-Next 256K table:
+  f16 6.44 GB / q8 3.42 GB / k8v4 2.62 GB / q4 1.81 GB => ~24–26 /
+  13–14 / 10–11 / 7 MiB per 1K tokens) is derived from MBufo
+  `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT, Copyright (c) 2026
+  gufo contributors); no MBufo source code was copied and the figures are
+  labelled a Flash-Next-specific estimate, not a universal constant.
+
+## MB-10 — CI/docs/benchmark/process refinements (issue #220)
+
+- Inventory first: existing `scripts/` already own release policy/tag
+  grammar (`release-policy.py`), release manifest, local rehearsal
+  (`release-check.sh`), gate-report checking, hardware smoke, bench
+  planner/regression (`bench-suite.py`), cross-repo drift
+  (`check-drift.py`), and 9 fleet skills. New guards therefore target
+  only missing contracts rather than duplicating those checks.
+- Added stdlib scripts + `scripts/tests/` fixtures/tests, with MIT
+  attribution in `THIRD_PARTY_NOTICES.md` and file headers:
+  - `scripts/bench-report.py` + `docs/benchmarks/bench.json` +
+    `docs/BENCHMARKS.md`: artifact-backed Markdown table renderer with
+    `render --check` drift gate, TODO/N/A semantics, and deterministic
+    output. No measured numbers are committed; rows stay `TODO`.
+  - `scripts/prof.py` + `scripts/isa_mix.py`: stage-rollup/idle-gap
+    trace profiler (`strixd.trace-profile.v1` JSON, pass splitting) and
+    AMDGPU ISA instruction-mix classifier, adapted from MBufo
+    `tools/prof/` (stage map verified at MBufo `prof.py:44`).
+  - `scripts/ratchet-audit.py` + `scripts/ratchet-policy.json`:
+    read-only caps with expiring exemptions for oversized Rust modules,
+    unique `STRIXD_*` env names, and non-test process spawn sites;
+    documented in `docs/REFACTOR-LAYERING.md`.
+  - `scripts/check-docs.py`, `scripts/check-notices.py`,
+    `scripts/check-pr-title.py`: offline docs link/anchor/JSON/required
+    docs+skills guard, third-party notice/cargo-deny-policy guard, and
+    Conventional Commit PR-title classifier (release tags remain owned
+    by `release-policy.py`). Dependency licenses/advisories/bans/sources
+    remain owned by `cargo deny check` (`deny.toml`), not duplicated.
+  - `scripts/golden-parity.py` + example fixture and
+    `docs/GOLDEN-FIXTURES.md`: reviewed-reason differential parity
+    validator (owner/rationale/optional expiry, stale reasons fail).
+  - `scripts/tool-ladder.py`: portable context-length tool-call ladder
+    scaffold with importable runner and local HTTP/fake tests; no live
+    model claims in unit tests.
+  - `scripts/test-impact.py` + `scripts/tests/impact.json`: advisory
+    path->behavior->suite planner with `pr`/`full` tiers as the #91
+    delta. Issue #91 is trigger-gated (PR median > 8 min or > 2000
+    tests), so no new CI workflow job is wired yet; documented in
+    `docs/TESTING.md`/`docs/STATUS.md`.
+- Living docs/skills: `docs/STATUS.md`, `docs/TESTING.md`,
+  `docs/REFACTOR-LAYERING.md`, `docs/BENCHMARKS.md`,
+  `docs/benchmarks/README.md`, `docs/PROFILING.md`,
+  `docs/GOLDEN-FIXTURES.md`, plus missing
+  `.agents/skills/{benchmark-and-profile,verify-live}/SKILL.md`.
+- CI (`ci.yml` release-policy job) runs `scripts/tests`, docs/notices/
+  ratchet/benchmark drift guards, and PR-title validation via
+  `PR_TITLE` env binding. Unit tests include synthetic parser fixtures
+  and local HTTP fakes; no live route/GPU trace was executed or claimed.
+
 ## MB-01 (#213) — MBufo verification, conformance & serving-benchmark toolkit
 
 - Added `scripts/strixd_verify/` (stdlib-only) with wrapper entry points

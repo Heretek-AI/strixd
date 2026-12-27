@@ -29,6 +29,8 @@ fn shipped_tune() -> Tune {
         launch: TuneLaunch::default(),
         vision: false,
         speculation: false,
+        speculation_mode: None,
+        kv_cache_quant: None,
         enable_thinking: false,
     }
 }
@@ -105,6 +107,8 @@ async fn tuned_state_with(
         PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         vec![shipped],
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     );
     backend
         .set_tune_state(vec![catalog[0].1.clone()], outcome)

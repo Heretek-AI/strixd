@@ -1,0 +1,248 @@
+{
+  "schema": 1,
+  "policy": "Conservative path-ownership planning for advisory review only; #91 is trigger-gated until PR runs exceed 8 minutes or 2,000 tests.",
+  "behaviors": [
+    "docs",
+    "core",
+    "store",
+    "sysfs",
+    "runtime",
+    "gateway",
+    "cli",
+    "web",
+    "scripts",
+    "packaging",
+    "ci"
+  ],
+  "suites": {
+    "python-scripts": {
+      "covers": ["scripts", "docs", "ci"],
+      "uses": ["packaging"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-core": {
+      "covers": ["core"],
+      "uses": [],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-store": {
+      "covers": ["store"],
+      "uses": ["core"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-sysfs": {
+      "covers": ["sysfs"],
+      "uses": ["core"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-runtime": {
+      "covers": ["runtime"],
+      "uses": ["core", "store", "sysfs"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-gateway": {
+      "covers": ["gateway"],
+      "uses": ["core", "store", "runtime", "sysfs"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-cli": {
+      "covers": ["cli"],
+      "uses": ["core", "store", "runtime", "gateway", "sysfs"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "cargo-workspace": {
+      "covers": ["core", "store", "sysfs", "runtime", "gateway", "cli"],
+      "uses": ["ci"],
+      "status": "active",
+      "tier": "release",
+      "escalate": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "deny.toml",
+        "crates/strixd-core/**",
+        "crates/strixd-store/**"
+      ]
+    },
+    "web-unit": {
+      "covers": ["web"],
+      "uses": ["gateway", "core"],
+      "status": "active",
+      "tier": "pr"
+    },
+    "web-e2e": {
+      "covers": ["web"],
+      "uses": ["gateway", "core", "runtime"],
+      "status": "active",
+      "tier": "release",
+      "escalate": [
+        "web/src/**",
+        "web/package.json",
+        "web/bun.lock",
+        "web/vite.config.ts",
+        "web/tests/e2e/**"
+      ]
+    },
+    "release-check": {
+      "covers": ["packaging", "scripts"],
+      "uses": ["ci", "core", "gateway", "runtime", "web"],
+      "status": "active",
+      "tier": "release",
+      "escalate": [
+        "packaging/**",
+        "scripts/release-check.sh",
+        "scripts/release-policy.py",
+        "scripts/release-manifest.py",
+        "scripts/check-gate-report.py",
+        ".github/workflows/release.yml"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "id": "documentation",
+      "paths": [
+        "docs/**",
+        "README.md",
+        "AGENTS.md",
+        "GLOSSARY.md",
+        "THIRD_PARTY_NOTICES.md",
+        "**/SKILL.md",
+        ".agents/**"
+      ],
+      "priority": 10,
+      "affects": ["docs"],
+      "obligations": [
+        "Run docs/notices guards: python3 scripts/check-docs.py, python3 scripts/check-notices.py, and python3 -m unittest discover -s scripts/tests."
+      ],
+      "ignored": false
+    },
+    {
+      "id": "glossary",
+      "paths": ["GLOSSARY.md"],
+      "priority": 20,
+      "affects": ["docs"],
+      "obligations": [
+        "GLOSSARY.md is shared byte-identical across the three repos: update all copies, update the pinned hash, and run python3 scripts/check-drift.py --all --ci."
+      ],
+      "ignored": false
+    },
+    {
+      "id": "scripts-and-tooling",
+      "paths": [
+        "scripts/**",
+        "lefthook.yml",
+        "rumdl.toml",
+        "typos.toml",
+        ".editorconfig"
+      ],
+      "priority": 10,
+      "affects": ["scripts", "ci"],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "ci-and-workflows",
+      "paths": [".github/**", "deny.toml"],
+      "priority": 10,
+      "affects": ["ci"],
+      "obligations": ["Re-check workflow audit and release-policy wiring."],
+      "ignored": false
+    },
+    {
+      "id": "packaging",
+      "paths": ["packaging/**"],
+      "priority": 10,
+      "affects": ["packaging"],
+      "obligations": ["Verify nfpm package contents in the local rehearsal."],
+      "ignored": false
+    },
+    {
+      "id": "core",
+      "paths": ["crates/strixd-core/**"],
+      "priority": 10,
+      "affects": ["core"],
+      "obligations": ["Re-run cross-repo drift checks for glossary/schema pins."],
+      "ignored": false
+    },
+    {
+      "id": "store",
+      "paths": ["crates/strixd-store/**"],
+      "priority": 10,
+      "affects": ["store"],
+      "obligations": ["Verify schema floor and migration round-trip tests."],
+      "ignored": false
+    },
+    {
+      "id": "sysfs",
+      "paths": ["crates/strixd-sysfs/**"],
+      "priority": 10,
+      "affects": ["sysfs"],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "runtime",
+      "paths": [
+        "crates/strixd-runtime/**",
+        "scripts/prof.py",
+        "scripts/isa_mix.py"
+      ],
+      "priority": 10,
+      "affects": ["runtime"],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "gateway",
+      "paths": ["crates/strixd-gateway/**"],
+      "priority": 10,
+      "affects": ["gateway"],
+      "obligations": [
+        "Run gateway auth/origin and OpenAI/Anthropic route tests."
+      ],
+      "ignored": false
+    },
+    {
+      "id": "cli",
+      "paths": ["crates/strixd-cli/**"],
+      "priority": 10,
+      "affects": ["cli"],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "web",
+      "paths": ["web/**"],
+      "priority": 10,
+      "affects": ["web"],
+      "obligations": [
+        "Browser/UI changes also need the route-mocked Playwright smoke."
+      ],
+      "ignored": false
+    },
+    {
+      "id": "workspace-build",
+      "paths": ["Cargo.toml", "Cargo.lock", "rust-toolchain*"],
+      "priority": 20,
+      "affects": ["*"],
+      "obligations": [
+        "Dependency/toolchain change: review cargo-deny output and full workspace test."
+      ],
+      "ignored": false
+    }
+  ],
+  "baseline_suites": [],
+  "fallback": {
+    "affects": ["*"],
+    "obligations": [
+      "Unknown path: review ownership and add a rule or justify the full-suite plan."
+    ]
+  }
+}

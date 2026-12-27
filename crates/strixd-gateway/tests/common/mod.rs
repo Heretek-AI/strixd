@@ -247,6 +247,12 @@ pub struct MockBackend {
     tombstones: Vec<strixd_core::SlotTombstone>,
     /// Breaker fixtures returned by `crash_loop_states` (S-77).
     crash_loop_states: Vec<SlotBreakerState>,
+    /// Assignment fixtures returned by `list_assignments`.
+    assignments: Vec<Assignment>,
+    /// Fixed in-flight count fragment (MB-06 unload guard tests).
+    in_use: Option<u32>,
+    /// Aliases passed to `ensure_loaded` in call order (startup restore tests).
+    ensure_calls: Arc<Mutex<Vec<String>>>,
 }
 
 #[allow(dead_code)]
@@ -281,6 +287,9 @@ impl MockBackend {
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
             crash_loop_states: Vec::new(),
+            assignments: Vec::new(),
+            in_use: None,
+            ensure_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -305,6 +314,9 @@ impl MockBackend {
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
             crash_loop_states: Vec::new(),
+            assignments: Vec::new(),
+            in_use: None,
+            ensure_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -324,6 +336,9 @@ impl MockBackend {
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
             crash_loop_states: Vec::new(),
+            assignments: Vec::new(),
+            in_use: None,
+            ensure_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -346,6 +361,9 @@ impl MockBackend {
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
             crash_loop_states: Vec::new(),
+            assignments: Vec::new(),
+            in_use: None,
+            ensure_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -365,6 +383,9 @@ impl MockBackend {
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
             crash_loop_states: Vec::new(),
+            assignments: Vec::new(),
+            in_use: None,
+            ensure_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -387,6 +408,9 @@ impl MockBackend {
             add_gate: Arc::new(Mutex::new(None)),
             tombstones: Vec::new(),
             crash_loop_states: Vec::new(),
+            assignments: Vec::new(),
+            in_use: None,
+            ensure_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -452,6 +476,25 @@ impl MockBackend {
         self
     }
 
+    /// Sets the assignment fixtures returned by `list_assignments`.
+    #[must_use]
+    pub fn with_assignments(mut self, assignments: Vec<Assignment>) -> Self {
+        self.assignments = assignments;
+        self
+    }
+
+    /// Sets a fixed in-flight count returned by `in_use_count`.
+    #[must_use]
+    pub fn with_in_use(mut self, count: u32) -> Self {
+        self.in_use = Some(count);
+        self
+    }
+
+    /// Aliases passed to `ensure_loaded` so far, in call order.
+    pub fn ensure_calls(&self) -> Vec<String> {
+        self.ensure_calls.lock().expect("ensure calls lock").clone()
+    }
+
     /// Assignments recorded by `validate_assignment`.
     pub fn validated_assignments(&self) -> Vec<Assignment> {
         self.validated_assignments
@@ -467,13 +510,16 @@ type BackendFuture<T> = Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 impl SlotBackend for MockBackend {
     fn ensure_loaded(
         &self,
-        _alias: &str,
+        alias: &str,
     ) -> BackendFuture<Result<UpstreamTarget, strixd_gateway::GatewayError>> {
         let target = self.target.clone();
         let error = self.error.clone();
         let crash_looping = self.crash_looping.clone();
         let not_ready = self.not_ready.clone();
+        let calls = Arc::clone(&self.ensure_calls);
+        let alias = alias.to_string();
         Box::pin(async move {
+            calls.lock().expect("ensure calls lock").push(alias);
             if let Some((slot_id, retry_after_secs)) = crash_looping {
                 return Err(strixd_gateway::GatewayError::CrashLooping {
                     slot_id,
@@ -492,6 +538,14 @@ impl SlotBackend for MockBackend {
 
     fn touch(&self, _alias: &str) -> BackendFuture<()> {
         Box::pin(async {})
+    }
+
+    fn loaded_target(
+        &self,
+        _alias: &str,
+    ) -> BackendFuture<Result<Option<UpstreamTarget>, strixd_gateway::GatewayError>> {
+        let target = self.target.clone();
+        Box::pin(async move { Ok(target) })
     }
 
     fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
@@ -565,6 +619,18 @@ impl SlotBackend for MockBackend {
     fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
         let recipes = self.recipes.clone();
         Box::pin(async move { recipes })
+    }
+
+    fn list_assignments(
+        &self,
+    ) -> BackendFuture<Result<Vec<Assignment>, strixd_gateway::GatewayError>> {
+        let assignments = self.assignments.clone();
+        Box::pin(async move { Ok(assignments) })
+    }
+
+    fn in_use_count(&self, _slot_id: &str) -> BackendFuture<Option<u32>> {
+        let count = self.in_use;
+        Box::pin(async move { count })
     }
 
     fn effective_tune(
@@ -697,6 +763,7 @@ pub fn fake_recipe() -> Recipe {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
             context_assumption: None,
+            kv_mib_per_1k_tokens: None,
             source: FootprintSource::default(),
             measured_on: None,
         },
