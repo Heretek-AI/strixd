@@ -540,6 +540,14 @@ impl SlotBackend for MockBackend {
         Box::pin(async {})
     }
 
+    fn loaded_target(
+        &self,
+        _alias: &str,
+    ) -> BackendFuture<Result<Option<UpstreamTarget>, strixd_gateway::GatewayError>> {
+        let target = self.target.clone();
+        Box::pin(async move { Ok(target) })
+    }
+
     fn list_slots(&self) -> BackendFuture<Vec<Slot>> {
         let slots = Arc::clone(&self.slots);
         Box::pin(async move { slots.lock().expect("slots lock").clone() })

@@ -183,6 +183,8 @@ cd web && bun install && bun test && bun run build
 
 See [GLOSSARY.md](./GLOSSARY.md), [docs/README.md](./docs/README.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, architecture/contract docs, and milestone-by-milestone implementation guide. Adapted third-party material is recorded in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
+Client configuration guidance: [docs/AGENT_CLIENTS.md](./docs/AGENT_CLIENTS.md).
+
 Maintainer references: [docs/STATUS.md](./docs/STATUS.md) (living status and
 guards), [docs/TESTING.md](./docs/TESTING.md) (change-to-check matrix and
 verification policy), [docs/REFACTOR-LAYERING.md](./docs/REFACTOR-LAYERING.md)

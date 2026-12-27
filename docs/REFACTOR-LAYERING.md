@@ -40,7 +40,7 @@ expired, or an exemption path no longer exists.
 | Rule | Cap | Exemption policy |
 | --- | ---: | --- |
 | `large_source_files` (Rust files over 1500 lines) | 10 | Existing oversized modules are listed in the policy with an owner, reason, and expiry of 2027-06-30; split when touched. |
-| `strixd_env_names` (unique `STRIXD_*` names in crates) | 9 | New behavioral environment names need policy review instead of silent growth. |
+| `strixd_env_names` (unique `STRIXD_*` names in crates) | 12 | New behavioral environment names need policy review instead of silent growth; raised from 9 for the three documented MB-04 opt-in toggles (`STRIXD_LOOP_GUARD`, `STRIXD_PREFLIGHT`, `STRIXD_SAMPLING_PRESETS`). |
 | `process_command_spawn_sites` (non-test crate source) | 5 | `crates/strixd-cli/src/main.rs` (max 2) and `crates/strixd-runtime/src/supervisor.rs` (max 3). |
 
 Run the audit locally:

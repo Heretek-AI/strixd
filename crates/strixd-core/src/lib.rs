@@ -13,7 +13,11 @@ pub mod config_store;
 pub mod host_guard;
 pub mod lineup;
 pub mod local_scan;
+pub mod pooling;
+pub mod reasoning;
 pub mod redaction;
+pub mod sampling;
+pub mod validation;
 
 pub use local_scan::{LocalScan, ScanEntry, ScanRoot, scan_roots};
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
