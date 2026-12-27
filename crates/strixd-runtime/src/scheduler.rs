@@ -85,9 +85,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
+use strixd_core::host_guard::{
+    HostGuardAssessment, HostGuardPolicy, HostGuardSnapshot, HostGuardStatus,
+};
 use strixd_core::{
     ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotBreakerState,
-    SlotState, SlotTombstone, Tune, assess_context_envelope, effective_kv_mib_per_1k,
+    SlotState, SlotTombstone, Tune, assess_context_envelope, effective_kv_mib_per_1k, kv_bytes_for,
 };
 use tracing::{info, warn};
 
@@ -532,6 +535,13 @@ pub struct LiveFootprint {
 /// the assessor reports `Unknown`, never `Fits`.
 pub type LiveProbe = Arc<dyn Fn() -> Option<LiveFootprint> + Send + Sync>;
 
+/// Injected live host-guard probe (MB-08): called on each admission,
+/// fit assessment and memory-status evaluation so thresholds track
+/// the host's current `MemFree - CmaFree` and order-9 buddy blocks
+/// after other Slots load or free memory. Returning a snapshot with
+/// unknown counters keeps the guard inert (unknown never refuses).
+pub type HostGuardProbe = Arc<dyn Fn() -> HostGuardSnapshot + Send + Sync>;
+
 /// Advisory fit verdict for one `Recipe` (S-32 picker surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FitVerdict {
@@ -577,6 +587,11 @@ pub struct FitAssessment {
     pub memory_source: strixd_core::FootprintSource,
     /// ISO date the footprint was measured at, when declared.
     pub measured_on: Option<String>,
+    /// Demand-mapped KV bytes derived from the declared
+    /// `context_assumption` at the effective KV rate (recipe override
+    /// else the coarse fallback), clamped to `need_bytes`; `None`
+    /// without an assumption. Feeds `FitSessions` session accounting.
+    pub demand_bytes: Option<u64>,
     /// Declared `memory.context_assumption` used for the KV budget.
     pub context_assumption: Option<u64>,
     /// Effective KV-cache rate (MiB per 1K tokens) used by the fit
@@ -633,6 +648,16 @@ pub struct SlotScheduler {
     /// reconciliation (estimate-only admission, assessor
     /// reports `Unknown`).
     live_probe: Option<LiveProbe>,
+    /// Host memory guard snapshot (MB-08): `MemFree - CmaFree` and
+    /// order-9 buddy blocks injected by the gateway from
+    /// `strixd_sysfs::HostMemory`. `None` keeps estimate-only
+    /// admission (unknown counters never refuse).
+    host_guard: Option<HostGuardSnapshot>,
+    /// Optional live probe (MB-08): when set, read on every guard
+    /// evaluation instead of the static boot snapshot above.
+    host_guard_probe: Option<HostGuardProbe>,
+    /// Guard thresholds (default 4 GiB reserve, 512 MiB block margin).
+    host_guard_policy: HostGuardPolicy,
     /// Crash-loop breaker state per slot id (S-03), in-memory only.
     /// Keyed by the same stable slot id `ensure_loaded` receives
     /// (the gateway derives it injectively from the route alias),
@@ -688,6 +713,15 @@ pub struct SlotScheduler {
     component_paths: HashMap<String, LaunchComponents>,
 }
 
+/// Demand-mapped KV bytes for `FitSessions`: the declared
+/// `context_assumption` at the effective KV rate for the recipe,
+/// clamped to the slot estimate. `None` without a context assumption.
+fn recipe_demand_bytes(recipe: &Recipe, need: u64) -> Option<u64> {
+    recipe.memory.context_assumption.map(|assumption| {
+        kv_bytes_for(assumption, effective_kv_mib_per_1k(&recipe.memory, 0)).min(need)
+    })
+}
+
 impl SlotScheduler {
     /// Creates an empty scheduler accounting against `budget`, using
     /// `factory` to build one adapter (and supervisor) per new `Slot`.
@@ -733,6 +767,9 @@ impl SlotScheduler {
             headroom_bytes: 0,
             idle_ttl: Duration::ZERO,
             live_probe: None,
+            host_guard: None,
+            host_guard_probe: None,
+            host_guard_policy: HostGuardPolicy::default(),
             crash_loops: HashMap::new(),
             tombstones: VecDeque::new(),
             flap_counts: HashMap::new(),
@@ -866,6 +903,67 @@ impl SlotScheduler {
         self.live_probe.as_ref().and_then(|probe| probe())
     }
 
+    /// Builder: injects host memory guard counters (MB-08). A
+    /// snapshot with unknown counters never refuses; a measured
+    /// shortfall refuses admission with
+    /// [`RuntimeError::HostMemoryGuard`].
+    #[must_use]
+    pub fn with_host_guard(mut self, snapshot: Option<HostGuardSnapshot>) -> Self {
+        self.host_guard = snapshot;
+        self
+    }
+
+    /// Builder: injects a live host-guard probe (MB-08). When set,
+    /// it is read on every admission, fit and status evaluation
+    /// instead of the static snapshot from [`Self::with_host_guard`]
+    /// (the snapshot then only serves tests/callers without a probe).
+    #[must_use]
+    pub fn with_host_guard_probe(mut self, probe: Option<HostGuardProbe>) -> Self {
+        self.host_guard_probe = probe;
+        self
+    }
+
+    /// Builder: overrides host guard thresholds (default 4 GiB
+    /// reserve and 512 MiB contiguous-block margin).
+    #[must_use]
+    pub fn with_host_guard_policy(mut self, policy: HostGuardPolicy) -> Self {
+        self.host_guard_policy = policy;
+        self
+    }
+
+    /// Configured host guard thresholds.
+    #[must_use]
+    pub const fn host_guard_policy(&self) -> HostGuardPolicy {
+        self.host_guard_policy
+    }
+
+    /// Current host guard counters: the live probe's reading when
+    /// one was injected, else the static snapshot. Re-read every
+    /// call so admission follows host memory after loads/unloads.
+    #[must_use]
+    pub fn host_guard_snapshot(&self) -> Option<HostGuardSnapshot> {
+        match &self.host_guard_probe {
+            Some(probe) => Some(probe()),
+            None => self.host_guard,
+        }
+    }
+
+    /// Evaluate the host guard for a prospective load; `None` when
+    /// no snapshot or probe was injected.
+    #[must_use]
+    pub fn assess_host_guard(&self, request_bytes: u64) -> Option<HostGuardAssessment> {
+        self.host_guard_snapshot()
+            .map(|snapshot| snapshot.assess(self.host_guard_policy, request_bytes))
+    }
+
+    /// Idle host guard status for status DTOs; `None` when no
+    /// snapshot or probe was injected.
+    #[must_use]
+    pub fn host_guard_status(&self) -> Option<HostGuardStatus> {
+        self.host_guard_snapshot()
+            .map(|snapshot| snapshot.status(self.host_guard_policy))
+    }
+
     /// Configured admission headroom in bytes (S-19); default 0.
     #[must_use]
     pub const fn headroom_bytes(&self) -> u64 {
@@ -937,21 +1035,7 @@ impl SlotScheduler {
         let allocatable = self.allocatable();
         let need = match Self::estimated_bytes(recipe.memory.estimated_ram_gib) {
             Ok(need) => need,
-            Err(error) => {
-                return FitAssessment {
-                    recipe_id: recipe.id.clone(),
-                    verdict: FitVerdict::Unknown,
-                    reason: format!("invalid recipe estimate: {error}"),
-                    need_bytes: 0,
-                    free_bytes: None,
-                    allocatable_bytes: allocatable,
-                    context_advisory: None,
-                    memory_source: recipe.memory.source,
-                    measured_on: recipe.memory.measured_on.clone(),
-                    context_assumption: recipe.memory.context_assumption,
-                    kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
-                };
-            }
+            Err(error) => return Self::invalid_estimate_fit(recipe, &error, allocatable),
         };
         // Assumption-declared context only (not tune context):
         // the load path warns on the full tune context via
@@ -960,6 +1044,8 @@ impl SlotScheduler {
         let context_advisory = recipe.memory.context_assumption.map(|assumption| {
             assess_context_envelope(&recipe.memory, assumption, allocatable, need, 0)
         });
+        let kv_rate = effective_kv_mib_per_1k(&recipe.memory, 0);
+        let demand_bytes = recipe_demand_bytes(recipe, need);
         let base = |verdict: FitVerdict, reason: String, free_bytes: Option<u64>| FitAssessment {
             recipe_id: recipe.id.clone(),
             verdict,
@@ -971,7 +1057,8 @@ impl SlotScheduler {
             memory_source: recipe.memory.source,
             measured_on: recipe.memory.measured_on.clone(),
             context_assumption: recipe.memory.context_assumption,
-            kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
+            kv_mib_per_1k_tokens: kv_rate,
+            demand_bytes,
         };
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
@@ -984,6 +1071,12 @@ impl SlotScheduler {
                 ),
                 None,
             );
+        }
+        let guard_request = need.saturating_add(self.headroom_bytes);
+        if let Some(assessment) = self.assess_host_guard(guard_request)
+            && assessment.refuses()
+        {
+            return base(FitVerdict::Exceeds, assessment.reason(), None);
         }
         let Some(fp) = self.live_footprint().filter(|fp| fp.total_bytes > 0) else {
             return base(
@@ -1030,6 +1123,27 @@ impl SlotScheduler {
                 ),
                 Some(free),
             )
+        }
+    }
+
+    fn invalid_estimate_fit(
+        recipe: &Recipe,
+        error: &RuntimeError,
+        allocatable: u64,
+    ) -> FitAssessment {
+        FitAssessment {
+            recipe_id: recipe.id.clone(),
+            verdict: FitVerdict::Unknown,
+            reason: format!("invalid recipe estimate: {error}"),
+            need_bytes: 0,
+            free_bytes: None,
+            allocatable_bytes: allocatable,
+            context_advisory: None,
+            memory_source: recipe.memory.source,
+            measured_on: recipe.memory.measured_on.clone(),
+            context_assumption: recipe.memory.context_assumption,
+            kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
+            demand_bytes: None,
         }
     }
 
@@ -1579,6 +1693,20 @@ impl SlotScheduler {
         }
         let raw_need = Self::estimated_bytes(recipe.memory.estimated_ram_gib)?;
         let reserved_need = raw_need.max(min_need);
+        let guard_request = reserved_need.saturating_add(self.headroom_bytes);
+        if let Some(assessment) = self.assess_host_guard(guard_request)
+            && assessment.refuses()
+        {
+            return Err(RuntimeError::HostMemoryGuard {
+                recipe_id: recipe.id.clone(),
+                detail: assessment.reason(),
+                needed_bytes: guard_request,
+                gpu_usable_free_bytes: assessment.gpu_usable_free_bytes,
+                reserve_bytes: assessment.reserve_bytes,
+                order9_free_bytes: assessment.order9_free_bytes,
+                buddy_margin_bytes: assessment.buddy_margin_bytes,
+            });
+        }
         Ok(self.admission_snapshot_excluding(
             raw_need,
             reserved_need,
@@ -8522,6 +8650,180 @@ mod tests {
         unload_all(&mut plain).await;
         unload_all(&mut probed).await;
         server.abort();
+    }
+
+    #[test]
+    fn host_guard_refuses_loads_below_reserve_or_fragmented_blocks() {
+        // 3 GiB usable free is below the default 4 GiB reserve.
+        let below_floor = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(3 * GIB), Some(8 * GIB))));
+        let error = below_floor
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("below floor must refuse");
+        match error {
+            RuntimeError::HostMemoryGuard {
+                recipe_id,
+                needed_bytes,
+                gpu_usable_free_bytes,
+                reserve_bytes,
+                ..
+            } => {
+                assert_eq!(recipe_id, "test/small");
+                assert_eq!(needed_bytes, GIB);
+                assert_eq!(gpu_usable_free_bytes, Some(3 * GIB));
+                assert_eq!(reserve_bytes, 4 * GIB);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let assessment = below_floor.assess_recipe(&recipe("small", 1.0));
+        assert_eq!(assessment.verdict, FitVerdict::Exceeds);
+        assert!(
+            assessment.reason.contains("host memory guard"),
+            "{}",
+            assessment.reason
+        );
+
+        // 6 GiB free covers the reserve but not a 3 GiB load.
+        let tight = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(6 * GIB), Some(8 * GIB))));
+        assert!(matches!(
+            tight.plan_load(&recipe("too-big", 3.0)),
+            Err(RuntimeError::HostMemoryGuard { .. })
+        ));
+        assert!(
+            tight
+                .plan_load(&recipe("fits", 2.0))
+                .expect("2 GiB fits")
+                .fits
+        );
+
+        // Fragmentation refuses even with ample free pages.
+        let fragmented =
+            SlotScheduler::new(budget(32 * GIB), fake_factory()).with_host_guard(Some(
+                HostGuardSnapshot::new(Some(32 * GIB), Some(256 * 1024 * 1024)),
+            ));
+        let error = fragmented
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("low order-9 blocks must refuse");
+        assert!(error.to_string().contains("order-9"), "{error}");
+        assert_eq!(
+            fragmented.host_guard_status().expect("status").ok,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn host_guard_unknown_counters_and_custom_policy_follow_config() {
+        let unknown = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(None, None)));
+        assert!(
+            unknown
+                .plan_load(&recipe("small", 1.0))
+                .expect("unknown guard does not refuse")
+                .fits
+        );
+        assert_eq!(unknown.host_guard_status().expect("status").ok, None);
+
+        // Custom 2 GiB reserve lets a 3 GiB free host admit a 1 GiB load.
+        let custom = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(3 * GIB), Some(8 * GIB))))
+            .with_host_guard_policy(HostGuardPolicy::new(2 * GIB, 512 * 1024 * 1024));
+        assert_eq!(custom.host_guard_policy().reserve_bytes, 2 * GIB);
+        assert!(custom.plan_load(&recipe("small", 1.0)).expect("fits").fits);
+        assert_eq!(custom.host_guard_status().expect("status").ok, Some(true));
+
+        // No snapshot keeps PB-02 behaviour untouched.
+        let none = SlotScheduler::new(budget(32 * GIB), fake_factory());
+        assert!(none.host_guard_snapshot().is_none());
+        assert!(none.plan_load(&recipe("small", 1.0)).expect("fits").fits);
+    }
+
+    #[test]
+    fn fit_assessment_exposes_demand_bytes_for_context_assumption() {
+        let mut with_context = recipe("ctx", 4.0);
+        with_context.memory.context_assumption = Some(65_536);
+        let scheduler = SlotScheduler::new(budget(32 * GIB), fake_factory());
+        let assessment = scheduler.assess_recipe(&with_context);
+        let expected_rate = strixd_core::effective_kv_mib_per_1k(&with_context.memory, 0);
+        assert_eq!(expected_rate, strixd_core::KV_MIB_PER_1K_TOKENS);
+        let expected_demand = strixd_core::kv_bytes_for(65_536, expected_rate);
+        assert_eq!(assessment.demand_bytes, Some(expected_demand));
+        assert!(expected_demand < assessment.need_bytes);
+        assert_eq!(
+            assessment.kv_mib_per_1k_tokens,
+            strixd_core::KV_MIB_PER_1K_TOKENS
+        );
+
+        // MB-03 per-recipe KV rate feeds MB-08 demand bytes.
+        let mut rated = recipe("rated", 4.0);
+        rated.memory.context_assumption = Some(65_536);
+        rated.memory.kv_mib_per_1k_tokens = Some(4);
+        let rated_assessment = scheduler.assess_recipe(&rated);
+        assert_eq!(rated_assessment.kv_mib_per_1k_tokens, 4);
+        assert_eq!(
+            rated_assessment.demand_bytes,
+            Some(strixd_core::kv_bytes_for(65_536, 4))
+        );
+        assert_eq!(rated_assessment.context_assumption, Some(65_536));
+
+        let plain = scheduler.assess_recipe(&recipe("plain", 4.0));
+        assert_eq!(plain.demand_bytes, None);
+    }
+
+    #[test]
+    fn host_guard_probe_is_re_evaluated_after_host_memory_recovers() {
+        let live = Arc::new(std::sync::Mutex::new(HostGuardSnapshot::new(
+            Some(3 * GIB),
+            Some(8 * GIB),
+        )));
+        let probe_live = Arc::clone(&live);
+        // Static boot snapshot is ample, while the live probe starts
+        // below the reserve: the live reading must win.
+        let scheduler = SlotScheduler::new(budget(32 * GIB), fake_factory())
+            .with_host_guard(Some(HostGuardSnapshot::new(Some(32 * GIB), Some(8 * GIB))))
+            .with_host_guard_probe(Some(Arc::new(move || {
+                *probe_live.lock().expect("guard probe lock")
+            })));
+        let refused = scheduler
+            .plan_load(&recipe("small", 1.0))
+            .expect_err("below reserve must refuse on live probe");
+        assert!(matches!(refused, RuntimeError::HostMemoryGuard { .. }));
+        assert_eq!(
+            scheduler.host_guard_status().expect("status").ok,
+            Some(false)
+        );
+
+        // Host memory recovers without restarting the scheduler.
+        *live.lock().expect("guard probe lock") =
+            HostGuardSnapshot::new(Some(8 * GIB), Some(8 * GIB));
+        assert!(
+            scheduler
+                .plan_load(&recipe("small", 1.0))
+                .expect("recovered host admits")
+                .fits
+        );
+        assert_eq!(
+            scheduler.host_guard_status().expect("status").ok,
+            Some(true)
+        );
+        assert_eq!(
+            scheduler
+                .host_guard_snapshot()
+                .expect("snapshot")
+                .gpu_usable_free_bytes,
+            Some(8 * GIB)
+        );
+
+        // Unknown live counters override the stale static snapshot:
+        // unknown never refuses.
+        *live.lock().expect("guard probe lock") = HostGuardSnapshot::default();
+        assert!(
+            scheduler
+                .plan_load(&recipe("small", 1.0))
+                .expect("unknown live counters never refuse")
+                .fits
+        );
+        assert_eq!(scheduler.host_guard_status().expect("status").ok, None);
     }
 
     #[tokio::test]

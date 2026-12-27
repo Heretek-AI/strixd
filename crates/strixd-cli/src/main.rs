@@ -1145,6 +1145,11 @@ fn build_scheduler_backend(
             );
         }
     }
+    let host_guard_probe: strixd_runtime::HostGuardProbe = Arc::new(|| {
+        let (gpu_usable_free_bytes, order9_free_bytes) =
+            strixd_sysfs::guard::read_host_guard_fields(Path::new("/proc"));
+        strixd_core::host_guard::HostGuardSnapshot::new(gpu_usable_free_bytes, order9_free_bytes)
+    });
     SchedulerBackend::with_tune_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
@@ -1165,6 +1170,8 @@ fn build_scheduler_backend(
         std::path::PathBuf::from("/sys"),
         kits,
         shipped_tunes,
+        config.host_guard,
+        Some(host_guard_probe),
     )
 }
 

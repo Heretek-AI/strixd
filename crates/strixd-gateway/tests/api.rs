@@ -198,6 +198,17 @@ async fn health_endpoint_shape() {
     handle.abort();
 }
 
+fn seed_host_guard_fixture(root: &TempRoot) {
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       67108864 kB\nMemFree:        50331648 kB\nMemAvailable:   52428800 kB\nCmaFree:        0 kB\n",
+    );
+    root.write(
+        "proc/buddyinfo",
+        "Node 0, zone   Normal        1 1 1 1 1 1 1 1 1 4096\n",
+    );
+}
+
 #[tokio::test]
 async fn doctor_endpoint_pass_and_fail_fixtures() {
     let root = TempRoot::new("doctor-pass");
@@ -214,6 +225,7 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
     root.write("dev/dri/renderD128", "");
     root.write("proc/sys/kernel/osrelease", "6.12.0-test\n");
     root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
+    seed_host_guard_fixture(&root);
     root.write(
         "etc/group",
         "john:x:1000:\nrender:x:105:john\nvideo:x:39:john\n",
@@ -254,6 +266,7 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
             "amd_gpu_card",
             "ttm_pages_limit",
             "host_memory",
+            "host_memory_guard",
             "kernel_string",
             "dev_kfd",
             "dev_dri_render",
@@ -2272,5 +2285,205 @@ async fn local_model_scan_pairs_companions_and_reports_incomplete_split() {
         "incomplete split GGUF: 1 of 3 shards present"
     );
     assert!(!body.to_string().contains("Runtime Only"));
+    handle.abort();
+}
+
+/// Minimal backend exposing only fit/memory fixtures for MB-08 API tests.
+struct StatusBackend {
+    fit: strixd_runtime::FitAssessment,
+    memory: strixd_gateway::MemoryStatus,
+}
+
+impl strixd_gateway::SlotBackend for StatusBackend {
+    fn ensure_loaded(
+        &self,
+        _alias: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_gateway::UpstreamTarget, strixd_gateway::GatewayError>,
+                > + Send,
+        >,
+    > {
+        Box::pin(async {
+            Err(strixd_gateway::GatewayError::Backend(
+                "fixture backend".to_string(),
+            ))
+        })
+    }
+
+    fn touch(
+        &self,
+        _alias: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+
+    fn assess_fit(
+        &self,
+        recipe_id: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_runtime::FitAssessment, strixd_gateway::GatewayError>,
+                > + Send,
+        >,
+    > {
+        let recipe_id = recipe_id.to_string();
+        let fit = self.fit.clone();
+        Box::pin(async move {
+            if fit.recipe_id == recipe_id {
+                Ok(fit)
+            } else {
+                Err(strixd_gateway::GatewayError::Backend(
+                    "recipe not found".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn memory_status(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<strixd_gateway::MemoryStatus, strixd_gateway::GatewayError>,
+                > + Send,
+        >,
+    > {
+        let memory = self.memory;
+        Box::pin(async move { Ok(memory) })
+    }
+}
+
+fn status_backend() -> Arc<StatusBackend> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    Arc::new(StatusBackend {
+        fit: strixd_runtime::FitAssessment {
+            recipe_id: "test".to_string(),
+            verdict: strixd_runtime::FitVerdict::Unknown,
+            reason: "fixture fit".to_string(),
+            need_bytes: 100 * GIB,
+            free_bytes: None,
+            allocatable_bytes: 250 * GIB,
+            context_advisory: None,
+            memory_source: strixd_core::FootprintSource::default(),
+            measured_on: None,
+            context_assumption: None,
+            kv_mib_per_1k_tokens: 8,
+            demand_bytes: Some(75 * GIB),
+        },
+        memory: strixd_gateway::MemoryStatus {
+            configured_max_bytes: 128 * GIB,
+            configured_reserve_bytes: 8 * GIB,
+            configured_allocatable_bytes: 120 * GIB,
+            live_pool_bytes: Some(120 * GIB),
+            effective_allocatable_bytes: 120 * GIB,
+            estimated_used_bytes: 40 * GIB,
+            live_used_bytes: Some(28 * GIB),
+            live_total_bytes: Some(120 * GIB),
+            host_ram_gib: Some(128),
+            headroom_bytes: 0,
+            outstanding_promised_bytes: Some(12 * GIB),
+            host_guard: Some(strixd_core::host_guard::HostGuardStatus {
+                gpu_usable_free_bytes: Some(32 * GIB),
+                order9_free_bytes: Some(16 * GIB),
+                reserve_bytes: 4 * GIB,
+                buddy_margin_bytes: 512 * 1024 * 1024,
+                gpu_usable_after_reserve_bytes: Some(28 * GIB),
+                contiguous_after_margin_bytes: Some(16 * GIB - 512 * 1024 * 1024),
+                ok: Some(true),
+            }),
+        },
+    })
+}
+
+#[test]
+fn host_guard_constants_match_between_sysfs_and_core() {
+    assert_eq!(
+        strixd_sysfs::guard::DEFAULT_HOST_RESERVE_BYTES,
+        strixd_core::host_guard::DEFAULT_HOST_RESERVE_BYTES
+    );
+    assert_eq!(
+        strixd_sysfs::guard::DEFAULT_BUDDY_MARGIN_BYTES,
+        strixd_core::host_guard::DEFAULT_BUDDY_MARGIN_BYTES
+    );
+    assert_eq!(
+        strixd_sysfs::guard::ORDER9_BLOCK_BYTES,
+        strixd_core::host_guard::ORDER9_BLOCK_BYTES
+    );
+}
+
+#[tokio::test]
+async fn recipe_fit_sessions_query_returns_demand_mapped_session_fit() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let backend = status_backend();
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/recipes/test/fit")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["demand_bytes"], json!(75 * GIB));
+    assert!(
+        body.get("session_fit").is_none(),
+        "no sessions query: {body}"
+    );
+
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/recipes/test/fit?sessions=4"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    let fit = &body["session_fit"];
+    assert_eq!(fit["kind"], "shared", "fit: {fit}");
+    assert_eq!(fit["full_sessions"], 2);
+    assert_eq!(fit["cap_bytes"], json!(100 * GIB));
+    assert_eq!(fit["sessions"], 4);
+    assert_eq!(fit["session_bytes"], json!(100 * GIB));
+    assert_eq!(fit["demand_bytes"], json!(75 * GIB));
+    assert_eq!(fit["capacity_bytes"], json!(250 * GIB));
+
+    // Zero-session edge returns fits/full_sessions 0/cap 0 as coded.
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/recipes/test/fit?sessions=0"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["session_fit"]["kind"], "fits");
+    assert_eq!(body["session_fit"]["full_sessions"], 0);
+    assert_eq!(body["session_fit"]["cap_bytes"], 0);
+
+    let response = client
+        .get(format!("{base}/api/v1/recipes/test/fit?sessions=abc"))
+        .send()
+        .await
+        .expect("invalid sessions request");
+    assert_eq!(response.status().as_u16(), 400);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn memory_endpoint_serializes_host_guard_and_promised_vs_mapped() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let backend = status_backend();
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/memory")).await;
+    assert_eq!(status, 200, "body: {body}");
+    // PB-02 fields remain present (additive serialization).
+    assert_eq!(body["configured_max_bytes"], json!(128 * GIB));
+    assert_eq!(body["estimated_used_bytes"], json!(40 * GIB));
+    assert_eq!(body["live_used_bytes"], json!(28 * GIB));
+    assert_eq!(body["outstanding_promised_bytes"], json!(12 * GIB));
+    let guard = &body["host_guard"];
+    assert_eq!(guard["gpu_usable_free_bytes"], json!(32 * GIB));
+    assert_eq!(guard["order9_free_bytes"], json!(16 * GIB));
+    assert_eq!(guard["reserve_bytes"], json!(4 * GIB));
+    assert_eq!(guard["buddy_margin_bytes"], json!(512 * 1024 * 1024));
+    assert_eq!(guard["ok"], true);
     handle.abort();
 }

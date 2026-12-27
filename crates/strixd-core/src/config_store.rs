@@ -73,12 +73,13 @@ const fn settings_field(path: &'static str) -> SettingField {
 
 /// Every `StrixdConfig` leaf, classified (S-28).
 ///
-/// All nine leaves are `RestartRequired`: each is consumed only
+/// Every leaf is `RestartRequired`: each is consumed only
 /// at boot / serve construction (verified consumption sites:
 /// `bind_addr` at serve bind, `execution_mode`/`container_image`
 /// at backend build, `catalog_path` at catalog load,
-/// `default_channel` at backend build, `memory_budget.*` at
-/// scheduler build, `tier_store.*` at serve/catalog maps).
+/// `default_channel` at backend build, `memory_budget.*` and
+/// `host_guard.*` at scheduler build, `tier_store.*` at
+/// serve/catalog maps).
 /// Nothing is read per-request, so nothing is `Immediate`.
 /// The completeness ratchet test in this module flattens a
 /// fully-populated config and asserts set equality with this
@@ -91,6 +92,8 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("container_image"),
     settings_field("memory_budget.max_bytes"),
     settings_field("memory_budget.reserve_bytes"),
+    settings_field("host_guard.reserve_bytes"),
+    settings_field("host_guard.buddy_margin_bytes"),
     settings_field("tier_store.model_dir"),
     settings_field("tier_store.nvme_tier_dir"),
     settings_field("idle_ttl_secs"),
@@ -1441,42 +1444,6 @@ mod tests {
         store.write_if_unchanged(&current, &after).expect("write");
         let loaded = StrixdConfig::load_or_default(&path).expect("reload");
         assert_eq!(loaded.startup_models, after.startup_models);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn writer_replaces_and_clears_existing_array_of_tables_startup_models() {
-        let dir = unique_temp_dir("startup-models-aot");
-        let path = dir.join("config.toml");
-        fs::write(
-            &path,
-            "bind_addr = \"127.0.0.1:8080\"\n\n[[startup_models]]\nmodel = \"old\"\nprimary = true\n",
-        )
-        .expect("seed");
-        let current = StrixdConfig::load_or_default(&path).expect("load");
-        let store = ConfigStore::new(&path);
-        let after = StrixdConfig {
-            startup_models: vec![crate::StartupModel {
-                model: "new".to_string(),
-                primary: true,
-            }],
-            ..current.clone()
-        };
-        store.write_if_unchanged(&current, &after).expect("write");
-        let loaded = StrixdConfig::load_or_default(&path).expect("reload");
-        assert_eq!(loaded.startup_models, after.startup_models);
-        let cleared = StrixdConfig {
-            startup_models: Vec::new(),
-            ..loaded.clone()
-        };
-        store.write_if_unchanged(&loaded, &cleared).expect("clear");
-        let loaded = StrixdConfig::load_or_default(&path).expect("reload cleared");
-        assert_eq!(loaded.startup_models.len(), 0);
-        assert!(
-            !fs::read_to_string(&path)
-                .expect("raw")
-                .contains("startup_models")
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 

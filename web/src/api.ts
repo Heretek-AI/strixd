@@ -69,6 +69,18 @@ export interface MemoryStatus {
   live_total_bytes: number | null;
   host_ram_gib: number | null;
   headroom_bytes: number;
+  /// MB-08: promised-but-unwritten slot bytes (estimated promise minus live used).
+  outstanding_promised_bytes?: number | null;
+  /// MB-08: host memory guard status (null when no host snapshot was injected).
+  host_guard?: {
+    gpu_usable_free_bytes: number | null;
+    order9_free_bytes: number | null;
+    reserve_bytes: number;
+    buddy_margin_bytes: number;
+    gpu_usable_after_reserve_bytes: number | null;
+    contiguous_after_margin_bytes: number | null;
+    ok: boolean | null;
+  } | null;
 }
 
 export interface RecipeFit {
@@ -81,6 +93,18 @@ export interface RecipeFit {
   memory_source?: "measured" | "vendor" | "estimated";
   measured_on?: string | null;
   context_advisory: { reason: string; over_envelope: boolean } | null;
+  /// MB-08: demand-mapped KV bytes derived from context_assumption (null without).
+  demand_bytes?: number | null;
+  /// MB-08: present when GET fit is called with ?sessions=N.
+  session_fit?: {
+    sessions: number;
+    session_bytes: number;
+    demand_bytes: number;
+    capacity_bytes: number;
+    kind: "fits" | "shared" | "refused";
+    full_sessions: number;
+    cap_bytes: number;
+  } | null;
 }
 
 interface ConnectSnippet {

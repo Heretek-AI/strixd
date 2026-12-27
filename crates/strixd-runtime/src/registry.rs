@@ -414,6 +414,7 @@ mod tests {
             draft_kinds: vec![],
             min_build,
             accel: None,
+            prompt_cache: None,
         }
     }
 
