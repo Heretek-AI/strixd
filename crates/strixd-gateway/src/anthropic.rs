@@ -33,6 +33,7 @@ use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use strixd_core::reasoning::{ReasoningApplied, ReasoningCapability, ThinkingSupport};
@@ -119,13 +120,19 @@ fn anthropic_meta(raw: &Bytes) -> Result<(String, bool, Value), Response> {
             "request body exceeds 32 MiB limit",
         ));
     }
-    let value: Value = serde_json::from_slice(raw).map_err(|error| {
-        anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            &format!("invalid request body: {error}"),
-        )
-    })?;
+    let mut deserializer = serde_json::Deserializer::from_slice(raw);
+    let value: Value = Value::deserialize(&mut deserializer)
+        .and_then(|value| {
+            deserializer.end()?;
+            Ok(value)
+        })
+        .map_err(|error| {
+            anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("invalid request body: {error}"),
+            )
+        })?;
     let model = value
         .get("model")
         .and_then(Value::as_str)
