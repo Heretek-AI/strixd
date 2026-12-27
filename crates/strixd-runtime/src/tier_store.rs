@@ -2,17 +2,35 @@
 //!
 //! A `Recipe` artifact is destined for exactly one of the two configured
 //! `Tier Store` roots: `model_dir` for general weights, or
-//! `nvme_tier_dir` for high-throughput `NVMe` artifacts. The destination
-//! file name is the final path segment of the artifact `source` (see
-//! [`destination_filename`]); resolution never creates directories other
-//! than the two configured roots themselves, and the returned path is
-//! always inside the canonicalized root.
+//! `nvme_tier_dir` for high-throughput `NVMe` artifacts. New recipe-scoped
+//! resolution places every artifact under a sanitized per-recipe subdir
+//! (`<tier>/<sanitized-recipe-id>/<basename>`) so multi-file recipes cannot
+//! collide on shared basenames (`mmproj-BF16.gguf`, local pack names).
+//! Legacy flat paths remain readable for migration/backward compatibility;
+//! [`TierStoreManager::migrate_legacy_artifact`] atomically moves a flat file
+//! into its recipe-scoped directory. Resolution never follows symlinks and
+//! always keeps the returned path inside the canonicalized root.
 
 use std::path::{Component, Path, PathBuf};
 
-use strixd_core::{ArtifactTier, RecipeArtifact, TierStore};
+use strixd_core::{ArtifactTier, RecipeArtifact, RecipeComponent, TierStore};
 
 use crate::error::RuntimeError;
+
+/// Result of migrating one flat legacy artifact into its recipe subdir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationOutcome {
+    /// Legacy flat artifact existed and was atomically renamed into the
+    /// recipe-scoped directory.
+    Moved,
+    /// The recipe-scoped destination already exists (nothing moved).
+    AlreadyScoped,
+    /// No legacy flat artifact exists (nothing to migrate).
+    Missing,
+    /// Both legacy and recipe-scoped destinations exist; left untouched
+    /// for operator resolution rather than overwriting either file.
+    Conflict,
+}
 
 /// Resolves `Recipe` artifacts to contained paths inside the `Tier Store`.
 #[derive(Debug, Clone)]
@@ -42,27 +60,224 @@ impl TierStoreManager {
         final_path(dest)
     }
 
-    /// Resolves `artifact` to its contained destination path.
+    /// Sanitized, injective single-component subdirectory name for a
+    /// `Recipe` id. Allowed characters pass through; everything else
+    /// (including `/`) is percent-escaped so distinct recipe ids never
+    /// collapse onto the same directory and traversal is impossible.
     ///
-    /// The configured root for the artifact's tier is created if missing
-    /// (only the root itself — no other directory is created here),
-    /// canonicalized with `realpath`, and every existing component of
-    /// the final path is `lstat`-ed (never an `exists()` early return).
-    /// A final component that already exists as a symlink is rejected
-    /// outright, so a symlink planted in the root can never redirect a
-    /// download outside the `Tier Store`.
-    /// Resolves an explicit literal file name inside the tier root.
+    /// # Errors
     ///
-    /// Unlike [`Self::resolve`], no source parsing happens: `@`,
-    /// percent sequences, and other source syntax in `file_name`
-    /// are preserved verbatim. The name must be a single plain
-    /// component (no separators, `.`/`..`, empty, trailing `.part`)
-    /// and containment/symlink checks match `resolve`.
+    /// Returns [`RuntimeError::PathEscape`] when `recipe_id` is empty,
+    /// `.`/`..`, or contains control characters.
+    pub fn recipe_subdir(recipe_id: &str) -> Result<String, RuntimeError> {
+        let escape = || RuntimeError::PathEscape {
+            path: PathBuf::from(recipe_id),
+        };
+        if recipe_id.is_empty()
+            || recipe_id == "."
+            || recipe_id == ".."
+            || recipe_id.chars().any(char::is_control)
+        {
+            return Err(escape());
+        }
+        let mut out = String::with_capacity(recipe_id.len());
+        for byte in recipe_id.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+                out.push(byte as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+        if out.is_empty() || out == "." || out == ".." {
+            return Err(escape());
+        }
+        Ok(out)
+    }
+
+    /// Resolves a literal legacy flat file name inside the tier root
+    /// (no source parsing; `@`, percent sequences preserved verbatim).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::PathEscape`] / [`RuntimeError::SymlinkRejected`]
+    /// on invalid names or containment violations.
     pub fn resolve_literal(
         &self,
         tier: ArtifactTier,
         file_name: &str,
     ) -> Result<PathBuf, RuntimeError> {
+        self.resolve_path(tier, None, file_name, true)
+    }
+
+    /// Resolves a literal file name inside a recipe-scoped subdir.
+    ///
+    /// # Errors
+    ///
+    /// Same containment/symlink rules as [`Self::resolve_literal`].
+    pub fn resolve_recipe_literal(
+        &self,
+        recipe_id: &str,
+        tier: ArtifactTier,
+        file_name: &str,
+    ) -> Result<PathBuf, RuntimeError> {
+        let subdir = Self::recipe_subdir(recipe_id)?;
+        self.resolve_path(tier, Some(&subdir), file_name, true)
+    }
+
+    /// Resolves an artifact to its legacy flat contained launch path.
+    /// Kept for backward-compatible callers/tests and migration probes.
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, and path errors from [`RuntimeError`].
+    pub fn resolve_launch_path(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
+        let filename = destination_filename(&artifact.source)?;
+        validate_staging_name(&filename, &artifact.source)?;
+        self.resolve_path(artifact.tier, None, &filename, false)
+    }
+
+    /// Resolves a legacy flat download destination (file-only).
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, and path errors from [`RuntimeError`].
+    pub fn resolve(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
+        let filename = destination_filename(&artifact.source)?;
+        validate_staging_name(&filename, &artifact.source)?;
+        self.resolve_path(artifact.tier, None, &filename, true)
+    }
+
+    /// Resolves a recipe artifact to its contained **launch** path in the
+    /// per-recipe subdir. If the scoped path does not exist yet but a
+    /// legacy flat artifact does, the legacy flat path is returned so
+    /// pre-migration downloads keep launching; otherwise the future scoped
+    /// path is returned.
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, and path errors from [`RuntimeError`].
+    pub fn resolve_recipe_artifact(
+        &self,
+        recipe_id: &str,
+        artifact: &RecipeArtifact,
+    ) -> Result<PathBuf, RuntimeError> {
+        let filename = destination_filename(&artifact.source)?;
+        validate_staging_name(&filename, &artifact.source)?;
+        self.resolve_recipe_with_legacy(recipe_id, artifact.tier, &filename, false, true)
+    }
+
+    /// Resolves a recipe artifact to its contained **download** path
+    /// (file-only, always recipe-scoped; never legacy flat).
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, and path errors from [`RuntimeError`].
+    pub fn resolve_recipe_download(
+        &self,
+        recipe_id: &str,
+        artifact: &RecipeArtifact,
+    ) -> Result<PathBuf, RuntimeError> {
+        let filename = destination_filename(&artifact.source)?;
+        validate_staging_name(&filename, &artifact.source)?;
+        self.resolve_recipe_with_legacy(recipe_id, artifact.tier, &filename, true, false)
+    }
+
+    /// Resolves an optional `RecipeComponent` (drafter/vision/overlay)
+    /// for launch, defaulting an absent component tier to `model_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, and path errors from [`RuntimeError`].
+    pub fn resolve_recipe_component_launch(
+        &self,
+        recipe_id: &str,
+        component: &RecipeComponent,
+    ) -> Result<PathBuf, RuntimeError> {
+        let tier = component.tier.unwrap_or(ArtifactTier::ModelDir);
+        let filename = destination_filename(&component.source)?;
+        validate_staging_name(&filename, &component.source)?;
+        self.resolve_recipe_with_legacy(recipe_id, tier, &filename, false, true)
+    }
+
+    /// Resolves an optional `RecipeComponent` for download (file-only,
+    /// always recipe-scoped, never legacy flat).
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, and path errors from [`RuntimeError`].
+    pub fn resolve_recipe_component_download(
+        &self,
+        recipe_id: &str,
+        component: &RecipeComponent,
+    ) -> Result<PathBuf, RuntimeError> {
+        let tier = component.tier.unwrap_or(ArtifactTier::ModelDir);
+        let filename = destination_filename(&component.source)?;
+        validate_staging_name(&filename, &component.source)?;
+        self.resolve_recipe_with_legacy(recipe_id, tier, &filename, true, false)
+    }
+
+    /// Atomically migrates one legacy flat artifact into its recipe-scoped
+    /// destination. Creates only the recipe subdir under the canonical tier
+    /// root, refuses symlinks, and never overwrites an existing scoped file.
+    ///
+    /// # Errors
+    ///
+    /// Containment, tier, path, or filesystem rename errors.
+    pub fn migrate_legacy_artifact(
+        &self,
+        recipe_id: &str,
+        artifact: &RecipeArtifact,
+    ) -> Result<MigrationOutcome, RuntimeError> {
+        let filename = destination_filename(&artifact.source)?;
+        validate_staging_name(&filename, &artifact.source)?;
+        let subdir = Self::recipe_subdir(recipe_id)?;
+        let legacy = self.resolve_path(artifact.tier, None, &filename, false)?;
+        let scoped = self.resolve_path(artifact.tier, Some(&subdir), &filename, false)?;
+        let legacy_exists = existence(&legacy)?;
+        let scoped_exists = existence(&scoped)?;
+        match (legacy_exists, scoped_exists) {
+            (true, true) => Ok(MigrationOutcome::Conflict),
+            (false, true) => Ok(MigrationOutcome::AlreadyScoped),
+            (true, false) => {
+                std::fs::rename(&legacy, &scoped)?;
+                Ok(MigrationOutcome::Moved)
+            }
+            (false, false) => Ok(MigrationOutcome::Missing),
+        }
+    }
+
+    fn resolve_recipe_with_legacy(
+        &self,
+        recipe_id: &str,
+        tier: ArtifactTier,
+        filename: &str,
+        file_only: bool,
+        allow_legacy_fallback: bool,
+    ) -> Result<PathBuf, RuntimeError> {
+        let subdir = Self::recipe_subdir(recipe_id)?;
+        let scoped = self.resolve_path(tier, Some(&subdir), filename, file_only)?;
+        if !allow_legacy_fallback || existence(&scoped)? {
+            return Ok(scoped);
+        }
+        let legacy = self.resolve_path(tier, None, filename, file_only)?;
+        if existence(&legacy)? {
+            return Ok(legacy);
+        }
+        Ok(scoped)
+    }
+
+    fn resolve_path(
+        &self,
+        tier: ArtifactTier,
+        subdir: Option<&str>,
+        file_name: &str,
+        file_only: bool,
+    ) -> Result<PathBuf, RuntimeError> {
+        validate_plain_name(file_name)?;
+        if let Some(subdir) = subdir {
+            validate_plain_name(subdir)?;
+        }
         let root = match tier {
             ArtifactTier::ModelDir => self.store_config.model_dir.clone(),
             ArtifactTier::NvmeTierDir => self
@@ -71,24 +286,6 @@ impl TierStoreManager {
                 .clone()
                 .ok_or(RuntimeError::TierNotConfigured)?,
         };
-        if file_name.is_empty()
-            || file_name == "."
-            || file_name == ".."
-            || file_name.contains('/')
-            || file_name.contains('\\')
-            || file_name.contains('\0')
-            || file_name.chars().any(char::is_control)
-        {
-            return Err(RuntimeError::PathEscape {
-                path: PathBuf::from(file_name),
-            });
-        }
-        #[allow(clippy::case_sensitive_file_extension_comparisons)]
-        if file_name.ends_with(".part") {
-            return Err(RuntimeError::PathEscape {
-                path: PathBuf::from(file_name),
-            });
-        }
         std::fs::create_dir_all(&root)?;
         lstat_existing_components(&root)?;
         let canonical_root = std::fs::canonicalize(&root)?;
@@ -97,94 +294,58 @@ impl TierStoreManager {
                 path: canonical_root,
             });
         }
-        let dest = canonical_root.join(file_name);
-        let rel = dest
-            .strip_prefix(&canonical_root)
-            .map_err(|_| RuntimeError::PathEscape { path: dest.clone() })?;
-        ensure_contained_rel(rel, file_name, &dest)?;
-        match std::fs::symlink_metadata(&dest) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                Err(RuntimeError::SymlinkRejected { path: dest })
+        let base = if let Some(subdir) = subdir {
+            let candidate = canonical_root.join(subdir);
+            let rel =
+                candidate
+                    .strip_prefix(&canonical_root)
+                    .map_err(|_| RuntimeError::PathEscape {
+                        path: candidate.clone(),
+                    })?;
+            ensure_contained_rel(rel, &[subdir], &candidate)?;
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(RuntimeError::SymlinkRejected { path: candidate });
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(RuntimeError::PathEscape { path: candidate });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&candidate) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            match std::fs::symlink_metadata(&candidate) {
+                                Ok(metadata)
+                                    if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                                Ok(metadata) if metadata.file_type().is_symlink() => {
+                                    return Err(RuntimeError::SymlinkRejected { path: candidate });
+                                }
+                                _ => return Err(RuntimeError::PathEscape { path: candidate }),
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
-            Ok(metadata) if !metadata.is_file() => Err(RuntimeError::PathEscape { path: dest }),
-            Ok(_) => Ok(dest),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(dest),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Resolves an artifact to its contained destination path for
-    /// launching (catalog model-path derivation only).
-    ///
-    /// Unlike [`Self::resolve`] (download destinations, file-only),
-    /// a destination that already exists may be a regular file
-    /// **or a directory**: some `Engine`s serve from a pack
-    /// directory (e.g. `libosmos` `local://pack` installed as one
-    /// directory), and `LaunchRequest::model_path` documents the
-    /// pack directory for `libosmos`. Containment and symlink
-    /// rules are identical to `resolve`: the final component may
-    /// not be a symlink, every existing component is `lstat`-ed,
-    /// and the destination stays inside the canonicalized tier
-    /// root. A missing destination still resolves (the download
-    /// path), so boot never creates it here.
-    pub fn resolve_launch_path(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
-        self.resolve_inner(artifact, false)
-    }
-
-    /// Resolves a download destination: the destination must be a
-    /// regular file (or not exist yet) — never a directory.
-    pub fn resolve(&self, artifact: &RecipeArtifact) -> Result<PathBuf, RuntimeError> {
-        self.resolve_inner(artifact, true)
-    }
-
-    fn resolve_inner(
-        &self,
-        artifact: &RecipeArtifact,
-        file_only: bool,
-    ) -> Result<PathBuf, RuntimeError> {
-        let root = match artifact.tier {
-            ArtifactTier::ModelDir => self.store_config.model_dir.clone(),
-            ArtifactTier::NvmeTierDir => self
-                .store_config
-                .nvme_tier_dir
-                .clone()
-                .ok_or(RuntimeError::TierNotConfigured)?,
+            candidate
+        } else {
+            canonical_root.clone()
         };
-        let filename = destination_filename(&artifact.source)?;
-        // Reserve the staging namespace: a final artifact literally
-        // named `<name>.part` would collide with `<name>`'s staging
-        // file (truncation + rename-away of a completed artifact).
-        #[allow(clippy::case_sensitive_file_extension_comparisons)]
-        if filename.ends_with(".part") {
-            return Err(RuntimeError::PathEscape {
-                path: PathBuf::from(&artifact.source),
-            });
-        }
-        // Only the two configured roots themselves may be created here.
-        std::fs::create_dir_all(&root)?;
-        // `lstat` every existing component of the configured root and
-        // reject any component that is neither a directory nor a
-        // symlink-to-directory (symlinked ancestors are legitimate,
-        // e.g. a symlinked temp parent; canonicalization below then
-        // pins the real root). Non-directory components are escapes.
-        lstat_existing_components(&root)?;
-        let canonical_root = std::fs::canonicalize(&root)?;
-        if !std::fs::metadata(&canonical_root)?.is_dir() {
-            return Err(RuntimeError::PathEscape {
-                path: canonical_root,
-            });
-        }
-        let dest = canonical_root.join(&filename);
+        let dest = base.join(file_name);
         let rel = dest
             .strip_prefix(&canonical_root)
             .map_err(|_| RuntimeError::PathEscape { path: dest.clone() })?;
-        ensure_contained_rel(rel, &filename, &dest)?;
+        let expected: Vec<&str> = match subdir {
+            Some(subdir) => vec![subdir, file_name],
+            None => vec![file_name],
+        };
+        ensure_contained_rel(rel, &expected, &dest)?;
         match std::fs::symlink_metadata(&dest) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 Err(RuntimeError::SymlinkRejected { path: dest })
             }
-            // Download destinations must stay files; launch paths
-            // may also be pack directories (never other kinds).
             Ok(metadata) if file_only && !metadata.is_file() => {
                 Err(RuntimeError::PathEscape { path: dest })
             }
@@ -214,10 +375,48 @@ pub fn final_path(dest: &Path) -> PathBuf {
     dest.to_path_buf()
 }
 
-/// Enforces the normalized-relative boundary: the relative path from the
-/// canonical root must be exactly one normal file-name component — not
-/// empty, not `..`, not absolute, and with no nested separators.
-fn ensure_contained_rel(rel: &Path, filename: &str, dest: &Path) -> Result<(), RuntimeError> {
+fn validate_plain_name(name: &str) -> Result<(), RuntimeError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(char::is_control)
+    {
+        return Err(RuntimeError::PathEscape {
+            path: PathBuf::from(name),
+        });
+    }
+    Ok(())
+}
+
+fn validate_staging_name(filename: &str, source: &str) -> Result<(), RuntimeError> {
+    #[allow(clippy::case_sensitive_file_extension_comparisons)]
+    if filename.ends_with(".part") {
+        return Err(RuntimeError::PathEscape {
+            path: PathBuf::from(source),
+        });
+    }
+    Ok(())
+}
+
+fn existence(path: &Path) -> Result<bool, RuntimeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(RuntimeError::SymlinkRejected {
+            path: path.to_path_buf(),
+        }),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Enforces the normalized-relative boundary: `rel` must be exactly the
+/// expected sequence of normal file-name components (one flat name or
+/// `<recipe-subdir>/<filename>`), never empty, `..`, absolute, or nested
+/// beyond the expected depth.
+fn ensure_contained_rel(rel: &Path, expected: &[&str], dest: &Path) -> Result<(), RuntimeError> {
     let escape = || RuntimeError::PathEscape {
         path: dest.to_path_buf(),
     };
@@ -228,11 +427,23 @@ fn ensure_contained_rel(rel: &Path, filename: &str, dest: &Path) -> Result<(), R
     {
         return Err(escape());
     }
-    let mut components = rel.components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(name)), None) if name == filename => Ok(()),
-        _ => Err(escape()),
+    let components: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(escape)?;
+    if components.len() != expected.len() {
+        return Err(escape());
     }
+    for (component, want) in components.iter().zip(expected) {
+        if *component != std::ffi::OsStr::new(want) {
+            return Err(escape());
+        }
+    }
+    Ok(())
 }
 
 /// `lstat`s each existing component of `path`, stopping at the first
@@ -612,5 +823,161 @@ mod tests {
         );
         assert_eq!(TierStoreManager::final_path(dest), dest);
         assert_eq!(part_path(dest), TierStoreManager::part_path(dest));
+    }
+
+    #[test]
+    fn recipe_subdirs_are_sanitized_injective_and_collision_free() {
+        assert_eq!(
+            TierStoreManager::recipe_subdir("gufo/qwen4-35b-a3b").expect("subdir"),
+            "gufo%2Fqwen4-35b-a3b"
+        );
+        assert_ne!(
+            TierStoreManager::recipe_subdir("a/b-c").expect("subdir1"),
+            TierStoreManager::recipe_subdir("a-b/c").expect("subdir2")
+        );
+        for bad in ["", ".", "..", "a\nb"] {
+            assert!(
+                matches!(
+                    TierStoreManager::recipe_subdir(bad),
+                    Err(RuntimeError::PathEscape { .. })
+                ),
+                "{bad:?} must be rejected"
+            );
+        }
+        let root = temp_root("recipe-subdir");
+        let mgr = manager(root.clone(), None);
+        let shared = artifact("hf://owner/repo/mmproj-BF16.gguf", ArtifactTier::ModelDir);
+        let first = mgr
+            .resolve_recipe_download("gufo/qwen3.8-27b", &shared)
+            .expect("first scoped path");
+        let second = mgr
+            .resolve_recipe_download("gufo/qwen4-35b-a3b", &shared)
+            .expect("second scoped path");
+        assert_ne!(first, second, "shared basenames must not collide");
+        let canonical = std::fs::canonicalize(&root).expect("canonical root");
+        assert!(first.starts_with(&canonical));
+        assert!(second.starts_with(&canonical));
+        assert_eq!(first.file_name().expect("file name"), "mmproj-BF16.gguf");
+        assert!(first.parent().expect("parent").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_recipe_component_and_legacy_fallback() {
+        let root = temp_root("component");
+        let nvme = temp_root("component-nvme");
+        let mgr = manager(root.clone(), Some(nvme.clone()));
+        let component = strixd_core::RecipeComponent {
+            tier: Some(ArtifactTier::ModelDir),
+            source: "hf://owner/repo/drafter.gguf@v1".to_string(),
+            revision: None,
+            sha256: None,
+        };
+        let scoped = mgr
+            .resolve_recipe_component_launch("project-maya/inkling", &component)
+            .expect("component scoped");
+        let canonical = std::fs::canonicalize(&root).expect("canonical");
+        assert!(scoped.starts_with(canonical.join("project-maya%2Finkling")));
+        assert_eq!(scoped.file_name().expect("name"), "drafter.gguf");
+
+        // Legacy flat file exists: launch resolution falls back to it
+        // while download resolution stays recipe-scoped.
+        std::fs::write(canonical.join("drafter.gguf"), b"legacy").expect("legacy file");
+        let launch = mgr
+            .resolve_recipe_component_launch("project-maya/inkling", &component)
+            .expect("legacy launch fallback");
+        assert_eq!(launch, canonical.join("drafter.gguf"));
+        let download = mgr
+            .resolve_recipe_component_download("project-maya/inkling", &component)
+            .expect("scoped download");
+        assert!(download.starts_with(canonical.join("project-maya%2Finkling")));
+        // Default component tier is model_dir.
+        let no_tier = strixd_core::RecipeComponent {
+            tier: None,
+            source: "local://overlay.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        };
+        let overlay = mgr
+            .resolve_recipe_component_launch("project-maya/inkling", &no_tier)
+            .expect("default tier");
+        assert!(overlay.starts_with(canonical.join("project-maya%2Finkling")));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&nvme);
+    }
+
+    #[test]
+    fn migrate_legacy_artifact_moves_atomically_and_reports_outcomes() {
+        let root = temp_root("migrate");
+        let mgr = manager(root.clone(), None);
+        let artifact = artifact(
+            "hf://owner/repo/engram-BF16.gguf_file",
+            ArtifactTier::ModelDir,
+        );
+        std::fs::create_dir_all(&root).expect("create root");
+        let canonical = std::fs::canonicalize(&root).expect("canonical");
+        let legacy = canonical.join("engram-BF16.gguf_file");
+        std::fs::write(&legacy, b"legacy-bytes").expect("write legacy");
+
+        assert_eq!(
+            mgr.migrate_legacy_artifact("libosmos/osmos35b-qat", &artifact)
+                .expect("migrate"),
+            MigrationOutcome::Moved
+        );
+        assert!(!legacy.exists(), "legacy flat file must be moved away");
+        let scoped = canonical
+            .join("libosmos%2Fosmos35b-qat")
+            .join("engram-BF16.gguf_file");
+        assert_eq!(
+            std::fs::read(&scoped).expect("scoped bytes"),
+            b"legacy-bytes"
+        );
+        assert_eq!(
+            mgr.migrate_legacy_artifact("libosmos/osmos35b-qat", &artifact)
+                .expect("repeat"),
+            MigrationOutcome::AlreadyScoped
+        );
+        assert_eq!(
+            mgr.migrate_legacy_artifact("libosmos/osmos35b-qat-bf16", &artifact)
+                .expect("missing"),
+            MigrationOutcome::Missing
+        );
+        // Conflict leaves both files untouched.
+        std::fs::write(&legacy, b"second-legacy").expect("write second legacy");
+        assert_eq!(
+            mgr.migrate_legacy_artifact("libosmos/osmos35b-qat", &artifact)
+                .expect("conflict"),
+            MigrationOutcome::Conflict
+        );
+        assert_eq!(
+            std::fs::read(&scoped).expect("scoped still original"),
+            b"legacy-bytes"
+        );
+        assert_eq!(
+            std::fs::read(&legacy).expect("legacy still conflict copy"),
+            b"second-legacy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recipe_subdir_symlink_is_rejected() {
+        let root = temp_root("subdir-symlink");
+        std::fs::create_dir_all(&root).expect("root");
+        let outside = temp_root("subdir-outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let canonical = std::fs::canonicalize(&root).expect("canonical");
+        std::os::unix::fs::symlink(&outside, canonical.join("gufo%2Fqwen")).expect("symlink");
+        let mgr = manager(root.clone(), None);
+        let artifact = artifact("https://example.com/model.gguf", ArtifactTier::ModelDir);
+        let err = mgr
+            .resolve_recipe_download("gufo/qwen", &artifact)
+            .expect_err("symlinked recipe dir must be rejected");
+        assert!(
+            matches!(err, RuntimeError::SymlinkRejected { .. }),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
