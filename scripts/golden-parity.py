@@ -58,7 +58,13 @@ def resolve_fixture_path(raw: str | Path) -> Path:
 
 
 def canonical(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def _parse_day(value: Any, what: str, today_errors: list[str]) -> dt.date | None:
@@ -79,7 +85,16 @@ def validate_fixture(
     today = today or dt.datetime.now(dt.timezone.utc).date()
     errors: list[str] = []
     if not isinstance(data, dict):
-        return ["fixture must be a JSON object"], {}
+        error = "fixture must be a JSON object"
+        return [error], {
+            "schema": FIXTURE_SCHEMA,
+            "today": today.isoformat(),
+            "cases": 0,
+            "divergences": 0,
+            "reviewed_reasons": 0,
+            "passed": False,
+            "errors": [error],
+        }
     if data.get("schema") != FIXTURE_SCHEMA:
         errors.append(
             f"schema must be {FIXTURE_SCHEMA!r}, got {data.get('schema')!r}"
@@ -114,7 +129,13 @@ def validate_fixture(
             errors.append(f"{where} ({case_id}): requires reference and candidate")
             continue
         case_map[case_id] = case
-        if canonical(case["reference"]) != canonical(case["candidate"]):
+        try:
+            reference = canonical(case["reference"])
+            candidate = canonical(case["candidate"])
+        except ValueError as error:
+            errors.append(f"{where} ({case_id}): non-finite JSON value: {error}")
+            continue
+        if reference != candidate:
             disagreements.add(case_id)
 
     reasons = data.get("reviewed_reasons", {})

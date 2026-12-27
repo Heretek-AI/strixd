@@ -303,9 +303,12 @@ def load_artifact(
                     raise ReportError(
                         f"{path}: row {row_label!r}: SD only applies to numeric columns"
                     )
-                if value is not None and not _is_finite_number(value):
+                if value is not None and (
+                    not _is_finite_number(value) or value < 0
+                ):
                     raise ReportError(
-                        f"{path}: row {row_label!r}: {key!r} must be a finite number"
+                        f"{path}: row {row_label!r}: {key!r} must be a "
+                        "non-negative finite number"
                     )
                 continue
             if key not in by_key:
@@ -359,7 +362,7 @@ def _format_number(
     text = f"{value:.{digits}f}"
     sd = row.get(f"{key}_sd")
     if sd is not None:
-        if not _is_finite_number(sd):
+        if not _is_finite_number(sd) or sd < 0:
             raise ReportError(f"column {key!r}: invalid SD {sd!r}")
         text += f" ± {sd:.{digits}f}"
     return text
@@ -396,10 +399,15 @@ def _render_cell(
         return TODO
     if not _is_finite_number(value) or not _is_finite_number(baseline):
         raise ReportError(f"gain column {key!r}: non-numeric operand")
-    if value <= 0 or baseline <= 0:
-        return TODO
     better = column.get("better", "higher")
-    ratio = value / baseline if better == "higher" else baseline / value
+    if better == "higher":
+        if baseline <= 0:
+            return TODO
+        ratio = value / baseline
+    else:
+        if value <= 0:
+            return TODO
+        ratio = baseline / value
     return f"{(ratio - 1.0) * 100:+.1f}%"
 
 

@@ -28,10 +28,23 @@ def notice_content(files: list[str], *, license_cell: str = "MIT") -> str:
     return (
         "# Third-Party Notices\n\n"
         "## MBufo (Gufo fork)\n\n"
-        "Copyright (c) 2026 gufo contributors\n\n"
         "MIT License\n\n"
+        "Copyright (c) 2026 gufo contributors\n\n"
         "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-        "of this software...\n\n"
+        'of this software and associated documentation files (the "Software"), to deal\n'
+        "in the Software without restriction, including without limitation the rights\n"
+        "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+        "copies of the Software, and to permit persons to whom the Software is\n"
+        "furnished to do so, subject to the following conditions:\n\n"
+        "The above copyright notice and this permission notice shall be included in all\n"
+        "copies or substantial portions of the Software.\n\n"
+        'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n'
+        "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+        "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+        "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+        "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+        "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+        "SOFTWARE.\n\n"
         "| Component | License | Source | Adapted files |\n"
         "| --- | --- | --- | --- |\n"
         f"| MBufo (Gufo fork) | {license_cell} | "
@@ -87,6 +100,35 @@ class NoticeGuardTests(unittest.TestCase):
         )
         _count, errors = check_notices.check_notices(root)
         self.assertTrue(any("MIT" in error for error in errors), errors)
+
+    def test_table_starting_on_first_line_keeps_rows(self):
+        content = (
+            "| Component | License | Source | Adapted files |\n"
+            "| --- | --- | --- | --- |\n"
+            f"| MBufo (Gufo fork) | MIT | commit `{COMMIT}` | `scripts/adapted.py` |\n"
+        )
+        headers, rows = check_notices.parse_notice_table(content)
+        self.assertIn("Component", headers)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Component"], "MBufo (Gufo fork)")
+
+    def test_truncated_mit_body_fails(self):
+        content = notice_content(["scripts/adapted.py"]).replace(
+            "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+            "SOFTWARE.\n",
+            "",
+        )
+        root = self._fixture(
+            {
+                "THIRD_PARTY_NOTICES.md": content,
+                "scripts/adapted.py": "# Adapted from MBufo\n",
+                "deny.toml": DENY,
+            }
+        )
+        _count, errors = check_notices.check_notices(root)
+        self.assertTrue(
+            any("missing full MIT license text" in error for error in errors), errors
+        )
 
     def test_missing_deny_section_and_listed_missing_file_fail(self):
         root = self._fixture(

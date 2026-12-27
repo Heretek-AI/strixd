@@ -40,6 +40,17 @@ class IsaMixTests(unittest.TestCase):
         self.assertEqual(labels["branch"], 1)
         self.assertIn("v_fma_f32", {row["opcode"] for row in summary["top_opcodes"]})
 
+    def test_scalar_alu_right_shift_and_xor_are_classified(self):
+        counts = isa_mix.mix(
+            "s_lshr_b64 s0, s1, 32\ns_xor_b32 s2, s3, s4\n"
+            "s_waitcnt vmcnt(0)\ns_endpgm\n"
+        )
+        summary = isa_mix.summarize("kernel", counts)
+        labels = {row["label"]: row["count"] for row in summary["categories"]}
+        self.assertEqual(labels["salu"], 2)
+        self.assertEqual(labels["waitcnt"], 1)
+        self.assertEqual(summary["total"], 4)
+
     def test_listing_path_cannot_escape_cwd(self):
         with tempfile.TemporaryDirectory() as outer:
             root = Path(outer)

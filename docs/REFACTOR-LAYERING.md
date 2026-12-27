@@ -64,5 +64,7 @@ Exemption conventions:
 New or split owned files target <= 1500 lines. The ten pre-existing Rust
 modules above the guideline are frozen as exempt baselines in the policy;
 splitting them is opportunistic when touched, not a standalone rewrite.
-Generated schema/lineup fixtures and test modules are outside the crate
-source scan.
+Generated schema/lineup fixtures outside `crates/*/src` are outside the scan.
+Test code inside `crates/*/src` still counts toward `large_source_files` and
+`strixd_env_names`; only the `process_command_spawn_sites` scan skips
+`#[cfg(test)]` items.

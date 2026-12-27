@@ -184,6 +184,52 @@ class RatchetAuditTests(unittest.TestCase):
         self.assertEqual(spawn["errors"], [])
         self.assertEqual(spawn["allowed"][0]["id"], "crates/a/src/lib.rs")
 
+    def test_cfg_test_scan_ignores_strings_comments_and_counts_each_site(self):
+        root = self._root()
+        write(
+            root,
+            "crates/a/src/lib.rs",
+            (
+                "fn prod() {\n"
+                '    let _ = (Command::new("a").spawn(), Command::new("b").spawn());\n'
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    fn t() {\n"
+                '        let _ = "}";\n'
+                "        let _ = '}';\n"
+                "        // }\n"
+                "        /* { nested /* } */ */\n"
+                '        Command::new("kill");\n'
+                "    }\n"
+                "}\n"
+                'fn after() { Command::new("c"); }\n'
+            ),
+        )
+        policy = self._policy(
+            root,
+            {
+                "process_command_spawn_sites": {
+                    "cap": 5,
+                    "exemptions": [
+                        {
+                            "path": "crates/a/src/lib.rs",
+                            "max": 3,
+                            "reason": "test",
+                            "owner": "tests",
+                            "expires": "2027-01-01",
+                        }
+                    ],
+                }
+            },
+        )
+        result = self._run(root, policy, "--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(
+            report["rules"]["process_command_spawn_sites"]["observed"], 3
+        )
+
     def test_bad_policy_schema_fails(self):
         root = self._root()
         policy = root / "bad.json"

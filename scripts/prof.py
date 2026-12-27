@@ -303,6 +303,7 @@ class Pass:
     dispatches: int
     kernel_ns: float
     span_ns: float
+    busy_ns: float = 0.0
 
 
 @dataclass
@@ -321,6 +322,25 @@ class Profile:
     @property
     def dispatches(self) -> int:
         return sum(stat.calls for stat in self.kernels.values())
+
+
+def union_busy_ns(intervals: list[tuple[float, float]]) -> float:
+    """Return total covered time for half-open kernel intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted((start, end) for start, end in intervals if end > start)
+    if not ordered:
+        return 0.0
+    total = 0.0
+    current_start, current_end = ordered[0]
+    for start, end in ordered[1:]:
+        if start > current_end:
+            total += current_end - current_start
+            current_start, current_end = start, end
+        elif end > current_end:
+            current_end = end
+    total += current_end - current_start
+    return total
 
 
 def split_passes(rows: list[tuple], gap_ns: float) -> list[list[tuple]]:
@@ -384,8 +404,17 @@ def load(
         for group in groups:
             kernel_ns = sum(float(row[2] - row[1]) for row in group)
             span_ns = float(max(row[2] for row in group) - group[0][1])
+            busy_ns = union_busy_ns(
+                [(float(row[1]), float(row[2])) for row in group]
+            )
             passes.append(
-                Pass(float(group[0][1] - rows[0][1]), len(group), kernel_ns, span_ns)
+                Pass(
+                    float(group[0][1] - rows[0][1]),
+                    len(group),
+                    kernel_ns,
+                    span_ns,
+                    busy_ns,
+                )
             )
         if pass_index is not None:
             if not 0 <= pass_index < len(groups):
@@ -488,7 +517,7 @@ def cmd_show(args: argparse.Namespace) -> int:
                 f"{index:>5} {entry.start_ns / 1e6:>10.1f} "
                 f"{entry.dispatches:>10} {entry.kernel_ns / 1e6:>10.1f} "
                 f"{entry.span_ns / 1e6:>9.1f} "
-                f"{(entry.span_ns - entry.kernel_ns) / 1e6:>8.1f}"
+                f"{(entry.span_ns - entry.busy_ns) / 1e6:>8.1f}"
             )
         selected = getattr(args, "pass_index", None)
         print(
@@ -527,7 +556,9 @@ def cmd_show(args: argparse.Namespace) -> int:
                     "start_ms": entry.start_ns / 1e6,
                     "dispatches": entry.dispatches,
                     "kernel_ms": entry.kernel_ns / 1e6,
+                    "busy_ms": entry.busy_ns / 1e6,
                     "span_ms": entry.span_ns / 1e6,
+                    "idle_ms": (entry.span_ns - entry.busy_ns) / 1e6,
                 }
                 for index, entry in enumerate(prof.passes)
             ],
@@ -669,9 +700,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not os.path.exists(db):
         sys.stdout.write(proc.stdout)
         raise SystemExit(f"rocprofv3 produced no database at {db}")
+    stream = sys.stderr if args.json else sys.stdout
     if args.show_output:
-        sys.stdout.write(proc.stdout)
-    print(f"database: {db}\n")
+        stream.write(proc.stdout)
+    print(f"database: {db}\n", file=stream)
     args.db = db
     return cmd_show(args)
 

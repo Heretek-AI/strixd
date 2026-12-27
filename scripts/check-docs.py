@@ -69,12 +69,12 @@ EXCLUDE_DIRS = {
     "test-results",
 }
 
-MD_LINK_RE = re.compile(r"!?\[(?P<label>[^\]]+)\]\((?P<target>[^)\s]+)\)")
-MD_HEADING_RE = re.compile(r"^(?P<level>#{1,6})\s+(?P<title>.+)$", re.MULTILINE)
-FENCED_BLOCK_RE = re.compile(
-    r"```(?P<lang>[A-Za-z0-9_+-]+)?[ \t]*\n(?P<code>.*?)```", re.DOTALL
+MD_LINK_RE = re.compile(
+    r"!?\[(?P<label>[^\]]+)\]\((?P<target>[^)\s]+)"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\)"
 )
-FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
+MD_HEADING_RE = re.compile(r"^(?P<level>#{1,6})\s+(?P<title>.+)$", re.MULTILINE)
+FENCE_RE = re.compile(r" {0,3}(?P<marker>`{3,}|~{3,})(?P<info>.*)")
 
 
 def slugify_heading(title: str) -> str:
@@ -95,30 +95,129 @@ def slugify_heading(title: str) -> str:
     return slug.replace(" ", "-")
 
 
+def _fence_opener(line: str) -> tuple[str, str] | None:
+    """Return (marker, info) for a Markdown fenced-code opener."""
+    match = FENCE_RE.match(line)
+    if match is None:
+        return None
+    marker = match.group("marker")
+    info = match.group("info")
+    # Backtick info strings cannot contain backticks.
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker, info.strip()
+
+
+def _is_fence_closer(line: str, fence: str) -> bool:
+    match = FENCE_RE.match(line)
+    if match is None:
+        return False
+    marker = match.group("marker")
+    return (
+        marker[0] == fence[0]
+        and len(marker) >= len(fence)
+        and not match.group("info").strip()
+    )
+
+
+def iter_fenced_blocks(content: str) -> list[tuple[int, str, str]]:
+    """Return (start_line, language, body) for fenced blocks."""
+    lines = content.splitlines()
+    blocks: list[tuple[int, str, str]] = []
+    index = 0
+    while index < len(lines):
+        opened = _fence_opener(lines[index])
+        if opened is None:
+            index += 1
+            continue
+        fence, info = opened
+        lang = info.split()[0].lower() if info else ""
+        start_line = index + 1
+        index += 1
+        body: list[str] = []
+        while index < len(lines) and not _is_fence_closer(lines[index], fence):
+            body.append(lines[index])
+            index += 1
+        blocks.append((start_line, lang, "\n".join(body)))
+        index += 1
+    return blocks
+
+
 def strip_fenced_blocks(content: str) -> str:
     """Blank fenced code blocks while preserving line numbers."""
     lines = content.splitlines()
     fence: str | None = None
     for index, line in enumerate(lines):
-        match = FENCE_RE.match(line)
         if fence is None:
-            if match:
-                marker = match.group(1)
-                # Backtick info strings cannot contain backticks.
-                if marker[0] == "`" and "`" in line[match.end() :]:
-                    continue
-                fence = marker
+            opened = _fence_opener(line)
+            if opened is not None:
+                fence = opened[0]
                 lines[index] = ""
         else:
             lines[index] = ""
-            if (
-                match
-                and match.group(1)[0] == fence[0]
-                and len(match.group(1)) >= len(fence)
-                and not line.strip().lstrip(fence[0])
-            ):
+            if _is_fence_closer(line, fence):
                 fence = None
     return "\n".join(lines)
+
+
+def mask_inline_code(line: str) -> str:
+    """Blank inline code spans so link-like text inside them is ignored."""
+    chars = list(line)
+    index = 0
+    while index < len(line):
+        if line[index] != "`":
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(line) and line[run_end] == "`":
+            run_end += 1
+        marker = line[index:run_end]
+        search = run_end
+        close = -1
+        while True:
+            found = line.find(marker, search)
+            if found == -1:
+                break
+            before_ok = found == 0 or line[found - 1] != "`"
+            after = found + len(marker)
+            after_ok = after == len(line) or line[after] != "`"
+            if before_ok and after_ok:
+                close = found
+                break
+            search = found + 1
+        if close == -1:
+            index = run_end
+            continue
+        for pos in range(index, close + len(marker)):
+            chars[pos] = " "
+        index = close + len(marker)
+    return "".join(chars)
+
+
+def has_placeholder_marker(code: str) -> bool:
+    """Return True when ..., //, or /* appears outside JSON strings."""
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(code):
+        char = code[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+            continue
+        if code.startswith(("...", "//", "/*"), index):
+            return True
+        index += 1
+    return False
 
 
 def extract_anchors(content: str) -> set[str]:
@@ -166,19 +265,17 @@ def check_required_files(repo_root: Path, required: list[str]) -> list[str]:
 def check_json_blocks(md_file: Path, content: str) -> list[str]:
     """Validate fenced JSON blocks; placeholder blocks with ellipses/comments skip."""
     errors: list[str] = []
-    for match in FENCED_BLOCK_RE.finditer(content):
-        lang = (match.group("lang") or "").lower()
+    for start_line, lang, raw_code in iter_fenced_blocks(content):
         if lang != "json":
             continue
-        code = match.group("code").strip()
-        if "..." in code or "/*" in code or "//" in code:
+        code = raw_code.strip()
+        if has_placeholder_marker(code):
             continue
         try:
             json.loads(code)
         except json.JSONDecodeError as error:
-            line_no = content[: match.start()].count("\n") + 1
             errors.append(
-                f"{md_file}:{line_no}: invalid fenced JSON block: {error}"
+                f"{md_file}:{start_line}: invalid fenced JSON block: {error}"
             )
     return errors
 
@@ -198,17 +295,15 @@ def check_links_and_anchors(
             continue
         errors.extend(check_json_blocks(md_file, content))
 
-        # Ignore link-like text inside fenced code blocks.
+        # Ignore link-like text inside fenced and inline code spans.
         lines = strip_fenced_blocks(content).splitlines()
         for line_idx, line in enumerate(lines, start=1):
-            for match in MD_LINK_RE.finditer(line):
+            for match in MD_LINK_RE.finditer(mask_inline_code(line)):
                 target = match.group("target").strip()
                 if target.startswith(
                     ("http://", "https://", "mailto:", "file://", "conversation://")
                 ):
                     continue
-                # Optional Markdown title syntax `(path "Title")`: the
-                # regex stops at whitespace, so a bare `target` works.
                 total_links += 1
                 file_part, _, anchor_part = target.partition("#")
                 if file_part:

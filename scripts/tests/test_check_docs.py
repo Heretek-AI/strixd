@@ -78,6 +78,28 @@ class LinkAndAnchorTests(unittest.TestCase):
         )
         self.assertTrue(any("docs/nope.md" in error for error in errors), errors)
 
+    def test_titled_link_inline_code_and_fence_variants(self):
+        links, errors = self._check(
+            {
+                "README.md": (
+                    "# Doc\n\n"
+                    "[titled](missing.md \"Title\")\n"
+                    "`[code](ignored.md)` and [ok](other.md)\n"
+                    "~~~json\n{\"bad\": }\n~~~\n"
+                    "```json\n{\"value\": \"```\"}\n```\n"
+                    "```json\n{\"url\": \"https://example.com\", \"bad\": }\n```\n"
+                    "```json\n{\n  // placeholder\n  \"x\": ...\n}\n```\n"
+                ),
+                "other.md": "# Other\n",
+            }
+        )
+        self.assertGreaterEqual(links, 2)
+        joined = "\n".join(errors)
+        self.assertIn("missing.md", joined)
+        self.assertNotIn("ignored.md", joined)
+        self.assertIn("invalid fenced JSON", joined)
+        self.assertEqual(sum(1 for error in errors if "invalid fenced JSON" in error), 2)
+
     def test_broken_anchor_fails(self):
         _links, errors = self._check(
             {

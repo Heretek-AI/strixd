@@ -242,6 +242,32 @@ def plan(
     rules = manifest["rules"]
     fallback = {"id": "fallback", **manifest.get("fallback", {})}
 
+    def add_suite(suite_name: str, reason: dict[str, Any]) -> None:
+        suite = suites[suite_name]
+        target = deferred if suite["status"] == "deferred" else selected
+        row = target.setdefault(
+            suite_name,
+            {
+                "suite": suite_name,
+                "command": SUITE_REGISTRY[suite_name],
+                "covers": sorted(set(suite["covers"])),
+                "reasons": [],
+            },
+        )
+        if reason not in row["reasons"]:
+            row["reasons"].append(reason)
+
+    for suite_name in sorted(baseline):
+        add_suite(
+            suite_name,
+            {
+                "path": "<baseline>",
+                "rule": "baseline",
+                "behaviors": [],
+                "baseline": True,
+            },
+        )
+
     if not paths:
         paths = []
     for path in sorted(set(paths)):
@@ -276,28 +302,19 @@ def plan(
                 is_baseline = suite_name in baseline
                 if not intersects and not is_baseline:
                     continue
-                target = deferred if suite["status"] == "deferred" else selected
-                row = target.setdefault(
+                add_suite(
                     suite_name,
                     {
-                        "suite": suite_name,
-                        "command": SUITE_REGISTRY[suite_name],
-                        "covers": sorted(set(suite["covers"])),
-                        "reasons": [],
+                        "path": path,
+                        "rule": rule["id"],
+                        "behaviors": (
+                            ["*"]
+                            if "*" in rule["affects"]
+                            else sorted(suite_tags & set(rule["affects"]))
+                        ),
+                        "baseline": is_baseline,
                     },
                 )
-                reason = {
-                    "path": path,
-                    "rule": rule["id"],
-                    "behaviors": (
-                        ["*"]
-                        if "*" in rule["affects"]
-                        else sorted(suite_tags & set(rule["affects"]))
-                    ),
-                    "baseline": is_baseline,
-                }
-                if reason not in row["reasons"]:
-                    row["reasons"].append(reason)
 
     release_only: dict[str, dict[str, Any]] = {}
     if tier == "pr":

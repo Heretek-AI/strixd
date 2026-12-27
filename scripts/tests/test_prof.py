@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "prof.py"
@@ -151,6 +155,56 @@ class ProfCliTests(unittest.TestCase):
         error = self.run_cli("show", str(self.before), "--pass", "1")
         self.assertNotEqual(error.returncode, 0)
         self.assertIn("--pass requires --passes", error.stderr)
+
+    def test_pass_idle_uses_union_busy_and_run_json_is_clean(self):
+        db = Path(self.tmp.name) / "overlap.db"
+        make_db(
+            db,
+            [("Cijk", 0, 6_000_000), ("fillBuffer", 1_000_000, 7_000_000)],
+        )
+        loaded = prof.load(str(db), pass_gap_ms=5.0)
+        self.assertEqual(len(loaded.passes), 1)
+        self.assertEqual(loaded.passes[0].span_ns, 7_000_000)
+        self.assertEqual(loaded.passes[0].busy_ns, 7_000_000)
+        self.assertEqual(loaded.passes[0].kernel_ns, 12_000_000)
+        shown = self.run_cli("show", str(db), "--passes", "5.0")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertNotIn("-5.0", shown.stdout)
+
+        outdir = Path(self.tmp.name) / "run"
+        outdir.mkdir()
+
+        def fake_run(_cmd, **_kwargs):
+            make_db(outdir / "t_results.db", [("Cijk", 0, 1_000_000)])
+            return types.SimpleNamespace(returncode=0, stdout="captured\n")
+
+        with (
+            mock.patch.object(prof.shutil, "which", return_value="/bin/rocprofv3"),
+            mock.patch.object(prof.subprocess, "run", side_effect=fake_run),
+        ):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = prof.main(
+                    [
+                        "run",
+                        "-o",
+                        str(outdir),
+                        "--tag",
+                        "t",
+                        "--json",
+                        "--show-output",
+                        "--",
+                        "fake",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        document = json.loads(stdout.getvalue())
+        self.assertEqual(document["schema"], "strixd.trace-profile.v1")
+        self.assertIn("database:", stderr.getvalue())
+        self.assertIn("captured", stderr.getvalue())
 
     def test_diff_and_validation_errors(self):
         result = self.run_cli("diff", str(self.before), str(self.after))

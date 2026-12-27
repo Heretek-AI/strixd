@@ -74,6 +74,24 @@ class CheckTests(unittest.TestCase):
                 "email", '{"to":"ops@example.com","subject":"disk full","body":" "}'
             )[0]
         )
+        self.assertFalse(
+            ladder.check(
+                "email",
+                '{"to":"ops@example.com.invalid","subject":"disk full","body":"x"}',
+            )[0]
+        )
+        self.assertFalse(
+            ladder.check(
+                "email",
+                '{"to":"ops@example.com","subject":"disk full","body":null}',
+            )[0]
+        )
+        self.assertTrue(
+            ladder.check(
+                "email",
+                '{"to":"Ops <ops@example.com>","subject":"disk full","body":"x"}',
+            )[0]
+        )
         self.assertTrue(
             ladder.check("search", '{"query":"cache eviction","limit":5}')[0]
         )
@@ -94,6 +112,12 @@ class CheckTests(unittest.TestCase):
             ("hit", 12),
         )
         self.assertEqual(ladder.cache_state({}), ("?", 0))
+        with self.assertRaises(ValueError):
+            ladder.cache_state(
+                {"usage": {"prompt_tokens_details": {"cached_tokens": "bad"}}}
+            )
+        with self.assertRaises(ValueError):
+            ladder.cache_state({"usage": []})
 
     def test_run_ladder_records_pass_fail_and_uses_api_key(self):
         seen = []
@@ -129,6 +153,38 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(seen[0][1]["model"], "test-route")
         self.assertEqual(seen[0][1]["temperature"], 0.0)
         self.assertEqual(report["by_cache"]["openai-cached"]["passed"], 6)
+
+    def test_malformed_response_is_a_case_failure_and_continues(self):
+        responses = [
+            {"choices": [None]},
+            {
+                "choices": [
+                    {
+                        "message": {"tool_calls": "bad"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+            tool_response("search_docs", {"query": "cache eviction", "limit": 5}),
+        ]
+
+        def fake_call(_url, _payload, _headers, _timeout):
+            return 0.01, responses.pop(0)
+
+        report = ladder.run_ladder(
+            url="http://example.invalid/v1/chat/completions",
+            model="test-route",
+            lengths=[0],
+            reps=1,
+            call=fake_call,
+        )
+        self.assertEqual(report["total"], 3)
+        self.assertEqual(report["failed"], 2)
+        self.assertEqual(report["passed"], 1)
+        details = [case["detail"] for case in report["cases"]]
+        self.assertTrue(details[0].startswith("invalid response:"))
+        self.assertTrue(details[1].startswith("invalid response:"))
+        self.assertEqual(report["cases"][2]["ok"], True)
 
     def test_wrong_tool_or_content_fails(self):
         def bad_call(_url, payload, _headers, _timeout):
@@ -212,6 +268,9 @@ class CliTests(unittest.TestCase):
             self.assertIn("dry-run: 6 case", dry.stdout)
             report = json.loads(out.read_text(encoding="utf-8"))
             self.assertTrue(report["dry_run"])
+            self.assertEqual(report["passed"], 0)
+            self.assertEqual(report["planned"], 6)
+            self.assertEqual(report["skipped"], 6)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):

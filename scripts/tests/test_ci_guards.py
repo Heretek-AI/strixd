@@ -26,8 +26,16 @@ class CiGuardWiringTests(unittest.TestCase):
         ):
             self.assertIn(command, job)
         # PR title is passed through env, never interpolated into a run block.
-        self.assertIn("PR_TITLE: ${{ github.event.pull_request.title }}", job)
-        self.assertNotIn("github.event.pull_request.title }}'", job)
+        title_lines = [
+            line.strip()
+            for line in job.splitlines()
+            if "github.event.pull_request.title" in line
+        ]
+        self.assertEqual(
+            title_lines, ["PR_TITLE: ${{ github.event.pull_request.title }}"]
+        )
+        self.assertIn("types: [opened, synchronize, reopened, edited]", text)
+        self.assertIn("if: github.event_name == 'pull_request'", job)
 
     def test_guard_scripts_exist_and_have_provenance(self):
         for name in (

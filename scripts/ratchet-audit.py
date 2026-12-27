@@ -44,7 +44,8 @@ DEFAULT_POLICY = Path("scripts/ratchet-policy.json")
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ENV_NAME_RE = re.compile(r"\bSTRIXD_[A-Z0-9_]+\b")
 SPAWN_RE = re.compile(r"\b[A-Za-z_]*Command::new\s*\(")
-CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
+CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
+RAW_STRING_RE = re.compile(r"(?<![A-Za-z0-9_])b?r(?P<hashes>#{0,255})\"")
 
 
 class PolicyError(ValueError):
@@ -140,22 +141,102 @@ def load_policy(path: Path) -> dict[str, Any]:
     return data
 
 
+def sanitize_rust_lines(lines: list[str]) -> list[str]:
+    """Blank Rust string/char literals and comments so braces can be counted."""
+    sanitized: list[str] = []
+    block_depth = 0
+    raw_hashes: int | None = None
+    in_string = False
+    for line in lines:
+        out: list[str] = []
+        index = 0
+        while index < len(line):
+            if in_string:
+                if line[index] == "\\":
+                    index += 2
+                elif line[index] == '"':
+                    in_string = False
+                    index += 1
+                else:
+                    index += 1
+                continue
+            if raw_hashes is not None:
+                closing = '"' + "#" * raw_hashes
+                end = line.find(closing, index)
+                if end == -1:
+                    break
+                index = end + len(closing)
+                raw_hashes = None
+                out.append(" ")
+                continue
+            if block_depth:
+                if line.startswith("/*", index):
+                    block_depth += 1
+                    index += 2
+                elif line.startswith("*/", index):
+                    block_depth -= 1
+                    index += 2
+                else:
+                    index += 1
+                continue
+            if line.startswith("//", index):
+                break
+            if line.startswith("/*", index):
+                block_depth = 1
+                index += 2
+                continue
+            raw = RAW_STRING_RE.match(line, index)
+            if raw is not None:
+                raw_hashes = len(raw.group("hashes"))
+                index = raw.end()
+                continue
+            char = line[index]
+            if char == '"':
+                in_string = True
+                out.append(" ")
+                index += 1
+                continue
+            if char == "'":
+                # Char literal (including escapes) or a lifetime marker.
+                scan = index + 1
+                if scan < len(line) and line[scan] == "\\":
+                    scan += 2
+                    while scan < len(line) and line[scan] != "'":
+                        scan += 1
+                    if scan < len(line) and line[scan] == "'":
+                        index = scan + 1
+                        out.append(" ")
+                        continue
+                elif scan + 1 < len(line) and line[scan + 1] == "'":
+                    index = scan + 2
+                    out.append(" ")
+                    continue
+                out.append(char)
+                index += 1
+                continue
+            out.append(char)
+            index += 1
+        sanitized.append("".join(out))
+    return sanitized
+
+
 def strip_cfg_test_attribute(lines: list[str]) -> list[tuple[int, str]]:
     """Return (line_number, line) for production code, skipping cfg(test) items."""
+    sanitized = sanitize_rust_lines(lines)
     result: list[tuple[int, str]] = []
     index = 0
     while index < len(lines):
         line = lines[index]
-        if not CFG_TEST_RE.match(line):
+        attr = CFG_TEST_RE.match(line)
+        if attr is None:
             result.append((index + 1, line))
             index += 1
             continue
         # Skip this attribute and the following item's brace block.
-        index += 1
         depth = 0
         saw_open = False
-        while index < len(lines):
-            current = lines[index]
+        current = sanitized[index][attr.end() :]
+        while True:
             for character in current:
                 if character == "{":
                     depth += 1
@@ -167,6 +248,9 @@ def strip_cfg_test_attribute(lines: list[str]) -> list[tuple[int, str]]:
                 break
             if not saw_open and current.strip().endswith(";"):
                 break
+            if index >= len(lines):
+                break
+            current = sanitized[index]
     return result
 
 
@@ -211,11 +295,11 @@ def scan_spawn_sites(repo_root: Path) -> list[dict[str, Any]]:
             if not path.is_file():
                 continue
             lines = path.read_text(encoding="utf-8").splitlines()
-            hits = [
-                number
-                for number, line in strip_cfg_test_attribute(lines)
-                if SPAWN_RE.search(line)
-            ]
+            hits: list[int] = []
+            for number, line in strip_cfg_test_attribute(lines):
+                hits.extend(
+                    number for _match in SPAWN_RE.finditer(line)
+                )
             if hits:
                 sites_by_file[path.relative_to(repo_root).as_posix()] = hits
     return [

@@ -33,6 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 
@@ -148,11 +149,13 @@ def check(task: str, args: Any) -> tuple[bool, str]:
             return False, f"unit={get('unit')!r}"
         return True, "ok"
     if task == "email":
-        if "ops@example.com" not in str(get("to", "")).lower():
+        recipient = get("to", "")
+        if not isinstance(recipient, str) or parseaddr(recipient)[1].lower() != "ops@example.com":
             return False, f"to={get('to')!r}"
         if "disk" not in str(get("subject", "")).lower():
             return False, f"subject={get('subject')!r}"
-        if not str(get("body", "")).strip():
+        body = get("body", "")
+        if not isinstance(body, str) or not body.strip():
             return False, "empty body"
         return True, "ok"
     if task == "search":
@@ -168,15 +171,49 @@ def check(task: str, args: Any) -> tuple[bool, str]:
     return False, "unknown task"
 
 
+def _nonnegative_counter(value: Any, what: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a non-negative integer")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, str) and value.isdigit():
+        result = int(value)
+    else:
+        raise ValueError(f"{what} must be a non-negative integer")
+    if result < 0:
+        raise ValueError(f"{what} must be a non-negative integer")
+    return result
+
+
+def _optional_object(value: Any, what: str) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} must be an object")
+    return value
+
+
 def cache_state(payload: dict[str, Any]) -> tuple[str, int]:
-    usage = payload.get("usage") or {}
-    mbufo_usage = usage.get("mbufo") or {}
-    cache = mbufo_usage.get("component_cache") or {}
+    if not isinstance(payload, dict):
+        raise ValueError("response must be an object")
+    usage = _optional_object(payload.get("usage"), "usage")
+    mbufo_usage = _optional_object(usage.get("mbufo"), "usage.mbufo")
+    cache = _optional_object(
+        mbufo_usage.get("component_cache"), "usage.mbufo.component_cache"
+    )
     if cache:
-        return str(cache.get("reuse", "?")), int(cache.get("selected_tokens", 0) or 0)
-    details = usage.get("prompt_tokens_details") or {}
+        raw_tokens = cache.get("selected_tokens", 0)
+        return str(cache.get("reuse", "?")), _nonnegative_counter(
+            raw_tokens if raw_tokens is not None else 0, "selected_tokens"
+        )
+    details = _optional_object(
+        usage.get("prompt_tokens_details"), "usage.prompt_tokens_details"
+    )
     if "cached_tokens" in details:
-        return "openai-cached", int(details.get("cached_tokens") or 0)
+        raw_cached = details.get("cached_tokens")
+        return "openai-cached", _nonnegative_counter(
+            raw_cached if raw_cached is not None else 0, "cached_tokens"
+        )
     return "?", 0
 
 
@@ -240,8 +277,10 @@ def dry_run_report(lengths: list[int], reps: int) -> dict[str, Any]:
         "schema": REPORT_SCHEMA,
         "dry_run": True,
         "total": len(rows),
-        "passed": len(rows),
+        "planned": len(rows),
+        "passed": 0,
         "failed": 0,
+        "skipped": len(rows),
         "cases": rows,
     }
 
@@ -311,50 +350,92 @@ def run_ladder(
                     )
                     continue
                 try:
-                    choice = response["choices"][0]
-                except (KeyError, IndexError, TypeError):
+                    if not isinstance(response, dict):
+                        raise ValueError("response is not an object")
+                    choices = response.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        raise ValueError("response has no choices[0]")
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        raise ValueError("choices[0] is not an object")
+                    raw_message = choice.get("message")
+                    if raw_message is not None and not isinstance(raw_message, dict):
+                        raise ValueError("message is not an object")
+                    message = raw_message or {}
+                    raw_calls = message.get("tool_calls")
+                    if raw_calls is not None and not isinstance(raw_calls, list):
+                        raise ValueError("tool_calls must be a list of objects")
+                    calls = raw_calls or []
+                    if any(not isinstance(call, dict) for call in calls):
+                        raise ValueError("tool_calls must be a list of objects")
+                    usage = _optional_object(response.get("usage"), "usage")
+                    raw_prompt = usage.get("prompt_tokens")
+                    actual = _nonnegative_counter(
+                        raw_prompt if raw_prompt is not None else 0,
+                        "prompt_tokens",
+                    )
+                    finish = choice.get("finish_reason")
+                    raw_content = message.get("content")
+                    content = (
+                        raw_content
+                        if isinstance(raw_content, str)
+                        else str(raw_content or "")
+                    )
+                    reuse, selected = cache_state(response)
+                    ok = False
+                    detail = ""
+                    if len(calls) == 1:
+                        raw_function = calls[0].get("function")
+                        if raw_function is not None and not isinstance(
+                            raw_function, dict
+                        ):
+                            raise ValueError("tool call function is not an object")
+                        function = raw_function or {}
+                        name = function.get("name", "")
+                        args = function.get("arguments", "")
+                        if not isinstance(name, str):
+                            raise ValueError("tool call name must be a string")
+                        args_json_ok = True
+                        try:
+                            if not isinstance(args, str):
+                                raise TypeError("arguments must be a string")
+                            json.loads(args)
+                        except Exception:
+                            args_json_ok = False
+                        args_ok, note = check(task, args)
+                        ok = name == expected and args_ok and args_json_ok
+                        detail = "ok" if ok else f"{name} {note} {str(args)[:70]}"
+                    else:
+                        kind = (
+                            "text-json"
+                            if re.search(
+                                r"get_weather|send_email|search_docs", content
+                            )
+                            else "no-call"
+                        )
+                        detail = f"{kind} {content[:70]!r}"
+                except (KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
                     row.update(
                         {
                             "ok": False,
-                            "detail": "response has no choices[0]",
+                            "detail": f"invalid response: {error}",
                             "wall_s": round(wall, 3),
                         }
                     )
                     cases.append(row)
-                    failures.append((length, rep, task, "ERROR", "no choices"))
+                    failures.append(
+                        (length, rep, task, "ERROR", f"invalid response: {error}")
+                    )
                     by_task.setdefault(task, [0, 0])[1] += 1
+                    print(
+                        f"{total:3d} len={length} rep={rep:02d} {task:7s} "
+                        f"FAIL invalid response={error}",
+                        flush=True,
+                    )
                     continue
-                message = choice.get("message") or {}
-                calls = message.get("tool_calls") or []
-                usage = response.get("usage") or {}
-                actual = usage.get("prompt_tokens", 0)
-                finish = choice.get("finish_reason")
-                content = str(message.get("content") or "")
-                reuse, selected = cache_state(response)
+
                 by_task.setdefault(task, [0, 0])
                 by_cache.setdefault(reuse, [0, 0])
-
-                ok = False
-                detail = ""
-                if len(calls) == 1:
-                    function = calls[0].get("function") or {}
-                    name = function.get("name", "")
-                    args = function.get("arguments", "")
-                    args_json_ok = True
-                    try:
-                        json.loads(args)
-                    except Exception:
-                        args_json_ok = False
-                    args_ok, note = check(task, args)
-                    ok = name == expected and args_ok and args_json_ok
-                    detail = "ok" if ok else f"{name} {note} {str(args)[:70]}"
-                else:
-                    kind = (
-                        "text-json"
-                        if re.search(r"get_weather|send_email|search_docs", content)
-                        else "no-call"
-                    )
-                    detail = f"{kind} {content[:70]!r}"
                 row.update(
                     {
                         "ok": ok,

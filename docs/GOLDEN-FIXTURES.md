@@ -28,7 +28,8 @@ Adapted from the golden-artifact and reviewed-reason policy in MBufo
   "schema": "strixd.golden-parity.v1",
   "generator": {"name": "tool-call-fixture", "revision": "<pinned commit>"},
   "cases": [
-    {"id": "weather/valid-json", "input": {}, "reference": "valid", "candidate": "valid"}
+    {"id": "weather/valid-json", "input": {}, "reference": "valid", "candidate": "valid"},
+    {"id": "weather/missing-unit", "input": {}, "reference": "valid", "candidate": "invalid"}
   ],
   "reviewed_reasons": {
     "weather/missing-unit": {

@@ -51,6 +51,31 @@ EXCLUDE_DIRS = {
 }
 ADAPTED_MARKER_RE = re.compile(r"Adapted from MBufo", re.IGNORECASE)
 BACKTICK_PATH_RE = re.compile(r"`([^`]+)`")
+MIT_LICENSE_TEXT = """MIT License
+
+Copyright (c) 2026 gufo contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."""
+
+
+def _normalize_whitespace(text: str) -> str:
+    return " ".join(text.split())
 
 
 def parse_notice_table(content: str) -> tuple[list[str], list[dict[str, str]]]:
@@ -61,7 +86,7 @@ def parse_notice_table(content: str) -> tuple[list[str], list[dict[str, str]]]:
     rows: list[dict[str, str]] = []
     for index, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("|") and not start:
+        if stripped.startswith("|") and start is None:
             cells = [cell.strip() for cell in stripped.strip("|").split("|")]
             if "Component" in cells and "License" in cells:
                 headers = cells
@@ -119,7 +144,7 @@ def check_notices(repo_root: Path) -> tuple[int, list[str]]:
     if not notice_file.is_file():
         return 0, [f"missing required notice file: {NOTICE_PATH}"]
     content = notice_file.read_text(encoding="utf-8")
-    if "MIT License" not in content or "Copyright (c) 2026 gufo contributors" not in content:
+    if _normalize_whitespace(MIT_LICENSE_TEXT) not in _normalize_whitespace(content):
         errors.append(
             f"{NOTICE_PATH}: missing full MIT license text / MBufo copyright notice"
         )

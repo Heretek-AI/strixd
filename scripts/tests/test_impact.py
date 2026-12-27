@@ -32,13 +32,20 @@ class ImpactPlannerTests(unittest.TestCase):
         with self.assertRaises(impact.ManifestError):
             impact.validate(self.manifest, [*impact.SUITES, "new-suite"])
 
-    def test_docs_only_change_selects_nothing(self):
+    def test_docs_only_change_selects_python_guards(self):
         result = impact.plan(self.manifest, ["docs/NOTES.md", "README.md"])
-        self.assertEqual(result["selected"], [])
+        self.assertEqual(
+            [row["suite"] for row in result["selected"]], ["python-scripts"]
+        )
         self.assertEqual(result["release_only"], [])
-        self.assertEqual(result["obligations"], [])
+        self.assertTrue(result["obligations"])
         self.assertTrue(result["advisory"])
         self.assertEqual(result["paths"][0]["rules"], ["documentation"])
+        glossary = impact.plan(self.manifest, ["GLOSSARY.md"])
+        self.assertEqual(glossary["paths"][0]["rules"], ["glossary"])
+        self.assertTrue(
+            any("check-drift.py --all --ci" in row["check"] for row in glossary["obligations"])
+        )
 
     def test_gateway_change_selects_gateway_and_dependents(self):
         result = impact.plan(
@@ -64,7 +71,9 @@ class ImpactPlannerTests(unittest.TestCase):
         )
         self.assertEqual(workspace["escalated_by"], ["crates/strixd-core/src/lib.rs"])
         pr_other = impact.plan(self.manifest, ["docs/NOTES.md"], "pr")
-        self.assertEqual(pr_other["selected"], [])
+        self.assertEqual(
+            [row["suite"] for row in pr_other["selected"]], ["python-scripts"]
+        )
         # A non-escalating path for a release suite defers it.
         self.manifest["suites"]["cargo-workspace"]["escalate"] = []
         # empty escalate is invalid; use a glob that cannot match.
@@ -76,6 +85,24 @@ class ImpactPlannerTests(unittest.TestCase):
         )
         with self.assertRaises(impact.ManifestError):
             impact.plan(self.manifest, [], "nightly")
+
+    def test_baseline_suites_selected_without_path_rules(self):
+        baseline = copy.deepcopy(self.manifest)
+        baseline["baseline_suites"] = ["python-scripts"]
+        for paths in ([], ["docs/NOTES.md"]):
+            result = impact.plan(baseline, paths, "pr")
+            self.assertIn(
+                "python-scripts", {row["suite"] for row in result["selected"]}
+            )
+            reason = result["selected"][0]["reasons"][0]
+            self.assertEqual(reason["rule"], "baseline")
+            self.assertTrue(reason["baseline"])
+        release = copy.deepcopy(self.manifest)
+        release["baseline_suites"] = ["web-e2e"]
+        result = impact.plan(release, [], "pr")
+        self.assertEqual(
+            [row["suite"] for row in result["release_only"]], ["web-e2e"]
+        )
 
     def test_unknown_path_falls_back_conservatively(self):
         result = impact.plan(self.manifest, ["new/unowned.txt"], "pr")

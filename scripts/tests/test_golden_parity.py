@@ -75,6 +75,43 @@ class GoldenParityTests(unittest.TestCase):
         errors, _summary = golden_parity.validate_fixture(broken, self.today)
         self.assertTrue(any("schema must be" in error for error in errors), errors)
 
+    def test_non_finite_verdicts_and_non_object_fixture_fail(self):
+        data = copy.deepcopy(self.data)
+        data["cases"].append(
+            {"id": "nonfinite", "reference": 1e400, "candidate": 1e400}
+        )
+        errors, summary = golden_parity.validate_fixture(data, self.today)
+        self.assertTrue(
+            any("non-finite JSON value" in error for error in errors), errors
+        )
+        self.assertFalse(summary["passed"])
+        errors, summary = golden_parity.validate_fixture([], self.today)
+        self.assertEqual(errors, ["fixture must be a JSON object"])
+        self.assertFalse(summary["passed"])
+        self.assertEqual(summary["errors"], errors)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "list.json"
+            path.write_text("[]", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "validate",
+                    str(path),
+                    "--today",
+                    TODAY,
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(
+                json.loads(result.stdout)["errors"], ["fixture must be a JSON object"]
+            )
+
     def test_fixture_path_cannot_escape_cwd(self):
         with tempfile.TemporaryDirectory() as outer:
             root = Path(outer)

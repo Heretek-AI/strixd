@@ -175,6 +175,41 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unbalanced", result.stderr)
 
+    def test_negative_sd_is_rejected_and_degenerate_gain_is_todo(self):
+        (self.artifacts / "single-stream.json").write_text(
+            json.dumps(
+                artifact(
+                    {
+                        "2048": {
+                            "prefill_tok_s": 10.0,
+                            "prefill_tok_s_sd": -1.0,
+                            "decode_tok_s": 5.0,
+                        }
+                    }
+                )
+            ),
+            encoding="utf-8",
+        )
+        negative = self.render()
+        self.assertEqual(negative.returncode, 1)
+        self.assertIn("non-negative finite number", negative.stderr)
+        (self.artifacts / "single-stream.json").write_text(
+            json.dumps(
+                artifact(
+                    {
+                        "2048": {
+                            "prefill_tok_s": 100.0,
+                            "decode_tok_s": 0.0,
+                        }
+                    }
+                )
+            ),
+            encoding="utf-8",
+        )
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| 2048 | 100.0 | 0.0 | -100.0% |", self.doc_path.read_text(encoding="utf-8"))
+
     def test_check_fails_when_table_marker_is_missing(self):
         self.doc_path.write_text("# Benchmarks\n\nNo table markers here.\n", encoding="utf-8")
         result = self.render("--check")
