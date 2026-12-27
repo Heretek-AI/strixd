@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .client import validate_base_url
+from .client import LiveClient, ServerError, validate_base_url
 from .report import atomic_write_json
 from .safe_paths import resolve_existing_path
 
@@ -1933,23 +1933,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.benchmark_out is not None:
         atomic_json(args.benchmark_out, records)
     if args.post_benchmark:
-        api_url = validate_base_url(args.api_url or args.base_url).rstrip("/")
-        token = os.environ.get("OPENAI_API_KEY", "")
+        api_url = validate_base_url(args.api_url or args.base_url)
+        token_value = os.environ.get("OPENAI_API_KEY", "")
+        client = LiveClient(api_url, timeout=args.timeout, token=token_value or None)
         for body in records:
-            request = urllib.request.Request(
-                api_url + "/api/v1/benchmarks",
-                data=json.dumps(body).encode("utf-8"),
-                headers={
-                    **({"Authorization": f"Bearer {token}"} if token else {}),
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
             try:
-                with urllib.request.urlopen(request, timeout=args.timeout) as resp:
-                    created = json.load(resp)
-            except urllib.error.HTTPError as exception:
-                raise _http_error(exception) from exception
+                created = client.request_json(
+                    "POST", "/api/v1/benchmarks", body, timeout=args.timeout
+                )
+            except ServerError as exception:
+                raise RuntimeError(str(exception)) from exception
             print(f"posted benchmark {created.get('id', '?')} (c={body.get('workload', {}).get('concurrency')})")
     if args.output is not None:
         atomic_json(args.output, report)

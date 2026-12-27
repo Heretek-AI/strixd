@@ -13,6 +13,7 @@ or separator in an argument cannot escape the intended directory.
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -84,9 +85,21 @@ def ensure_directory(raw: Path | str) -> Path:
                 raise NotADirectoryError(20, "Not a directory", os.fspath(raw))
             current = next_path
             continue
+        temporary_dir = tempfile.mkdtemp(prefix=".strixd-verify-dir-", dir=current)
         fd = _open_dir_fd(current)
         try:
-            os.mkdir(part, dir_fd=fd)
+            os.rename(
+                os.path.basename(temporary_dir),
+                part,
+                src_dir_fd=fd,
+                dst_dir_fd=fd,
+            )
+        except BaseException:
+            try:
+                os.rmdir(temporary_dir)
+            except OSError:
+                pass
+            raise
         finally:
             os.close(fd)
         created: str | None = None
@@ -119,28 +132,23 @@ def safe_open_existing(raw: Path | str) -> Path:
     return resolve_existing_path(raw)
 
 
-def create_placeholder(parent: Path, leaf: str) -> tuple[Path, bool]:
-    """Ensure ``parent/leaf`` exists and return (scanned path, created).
+def commit_output(temporary: str, parent: Path, leaf: str) -> Path:
+    """Atomically move a temporary file to ``parent/leaf`` and return its path.
 
-    Creates a missing leaf with O_CREAT|O_EXCL|O_NOFOLLOW relative to the
-    parent directory descriptor, then rescans the parent so the returned
-    path is built from a real directory entry rather than the input string.
+    The destination name is a validated single path component; the parent
+    is a directory already resolved from trusted scan entries.
     """
-    existing = _find_entry(str(parent), leaf)
-    if existing is not None:
-        return Path(existing.path), False
     fd = _open_dir_fd(str(parent))
     try:
-        leaf_fd = os.open(
+        os.rename(
+            os.path.basename(temporary),
             leaf,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-            dir_fd=fd,
+            src_dir_fd=fd,
+            dst_dir_fd=fd,
         )
-        os.close(leaf_fd)
     finally:
         os.close(fd)
     created = _find_entry(str(parent), leaf)
     if created is None:
         raise FileNotFoundError(2, "No such file or directory", leaf)
-    return Path(created.path), True
+    return Path(created.path)

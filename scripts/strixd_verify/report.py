@@ -50,23 +50,15 @@ def atomic_write_text(path: Path | str, text: str) -> None:
     descriptor, temporary = tempfile.mkstemp(
         prefix=".strixd-verify-", suffix=".tmp", dir=parent
     )
-    created_placeholder = False
-    target: Path | None = None
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             output.write(text)
-        target, created_placeholder = safe_paths.create_placeholder(parent, leaf)
-        os.replace(temporary, target)
+        safe_paths.commit_output(temporary, parent, leaf)
     except BaseException:
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-        if created_placeholder and target is not None:
-            try:
-                os.unlink(target)
-            except FileNotFoundError:
-                pass
         raise
 
 
