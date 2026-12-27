@@ -56,6 +56,7 @@ fn sample_recipe() -> Recipe {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
             context_assumption: None,
+            kv_mib_per_1k_tokens: None,
             source: FootprintSource::default(),
             measured_on: None,
         },
@@ -1129,6 +1130,7 @@ async fn routes_create_assignment_paths_store_backed() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // anonymous + recipe-scoped download end-to-end
 async fn downloads_503_without_store_and_kickoff_completes_with_store() {
     // No store: both verbs are `503` with the error envelope.
     let state = loopback_state(
@@ -1209,6 +1211,41 @@ async fn downloads_503_without_store_and_kickoff_completes_with_store() {
     let dest = Path::new(completed["dest_path"].as_str().expect("dest path"));
     let on_disk = std::fs::read(dest).expect("downloaded file on disk");
     assert_eq!(on_disk, payload);
+
+    // Recipe-scoped download: a supplied recipe_id lands in the
+    // sanitized per-recipe subdir inside the tier root (F-M6-07).
+    let response = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&json!({ "source": source, "recipe_id": "gufo/qwen4-test" }))
+        .send()
+        .await
+        .expect("post scoped download");
+    assert_eq!(response.status().as_u16(), 201);
+    let scoped: Value = response.json().await.expect("scoped download json");
+    let scoped_id = scoped["id"].as_str().expect("scoped id").to_string();
+    let mut scoped_completed: Option<Value> = None;
+    for _ in 0..50 {
+        let (_, list) = get_json(&client, &format!("{base}/api/v1/downloads")).await;
+        if let Some(row) = list
+            .as_array()
+            .expect("downloads array")
+            .iter()
+            .find(|row| row["id"] == scoped_id)
+            && row["state"] == "complete"
+        {
+            scoped_completed = Some(row.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let scoped_completed = scoped_completed.expect("scoped download reaches complete");
+    let scoped_dest = Path::new(scoped_completed["dest_path"].as_str().expect("dest path"));
+    assert!(
+        scoped_dest.ends_with("gufo%2Fqwen4-test/model.gguf"),
+        "scoped dest path: {}",
+        scoped_dest.display()
+    );
+    assert_eq!(std::fs::read(scoped_dest).expect("scoped file"), payload);
     handle.abort();
     mock.stop();
 }

@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use strixd_core::{
-    Engine, ExecutionMode, Recipe, RecipeTask, Tune, first_managed_flag_offense,
+    Engine, ExecutionMode, Recipe, RecipeTask, SpeculationMode, Tune, first_managed_flag_offense,
     managed_flag_for_token,
 };
 
@@ -43,6 +43,33 @@ impl ContainerRuntime {
             Self::Docker => "docker",
         }
     }
+}
+
+/// One resolved overlay component handed to an adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOverlay {
+    /// Artifact/component kind label (diagnostics).
+    pub kind: String,
+    /// Host path of the resolved overlay artifact.
+    pub path: PathBuf,
+}
+
+/// Resolved optional `Recipe` component paths for one launch.
+///
+/// Paths are resolved inside the configured `Tier Store` by the
+/// catalog wiring; adapters map them to native paths or container
+/// mount paths. Missing/dangling paths are refused at launch
+/// preflight instead of silently dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchComponents {
+    /// Resolved `Recipe.drafter` path (used when the Tune enables
+    /// speculation).
+    pub drafter_path: Option<PathBuf>,
+    /// Resolved `Recipe.vision` encoder path (used when the Tune
+    /// enables `vision`).
+    pub vision_path: Option<PathBuf>,
+    /// Resolved `Recipe.overlays` paths.
+    pub overlays: Vec<ResolvedOverlay>,
 }
 
 /// Everything an `EngineAdapter` needs to build a launch command.
@@ -82,6 +109,12 @@ pub struct LaunchRequest {
     /// lives in the runner entry's `configuration`, never in
     /// scheduler placement. `None` (default) never passes accel.
     pub runner_configuration: Option<String>,
+    /// Resolved `Recipe` components (drafter/vision/overlays) for
+    /// this launch; empty when the recipe declares none.
+    pub components: LaunchComponents,
+    /// Selected runner's `supports.draft_kinds` when known; used to
+    /// gate typed speculation modes fail-closed. `None` = unknown.
+    pub runner_draft_kinds: Option<Vec<String>>,
 }
 
 impl LaunchRequest {
@@ -103,6 +136,8 @@ impl LaunchRequest {
             nvme_tier_dir: None,
             env: Vec::new(),
             runner_configuration: None,
+            components: LaunchComponents::default(),
+            runner_draft_kinds: None,
         }
     }
 }
@@ -235,6 +270,125 @@ fn sanitize_slot_name(recipe_id: &str) -> String {
     out
 }
 
+/// Engines whose adapters have verified component flag mappings.
+/// Other engines fail closed rather than guessing upstream flags.
+const fn engine_supports_components(engine: Engine) -> bool {
+    matches!(engine, Engine::Gufo | Engine::LlamaCpp)
+}
+
+/// Engines with a verified KV-cache precision CLI flag. gufo 0.45.0
+/// rejects `--kv-quant`; MBufo/Runner support can enable this once a
+/// verified `Engine`/runner capability is wired.
+const fn engine_supports_kv_cache_quant(_engine: Engine) -> bool {
+    false
+}
+
+fn require_component_file(path: &Path, label: &str) -> Result<(), RuntimeError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(RuntimeError::InvalidLaunch(format!(
+            "{label} component is not a regular file: {}",
+            path.display()
+        ))),
+        Err(error) => Err(RuntimeError::InvalidLaunch(format!(
+            "{label} component is missing or unreadable at {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Validates the component/tune combinations that gate launch flags.
+fn validate_components(engine: Engine, req: &LaunchRequest) -> Result<(), RuntimeError> {
+    let invalid = |detail: String| RuntimeError::InvalidLaunch(detail);
+    let mode = req.tune.effective_speculation_mode();
+    if let Some(quant) = req.tune.kv_cache_quant
+        && !engine_supports_kv_cache_quant(engine)
+    {
+        return Err(invalid(format!(
+            "tune {} requests kv_cache_quant `{}` but Engine {} has no verified --kv-quant support (gufo 0.45.0 rejects --kv-quant; only enable on a verified runner)",
+            req.tune.id,
+            quant.as_str(),
+            engine.as_str()
+        )));
+    }
+    if req.components.overlays.len() < req.recipe.overlays.len() {
+        return Err(invalid(format!(
+            "recipe {} declares {} overlay component(s) but only {} were resolved",
+            req.recipe.id,
+            req.recipe.overlays.len(),
+            req.components.overlays.len()
+        )));
+    }
+    let requested = req.tune.vision || mode.is_enabled() || !req.components.overlays.is_empty();
+    if requested && !engine_supports_components(engine) {
+        return Err(invalid(format!(
+            "Engine {} adapter does not support recipe drafter/vision/overlay launch flags (no verified upstream flag mapping)",
+            engine.as_str()
+        )));
+    }
+    if req.tune.vision {
+        if req.recipe.vision.is_none() {
+            return Err(invalid(format!(
+                "tune {} enables vision but recipe {} declares no vision component",
+                req.tune.id, req.recipe.id
+            )));
+        }
+        let Some(path) = &req.components.vision_path else {
+            return Err(invalid(format!(
+                "tune {} enables vision but the vision component path was not resolved",
+                req.tune.id
+            )));
+        };
+        require_component_file(path, "vision")?;
+    }
+    if mode.is_enabled() {
+        match mode {
+            SpeculationMode::Auto => {
+                return Err(invalid(format!(
+                    "tune {} uses legacy speculation=true (auto); set speculation_mode to dspark, dflash2, or mtp for an explicit engine flag",
+                    req.tune.id
+                )));
+            }
+            SpeculationMode::Dspark | SpeculationMode::Dflash2 | SpeculationMode::Mtp => {
+                if req.recipe.drafter.is_none() {
+                    return Err(invalid(format!(
+                        "tune {} requests speculation_mode `{}` but recipe {} declares no drafter component",
+                        req.tune.id,
+                        mode.as_str(),
+                        req.recipe.id
+                    )));
+                }
+                if let Some(kinds) = &req.runner_draft_kinds
+                    && !kinds
+                        .iter()
+                        .any(|kind| kind.eq_ignore_ascii_case(mode.as_str()))
+                {
+                    return Err(invalid(format!(
+                        "tune {} requests speculation_mode `{}` but RunnerSupports.draft_kinds {:?} does not include `{}`",
+                        req.tune.id,
+                        mode.as_str(),
+                        kinds,
+                        mode.as_str()
+                    )));
+                }
+                let Some(path) = &req.components.drafter_path else {
+                    return Err(invalid(format!(
+                        "tune {} enables speculation_mode `{}` but the drafter component path was not resolved",
+                        req.tune.id,
+                        mode.as_str()
+                    )));
+                };
+                require_component_file(path, "drafter")?;
+            }
+            SpeculationMode::Off => {}
+        }
+    }
+    for overlay in &req.components.overlays {
+        require_component_file(&overlay.path, "overlay")?;
+    }
+    Ok(())
+}
+
 /// Shared request validation; returns the context-length string.
 fn validate_request(engine: Engine, req: &LaunchRequest) -> Result<String, RuntimeError> {
     let invalid = |detail: String| RuntimeError::InvalidLaunch(detail);
@@ -261,6 +415,7 @@ fn validate_request(engine: Engine, req: &LaunchRequest) -> Result<String, Runti
             req.tune.id
         )));
     }
+    validate_components(engine, req)?;
     Ok(req.tune.context_length.to_string())
 }
 
@@ -513,6 +668,114 @@ fn model_arg(req: &LaunchRequest) -> Result<String, RuntimeError> {
     }
 }
 
+/// Component-path argument for adapters: host path native, container
+/// path under the already-mounted `/models` (model directory) or
+/// `/nvme` (`NVMe` tier) roots.
+fn component_arg(req: &LaunchRequest, path: &Path, label: &str) -> Result<String, RuntimeError> {
+    match req.mode {
+        ExecutionMode::Native => Ok(path.display().to_string()),
+        ExecutionMode::Container => {
+            let model_dir = host_model_dir(req);
+            if let Ok(relative) = path.strip_prefix(model_dir)
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && !relative.as_os_str().is_empty()
+            {
+                return Ok(format!("/models/{}", relative.display()));
+            }
+            if let Some(nvme) = &req.nvme_tier_dir
+                && let Ok(relative) = path.strip_prefix(nvme)
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && !relative.as_os_str().is_empty()
+            {
+                return Ok(format!("/nvme/{}", relative.display()));
+            }
+            Err(RuntimeError::InvalidLaunch(format!(
+                "{label} component {} is outside the container's mounted Tier Store roots",
+                path.display()
+            )))
+        }
+    }
+}
+
+fn push_component_flag(
+    args: &mut Vec<String>,
+    req: &LaunchRequest,
+    flag: &str,
+    path: &Path,
+    label: &str,
+) -> Result<(), RuntimeError> {
+    args.push(flag.to_string());
+    args.push(component_arg(req, path, label)?);
+    Ok(())
+}
+
+fn append_gufo_component_args(
+    args: &mut Vec<String>,
+    req: &LaunchRequest,
+) -> Result<(), RuntimeError> {
+    if req.tune.vision
+        && let Some(path) = &req.components.vision_path
+    {
+        push_component_flag(args, req, "--mmproj", path, "vision")?;
+    }
+    let mode = req.tune.effective_speculation_mode();
+    if mode.is_enabled() {
+        let path = req.components.drafter_path.as_ref().ok_or_else(|| {
+            RuntimeError::InvalidLaunch(format!(
+                "tune {} enables speculation without a resolved drafter path",
+                req.tune.id
+            ))
+        })?;
+        args.push("--speculative".to_string());
+        args.push(mode.as_str().to_string());
+        let flag = match mode {
+            SpeculationMode::Dspark => "--dspark-model",
+            SpeculationMode::Dflash2 => "--dflash-model",
+            SpeculationMode::Mtp => "--mtp-model",
+            SpeculationMode::Off | SpeculationMode::Auto => {
+                return Err(RuntimeError::InvalidLaunch(format!(
+                    "tune {} speculation mode `{}` has no gufo launch flag",
+                    req.tune.id,
+                    mode.as_str()
+                )));
+            }
+        };
+        push_component_flag(args, req, flag, path, "drafter")?;
+    }
+    for overlay in &req.components.overlays {
+        push_component_flag(args, req, "--lora", &overlay.path, "overlay")?;
+    }
+    Ok(())
+}
+
+fn append_llama_cpp_component_args(
+    args: &mut Vec<String>,
+    req: &LaunchRequest,
+) -> Result<(), RuntimeError> {
+    if req.tune.vision
+        && let Some(path) = &req.components.vision_path
+    {
+        push_component_flag(args, req, "--mmproj", path, "vision")?;
+    }
+    if req.tune.effective_speculation_mode().is_enabled() {
+        let path = req.components.drafter_path.as_ref().ok_or_else(|| {
+            RuntimeError::InvalidLaunch(format!(
+                "tune {} enables speculation without a resolved drafter path",
+                req.tune.id
+            ))
+        })?;
+        push_component_flag(args, req, "--model-draft", path, "drafter")?;
+    }
+    for overlay in &req.components.overlays {
+        push_component_flag(args, req, "--lora", &overlay.path, "overlay")?;
+    }
+    Ok(())
+}
+
 /// One concrete `Engine` adapter parameterization.
 ///
 /// All five Engines share the trait plumbing (host/port flags,
@@ -640,6 +903,7 @@ fn build_gufo_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, Runtim
         args.push("--context".to_string());
         args.push(ctx.to_string());
     }
+    append_gufo_component_args(&mut args, req)?;
     Ok(args)
 }
 
@@ -657,9 +921,10 @@ fn build_crucible_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, Ru
     ])
 }
 
-/// `llama-cpp`: `llama-server --model <gguf> --host --port --ctx-size`.
+/// `llama-cpp`: `llama-server --model <gguf> --host --port --ctx-size`
+/// plus `--mmproj`/`--model-draft`/`--lora` when components are enabled.
 fn build_llama_cpp_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
-    Ok(vec![
+    let mut args = vec![
         "--model".to_string(),
         model_arg(req)?,
         "--host".to_string(),
@@ -668,7 +933,9 @@ fn build_llama_cpp_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, R
         req.port.to_string(),
         "--ctx-size".to_string(),
         ctx.to_string(),
-    ])
+    ];
+    append_llama_cpp_component_args(&mut args, req)?;
+    Ok(args)
 }
 
 /// Public adapter type for `libosmos` (`osmos-api`).
@@ -712,6 +979,12 @@ const GUFO_MANAGED_FLAGS: &[&str] = &[
     "-m",
     "--context",
     "-c",
+    "--mmproj",
+    "--speculative",
+    "--dflash-model",
+    "--dspark-model",
+    "--mtp-model",
+    "--lora",
 ];
 
 /// Owned flags injected by `build_crucible_args` (S-07). The
@@ -723,7 +996,17 @@ const CRUCIBLE_MANAGED_FLAGS: &[&str] = &["--host", "--port", "--ctx"];
 /// aliases are the verified alternate spellings (M5:
 /// `tools/server/README.md:101` `-m, --model`; `:50`
 /// `-c, --ctx-size`).
-const LLAMA_CPP_MANAGED_FLAGS: &[&str] = &["--model", "-m", "--host", "--port", "--ctx-size", "-c"];
+const LLAMA_CPP_MANAGED_FLAGS: &[&str] = &[
+    "--model",
+    "-m",
+    "--host",
+    "--port",
+    "--ctx-size",
+    "-c",
+    "--mmproj",
+    "--model-draft",
+    "--lora",
+];
 
 /// Constructor for [`LibosmosAdapter`].
 #[must_use]
@@ -820,6 +1103,7 @@ mod tests {
                 estimated_ram_gib: 10.0,
                 min_host_ram_gib: 32,
                 context_assumption: None,
+                kv_mib_per_1k_tokens: None,
                 source: FootprintSource::default(),
                 measured_on: None,
             },
@@ -843,6 +1127,8 @@ mod tests {
             },
             vision: false,
             speculation: false,
+            speculation_mode: None,
+            kv_cache_quant: None,
             enable_thinking: false,
         }
     }
@@ -1302,6 +1588,12 @@ mod tests {
                     "-m",
                     "--context",
                     "-c",
+                    "--mmproj",
+                    "--speculative",
+                    "--dflash-model",
+                    "--dspark-model",
+                    "--mtp-model",
+                    "--lora",
                 ][..],
             ),
             (
@@ -1310,7 +1602,17 @@ mod tests {
             ),
             (
                 Engine::LlamaCpp,
-                &["--model", "-m", "--host", "--port", "--ctx-size", "-c"][..],
+                &[
+                    "--model",
+                    "-m",
+                    "--host",
+                    "--port",
+                    "--ctx-size",
+                    "-c",
+                    "--mmproj",
+                    "--model-draft",
+                    "--lora",
+                ][..],
             ),
         ] {
             for mode in [ExecutionMode::Native, ExecutionMode::Container] {
@@ -1424,7 +1726,7 @@ mod tests {
         // flags owned by OTHER Engines (the launch screen is
         // per-Engine; the broader save-time union lives in core).
         let generic_pass: &[&[&str]] = &[
-            &["--speculative"],
+            &["--speculative-legacy"],
             &["--dflash2"],
             &["--flash-attn", "on"],
             &["--ports"],
@@ -1612,5 +1914,300 @@ mod tests {
                 cmd.args
             );
         }
+    }
+
+    fn temp_component_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-adapters-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp component dir");
+        dir
+    }
+
+    fn write_component(dir: &std::path::Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"component bytes").expect("write component fixture");
+        path
+    }
+
+    fn component_recipe(engine: Engine, dir: &std::path::Path) -> Recipe {
+        let mut recipe = recipe(engine);
+        recipe.drafter = Some(strixd_core::RecipeComponent {
+            tier: Some(strixd_core::ArtifactTier::ModelDir),
+            source: "local://drafter.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        });
+        recipe.vision = Some(strixd_core::RecipeComponent {
+            tier: Some(strixd_core::ArtifactTier::ModelDir),
+            source: "local://mmproj.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        });
+        let _ = dir;
+        recipe
+    }
+
+    fn component_request(
+        engine: Engine,
+        mode: ExecutionMode,
+        dir: &std::path::Path,
+    ) -> LaunchRequest {
+        let recipe = component_recipe(engine, dir);
+        let mut tune = tune(Vec::new());
+        tune.vision = true;
+        tune.speculation_mode = Some(SpeculationMode::Dflash2);
+        let mut req = LaunchRequest::new(
+            recipe,
+            tune,
+            dir.join("model.gguf"),
+            "127.0.0.1".to_string(),
+            8811,
+        );
+        req.mode = mode;
+        if mode == ExecutionMode::Container {
+            req.container_image = Some("ghcr.io/example/runner:test".to_string());
+        }
+        req.components = LaunchComponents {
+            drafter_path: Some(dir.join("drafter.gguf")),
+            vision_path: Some(dir.join("mmproj.gguf")),
+            overlays: vec![ResolvedOverlay {
+                kind: "overlay".to_string(),
+                path: dir.join("overlay.gguf"),
+            }],
+        };
+        req.runner_draft_kinds = Some(vec!["dflash2".to_string()]);
+        req
+    }
+
+    #[test]
+    fn gufo_component_flags_native_and_container_snapshots() {
+        let dir = temp_component_dir("gufo");
+        for name in ["model.gguf", "drafter.gguf", "mmproj.gguf", "overlay.gguf"] {
+            write_component(&dir, name);
+        }
+        let native = gufo_adapter()
+            .build_command(&component_request(
+                Engine::Gufo,
+                ExecutionMode::Native,
+                &dir,
+            ))
+            .expect("native gufo components");
+        let native_args: Vec<&str> = native.args.iter().map(String::as_str).collect();
+        assert!(
+            native_args
+                .windows(2)
+                .any(|w| w == ["--mmproj", dir.join("mmproj.gguf").to_str().expect("utf8")]),
+            "{native_args:?}"
+        );
+        assert!(
+            native_args
+                .windows(3)
+                .any(|w| w == ["--speculative", "dflash2", "--dflash-model"]),
+            "{native_args:?}"
+        );
+        assert!(
+            native_args.windows(2).any(|w| w
+                == [
+                    "--dflash-model",
+                    dir.join("drafter.gguf").to_str().expect("utf8")
+                ]),
+            "{native_args:?}"
+        );
+        assert!(
+            native_args
+                .windows(2)
+                .any(|w| w == ["--lora", dir.join("overlay.gguf").to_str().expect("utf8")]),
+            "{native_args:?}"
+        );
+
+        let container = gufo_adapter()
+            .build_command(&component_request(
+                Engine::Gufo,
+                ExecutionMode::Container,
+                &dir,
+            ))
+            .expect("container gufo components");
+        let container_args: Vec<&str> = container.args.iter().map(String::as_str).collect();
+        assert!(
+            container_args
+                .windows(2)
+                .any(|w| w == ["--mmproj", "/models/mmproj.gguf"]),
+            "{container_args:?}"
+        );
+        assert!(
+            container_args
+                .windows(3)
+                .any(|w| w == ["--speculative", "dflash2", "--dflash-model"]),
+            "{container_args:?}"
+        );
+        assert!(
+            container_args
+                .windows(2)
+                .any(|w| w == ["--dflash-model", "/models/drafter.gguf"]),
+            "{container_args:?}"
+        );
+        assert!(
+            container_args
+                .windows(2)
+                .any(|w| w == ["--lora", "/models/overlay.gguf"]),
+            "{container_args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llama_cpp_component_flags_and_mode_specific_gufo_flags() {
+        let dir = temp_component_dir("llama");
+        for name in ["model.gguf", "drafter.gguf", "mmproj.gguf", "overlay.gguf"] {
+            write_component(&dir, name);
+        }
+        let command = llama_cpp_adapter()
+            .build_command(&component_request(
+                Engine::LlamaCpp,
+                ExecutionMode::Native,
+                &dir,
+            ))
+            .expect("llama components");
+        let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--mmproj", dir.join("mmproj.gguf").to_str().expect("utf8")]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    "--model-draft",
+                    dir.join("drafter.gguf").to_str().expect("utf8")
+                ]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--lora", dir.join("overlay.gguf").to_str().expect("utf8")]),
+            "{args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Mode-specific path flags on gufo: mtp -> --mtp-model,
+        // dspark -> --dspark-model.
+        for (mode, expected_flag) in [
+            (SpeculationMode::Mtp, "--mtp-model"),
+            (SpeculationMode::Dspark, "--dspark-model"),
+        ] {
+            let dir = temp_component_dir("modes");
+            for name in ["model.gguf", "drafter.gguf", "mmproj.gguf", "overlay.gguf"] {
+                write_component(&dir, name);
+            }
+            let mut req = component_request(Engine::Gufo, ExecutionMode::Native, &dir);
+            req.tune.vision = false;
+            req.components.overlays.clear();
+            req.tune.speculation_mode = Some(mode);
+            req.runner_draft_kinds = Some(vec![mode.as_str().to_string()]);
+            let cmd = gufo_adapter().build_command(&req).expect("mode command");
+            let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            assert!(
+                args.windows(2).any(|w| w[0] == expected_flag),
+                "{mode:?}: {args:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn component_preflight_rejects_missing_unsupported_quant_and_draft_gates() {
+        let dir = temp_component_dir("preflight");
+        for name in ["model.gguf", "drafter.gguf", "mmproj.gguf", "overlay.gguf"] {
+            write_component(&dir, name);
+        }
+        // Missing component file is a named preflight error.
+        let mut missing = component_request(Engine::Gufo, ExecutionMode::Native, &dir);
+        missing.components.drafter_path = Some(dir.join("gone.gguf"));
+        let err = gufo_adapter()
+            .build_command(&missing)
+            .expect_err("missing drafter must fail");
+        assert!(matches!(err, RuntimeError::InvalidLaunch(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("drafter") && err.to_string().contains("missing"),
+            "{err}"
+        );
+
+        // gufo 0.45 rejects --kv-quant, so typed KV precision fails closed.
+        let mut quant = request(Engine::Gufo, ExecutionMode::Native);
+        quant.tune.kv_cache_quant = Some(strixd_core::KvCacheQuant::Q8);
+        let err = gufo_adapter()
+            .build_command(&quant)
+            .expect_err("kv quant unsupported");
+        assert!(
+            err.to_string().contains("kv_cache_quant") && err.to_string().contains("--kv-quant"),
+            "{err}"
+        );
+        let mut llama_quant = request(Engine::LlamaCpp, ExecutionMode::Native);
+        llama_quant.tune.kv_cache_quant = Some(strixd_core::KvCacheQuant::Q4);
+        assert!(llama_cpp_adapter().build_command(&llama_quant).is_err());
+
+        // RunnerSupports.draft_kinds gates typed speculation mode.
+        let mut gate = component_request(Engine::Gufo, ExecutionMode::Native, &dir);
+        gate.runner_draft_kinds = Some(vec!["mtp".to_string()]);
+        let err = gufo_adapter()
+            .build_command(&gate)
+            .expect_err("draft kind gate");
+        assert!(
+            err.to_string().contains("draft_kinds") && err.to_string().contains("dflash2"),
+            "{err}"
+        );
+
+        // Legacy bool speculation=true maps to Auto and is rejected
+        // with guidance to pick an explicit mode.
+        let mut legacy = component_request(Engine::Gufo, ExecutionMode::Native, &dir);
+        legacy.tune.speculation = true;
+        legacy.tune.speculation_mode = None;
+        let err = gufo_adapter()
+            .build_command(&legacy)
+            .expect_err("auto needs explicit mode");
+        assert!(err.to_string().contains("speculation_mode"), "{err}");
+
+        // Unsupported engines fail closed for requested components.
+        let mut maya = request(Engine::ProjectMaya, ExecutionMode::Native);
+        maya.tune.vision = true;
+        maya.recipe.vision = Some(strixd_core::RecipeComponent {
+            tier: Some(strixd_core::ArtifactTier::ModelDir),
+            source: "local://mmproj.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        });
+        maya.components.vision_path = Some(dir.join("mmproj.gguf"));
+        let err = project_maya_adapter()
+            .build_command(&maya)
+            .expect_err("maya components");
+        assert!(err.to_string().contains("does not support recipe"), "{err}");
+
+        // Declared overlays whose resolution failed must not be
+        // silently dropped at launch (fail closed).
+        let mut unresolved = component_request(Engine::Gufo, ExecutionMode::Native, &dir);
+        unresolved
+            .recipe
+            .overlays
+            .push(strixd_core::RecipeComponent {
+                tier: Some(strixd_core::ArtifactTier::ModelDir),
+                source: "local://overlay.gguf".to_string(),
+                revision: None,
+                sha256: None,
+            });
+        unresolved.components.overlays.clear();
+        let err = gufo_adapter()
+            .build_command(&unresolved)
+            .expect_err("unresolved overlay must fail closed");
+        assert!(
+            err.to_string().contains("overlay") && err.to_string().contains("resolved"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
