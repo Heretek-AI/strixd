@@ -978,10 +978,17 @@ async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
 fn catalog_maps(
     catalog: &RecipeCatalog,
     tier_store: &TierStore,
-) -> (HashMap<String, Recipe>, HashMap<String, PathBuf>) {
+) -> (
+    HashMap<String, Recipe>,
+    HashMap<String, PathBuf>,
+    HashMap<String, strixd_runtime::LaunchComponents>,
+) {
+    use strixd_runtime::{LaunchComponents, ResolvedOverlay};
+
     let manager = TierStoreManager::new(tier_store.clone());
     let mut recipes = HashMap::new();
     let mut model_paths = HashMap::new();
+    let mut components_by_recipe: HashMap<String, LaunchComponents> = HashMap::new();
     for recipe in &catalog.recipes {
         let primary = recipe
             .artifacts
@@ -989,7 +996,7 @@ fn catalog_maps(
             .find(|artifact| artifact.kind == "weights")
             .or_else(|| recipe.artifacts.first());
         if let Some(artifact) = primary {
-            match manager.resolve_launch_path(artifact) {
+            match manager.resolve_recipe_artifact(&recipe.id, artifact) {
                 Ok(path) => {
                     model_paths.insert(recipe.id.clone(), path);
                 }
@@ -1002,9 +1009,55 @@ fn catalog_maps(
                 }
             }
         }
+        let mut components = LaunchComponents::default();
+        if let Some(drafter) = &recipe.drafter {
+            match manager.resolve_recipe_component_launch(&recipe.id, drafter) {
+                Ok(path) => components.drafter_path = Some(path),
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe drafter component did not resolve in the Tier Store"
+                    );
+                }
+            }
+        }
+        if let Some(vision) = &recipe.vision {
+            match manager.resolve_recipe_component_launch(&recipe.id, vision) {
+                Ok(path) => components.vision_path = Some(path),
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe vision component did not resolve in the Tier Store"
+                    );
+                }
+            }
+        }
+        for overlay in &recipe.overlays {
+            match manager.resolve_recipe_component_launch(&recipe.id, overlay) {
+                Ok(path) => components.overlays.push(ResolvedOverlay {
+                    kind: "overlay".to_string(),
+                    path,
+                }),
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe overlay component did not resolve in the Tier Store"
+                    );
+                }
+            }
+        }
+        if !components.overlays.is_empty()
+            || components.drafter_path.is_some()
+            || components.vision_path.is_some()
+        {
+            components_by_recipe.insert(recipe.id.clone(), components);
+        }
         recipes.insert(recipe.id.clone(), recipe.clone());
     }
-    (recipes, model_paths)
+    (recipes, model_paths, components_by_recipe)
 }
 
 /// Builds the scheduler backend from daemon config: the
@@ -1384,6 +1437,7 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
+#[allow(clippy::too_many_lines)] // boot wiring sequence (catalog, components, store, gateway)
 async fn run_serve(bind: Option<&str>) -> Result<()> {
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
@@ -1443,8 +1497,8 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         })?),
         None => None,
     };
-    let (recipes, model_paths) = catalog.as_ref().map_or_else(
-        || (HashMap::new(), HashMap::new()),
+    let (recipes, model_paths, component_paths) = catalog.as_ref().map_or_else(
+        || (HashMap::new(), HashMap::new(), HashMap::new()),
         |catalog| {
             info!(count = catalog.recipes.len(), "loaded recipe catalog");
             catalog_maps(catalog, &file_config.tier_store)
@@ -1473,6 +1527,14 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         shipped_tunes.clone(),
         Some(store.clone()),
     ));
+    if !component_paths.is_empty() {
+        backend
+            .set_component_paths(component_paths)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("failed to install catalog component paths: {error}")
+            })?;
+    }
     install_boot_state(
         &backend,
         assignment_load.quarantined,
@@ -2846,19 +2908,16 @@ mod tests {
             model_dir: model_dir.clone(),
             nvme_tier_dir: None,
         };
-        let (recipes, model_paths) = catalog_maps(&catalog, &tier_store);
+        let (recipes, model_paths, components) = catalog_maps(&catalog, &tier_store);
         assert!(recipes.contains_key("recipes/test"));
+        assert!(components.is_empty());
         let model_path = model_paths
             .get("recipes/test")
             .expect("model path derived from primary artifact");
-        assert_eq!(
-            model_path.parent(),
-            Some(
-                std::fs::canonicalize(&model_dir)
-                    .expect("canonical model dir")
-                    .as_path()
-            )
-        );
+        let scoped_dir = std::fs::canonicalize(&model_dir)
+            .expect("canonical model dir")
+            .join(strixd_runtime::TierStoreManager::recipe_subdir("recipes/test").expect("subdir"));
+        assert_eq!(model_path.parent(), Some(scoped_dir.as_path()));
         assert_eq!(
             model_path.file_name().and_then(|name| name.to_str()),
             Some("model.gguf")
@@ -2934,7 +2993,7 @@ mod tests {
             model_dir: model_dir.clone(),
             nvme_tier_dir: None,
         };
-        let (_recipes, model_paths) = catalog_maps(&catalog, &tier_store);
+        let (_recipes, model_paths, _components) = catalog_maps(&catalog, &tier_store);
         let model_path = model_paths
             .get("libosmos/pack-fixture")
             .expect("directory pack artifact must derive a launch path");
@@ -3598,5 +3657,72 @@ mod tests {
                 .expect("permission row");
             assert_eq!(row.mode, 0o750, "{id}");
         }
+    }
+
+    #[test]
+    fn catalog_maps_resolves_components_into_recipe_subdirs() {
+        let dir = unique_temp_dir("catalog-components");
+        let model_dir = dir.join("models");
+        let catalog = RecipeCatalog::from_json(
+            r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "source": "hf://example/Qwen4/model.gguf", "tier": "model_dir"}
+      ],
+      "drafter": {"source": "hf://example/Qwen4/drafter.gguf", "tier": "model_dir"},
+      "engine": "gufo",
+      "id": "gufo/qwen4-test",
+      "memory": {"context_assumption": 262144, "estimated_ram_gib": 38.0, "min_host_ram_gib": 64},
+      "name": "Qwen4 Test",
+      "overlays": [
+        {"source": "hf://example/Qwen4/overlay.gguf", "tier": "model_dir"}
+      ],
+      "schema": "strixd.recipe.v2",
+      "vision": {"source": "hf://example/Qwen4/mmproj.gguf", "tier": "model_dir"}
+    }
+  ],
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 262144,
+      "id": "gufo-qwen4-test",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Qwen4 Test",
+      "schema": "strixd.tune.v1",
+      "speculation_mode": "dflash2"
+    }
+  ]
+}"#,
+        )
+        .expect("component catalog");
+        let tier_store = TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        };
+        let (recipes, model_paths, components) = catalog_maps(&catalog, &tier_store);
+        assert!(recipes.contains_key("gufo/qwen4-test"));
+        let subdir = strixd_runtime::TierStoreManager::recipe_subdir("gufo/qwen4-test")
+            .expect("recipe subdir");
+        let canonical = std::fs::canonicalize(&model_dir).expect("canonical model dir");
+        let model_path = model_paths.get("gufo/qwen4-test").expect("model path");
+        assert_eq!(model_path, &canonical.join(&subdir).join("model.gguf"));
+        let resolved = components
+            .get("gufo/qwen4-test")
+            .expect("component map entry");
+        assert_eq!(
+            resolved.drafter_path,
+            Some(canonical.join(&subdir).join("drafter.gguf"))
+        );
+        assert_eq!(
+            resolved.vision_path,
+            Some(canonical.join(&subdir).join("mmproj.gguf"))
+        );
+        assert_eq!(resolved.overlays.len(), 1);
+        assert_eq!(
+            resolved.overlays[0].path,
+            canonical.join(&subdir).join("overlay.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

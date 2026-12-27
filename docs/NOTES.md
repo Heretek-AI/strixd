@@ -6628,3 +6628,63 @@ no load path, no supported claim.
   shape-safe pooling, L2 norm refusal, sigmoid/yes-no/sequence head NaN on
   degenerate input, stable descending rank ties); gateway response
   validation remains a noted follow-up.
+
+
+## MB-03 (#214) — recipe components, scoped Tier Store, KV budget
+
+- **Live gufo v0.45.0 verification (LXC 156, `/opt/strixd/runners/gufo/bin/gufo`):**
+  - `gufo serve llm --help` exposes `--mmproj <PATH>`,
+    `--speculative <MODE>` (`dspark`, `dflash2`, `mtp`, `off`),
+    `--dflash-model <PATH>`, `--dspark-model <PATH>`,
+    `--mtp-model <PATH>`, and `--lora <PATH>`.
+  - `gufo serve llm --kv-quant q8 --help` -> `error: unexpected argument
+    '--kv-quant' found`; `gufo serve llm --dflash2 --help` -> `error:
+    unexpected argument '--dflash2' found`. Adapters therefore emit
+    `--speculative <mode>` (+ mode-specific draft path) only where
+    verified and fail closed for `kv_cache_quant` until a runner proves
+    `--kv-quant` support.
+  - libosmos v0.38.0 `osmos-serve --help` exposes `--drafter`, `--overlay`,
+    `--kv-q8`, `--kv-q4` on the internal serve binary; the `osmos-api`
+    adapter keeps its verified `--config` pack shape and rejects unverified
+    component/quant flags rather than guessing.
+- **Typed Tune controls:** additive `speculation_mode` (`off|auto|dspark|
+  dflash2|mtp`) and `kv_cache_quant` (`f16|q8|k8v4|k4v8|q4`) fields on
+  `Tune`; legacy `speculation: bool` still parses (`true` -> `auto`) and
+  absent fields serialize away so existing seed stamps are unchanged.
+  Named modes require `Recipe.drafter`, `vision = true` requires
+  `Recipe.vision`, and named modes are gated by
+  `RunnerSupports.draft_kinds`. `kv_cache_quant` is currently gated off
+  on all five engines (gufo 0.45 rejects `--kv-quant`; MBufo-only until a
+  verified runner lands), with explicit errors rather than silent drops.
+- **Component launch wiring:** `LaunchRequest` carries resolved
+  `drafter_path`/`vision_path`/`overlays`; gufo maps to `--mmproj`,
+  `--speculative <mode>` + `--dflash-model`/`--dspark-model`/
+  `--mtp-model`, and `--lora`; llama.cpp maps to `--mmproj`,
+  `--model-draft`, `--lora`. Native host paths and container
+  `/models`/`/nvme` mappings are covered by adapter and scheduler tests.
+  Unsupported engines fail closed when components are requested.
+- **Per-recipe artifact subdirs:** `TierStoreManager` now resolves
+  downloads/launches/components under
+  `<tier>/<sanitized-recipe-id>/<basename>` (sanitization is injective
+  percent-escaping, e.g. `gufo/qwen4-35b-a3b` ->
+  `gufo%2Fqwen4-35b-a3b`), with symlink/traversal containment; legacy
+  flat paths remain readable for launch fallback, and
+  `migrate_legacy_artifact` atomically renames flat files into scoped
+  dirs (Moved/AlreadyScoped/Missing/Conflict). The gateway download API
+  uses the scoped path when `recipe_id` is supplied.
+- **KV/context budget:** `RecipeMemory` gains optional
+  `kv_mib_per_1k_tokens`; `assess_context_envelope` now honors
+  `context_assumption` by subtracting the assumption's KV cost from the
+  estimated footprint before computing affordable context, uses the
+  recipe rate when present, and reports `context_assumption` +
+  `kv_mib_per_1k_tokens` on `/api/v1/recipes/{id}/fit`. All 22 recipes
+  in `strixd-recipes` declare `context_assumption` equal to their
+  derived Tune's `context_length` (kept `source = "estimated"`), and the
+  stale `--dflash2`/bare `--speculative` tune flags were removed;
+  `gufo-qwen4-35b-a3b-dflash2` now uses `speculation_mode = "dflash2"`.
+- **Attribution:** KV-rate reference math (Flash-Next 256K table:
+  f16 6.44 GB / q8 3.42 GB / k8v4 2.62 GB / q4 1.81 GB => ~24–26 /
+  13–14 / 10–11 / 7 MiB per 1K tokens) is derived from MBufo
+  `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT, Copyright (c) 2026
+  gufo contributors); no MBufo source code was copied and the figures are
+  labelled a Flash-Next-specific estimate, not a universal constant.
