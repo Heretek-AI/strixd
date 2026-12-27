@@ -1,15 +1,23 @@
 # Third-Party Notices
 
-This repository includes tooling adapted from third-party open-source
-projects. The notices below are retained for the portions actually copied or
+strixd's own source code is not covered by this file. This file records
+third-party code and documentation adapted from other MIT-licensed
+projects, with the original copyright and license text retained below.
+The notices below are retained for the portions actually copied or
 adapted; they do not relicense the rest of strixd.
 
-## MBufo (dardeaw/MBufo)
+## MBufo (dardeaw/MBufo, a Gufo fork)
 
-The verification, conformance, and serving-benchmark scripts under `scripts/`
-adapt code and structure from [MBufo](https://github.com/dardeaw/MBufo), a
-fork of Gufo, pinned at commit
-`235c2736e5a3eb2a1a9e14245f09733e7db81d3b`:
+The verification, conformance, and serving-benchmark scripts under
+`scripts/` adapt code and structure from [MBufo](https://github.com/dardeaw/MBufo),
+a fork of Gufo, pinned at commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
+Adapted files retain a provenance header and are listed in the table below.
+
+| Component | License | Source | Adapted files |
+| --- | --- | --- | --- |
+| MBufo (dardeaw/MBufo, a Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/bench-probes.py`, `scripts/golden-loop.py`, `scripts/serving-bench.py`, `scripts/verify-conformance.py`, `scripts/verify-live.py`, `scripts/verify-openai-wire.py`, `scripts/strixd_verify/__init__.py`, `scripts/strixd_verify/client.py`, `scripts/strixd_verify/conformance.py`, `scripts/strixd_verify/golden_loop.py`, `scripts/strixd_verify/live_gate.py`, `scripts/strixd_verify/probes.py`, `scripts/strixd_verify/serving_bench.py`, `scripts/strixd_verify/text.py`, `scripts/strixd_verify/wire.py`, `scripts/tests/test_attribution.py`, `scripts/tests/test_golden_loop.py`, `scripts/tests/test_serving_bench.py`, `scripts/tests/test_serving_probes.py`, `scripts/tests/test_verify_conformance.py`, `scripts/tests/test_verify_live.py`, `scripts/tests/test_verify_openai_wire.py` |
+
+Adapted portions:
 
 - `scripts/strixd_verify/client.py` — adapted from
   `tools/mbufo/verify/client.py` (bearer auth, URL validation, fixed
@@ -47,6 +55,10 @@ fork of Gufo, pinned at commit
   `tests/tools/serving_bench_test.py`,
   `tests/tools/verify_golden_loop_test.py`, and the
   `tests/functional/` comparison tests.
+- Entry scripts (`scripts/verify-live.py`, `scripts/verify-openai-wire.py`,
+  `scripts/verify-conformance.py`, `scripts/serving-bench.py`,
+  `scripts/bench-probes.py`, `scripts/golden-loop.py`) are thin wrappers
+  adapted from the corresponding MBufo entry points.
 
 No model weights, binaries, or third-party conversion scripts are copied.
 

@@ -36,6 +36,28 @@ from .text import (
 ALL_SUITES = ("discovery", "text", "tools", "cache", "vision", "draft", "admin")
 REPORT_SCHEMA = "strixd.live-gate.v1"
 
+
+def slot_id_for_assignment(name: str) -> str:
+    """Mirror strixd's injective slot-id encoding for Assignment names.
+
+    strixd stores Slots under `slot_id_for_assignment(name)`: ASCII
+    alphanumerics plus `-_.` pass through, every other UTF-8 byte is
+    percent-encoded in uppercase. Matching the raw assignment name alone
+    misses slots for names containing `/` or `:`.
+    """
+    parts: list[str] = []
+    for byte in name.encode("utf-8"):
+        if (
+            48 <= byte <= 57
+            or 65 <= byte <= 90
+            or 97 <= byte <= 122
+            or byte in (45, 46, 95)
+        ):
+            parts.append(chr(byte))
+        else:
+            parts.append(f"%{byte:02X}")
+    return "".join(parts)
+
 WEATHER_TOOL = {
     "type": "function",
     "function": {
@@ -295,8 +317,9 @@ class _Runner:
             kv = str(entry.get("kv_cache_quant") or "unknown")
             ctx = entry.get("context_length")
             if slots is not None:
+                slot_ids = {self.model, slot_id_for_assignment(self.model)}
                 for row in slots.get("slots") or []:
-                    if row.get("id") == self.model:
+                    if row.get("id") in slot_ids:
                         spec_mode = str(row.get("speculative_mode") or spec_mode)
                         kv = str(row.get("kv_cache_quant") or kv)
                         ctx = row.get("context_length", ctx)
@@ -629,7 +652,7 @@ class _Runner:
             u1 = r1.get("usage") or {}
             p1 = int(u1.get("prompt_tokens") or 0)
             c1 = (r1["choices"][0]["message"].get("content") or "").strip()
-            assert_clean_text(c1, "cache A cold", allow_empty=True)
+            assert_clean_text(c1, "cache A cold")
 
             r2 = self.client.chat(
                 {
@@ -644,7 +667,7 @@ class _Runner:
             p2 = int(u2.get("prompt_tokens") or p1)
             cached2 = extract_cached_tokens(u2)
             c2 = (r2["choices"][0]["message"].get("content") or "").strip()
-            assert_clean_text(c2, "cache A repeat", allow_empty=True)
+            assert_clean_text(c2, "cache A repeat")
 
             r3 = self.client.chat(
                 {
@@ -658,7 +681,7 @@ class _Runner:
             u3 = r3.get("usage") or {}
             cached3 = extract_cached_tokens(u3)
             c3 = (r3["choices"][0]["message"].get("content") or "").strip()
-            assert_clean_text(c3, "cache B extend", allow_empty=True)
+            assert_clean_text(c3, "cache B extend")
 
             r4 = self.client.chat(
                 {
@@ -672,7 +695,7 @@ class _Runner:
             u4 = r4.get("usage") or {}
             cached4 = extract_cached_tokens(u4)
             c4 = (r4["choices"][0]["message"].get("content") or "").strip()
-            assert_clean_text(c4, "cache C learned-branch", allow_empty=True)
+            assert_clean_text(c4, "cache C learned-branch")
 
             if p1 <= 0:
                 raise GateFailure(f"invalid prompt_tokens={p1}")
@@ -854,6 +877,13 @@ class _Runner:
             try:
                 resp = self.client.chat(payload)
             except ServerError as exc:
+                if 400 <= exc.status < 500 and wants == "on":
+                    # Explicit --expect-vision on must not pass on a clean
+                    # rejection just because capability metadata was absent.
+                    raise GateFailure(
+                        f"expected vision support (--expect-vision on), but "
+                        f"model rejected image with HTTP {exc.status}"
+                    ) from exc
                 if has_img is None and 400 <= exc.status < 500:
                     # Capability metadata was absent; a clean 4xx proves
                     # the model rejects images (text-only route).
@@ -931,7 +961,8 @@ class _Runner:
             stalled = [s.get("id") for s in slots if s.get("stalled")]
             if stalled:
                 raise GateFailure(f"slot(s) flagged stalled: {stalled!r}")
-            target = [s for s in slots if s.get("id") == self.model]
+            slot_ids = {self.model, slot_id_for_assignment(self.model)}
+            target = [s for s in slots if s.get("id") in slot_ids]
             if not target:
                 raise _SkipCase(f"no live slot for {self.model!r} in /api/v1/slots")
             slot = target[0]

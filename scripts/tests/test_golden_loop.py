@@ -189,6 +189,7 @@ class GoldenLoopTests(unittest.TestCase):
             self.assertEqual(document["schema"], "strixd.live-gate.v1")
             self.assertEqual(document["status"], "SKIP")
             self.assertEqual(document["rows"][0]["status"], "skip")
+            self.assertFalse(document["passed"])
             self.assertIn("weights missing", document["skip_reason"])
 
     def test_spawned_isolated_server_runs_gate_and_is_cleaned_up(self) -> None:

@@ -154,6 +154,7 @@ def stream_metrics(
     content_parts: list[str] = []
     usage: dict[str, Any] | None = None
     chunks = 0
+    saw_done = False
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             ctype = response.headers.get("Content-Type", "")
@@ -167,6 +168,7 @@ def stream_metrics(
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    saw_done = True
                     break
                 try:
                     chunk = json.loads(data)
@@ -175,6 +177,10 @@ def stream_metrics(
                 chunks += 1
                 if not isinstance(chunk, dict):
                     continue
+                if "error" in chunk:
+                    raise RuntimeError(
+                        f"serving stream failed: {str(chunk['error'])[:200]}"
+                    )
                 if isinstance(chunk.get("usage"), dict):
                     usage = chunk["usage"]
                 choices = chunk.get("choices") or []
@@ -198,6 +204,8 @@ def stream_metrics(
         raise RuntimeError(f"HTTP {exc.code}: {raw}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"transport error: {exc.reason}") from exc
+    if not saw_done:
+        raise RuntimeError("serving stream ended without [DONE]")
     finished = time.monotonic()
     gaps = [
         round((b - a) * 1000.0, 2)
@@ -333,34 +341,35 @@ def run_fairness_probe(
 
     probe("isolated_short", config.short_prompt, config.short_max_tokens)
     long_prompt = ("The quick brown fox jumps over the lazy dog. " * config.long_repeat).strip()
-    threads = [
-        threading.Thread(
-            target=probe,
-            args=("resident", config.resident_prompt, config.resident_max_tokens),
-            daemon=True,
-        )
+    thread_specs = [
+        ("resident", config.resident_prompt, config.resident_max_tokens),
+        ("long_prefill", long_prompt, config.long_max_tokens),
+        ("short_under_prefill", config.short_prompt, config.short_max_tokens),
     ]
-    threads[0].start()
-    time.sleep(config.resident_delay)
-    threads.append(
-        threading.Thread(
-            target=probe,
-            args=("long_prefill", long_prompt, config.long_max_tokens),
-            daemon=True,
+    threads: list[threading.Thread] = []
+    delays = [config.resident_delay, config.prefill_delay, 0.0]
+    for (name, prompt, max_tokens), delay in zip(thread_specs, delays):
+        thread = threading.Thread(
+            target=probe, args=(name, prompt, max_tokens), daemon=True
         )
-    )
-    threads[1].start()
-    time.sleep(config.prefill_delay)
-    threads.append(
-        threading.Thread(
-            target=probe,
-            args=("short_under_prefill", config.short_prompt, config.short_max_tokens),
-            daemon=True,
-        )
-    )
-    threads[2].start()
-    for thread in threads:
+        thread.start()
+        threads.append(thread)
+        if delay > 0:
+            time.sleep(delay)
+    for (name, _, _), thread in zip(thread_specs, threads):
         thread.join(timeout=config.join_timeout)
+        if thread.is_alive():
+            out.setdefault(
+                name, {"error": f"probe timed out after {config.join_timeout}s"}
+            )
+    for name in ("isolated_short", "short_under_prefill"):
+        entry = out.get(name)
+        if (
+            isinstance(entry, dict)
+            and not entry.get("error")
+            and entry.get("ttft_ms") is None
+        ):
+            entry["error"] = "probe produced no first-token timing"
     summary, passed = summarize_fairness(out, thresholds)
     document = {
         "schema": FAIRNESS_SCHEMA,

@@ -155,9 +155,20 @@ class ServingBenchTests(unittest.TestCase):
             loaded = serving_bench.load_fingerprint(path)
             self.assertEqual(loaded["fingerprintId"], "a" * 64)
             self.assertEqual(loaded["source"], "file")
-            missing = serving_bench.load_fingerprint(Path(tmp) / "missing.json")
+            missing_path = Path(tmp) / "missing.json"
+            missing = serving_bench.load_fingerprint(missing_path)
             self.assertEqual(missing["fingerprintId"], "0" * 64)
             self.assertIn("FileNotFoundError", missing["canonical"]["unavailable"])
+            self.assertNotIn(str(missing_path), json.dumps(missing))
+            invalid_path = Path(tmp) / "invalid.json"
+            invalid_path.write_text(
+                json.dumps({"fingerprintId": "not-hex"}), encoding="utf-8"
+            )
+            invalid = serving_bench.load_fingerprint(invalid_path)
+            self.assertEqual(invalid["fingerprintId"], "0" * 64)
+            self.assertEqual(invalid["source"], "unavailable")
+            self.assertIn("64-hex", invalid["canonical"]["unavailable"])
+            self.assertNotIn(str(invalid_path), json.dumps(invalid))
 
     def test_request_profiles_sampling_auth_and_redaction(self) -> None:
         original = serving_bench.urllib.request.urlopen
@@ -216,6 +227,21 @@ class ServingBenchTests(unittest.TestCase):
         mbufo = request_with(mbufo_fake, endpoint_profile="mbufo")
         self.assertEqual(mbufo.metrics_source, "mbufo")
         self.assertEqual(mbufo.execution_plan, "serial-fallback")
+
+        def null_details(request, timeout):
+            del timeout
+            return FakeResponse(
+                usage={
+                    "prompt_tokens": 12,
+                    "completion_tokens": 2,
+                    "total_tokens": 14,
+                    "prompt_tokens_details": None,
+                }
+            )
+
+        null_details_obs = request_with(null_details, endpoint_profile="openai")
+        self.assertEqual(null_details_obs.cached_prompt_tokens, 0)
+        self.assertFalse(null_details_obs.cache_hit)
 
         def neutral(request, timeout):
             body = json.loads(request.data)
@@ -300,6 +326,37 @@ class ServingBenchTests(unittest.TestCase):
         serialized = json.dumps(report)
         self.assertNotIn("red blue blue", serialized)
         self.assertNotIn("private.example", serialized)
+
+    def test_corpus_record_workload_reps_uses_repetitions_not_round_count(self) -> None:
+        with patch.object(serving_bench.urllib.request, "urlopen", side_effect=fake_urlopen):
+            report = serving_bench.run_corpus_benchmark(
+                base_url="https://private.example",
+                model="test-model",
+                cases=[
+                    serving_bench.PromptCase("a", "cat", "prompt a"),
+                    serving_bench.PromptCase("b", "cat", "prompt b"),
+                    serving_bench.PromptCase("c", "cat", "prompt c"),
+                ],
+                workload_id="test-corpus-reps-v1",
+                max_tokens=2,
+                temperature=0.0,
+                concurrency_levels=[1, 2],
+                warmup_rounds=0,
+                repetitions=1,
+                timeout_seconds=5.0,
+                fingerprint=FINGERPRINT,
+                source_revision="e" * 40,
+                source_dirty=False,
+                suite_bytes=b"test suite",
+                endpoint_profile="openai",
+            )
+        self.assertEqual(report["workload"]["reps"], 1)
+        self.assertEqual(report["results"]["c1"]["roundCount"], 3)
+        bodies = serving_bench.benchmark_record_bodies(report, engine="libosmos")
+        self.assertEqual(
+            {body["workload"]["concurrency"]: body["workload"]["reps"] for body in bodies},
+            {1: 1, 2: 1},
+        )
 
     def test_capacity_warning_and_atomic_write(self) -> None:
         warnings: list[str] = []

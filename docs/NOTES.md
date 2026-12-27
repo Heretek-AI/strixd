@@ -6597,7 +6597,7 @@ no load path, no supported claim.
   `test_verify_conformance.py`, `test_serving_bench.py`, `test_serving_probes.py`,
   `test_golden_loop.py`, `test_attribution.py`) run without GPU/model via
   FakeClient and loopback stub servers:
-  `python3 -m unittest discover -s scripts/tests` -> 223 tests OK.
+  `python3 -m unittest discover -s scripts/tests` -> 230 tests OK.
 - Live LXC 156 verification (2026-12-27, installed strixd 0.2.1 at
   `127.0.0.1:8080`, route `nemochonk-nano-liberated-q1`):
   - `GET /healthz` -> `{"embedded_ui":true,"service":"strixd","status":"ok"}`;

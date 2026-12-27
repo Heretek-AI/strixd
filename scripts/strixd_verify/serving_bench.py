@@ -452,7 +452,9 @@ def run_request(
 
     prompt_tokens = usage.get("prompt_tokens")
     completion_tokens = usage.get("completion_tokens")
-    details = usage.get("prompt_tokens_details", {})
+    details = usage.get("prompt_tokens_details")
+    if details is None:
+        details = {}
     metrics = usage.get("mbufo")
     if endpoint_profile == "openai" and not isinstance(metrics, dict):
         metrics = None
@@ -469,6 +471,8 @@ def run_request(
     ):
         raise RuntimeError("terminal usage has an incompatible schema")
     cached_prompt_tokens = details.get("cached_tokens", 0)
+    if cached_prompt_tokens is None:
+        cached_prompt_tokens = 0
     if (
         isinstance(cached_prompt_tokens, bool)
         or not isinstance(cached_prompt_tokens, int)
@@ -1077,14 +1081,10 @@ def run_benchmark(
         results[f"c{concurrency}"] = summary
         _warn_capacity(warnings, concurrency, summary)
 
-    fingerprint_id = fingerprint.get("fingerprintId")
-    canonical = fingerprint.get("canonical")
-    if (
-        not isinstance(fingerprint_id, str)
-        or len(fingerprint_id) != 64
-        or not isinstance(canonical, dict)
-    ):
+    if not _valid_fingerprint_shape(fingerprint):
         raise ValueError("machine fingerprint has an incompatible schema")
+    fingerprint_id = fingerprint["fingerprintId"]
+    canonical = fingerprint["canonical"]
 
     return {
         "schemaVersion": "1.0.0",
@@ -1303,14 +1303,10 @@ def run_corpus_benchmark(
         results, None if reference is None else reference["hashes"]
     )
 
-    fingerprint_id = fingerprint.get("fingerprintId")
-    canonical = fingerprint.get("canonical")
-    if (
-        not isinstance(fingerprint_id, str)
-        or len(fingerprint_id) != 64
-        or not isinstance(canonical, dict)
-    ):
+    if not _valid_fingerprint_shape(fingerprint):
         raise ValueError("machine fingerprint has an incompatible schema")
+    fingerprint_id = fingerprint["fingerprintId"]
+    canonical = fingerprint["canonical"]
 
     return {
         "schemaVersion": "1.0.0",
@@ -1441,6 +1437,19 @@ def unavailable_fingerprint(reason: str) -> dict[str, Any]:
     }
 
 
+def _valid_fingerprint_shape(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    fingerprint_id = value.get("fingerprintId")
+    canonical = value.get("canonical")
+    return (
+        isinstance(fingerprint_id, str)
+        and len(fingerprint_id) == 64
+        and all(character in "0123456789abcdefABCDEF" for character in fingerprint_id)
+        and isinstance(canonical, dict)
+    )
+
+
 def load_fingerprint(path: Path | None) -> dict[str, Any]:
     if path is None:
         return unavailable_fingerprint(
@@ -1448,10 +1457,20 @@ def load_fingerprint(path: Path | None) -> dict[str, Any]:
         )
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        # OSError messages embed the supplied local path; keep the
+        # privacy-safe report free of filesystem paths.
+        return unavailable_fingerprint(
+            f"{type(exc).__name__}: --fingerprint file could not be read"
+        )
     except Exception as exc:  # fingerprint is artifact metadata, not the measurement
-        return unavailable_fingerprint(f"{type(exc).__name__}: {exc}")
+        return unavailable_fingerprint(f"{type(exc).__name__}: invalid JSON")
     if not isinstance(loaded, dict):
         return unavailable_fingerprint("fingerprint file is not a JSON object")
+    if not _valid_fingerprint_shape(loaded):
+        return unavailable_fingerprint(
+            "fingerprint file must contain a 64-hex fingerprintId and canonical object"
+        )
     loaded.setdefault("source", "file")
     return loaded
 
@@ -1621,7 +1640,7 @@ def benchmark_record_bodies(
                 "sampler", f"temperature={report.get('workload', {}).get('temperature')}"
             ),
             "concurrency": level,
-            "reps": int(result.get("roundCount", report.get("workload", {}).get("reps", 1))),
+            "reps": int(report.get("workload", {}).get("reps", result.get("roundCount", 1))),
             "workload_id": report.get("workload", {}).get("id"),
             "max_tokens": report.get("workload", {}).get("maxOutputTokens"),
             "endpoint_profile": report.get("workload", {}).get("endpointProfile"),

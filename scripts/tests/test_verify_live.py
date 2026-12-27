@@ -461,6 +461,60 @@ class VerifyLiveGateTests(unittest.TestCase):
         self.assertFalse(report.passed)
         self.assertTrue(any(r.suite == "vision" and r.status == "FAIL" for r in report.results))
 
+    def test_expected_vision_on_fails_when_unknown_metadata_rejects_image(self) -> None:
+        report = run_live_gate(
+            FakeClient(supports_images=None, unknown_accepts=False),
+            "demo-model",
+            suites=("discovery", "vision"),
+            expect_vision="on",
+        )
+        self.assertFalse(report.passed)
+        self.assertTrue(any(r.suite == "vision" and r.status == "FAIL" for r in report.results))
+
+    def test_cache_gate_fails_on_empty_reply(self) -> None:
+        client = FakeClient()
+
+        def empty_a_chat(payload: dict) -> dict:
+            response = FakeClient.chat(client, payload)
+            message = str(payload["messages"][0]["content"])
+            if "Reference notes " in message and "reply with OK" in message:
+                response["choices"][0]["message"]["content"] = ""
+            return response
+
+        client.chat = empty_a_chat  # type: ignore[method-assign]
+        report = run_live_gate(client, "demo-model", suites=("cache",))
+        self.assertFalse(report.passed)
+        self.assertTrue(any(r.suite == "cache" and r.status == "FAIL" for r in report.results))
+
+    def test_admin_matches_percent_encoded_slot_id(self) -> None:
+        class EncodedSlotClient(FakeClient):
+            def models(self) -> dict:
+                listing = super().models()
+                listing["data"][0]["id"] = "org/model:tag"
+                return listing
+
+            def slots(self) -> dict:
+                return {
+                    "slots": [
+                        {
+                            "id": "org%2Fmodel%3Atag",
+                            "state": "running",
+                            "stalled": False,
+                            "pid": 1234,
+                        }
+                    ],
+                    "tombstones": [],
+                }
+
+        report = run_live_gate(
+            EncodedSlotClient(),
+            "org/model:tag",
+            suites=("discovery", "admin"),
+        )
+        self.assertTrue(report.passed, report.results)
+        admin = [r for r in report.results if r.suite == "admin"]
+        self.assertEqual(admin[0].status, "PASS")
+
     def test_leaked_tag_fails_text_gate(self) -> None:
         report = run_live_gate(
             FakeClient(leak_text="6912 <|message_model|>"),

@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -171,6 +172,96 @@ class ProbeTests(unittest.TestCase):
         serialized = json.dumps(document)
         self.assertNotIn("Write a detailed essay", serialized)
         self.assertNotIn("Say hello", serialized)
+
+    def test_fairness_probe_timeout_is_recorded_as_error(self) -> None:
+        release = threading.Event()
+
+        def slow_stream(
+            base_url, model, prompt, max_tokens, *, token=None, timeout=1.0
+        ):
+            del base_url, model, max_tokens, token, timeout
+            if "Say hello" in prompt:
+                return {"ttft_ms": 100.0, "itl_median_ms": 5.0, "itl_max_ms": 8.0}
+            release.wait(5.0)
+            return {"ttft_ms": 50.0, "itl_median_ms": 10.0, "itl_max_ms": 20.0}
+
+        config = probes.FairnessConfig(
+            short_prompt="Say hello in one short sentence.",
+            resident_prompt="resident",
+            long_repeat=1,
+            resident_delay=0.0,
+            prefill_delay=0.0,
+            join_timeout=0.05,
+        )
+        try:
+            document, passed = probes.run_fairness_probe(
+                "http://127.0.0.1:1",
+                "demo",
+                config,
+                stream_fn=slow_stream,
+            )
+        finally:
+            release.set()
+        self.assertFalse(passed)
+        self.assertTrue(
+            any("timed out" in error for error in document["summary"]["errors"]),
+            document["summary"]["errors"],
+        )
+
+    def test_fairness_probe_without_first_token_timing_fails(self) -> None:
+        def no_ttft(base_url, model, prompt, max_tokens, *, token=None, timeout=1.0):
+            del base_url, model, prompt, max_tokens, token, timeout
+            return {"ttft_ms": None}
+
+        config = probes.FairnessConfig(
+            short_prompt="short",
+            resident_prompt="resident",
+            long_repeat=1,
+            resident_delay=0.0,
+            prefill_delay=0.0,
+            join_timeout=1.0,
+        )
+        document, passed = probes.run_fairness_probe(
+            "http://127.0.0.1:1", "demo", config, stream_fn=no_ttft
+        )
+        self.assertFalse(passed)
+        self.assertTrue(
+            any("first-token" in error for error in document["summary"]["errors"]),
+            document["summary"]["errors"],
+        )
+
+    def test_stream_metrics_rejects_error_frame_and_missing_done(self) -> None:
+        class FakeSSE:
+            def __init__(self, lines: list[bytes]) -> None:
+                self.headers = {"Content-Type": "text/event-stream"}
+                self._lines = lines
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return iter(self._lines)
+
+        error_lines = [
+            b'data: {"error": {"message": "boom"}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        with patch.object(
+            probes.urllib.request, "urlopen", return_value=FakeSSE(error_lines)
+        ):
+            with self.assertRaisesRegex(RuntimeError, "serving stream failed"):
+                probes.stream_metrics(self.url, "demo", "hi", 4, timeout=1.0)
+        truncated_lines = [
+            b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n',
+        ]
+        with patch.object(
+            probes.urllib.request, "urlopen", return_value=FakeSSE(truncated_lines)
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"without \[DONE\]"):
+                probes.stream_metrics(self.url, "demo", "hi", 4, timeout=1.0)
 
     def test_ladder_prompt_is_deterministic_and_nonce_unique(self) -> None:
         a = probes.build_ladder_prompt(1024, "nonce-a", None)

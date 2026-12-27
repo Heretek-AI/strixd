@@ -205,6 +205,7 @@ def skip_report(target_id: str, url: str, reason: str) -> dict[str, Any]:
             "model": target_id,
             "status": "SKIP",
             "skip_reason": reason,
+            "passed": False,
             "results": [],
         },
     )
