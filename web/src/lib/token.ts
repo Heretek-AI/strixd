@@ -27,7 +27,7 @@ function decodeStoredToken(raw: string | null): string | null {
 }
 
 function encodeStoredToken(token: string): string {
-  return `v1:${encodeURIComponent(token).replace(/'/g, "%27")}`;
+  return `v1:${encodeURIComponent(token)}`;
 }
 
 export function storedToken(): string | null {
@@ -43,11 +43,11 @@ export function hasStoredToken(): boolean {
   return token !== null && token.trim().length > 0;
 }
 
-/// Bearer-token shape accepted for storage: printable ASCII
-/// without whitespace or control characters (API keys / UI tokens
-/// are opaque and never need spaces or non-ASCII bytes). Anything
+/// Bearer-token shape accepted for storage: URL/base64/hex-safe
+/// printable ASCII only (API keys / UI tokens are opaque, but never
+/// need markup, quotes, whitespace, or control characters). Anything
 /// else is rejected rather than stored verbatim.
-const TOKEN_PATTERN = /^[!-~]+$/;
+const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=:-]+$/;
 
 export function isValidToken(token: string): boolean {
   const trimmed = token.trim();
@@ -56,7 +56,10 @@ export function isValidToken(token: string): boolean {
 
 export function saveToken(token: string, options: { sessionOnly?: boolean } = {}): boolean {
   const trimmed = token.trim();
-  if (!isValidToken(trimmed)) {
+  // Inline allowlist guard immediately before browser storage: Sonar
+  // tssecurity:S8475 (and defense in depth) requires the value written
+  // to be provably restricted, not merely checked through a helper.
+  if (trimmed.length === 0 || trimmed.length > 4096 || !TOKEN_PATTERN.test(trimmed)) {
     return false;
   }
   const sessionOnly = options.sessionOnly === true;

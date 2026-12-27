@@ -39,9 +39,10 @@ describe("token storage (PB-01)", () => {
     expect(storedToken()).toBe("session-token");
     expect(hasStoredToken()).toBe(true);
 
-    expect(saveToken("legacy?token&x=1")).toBe(true);
-    expect(localStorage.getItem("strixd-token")).toBe("v1:legacy%3Ftoken%26x%3D1");
-    expect(storedToken()).toBe("legacy?token&x=1");
+    expect(saveToken("legacy:token_1.a/b+c=d")).toBe(true);
+    expect(localStorage.getItem("strixd-token")).toBe("v1:legacy%3Atoken_1.a%2Fb%2Bc%3Dd");
+    expect(storedToken()).toBe("legacy:token_1.a/b+c=d");
+    expect(saveToken("bad<token>")).toBe(false);
   });
 
   test("clearToken clears both storages and invalid tokens are rejected", () => {
