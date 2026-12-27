@@ -1074,6 +1074,7 @@ fn build_scheduler_backend(
         std::path::PathBuf::from("/sys"),
         kits,
         shipped_tunes,
+        config.host_guard,
     )
 }
 

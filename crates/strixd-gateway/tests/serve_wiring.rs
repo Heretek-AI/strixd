@@ -392,6 +392,7 @@ fn fake_backend_with_watchdog_interval(
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
     )
 }
 
@@ -1308,6 +1309,7 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
                 cgroup_limit_bytes: None,
                 gtt_total_bytes: Some(32 * gib),
                 vram_total_bytes: Some(64 * gib),
+                ..strixd_sysfs::HostMemory::default()
             }),
             assignments,
             test_resolver(),
@@ -2014,6 +2016,7 @@ fn gated_backend(
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
     ))
 }
 
@@ -4624,6 +4627,7 @@ async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
     ));
     let state = GatewayState::with_store(
         routes,

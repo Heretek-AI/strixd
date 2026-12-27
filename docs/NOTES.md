@@ -6572,3 +6572,78 @@ no load path, no supported claim.
   rasterize differently at the baselines' tolerance).
 - S-70 remainder (docs showcase / code-split / Vite 7) stays
   trigger-gated in #86.
+
+## MB-08 — Strix Halo UMA host guard, session accounting, cache contracts & NPU playbook
+
+Sources: MBufo audit findings F-M3-03/04/05/06/08/14 and F-M4-11, pinned
+commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; attribution in
+`THIRD_PARTY_NOTICES.md` and `licenses/MBufo-MIT.txt`).
+
+Implemented:
+
+- **Host guard**: `strixd-sysfs::guard` parses `/proc/meminfo` guards
+  (`MemFree - CmaFree`, `MemAvailable - CmaFree`) and `/proc/buddyinfo`
+  order >= 9 free blocks; `HostMemory` carries the new optional counters (serde
+  defaulted, additive). `host_memory_guard` doctor check (Pass/Warn, never
+  Fail; frozen id list updated in sysfs + gateway API tests) includes the
+  gfx1151 remap TLB hazard note. `strixd-core::host_guard` holds pure policy
+  math (default 4 GiB reserve, 512 MiB buddy margin, configurable via
+  `[host_guard]` in `config.toml`; `SETTINGS_FIELDS` rows added).
+  `SlotScheduler::with_host_guard`/`with_host_guard_policy` refuse admission
+  with `RuntimeError::HostMemoryGuard` before any adapter build/eviction and
+  make `assess_recipe` return `Exceeds` with the guard reason. Unknown counters
+  never refuse; boot logs a warning when the host starts below floor.
+- **Session accounting**: `strixd-core::accounting::{fit_sessions, SessionFit,
+  StateLedger, PromisedVsMapped}` implements MBufo `FitSessions` including the
+  zero-session/zero-session_bytes edges, clamping, refusal rules and
+  saturating promised-vs-mapped arithmetic. `FitAssessment` exposes additive
+  `demand_bytes`; `GET /api/v1/recipes/{id}/fit?sessions=N` adds `session_fit`
+  (shared cap/full sessions). `GET /api/v1/memory` adds additive
+  `outstanding_promised_bytes` and `host_guard`; existing PB-02 fields remain.
+- **Cache contracts**: `strixd-core::cache_contracts` defines component
+  descriptor/position/capability types, `PromptCacheCapabilities` validated in
+  `RunnerSupports.prompt_cache` (modes non-empty/unique, disk requires
+  `identity_scoped`, component geometry), retention action/reason/event schema
+  with 128-record limit and content-free events, and reference manifest
+  validation/encoding/decoding with `CRC-64/ECMA-182`, SHA-256 trailer,
+  size/reference bounds and `publish_cache_manifest` (exclusive temp write,
+  fsync, no-replace atomic hard link, dir fsync). Docs cover retention order,
+  disk publish/crash/quarantine invariants and live gufo 0.45 flags. No full
+  disk cache engine was built.
+- **Docs / contracts**: `docs/strix-halo-memory-guard.md`,
+  `docs/cache-contracts.md`, `docs/lossless-speculation.md`,
+  `docs/npu-heterogeneous-playbook.md`, `docs/README.md`; web contracts/types
+  updated additively (`web/CONTRACTS.md`, `web/src/api.ts`).
+
+Live checks on LXC 156:
+
+- `/opt/strixd/runners/gufo/bin/gufo` (gufo version 0.45.0) help check
+  (`gufo serve llm --help`): confirmed `--cache-ram-bytes`,
+  `--cache-ram-reserve-bytes` (default 4294967296), `--cache-disk DIR`,
+  `--cache-disk-bytes`, `--cache-disk-staging-bytes` (Flash-Next default 0 =
+  8 MiB), `--cache-disk-max-age`, `--cache-events` (`GET /cache` listing and
+  `GET /cache/events` stream), and `--speculative <MODE>`.
+- `cargo run -p strixd-cli -- doctor --json` live: `host_memory_guard` warned
+  with High confidence because measured order-9 free blocks were 467664896
+  bytes (< 536870912 margin) while `MemFree-CmaFree` was 33057370112 bytes;
+  evidence included the gfx1151 remap TLB hazard note. Earlier snapshots on
+  the same dynamic host showed 390 MiB and 532 MiB of order-9 blocks, so the
+  reading is calibration only.
+- `gufo` is not on the default `PATH` in LXC 156; the pinned runner binary
+  `/opt/strixd/runners/gufo/bin/gufo` (v0.45.0) was inspected directly.
+
+Verification commands (LXC 156):
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo test --workspace -- --skip writer_readonly_dir_failure_leaves_original_byte_identical --skip occupied_first_slot_port_is_skipped_by_allocator`
+  — all suites passed (29 api, 136 core passed / 1 root-only filtered, 89 gateway, 137 runtime, 51 sysfs plus
+  store/cli suites). Two skipped at invocation: (1)
+  `writer_readonly_dir_failure_leaves_original_byte_identical` is a
+  pre-existing root-only failure in this LXC (root bypasses chmod 0o500);
+  (2) `occupied_first_slot_port_is_skipped_by_allocator` transiently failed
+  because sibling agent processes were listening on 127.0.0.1:19000 (`osmos-api`)
+  / 19001–19002 (`gufo`), so its fixture could not bind port 19000.
+- `cd web && bun test` — 200 pass, 0 fail; `bunx --bun @biomejs/biome check src/api.ts CONTRACTS.md`
+  — clean; `bun run build` — `tsc --noEmit` + vite build passed.
+- `python3 scripts/check-drift.py --ci` — PASS glossary/engines/adr-refs/recipe-schema/lineup-schema.

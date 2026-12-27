@@ -79,6 +79,8 @@ not codegen — the TS interfaces remain hand-owned).
 | POST | `/api/v1/lineups/plan` | — |
 | POST | `/api/v1/lineups/converge` | — |
 
+MB-08 additive endpoints: `GET /api/v1/recipes/{id}/fit?sessions=N` adds `session_fit` (`fit_sessions` shared-KV-cap accounting); `GET /api/v1/memory` adds `outstanding_promised_bytes` and `host_guard` (promised-vs-mapped bytes and host memory guard status). Both are optional additive fields; existing consumers are unchanged.
+
 Routes marked `—` exist on the gateway with no web client fn
 yet (keys/config/audit/events landed server-side first); add
 the fn and fill the cell when the UI consumes them.

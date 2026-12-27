@@ -105,6 +105,7 @@ async fn tuned_state_with(
         PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         vec![shipped],
+        strixd_core::host_guard::HostGuardPolicy::default(),
     );
     backend
         .set_tune_state(vec![catalog[0].1.clone()], outcome)

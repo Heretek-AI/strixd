@@ -1,3 +1,4 @@
+pub mod guard;
 mod perms;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -260,6 +261,19 @@ pub struct HostMemory {
     pub gtt_total_bytes: Option<u64>,
     /// `mem_info_vram_total` from the AMD card, when present.
     pub vram_total_bytes: Option<u64>,
+    /// `MemFree` from `/proc/meminfo`, in bytes (MB-08 host guard).
+    #[serde(default)]
+    pub mem_free_bytes: Option<u64>,
+    /// `MemAvailable` from `/proc/meminfo`, in bytes (MB-08 host guard).
+    #[serde(default)]
+    pub mem_available_bytes: Option<u64>,
+    /// `CmaFree` from `/proc/meminfo`, in bytes (MB-08 host guard).
+    #[serde(default)]
+    pub cma_free_bytes: Option<u64>,
+    /// Free blocks of order >= 9 from `/proc/buddyinfo`, in bytes
+    /// (`2 MiB` each with `4 KiB` base pages; MB-08 host guard).
+    #[serde(default)]
+    pub order9_free_bytes: Option<u64>,
 }
 
 impl HostMemory {
@@ -286,6 +300,25 @@ impl HostMemory {
         self.host_ram_bytes()
             .map(host_ram_gib_from_bytes)
             .filter(|gib| *gib > 0)
+    }
+
+    /// GPU-usable free host bytes: `MemFree - CmaFree`, saturating at
+    /// zero. A missing `CmaFree` counts as zero; missing `MemFree` is
+    /// unknown (`None`). `MemAvailable` is deliberately not used here
+    /// because it includes page cache and CMA that GPU allocations cannot
+    /// use (MB-08).
+    #[must_use]
+    pub fn gpu_usable_free_bytes(&self) -> Option<u64> {
+        self.mem_free_bytes
+            .map(|free| free.saturating_sub(self.cma_free_bytes.unwrap_or(0)))
+    }
+
+    /// `MemAvailable - CmaFree` in bytes, saturating at zero (advisory
+    /// companion to [`Self::gpu_usable_free_bytes`]).
+    #[must_use]
+    pub fn mem_available_minus_cma_bytes(&self) -> Option<u64> {
+        self.mem_available_bytes
+            .map(|available| available.saturating_sub(self.cma_free_bytes.unwrap_or(0)))
     }
 
     /// Conservative effective pool: `min(MemTotal, finite cgroup
@@ -432,19 +465,33 @@ pub fn cgroup_limit_bytes(cgroup_root: &Path, proc_cgroup: &Path) -> Option<u64>
 /// `None` while `MemTotal` still reads).
 #[must_use]
 pub fn read_host_memory(sys_root: &Path, proc_root: &Path) -> HostMemory {
-    let mem_total_bytes = fs::read_to_string(proc_root.join("meminfo"))
+    let meminfo = fs::read_to_string(proc_root.join("meminfo")).ok();
+    let guard_counters = meminfo
+        .as_deref()
+        .map(guard::parse_meminfo_guard_counters)
+        .unwrap_or_default();
+    let mem_total_bytes = meminfo
+        .as_deref()
+        .and_then(parse_meminfo_mem_total_bytes)
+        .filter(|value| *value > 0)
+        .or_else(|| guard_counters.mem_total_bytes.filter(|value| *value > 0));
+    let order9_free_bytes = fs::read_to_string(proc_root.join("buddyinfo"))
         .ok()
-        .and_then(|content| parse_meminfo_mem_total_bytes(&content));
+        .and_then(|content| guard::parse_buddyinfo_order9_bytes(&content));
     let cgroup_limit = cgroup_limit_bytes(
         &sys_root.join("fs").join("cgroup"),
         &proc_root.join("self").join("cgroup"),
     );
     let telemetry = read_telemetry(sys_root);
     HostMemory {
-        mem_total_bytes: mem_total_bytes.filter(|value| *value > 0),
+        mem_total_bytes,
         cgroup_limit_bytes: cgroup_limit,
         gtt_total_bytes: telemetry.gtt_total_bytes.filter(|value| *value > 0),
         vram_total_bytes: telemetry.vram_total_bytes.filter(|value| *value > 0),
+        mem_free_bytes: guard_counters.mem_free_bytes,
+        mem_available_bytes: guard_counters.mem_available_bytes,
+        cma_free_bytes: guard_counters.cma_free_bytes,
+        order9_free_bytes,
     }
 }
 
@@ -1241,6 +1288,114 @@ fn check_host_memory(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
     }
 }
 
+/// MB-08 host memory guard doctor check: `MemFree - CmaFree` and
+/// `/proc/buddyinfo` order-9 free blocks against the default 4 GiB reserve
+/// and 512 MiB contiguous margin. `Warn` (never `Fail`) when the free floor
+/// is short or the counters are unreadable; load admission refuses on a
+/// measured shortfall, but doctor never fails the report for transient host
+/// memory pressure. The gfx1151 remap TLB hazard is recorded as evidence
+/// only (documented warning, not a runtime gate).
+fn check_host_memory_guard(sys_root: &Path, proc_status: &Path) -> DoctorCheck {
+    let proc_root = proc_status
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| proc_status.to_path_buf(), Path::to_path_buf);
+    let host = read_host_memory(sys_root, &proc_root);
+    let reserve = guard::DEFAULT_HOST_RESERVE_BYTES;
+    let margin = guard::DEFAULT_BUDDY_MARGIN_BYTES;
+    let gpu_usable = host.gpu_usable_free_bytes();
+    let order9 = host.order9_free_bytes;
+    let free_ok = gpu_usable.map(|bytes| bytes >= reserve);
+    let contiguous_ok = order9.map(|bytes| bytes >= margin);
+
+    let meminfo_path = proc_root.join("meminfo");
+    let buddyinfo_path = proc_root.join("buddyinfo");
+    let mut evidence = vec![
+        match gpu_usable {
+            Some(bytes) => format!(
+                "MemFree-CmaFree {bytes} bytes (MemFree {}, CmaFree {}; from {})",
+                host.mem_free_bytes
+                    .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                host.cma_free_bytes
+                    .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                meminfo_path.display()
+            ),
+            None => format!(
+                "{} unreadable or missing MemFree (MemFree-CmaFree unknown)",
+                meminfo_path.display()
+            ),
+        },
+        match order9 {
+            Some(bytes) => format!(
+                "order-9 free blocks {bytes} bytes (from {})",
+                buddyinfo_path.display()
+            ),
+            None => format!(
+                "{} unreadable or missing (order-9 free blocks unknown)",
+                buddyinfo_path.display()
+            ),
+        },
+        guard::GFX1151_REMAP_TLB_HAZARD_WARNING.to_string(),
+    ];
+
+    if free_ok == Some(false) || contiguous_ok == Some(false) {
+        let mut reasons = Vec::new();
+        if free_ok == Some(false) {
+            reasons.push(format!(
+                "MemFree-CmaFree {} < reserve {reserve}",
+                gpu_usable.unwrap_or(0)
+            ));
+        }
+        if contiguous_ok == Some(false) {
+            reasons.push(format!(
+                "order-9 free blocks {} < margin {margin}",
+                order9.unwrap_or(0)
+            ));
+        }
+        return diagnosed(
+            "host_memory_guard",
+            DoctorStatus::Warn,
+            DoctorConfidence::High,
+            format!(
+                "host memory guard below floor ({}); load admission refuses new Slots while counters remain short; gfx1151 remap TLB hazard noted",
+                reasons.join("; ")
+            ),
+            evidence,
+            vec![fix_step(
+                "free-host-memory",
+                "Free host memory (stop memory-heavy processes or lower the loading Slot's footprint) so MemFree-CmaFree stays above the reserve; no command provided",
+                None,
+            )],
+        );
+    }
+    if free_ok.is_none() || contiguous_ok.is_none() {
+        return diagnosed(
+            "host_memory_guard",
+            DoctorStatus::Warn,
+            DoctorConfidence::Medium,
+            format!(
+                "host memory guard counters partially unknown (MemFree-CmaFree {}, order-9 free blocks {}); unknown never refuses admission; gfx1151 remap TLB hazard noted",
+                gpu_usable.map_or_else(|| "unknown".to_owned(), |value| format!("{value} bytes")),
+                order9.map_or_else(|| "unknown".to_owned(), |value| format!("{value} bytes")),
+            ),
+            evidence,
+            Vec::new(),
+        );
+    }
+    let gpu_usable = gpu_usable.unwrap_or(0);
+    let order9 = order9.unwrap_or(0);
+    diagnosed(
+        "host_memory_guard",
+        DoctorStatus::Pass,
+        DoctorConfidence::High,
+        format!(
+            "host memory guard ok: MemFree-CmaFree {gpu_usable} bytes >= reserve {reserve}; order-9 free blocks {order9} bytes >= margin {margin}; gfx1151 remap TLB hazard noted (docs/strix-halo-memory-guard.md)"
+        ),
+        std::mem::take(&mut evidence),
+        Vec::new(),
+    )
+}
+
 fn check_present(
     id: &'static str,
     path: &Path,
@@ -2005,6 +2160,7 @@ pub fn doctor_with_memlock(
         amd_check,
         check_ttm_pages_limit(sys_root),
         check_host_memory(sys_root, proc_status),
+        check_host_memory_guard(sys_root, proc_status),
         check_kernel_string(proc_status),
         check_present(
             "dev_kfd",
@@ -2337,7 +2493,11 @@ mod tests {
         root.write("proc/self/status", "Name:\tstrixd\nGroups:\t1000 105 39 \n");
         root.write(
             "proc/meminfo",
-            "MemTotal:       67108864 kB\nMemAvailable:   33554432 kB\n",
+            "MemTotal:       67108864 kB\nMemFree:        50331648 kB\nMemAvailable:   52428800 kB\nCmaFree:        0 kB\n",
+        );
+        root.write(
+            "proc/buddyinfo",
+            "Node 0, zone   Normal        1 1 1 1 1 1 1 1 1 4096\n",
         );
         root.write(
             "etc/group",
@@ -2391,7 +2551,7 @@ mod tests {
         let report = run_doctor(&fixture);
         assert_eq!(report.amd_card.as_deref(), Some("card1"));
         assert!(report.ok, "checks: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 12);
+        assert_eq!(report.checks.len(), 13);
         for entry in &report.checks {
             assert_eq!(
                 entry.status,
@@ -2431,6 +2591,7 @@ mod tests {
                 "amd_gpu_card",
                 "ttm_pages_limit",
                 "host_memory",
+                "host_memory_guard",
                 "kernel_string",
                 "dev_kfd",
                 "dev_dri_render",
@@ -3422,5 +3583,93 @@ mod tests {
         assert_eq!(live_used_total(&partial_gtt), Some((22, 200)));
 
         assert_eq!(live_used_total(&TelemetrySnapshot::default()), None);
+    }
+
+    #[test]
+    fn host_memory_guard_parses_and_exposes_gpu_usable_free() {
+        let root = TestRoot::new("guard-parse");
+        root.write(
+            "proc/meminfo",
+            "MemTotal:       67108864 kB\nMemFree:        8388608 kB\nMemAvailable:   16777216 kB\nCmaFree:        1048576 kB\n",
+        );
+        root.write(
+            "proc/buddyinfo",
+            "Node 0, zone   Normal        1 1 1 1 1 1 1 1 1 4096\n",
+        );
+        let host = read_host_memory(&root.path.join("sys"), &root.path.join("proc"));
+        assert_eq!(host.mem_free_bytes, Some(8 * GIB_BYTES));
+        assert_eq!(host.mem_available_bytes, Some(16 * GIB_BYTES));
+        assert_eq!(host.cma_free_bytes, Some(GIB_BYTES));
+        assert_eq!(host.gpu_usable_free_bytes(), Some(7 * GIB_BYTES));
+        assert_eq!(host.mem_available_minus_cma_bytes(), Some(15 * GIB_BYTES));
+        assert_eq!(
+            host.order9_free_bytes,
+            Some(4096 * guard::ORDER9_BLOCK_BYTES)
+        );
+    }
+
+    #[test]
+    fn doctor_host_memory_guard_warns_below_reserve_or_buddy_floor() {
+        let fixture = pass_fixture();
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory_guard");
+        assert_eq!(entry.status, DoctorStatus::Pass);
+        assert_eq!(entry.severity, DoctorSeverity::Ok);
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("gfx1151 remap TLB hazard")),
+            "guard evidence must carry the remap hazard note: {:?}",
+            entry.evidence
+        );
+
+        // MemFree-CmaFree below the 4 GiB default reserve warns.
+        fixture.root.write(
+            "proc/meminfo",
+            "MemTotal:       67108864 kB\nMemFree:        3145728 kB\nMemAvailable:   33554432 kB\nCmaFree:        1048576 kB\n",
+        );
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory_guard");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert_eq!(entry.severity, DoctorSeverity::Warn);
+        // 3 GiB - 1 GiB = 2 GiB usable, below 4 GiB.
+        assert!(entry.detail.contains("reserve"), "{}", entry.detail);
+        assert!(
+            entry
+                .evidence
+                .iter()
+                .any(|line| line.contains("MemFree-CmaFree 2147483648 bytes")),
+            "{:?}",
+            entry.evidence
+        );
+        assert!(!entry.fixable);
+        assert!(report.ok, "guard Warn must not fail doctor report");
+
+        // Restore ample MemFree but fragment buddyinfo below margin.
+        fixture.root.write(
+            "proc/meminfo",
+            "MemTotal:       67108864 kB\nMemFree:        50331648 kB\nMemAvailable:   52428800 kB\nCmaFree:        0 kB\n",
+        );
+        fixture.root.write(
+            "proc/buddyinfo",
+            "Node 0, zone   Normal        1 1 1 1 1 1 1 1 1 64\n",
+        );
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory_guard");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert!(entry.detail.contains("order-9"), "{}", entry.detail);
+        assert!(entry.detail.contains("margin"), "{}", entry.detail);
+        assert!(report.ok);
+
+        // Missing counters: Warn Medium, never Fail, never panics.
+        fs::remove_file(fixture.root.path.join("proc/meminfo")).expect("remove meminfo");
+        fs::remove_file(fixture.root.path.join("proc/buddyinfo")).expect("remove buddyinfo");
+        let report = run_doctor(&fixture);
+        let entry = check_named(&report, "host_memory_guard");
+        assert_eq!(entry.status, DoctorStatus::Warn);
+        assert_eq!(entry.confidence, DoctorConfidence::Medium);
+        assert!(entry.detail.contains("unknown"), "{}", entry.detail);
+        assert!(report.ok);
     }
 }
