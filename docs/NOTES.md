@@ -6576,7 +6576,7 @@ no load path, no supported claim.
 ## MB-08 — Strix Halo UMA host guard, session accounting, cache contracts & NPU playbook
 
 Sources: MBufo audit findings F-M3-03/04/05/06/08/14 and F-M4-11, pinned
-commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; attribution in
+commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; attribution in
 `THIRD_PARTY_NOTICES.md` and `licenses/MBufo-MIT.txt`).
 
 Implemented:

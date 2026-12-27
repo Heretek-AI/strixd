@@ -2,7 +2,7 @@
 //!
 //! Adapted from `MBufo` `src/mem/ledger.{hpp,cpp}` and
 //! `src/mem/remap_barrier.hpp` at commit
-//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; see
+//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; see
 //! `THIRD_PARTY_NOTICES.md`).
 //!
 //! On unified-memory hosts `MemAvailable` includes reclaimable page cache and

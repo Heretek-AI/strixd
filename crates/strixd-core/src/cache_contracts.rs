@@ -3,7 +3,7 @@
 //! Adapted from `MBufo` `src/cache/{types,identity,retention,disk,streaming}.hpp`
 //! and `src/cache/disk.cpp` / `docs/cache-redesign/cards/07-retention-policy.md`
 //! / `11-publication-and-crash-safety.md` at commit
-//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; see
+//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; see
 //! `THIRD_PARTY_NOTICES.md`).
 //!
 //! These are contracts and validators only: strixd does not own an Engine KV
@@ -1065,7 +1065,7 @@ mod tests {
             "no-replace",
             "fsync",
             "THIRD_PARTY_NOTICES.md",
-            "235c2736e5a3eb2a1a9e14245f09733e7db81d3b3",
+            "235c2736e5a3eb2a1a9e14245f09733e7db81d3b",
         ] {
             assert!(cache_doc.contains(needle), "cache doc missing {needle}");
         }
@@ -1097,7 +1097,7 @@ mod tests {
         let notices = include_str!("../../../THIRD_PARTY_NOTICES.md");
         assert!(notices.contains("Copyright (c) 2026 gufo contributors"));
         assert!(notices.contains("MIT"));
-        assert!(notices.contains("235c2736e5a3eb2a1a9e14245f09733e7db81d3b3"));
+        assert!(notices.contains("235c2736e5a3eb2a1a9e14245f09733e7db81d3b"));
         let license = include_str!("../../../licenses/MBufo-MIT.txt");
         assert!(license.contains("Permission is hereby granted"));
         assert!(license.contains("Copyright (c) 2026 gufo contributors"));

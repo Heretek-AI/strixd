@@ -2,7 +2,7 @@
 //!
 //! Adapted from `MBufo` `src/mem/account.{hpp,cpp}` and
 //! `src/mem/ledger.hpp` at commit
-//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; see
+//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; see
 //! `THIRD_PARTY_NOTICES.md`). Pure arithmetic only — strixd does
 //! not map GPU pages or own an Engine KV store; this module gives
 //! the Memory Budget and fit API the closed-form session policy.

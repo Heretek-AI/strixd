@@ -1,7 +1,7 @@
 //! Host memory guard parsing (MB-08).
 //!
 //! Adapted from `MBufo` `src/mem/ledger.{hpp,cpp}` at commit
-//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; see
+//! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; see
 //! `THIRD_PARTY_NOTICES.md`).
 //!
 //! `MemAvailable` counts page cache and `CmaFree` pages that GPU

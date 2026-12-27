@@ -4,7 +4,7 @@ Status: contracts + validators implemented (MB-08). Adapted from MBufo
 `src/cache/{types,identity,retention,disk,streaming}.hpp`,
 `src/cache/disk.cpp`, `docs/cache-redesign/cards/07-retention-policy.md` and
 `11-publication-and-crash-safety.md` at commit
-`235c2736e5a3eb2a1a9e14245f09733e7db81d3b3` (MIT; see
+`235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (MIT; see
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and
 [`licenses/MBufo-MIT.txt`](../licenses/MBufo-MIT.txt)).
 
