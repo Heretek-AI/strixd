@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Include edited so title-only edits re-run the PR-title validation.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -78,9 +80,26 @@ jobs:
           persist-credentials: false
 
       # Stdlib-only python3 (preinstalled on ubuntu-24.04) runs the
-      # S-15 policy + gate-report checker suites; no setup action.
-      - name: Python unit tests (release-policy, check-gate-report)
+      # S-15 policy + gate-report checker suites and the MB-10
+      # docs/benchmark/ratchet guard suites; no setup action.
+      - name: Python unit tests (scripts/tests)
         run: python3 -m unittest discover -s scripts/tests
+
+      - name: Docs, notices, ratchet, and benchmark drift guards
+        run: |
+          set -euo pipefail
+          python3 scripts/check-docs.py
+          python3 scripts/check-notices.py
+          python3 scripts/ratchet-audit.py --check
+          python3 scripts/bench-report.py render --check
+
+      # Bind the untrusted PR title in env instead of interpolating it
+      # into a shell command (zizmor/template-injection safe).
+      - name: Pull request title (Conventional Commit)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/check-pr-title.py --title-env PR_TITLE
 
   drift:
     name: Cross-repo drift (glossary hash, Engine set, ADR refs)

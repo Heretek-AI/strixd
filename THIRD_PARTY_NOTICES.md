@@ -1,14 +1,28 @@
-# Third-party notices
+# Third-Party Notices
 
-## MBufo
+strixd's own source code is not covered by this file. This file records
+third-party code and documentation adapted from other MIT-licensed
+projects, with the original copyright and license text retained below.
 
-Portions of `strixd-core` (`reasoning`, `sampling`, `validation` contract
-primitives), `strixd-gateway` (`preflight`, `loop_guard`, Anthropic/Responses
-translation fidelity, agent-client guidance), and related tests/docs are
-adapted from MBufo (`https://github.com/dardeaw/MBufo`) at commit
+## MBufo (Gufo fork)
+
+Several maintainability scripts, tests, documentation structures, and
+gateway/core contract modules in this repository were adapted from MBufo
+(a fork of Gufo) at pinned commit
 `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
 
-```
+| Component | License | Source | Adapted files |
+| --- | --- | --- | --- |
+| MBufo (Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/check-docs.py`, `scripts/check-pr-title.py`, `scripts/check-notices.py`, `scripts/bench-report.py`, `scripts/prof.py`, `scripts/isa_mix.py`, `scripts/ratchet-audit.py`, `scripts/golden-parity.py`, `scripts/tool-ladder.py`, `scripts/test-impact.py`, `docs/BENCHMARKS.md`, `docs/TESTING.md`, `docs/GOLDEN-FIXTURES.md`, `docs/REFACTOR-LAYERING.md`, `docs/PROFILING.md`, `crates/strixd-core/src/reasoning.rs`, `crates/strixd-core/src/sampling.rs`, `crates/strixd-core/src/validation.rs`, `crates/strixd-core/src/pooling.rs`, `crates/strixd-gateway/src/preflight.rs`, `crates/strixd-gateway/src/loop_guard.rs`, `crates/strixd-gateway/src/responses.rs`, `crates/strixd-gateway/src/anthropic.rs`, `crates/strixd-gateway/src/lib.rs`, `docs/AGENT_CLIENTS.md`, `docs/NOTES.md` |
+
+No model weights, model-specific corpus claims, license-encumbered
+conversion scripts, or MBufo C++ constraint-engine code were copied.
+Adapted files retain a provenance header and are validated against this
+table by `scripts/check-notices.py`.
+
+### MBufo / Gufo MIT License
+
+```text
 MIT License
 
 Copyright (c) 2026 gufo contributors
@@ -31,14 +45,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-## Adapted files
-
-| Component | License | Source | Adapted files |
-| --- | --- | --- | --- |
-| MBufo (gufo fork) | MIT | https://github.com/dardeaw/MBufo at `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-core/src/reasoning.rs`, `crates/strixd-core/src/sampling.rs`, `crates/strixd-core/src/validation.rs`, `crates/strixd-core/src/pooling.rs`, `crates/strixd-gateway/src/preflight.rs`, `crates/strixd-gateway/src/loop_guard.rs`, `crates/strixd-gateway/src/responses.rs`, `crates/strixd-gateway/src/anthropic.rs`, `crates/strixd-gateway/src/lib.rs`, `docs/AGENT_CLIENTS.md`, `docs/NOTES.md` |
-
-MBufo itself is a fork of gufo and carries additional third-party notices in
-its `NOTICE` and `THIRD_PARTY_NOTICES.md`; only the original Rust adaptations
-and documentation text of this repository are derived from it. No MBufo
-model weights, kernels, or C++ constraint engine are copied.

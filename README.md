@@ -175,3 +175,10 @@ cd web && bun install && bun test && bun run build
 See [GLOSSARY.md](./GLOSSARY.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, and milestone-by-milestone implementation guide.
 
 Client configuration guidance: [docs/AGENT_CLIENTS.md](./docs/AGENT_CLIENTS.md).
+
+Maintainer references: [docs/STATUS.md](./docs/STATUS.md) (living status and
+guards), [docs/TESTING.md](./docs/TESTING.md) (change-to-check matrix and
+verification policy), [docs/REFACTOR-LAYERING.md](./docs/REFACTOR-LAYERING.md)
+(layering and ratchet policy), [docs/BENCHMARKS.md](./docs/BENCHMARKS.md)
+(artifact-backed benchmark tables), and [docs/PROFILING.md](./docs/PROFILING.md)
+(trace/ISA analysis).
