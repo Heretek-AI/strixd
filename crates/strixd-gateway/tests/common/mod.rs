@@ -30,6 +30,7 @@ pub struct Captured {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    pub headers: std::collections::HashMap<String, String>,
 }
 
 #[allow(dead_code)]
@@ -101,10 +102,15 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
-    let content_length: usize = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse().ok())
+    let mut headers = std::collections::HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
@@ -114,7 +120,12 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
         }
     }
     body.truncate(content_length);
-    Some(Captured { method, path, body })
+    Some(Captured {
+        method,
+        path,
+        body,
+        headers,
+    })
 }
 
 #[allow(dead_code)]

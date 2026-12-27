@@ -4957,7 +4957,7 @@ fn admission_shed_response(slot_id: &str) -> Response {
 }
 
 /// Ceiling for proxied inference request bodies (CWE-502 bounded parse).
-const MAX_PROXY_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 fn invalid_request_body(error: &dyn std::fmt::Display) -> Response {
     openai_error(
@@ -4978,7 +4978,7 @@ fn invalid_request_body(error: &dyn std::fmt::Display) -> Response {
 /// trailing-data check), mirroring `serde_json::from_slice` semantics.
 fn completion_meta(raw: &axum::body::Bytes) -> Result<(String, bool), Response> {
     if raw.len() > MAX_PROXY_BODY_BYTES {
-        return Err(invalid_request_body(&"request body exceeds 2 MiB limit"));
+        return Err(invalid_request_body(&"request body exceeds 32 MiB limit"));
     }
     let mut deserializer = serde_json::Deserializer::from_slice(raw);
     let value = Value::deserialize(&mut deserializer)
@@ -5576,10 +5576,24 @@ async fn proxy_to_upstream_guarded(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// Sends raw `body` bytes to `{target}{path}`, forwarding the
-/// client's `Authorization` header when present. Shared by the
-/// `OpenAI` proxy and both `Anthropic` paths (native passthrough
-/// and translated); callers map the error into their own envelope.
+/// Client request headers forwarded to a `Slot` engine: only
+/// content negotiation/body type. Gateway bearer credentials
+/// (`Authorization`), cookies, proxy headers and hop-by-hop headers
+/// are never forwarded to engine processes.
+fn forwarded_upstream_content_type(headers: &HeaderMap) -> HeaderValue {
+    headers
+        .get(header::CONTENT_TYPE)
+        .filter(|value| value.to_str().is_ok_and(|text| !text.trim().is_empty()))
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"))
+}
+
+/// Sends raw `body` bytes to `{target}{path}` preserving the client's
+/// `Content-Type` (default `application/json`; multipart is passed
+/// through untouched) and allowlisted `Accept`, but never forwarding
+/// gateway `Authorization`/cookies/proxy headers to the engine.
+/// Shared by the `OpenAI` proxy and both `Anthropic` paths; callers
+/// map the error into their own envelope.
 ///
 /// # Errors
 ///
@@ -5599,10 +5613,13 @@ pub(crate) async fn send_upstream_bytes(
     let mut request = state
         .client
         .post(url)
-        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::CONTENT_TYPE,
+            forwarded_upstream_content_type(headers),
+        )
         .body(body);
-    if let Some(value) = headers.get(header::AUTHORIZATION) {
-        request = request.header(header::AUTHORIZATION, value.clone());
+    if let Some(value) = headers.get(header::ACCEPT) {
+        request = request.header(header::ACCEPT, value.clone());
     }
     Ok(request.send().await?)
 }
@@ -6009,7 +6026,8 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .route("/v2/rerank", post(proxy_rerank_v2))
         .route("/v1/messages", post(anthropic::handle_messages))
         // Explicit request-body ceiling for proxy endpoints (axum's
-        // implicit default is 2 MiB; state it instead of inheriting).
+        // implicit default is 2 MiB; long-context and multimodal
+        // payloads need the stated 32 MiB ceiling).
         .layer(DefaultBodyLimit::max(MAX_PROXY_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());

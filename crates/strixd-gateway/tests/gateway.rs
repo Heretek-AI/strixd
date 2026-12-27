@@ -204,6 +204,82 @@ async fn chat_completion_proxies_non_streaming() {
 }
 
 #[tokio::test]
+async fn proxy_forwards_content_type_accept_only_and_strips_gateway_auth() {
+    let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
+    let backend = backend_for(&mock, Engine::LlamaCpp);
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", "Bearer gateway-secret")
+        .header("Cookie", "session=proxied-cookie")
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("Accept", "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(response.status().as_u16(), 200);
+    let captured = mock.captured();
+    assert_eq!(captured.len(), 1);
+    let forwarded = &captured[0].headers;
+    assert!(
+        !forwarded.contains_key("authorization"),
+        "gateway bearer must never be forwarded to an Engine: {forwarded:?}"
+    );
+    assert!(
+        !forwarded.contains_key("cookie"),
+        "cookies must never be forwarded to an Engine: {forwarded:?}"
+    );
+    assert_eq!(
+        forwarded.get("content-type").map(String::as_str),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        forwarded.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn proxy_accepts_large_multimodal_sized_bodies() {
+    let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
+    let backend = backend_for(&mock, Engine::LlamaCpp);
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let big = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": big}]
+    });
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .expect("large chat request");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "2.5 MiB body must pass the ceiling"
+    );
+    let captured = mock.captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].body.len() > 2 * 1024 * 1024);
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
 async fn chat_completion_streams_sse() {
     let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
     let backend = backend_for(&mock, Engine::LlamaCpp);
