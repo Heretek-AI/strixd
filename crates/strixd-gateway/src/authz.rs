@@ -184,7 +184,14 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Post,
         class: RouteClass::Inference,
-        patterns: &["/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/rerank", "/v2/rerank", "/v1/messages"],
+        patterns: &[
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/embeddings",
+            "/v1/rerank",
+            "/v2/rerank",
+            "/v1/messages",
+        ],
     },
     RouteRun {
         method: MethodTag::Get,

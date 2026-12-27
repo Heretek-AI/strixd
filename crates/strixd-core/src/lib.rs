@@ -1443,19 +1443,13 @@ fn recipe_schema_const(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema
     schemars::json_schema!({ "const": RECIPE_SCHEMA })
 }
 
-/// Declarative model definition binding weights to an `Engine`
-/// (`strixd.recipe.v2`, S-26 slim break).
-///
-/// A slim `Recipe` carries file facts only: identity, `engine`,
-/// which bytes (`revision`/`sha256`/`artifacts`/components), and
-/// `memory` footprint provenance. How it runs (`context_length`,
-/// launch flags, toggles) lives on a `Tune` bound by an
-/// `Assignment` (ADR-0005 Q2).
 /// Inference modality / serving task for a `Recipe`.
 ///
 /// Defaults to `Llm` when omitted in `strixd.recipe.v2` so all
 /// existing text/chat recipes remain backward compatible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum RecipeTask {
     #[default]
@@ -1480,6 +1474,14 @@ impl RecipeTask {
     }
 }
 
+/// Declarative model definition binding weights to an `Engine`
+/// (`strixd.recipe.v2`, S-26 slim break).
+///
+/// A slim `Recipe` carries file facts only: identity, `engine`,
+/// which bytes (`revision`/`sha256`/`artifacts`/components), and
+/// `memory` footprint provenance. How it runs (`context_length`,
+/// launch flags, toggles) lives on a `Tune` bound by an
+/// `Assignment` (ADR-0005 Q2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {

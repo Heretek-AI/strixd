@@ -18,8 +18,8 @@
 use std::path::{Path, PathBuf};
 
 use strixd_core::{
-    RecipeTask,
-    Engine, ExecutionMode, Recipe, Tune, first_managed_flag_offense, managed_flag_for_token,
+    Engine, ExecutionMode, Recipe, RecipeTask, Tune, first_managed_flag_offense,
+    managed_flag_for_token,
 };
 
 use crate::error::RuntimeError;

@@ -326,8 +326,7 @@ fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) 
         && fs::read_link(&path).is_ok_and(|target| {
             let s = target.to_string_lossy();
             s == "private/strixd" || s.ends_with("/private/strixd")
-        })
-    {
+        }) {
         match fs::metadata(&path) {
             Ok(target_meta) => target_meta,
             Err(_) => metadata,
