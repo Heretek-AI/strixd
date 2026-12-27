@@ -86,6 +86,8 @@ WATCHED_PATHS=(
   "/usr/lib/systemd/user/strixd.service"
   "/usr/bin/strixd"
   "/home/strixd"
+  "/etc/apt/sources.list.d/strixd-nightly.list"
+  "/etc/apt/keyrings/strixd-nightly.gpg"
 )
 
 install_ok=false
