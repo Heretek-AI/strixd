@@ -169,11 +169,18 @@ const fn default_memory_budget() -> MemoryBudget {
     }
 }
 
-/// Coarse KV-cache cost estimate (S-36): MiB per 1K context
+/// Fallback KV-cache cost estimate (S-36): MiB per 1K context
 /// tokens. Deliberately labelled an estimate: real KV cost
-/// varies by architecture, dtype, and layer count, so this
-/// default sizes the *warning* envelope only — callers with
-/// engine-specific numbers override it.
+/// varies by architecture, quantization, and layer count, so
+/// this default sizes the *warning* envelope only. Recipes with
+/// measured/documented `memory.kv_mib_per_1k_tokens` override it.
+///
+/// Reference point (`MBufo` `235c2736`, MIT, Flash-Next at 256K):
+/// f16 6.44 GB / q8 3.42 GB / k8v4 2.62 GB / q4 1.81 GB per
+/// 256K context => roughly 24–26 / 13–14 / 10–11 / 7 MiB per 1K
+/// tokens. That table is Flash-Next-specific (12 full-attention
+/// layers); Qwen4-35B-A3B keeps KV in only 10 of 40 layers, so it
+/// is NOT a universal constant.
 pub const KV_MIB_PER_1K_TOKENS: u64 = 8;
 
 impl MemoryBudget {
@@ -263,6 +270,22 @@ pub const fn kv_bytes_for(context_length: u64, kv_mib_per_1k: u64) -> u64 {
     }
 }
 
+/// Effective KV-cache rate (MiB per 1K tokens) for one recipe
+/// memory declaration: an explicit non-zero caller override wins
+/// (the S-36 caller-override contract), otherwise the recipe's
+/// declared `kv_mib_per_1k_tokens`, otherwise the labelled
+/// [`KV_MIB_PER_1K_TOKENS`] fallback.
+#[must_use]
+pub const fn effective_kv_mib_per_1k(memory: &RecipeMemory, kv_mib_per_1k_override: u64) -> u64 {
+    if kv_mib_per_1k_override > 0 {
+        return kv_mib_per_1k_override;
+    }
+    match memory.kv_mib_per_1k_tokens {
+        Some(rate) if rate > 0 => rate,
+        _ => KV_MIB_PER_1K_TOKENS,
+    }
+}
+
 /// Advisory context-envelope verdict for one (Recipe, Tune)
 /// pair (S-36): never a refusal — the caller warns. `assumption`
 /// distinguishes "budgeted at N tokens" (the recipe declared
@@ -285,7 +308,8 @@ pub enum ContextEnvelope {
         affordable: u64,
         /// Bytes the KV cache needs at `context_length`.
         kv_bytes_needed: u64,
-        /// Bytes available for KV after the weights.
+        /// Bytes available for KV after base weights (the
+        /// footprint minus the assumption's KV share).
         kv_bytes_available: u64,
     },
     /// No `context_assumption` declared: the footprint was
@@ -387,8 +411,14 @@ pub fn worst_context_advisory(
 
 /// Assess a (Recipe, Tune) pair against a byte envelope
 /// (S-36): pure and advisory — callers warn, never refuse.
-/// `weights_bytes` is the recipe's estimated footprint;
-/// `kv_mib_per_1k == 0` selects [`KV_MIB_PER_1K_TOKENS`].
+/// `weights_bytes` is the recipe's `estimated_ram_gib` footprint,
+/// which per the `context_assumption` contract already includes
+/// KV headroom for the declared assumption context. The KV cost
+/// of that assumption is therefore subtracted before computing
+/// affordable context, so a declared assumption actually changes
+/// the verdict instead of being ignored. `kv_mib_per_1k == 0`
+/// selects the recipe's `kv_mib_per_1k_tokens` when present,
+/// else [`KV_MIB_PER_1K_TOKENS`]; a non-zero argument overrides.
 #[must_use]
 pub fn assess_context_envelope(
     memory: &RecipeMemory,
@@ -400,13 +430,12 @@ pub fn assess_context_envelope(
     let Some(assumption) = memory.context_assumption else {
         return ContextEnvelope::MissingAssumption { context_length };
     };
-    let _ = assumption;
-    let kv_rate = if kv_mib_per_1k == 0 {
-        KV_MIB_PER_1K_TOKENS
-    } else {
-        kv_mib_per_1k
-    };
-    let affordable = affordable_context(envelope_bytes, weights_bytes, kv_rate);
+    let kv_rate = effective_kv_mib_per_1k(memory, kv_mib_per_1k);
+    // The declared footprint includes KV for `assumption` tokens;
+    // derive the base weights so `context_assumption` is honored.
+    let assumption_kv = kv_bytes_for(assumption, kv_rate);
+    let base_weights = weights_bytes.saturating_sub(assumption_kv);
+    let affordable = affordable_context(envelope_bytes, base_weights, kv_rate);
     if context_length <= affordable {
         return ContextEnvelope::WithinEnvelope { affordable };
     }
@@ -415,7 +444,7 @@ pub fn assess_context_envelope(
         context_length,
         affordable,
         kv_bytes_needed,
-        kv_bytes_available: envelope_bytes.saturating_sub(weights_bytes),
+        kv_bytes_available: envelope_bytes.saturating_sub(base_weights),
     }
 }
 
@@ -1202,9 +1231,15 @@ pub struct RecipeMemory {
     pub min_host_ram_gib: u64,
     /// Optional context length in tokens the `estimated_ram_gib`
     /// footprint was budgeted at (KV headroom included). Advisory
-    /// only: never clamps `context_length`.
+    /// only: never clamps `context_length`; used to derive base
+    /// weights for context-envelope fit assessment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_assumption: Option<u64>,
+    /// Optional per-recipe KV-cache cost in MiB per 1K context
+    /// tokens (architecture/quantization-specific estimate). Absent
+    /// falls back to [`KV_MIB_PER_1K_TOKENS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_mib_per_1k_tokens: Option<u64>,
     /// Provenance of `estimated_ram_gib`; `estimated` when absent.
     #[serde(default)]
     pub source: FootprintSource,
@@ -1231,6 +1266,11 @@ impl RecipeMemory {
         if self.context_assumption == Some(0) {
             return Err(validation(
                 "recipe memory.context_assumption must be greater than 0".to_string(),
+            ));
+        }
+        if self.kv_mib_per_1k_tokens == Some(0) {
+            return Err(validation(
+                "recipe memory.kv_mib_per_1k_tokens must be greater than 0".to_string(),
             ));
         }
         if let Some(measured_on) = &self.measured_on
@@ -1270,6 +1310,13 @@ pub const UNIVERSAL_MANAGED_FLAGS: &[&str] = &[
     "-p",
     "-m",
     "-c",
+    "--mmproj",
+    "--speculative",
+    "--dflash-model",
+    "--dspark-model",
+    "--mtp-model",
+    "--model-draft",
+    "--lora",
 ];
 
 /// Returns the declared managed spelling that `token` sets, if any
@@ -1368,15 +1415,92 @@ pub struct TuneLaunch {
     pub sentinel: bool,
 }
 
+/// Typed speculative-decoding mode for a `Tune` (F-M3-07).
+///
+/// `Auto` represents the legacy `speculation = true` boolean
+/// (engine/recipe auto-discovery); named modes map to the engine's
+/// `--speculative <mode>` value. `MBufo`'s `dspark` backend also
+/// serves Eagle3 drafters, so there is no separate `eagle3` value.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeculationMode {
+    #[default]
+    Off,
+    Auto,
+    Dspark,
+    Dflash2,
+    Mtp,
+}
+
+impl SpeculationMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Dspark => "dspark",
+            Self::Dflash2 => "dflash2",
+            Self::Mtp => "mtp",
+        }
+    }
+
+    /// Whether this is an explicit engine flag mode (as opposed to
+    /// `Off` or the legacy auto-discovery marker).
+    #[must_use]
+    pub const fn is_named(self) -> bool {
+        matches!(self, Self::Dspark | Self::Dflash2 | Self::Mtp)
+    }
+
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Typed KV-cache precision for a `Tune` (F-M3-01).
+///
+/// `k8v4` is the `MBufo` CLI default; `q8` is its reference-quality
+/// setting. Current packaged engines may not implement the flag
+/// (gufo 0.45.0 rejects `--kv-quant`), so adapters gate on verified
+/// runner capability and fail closed instead of emitting an
+/// unverified flag.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum KvCacheQuant {
+    F16,
+    Q8,
+    #[default]
+    K8V4,
+    K4V8,
+    Q4,
+}
+
+impl KvCacheQuant {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8 => "q8",
+            Self::K8V4 => "k8v4",
+            Self::K4V8 => "k4v8",
+            Self::Q4 => "q4",
+        }
+    }
+}
+
 /// A named, reusable launch configuration (`context_length` plus
 /// launch flags) bound to a `Recipe` by an `Assignment`
 /// (`strixd.tune.v1`, ADR-0005).
 ///
 /// `engine: None` means any `Engine`: in `TOML` the field is
 /// omitted (TOML has no null); in `JSON` it may be `null` or
-/// absent. `vision`/`speculation`/`enable_thinking` are reserved
-/// toggle names carrying no behavior yet (S-26/S-27 own their
-/// semantics).
+/// absent. `vision`/`speculation`/`speculation_mode`/`kv_cache_quant`
+/// are launch controls; `enable_thinking` remains a reserved
+/// no-restart toggle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tune {
@@ -1392,6 +1516,17 @@ pub struct Tune {
     pub vision: bool,
     #[serde(default)]
     pub speculation: bool,
+    /// Typed speculative mode (additive, wire-compatible). When
+    /// present it takes precedence over the legacy
+    /// `speculation` boolean. Omitted serializes as absent, so
+    /// existing Tune seed stamps stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculation_mode: Option<SpeculationMode>,
+    /// Typed KV-cache precision request. Gated per runner/engine;
+    /// unsupported engines fail launch closed rather than emitting
+    /// an unverified flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_quant: Option<KvCacheQuant>,
     #[serde(default)]
     pub enable_thinking: bool,
 }
@@ -1469,12 +1604,86 @@ impl Tune {
         Ok(())
     }
 
+    /// Effective speculation mode: an explicit `speculation_mode`
+    /// wins over the legacy `speculation` boolean (`true` maps to
+    /// [`SpeculationMode::Auto`]).
+    #[must_use]
+    pub fn effective_speculation_mode(&self) -> SpeculationMode {
+        self.speculation_mode.unwrap_or(if self.speculation {
+            SpeculationMode::Auto
+        } else {
+            SpeculationMode::Off
+        })
+    }
+
+    /// Validates component requirements against the bound `Recipe`
+    /// (F-M3-07): a named speculative mode or vision toggle needs
+    /// the corresponding recipe component. Used by the resolver and
+    /// re-checked at launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error naming the missing
+    /// `recipe.drafter`/`recipe.vision` component.
+    pub fn validate_for_recipe(&self, recipe: &Recipe) -> Result<(), CoreError> {
+        let mode = self.effective_speculation_mode();
+        if mode.is_enabled() && mode.is_named() && recipe.drafter.is_none() {
+            return Err(validation(format!(
+                "tune {} requests speculation_mode `{}` but recipe {} declares no drafter component",
+                self.id,
+                mode.as_str(),
+                recipe.id
+            )));
+        }
+        if self.vision && recipe.vision.is_none() {
+            return Err(validation(format!(
+                "tune {} enables vision but recipe {} declares no vision component",
+                self.id, recipe.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates speculative mode against a selected runner's
+    /// `supports.draft_kinds` (F-M3-07). `supports: None` means
+    /// runner capability is unknown (pre-manifest entries) and is
+    /// allowed; `Some` with a missing kind is refused fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error naming the recipe drafter or the
+    /// runner's `draft_kinds`.
+    pub fn validate_for_recipe_and_supports(
+        &self,
+        recipe: &Recipe,
+        supports: Option<&RunnerSupports>,
+    ) -> Result<(), CoreError> {
+        self.validate_for_recipe(recipe)?;
+        let mode = self.effective_speculation_mode();
+        if mode.is_named()
+            && let Some(supports) = supports
+            && !supports
+                .draft_kinds
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case(mode.as_str()))
+        {
+            return Err(validation(format!(
+                "tune {} requests speculation_mode `{}` but runner supports.draft_kinds does not include `{}`",
+                self.id,
+                mode.as_str(),
+                mode.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether moving from `other` (what a live `Slot` was launched
     /// with) to `self` requires restarting that `Slot` (S-27,
     /// ADR-0005 Q4).
     ///
     /// Restart-required: `context_length`, `launch` (`extra_args`,
-    /// `sentinel`), `vision`, `speculation`, and `engine`.
+    /// `sentinel`), `vision`, `speculation`/`speculation_mode`,
+    /// `kv_cache_quant`, and `engine`.
     /// `enable_thinking` is the sole non-restart key: a change
     /// limited to it reuses the running `Slot` (the reserved toggle
     /// is recorded on the slot, not yet consumed by engine argv).
@@ -1485,6 +1694,8 @@ impl Tune {
             || self.launch != other.launch
             || self.vision != other.vision
             || self.speculation != other.speculation
+            || self.speculation_mode != other.speculation_mode
+            || self.kv_cache_quant != other.kv_cache_quant
     }
 }
 
@@ -1498,6 +1709,8 @@ const TUNE_ONLY_RECIPE_KEYS: &[&str] = &[
     "launch",
     "tune_ref",
     "speculation",
+    "speculation_mode",
+    "kv_cache_quant",
     "enable_thinking",
 ];
 
@@ -2046,6 +2259,7 @@ impl TuneResolver {
         let base = BaseTuneValues::from_tune(&tune);
         apply_tune_overrides(&mut tune, &mut sources, &assignment.overrides);
         tune.validate()?;
+        tune.validate_for_recipe(recipe)?;
         let restart_required_keys = restart_required_keys(&tune, sources, &base);
         Ok(EffectiveTune {
             tune,
@@ -3046,6 +3260,7 @@ mod tests {
             estimated_ram_gib: 8.0,
             min_host_ram_gib: 32,
             context_assumption: assumption,
+            kv_mib_per_1k_tokens: None,
             source: FootprintSource::default(),
             measured_on: None,
         }
@@ -3055,10 +3270,12 @@ mod tests {
     fn assess_context_envelope_warns_over_and_missing() {
         let envelope = 16 * 1024 * MIB;
         let weights = 8 * 1024 * MIB;
-        // 262144 ctx on a small envelope: affordable is
-        // 1,048,576 at the default rate, so use a tight
-        // envelope (9 GiB - 8 GiB weights = 1 GiB KV; at the
-        // 8 MiB/1K default that affords 128,000 tokens).
+        // The 8 GiB footprint includes KV for the declared 131072
+        // context assumption: 131072 * 8 MiB / 1000 rounded up =
+        // 1,099,511,628 B, leaving 7,490,422,964 B base weights.
+        // Tight 9 GiB envelope then leaves 2,173,253,452 B for KV,
+        // affording 259,072 tokens at 8 MiB/1K (previously the
+        // assumption was ignored and it reported 128,000).
         let tight = 9 * 1024 * MIB;
         let over = assess_context_envelope(
             &memory_with_assumption(Some(131_072)),
@@ -3075,14 +3292,14 @@ mod tests {
                 kv_bytes_available,
             } => {
                 assert_eq!(*context_length, 262_144);
-                assert_eq!(*affordable, 128_000);
+                assert_eq!(*affordable, 259_072);
                 assert_eq!(*kv_bytes_needed, 2_199_023_256);
-                assert_eq!(*kv_bytes_available, 1024 * MIB);
+                assert_eq!(*kv_bytes_available, 2_173_253_452);
             }
             other => panic!("expected OverEnvelope, got {other:?}"),
         }
         assert!(over.reason().contains("262144"));
-        assert!(over.reason().contains("128000"));
+        assert!(over.reason().contains("259072"));
 
         // Inside the envelope: silent WithinEnvelope.
         let within = assess_context_envelope(
@@ -3095,7 +3312,7 @@ mod tests {
         assert_eq!(
             within,
             ContextEnvelope::WithinEnvelope {
-                affordable: 128_000
+                affordable: 259_072
             }
         );
 
@@ -3109,6 +3326,123 @@ mod tests {
             }
         );
         assert!(missing.reason().contains("no context_assumption"));
+    }
+
+    #[test]
+    fn recipe_kv_rate_and_assumption_change_fit_math() {
+        // 32 GiB envelope, 16 GiB footprint budgeted at 131,072
+        // tokens. At the Flash-Next f16 upper reference (26 MiB/1K)
+        // the assumption consumes ~3.4 GiB, whereas q4 (7 MiB/1K)
+        // consumes ~0.9 GiB, leaving different affordable contexts.
+        let envelope = 32 * 1024 * MIB;
+        let footprint = 16 * 1024 * MIB;
+        let mut memory = memory_with_assumption(Some(131_072));
+        memory.kv_mib_per_1k_tokens = Some(26);
+        let f16 = assess_context_envelope(&memory, 4_000_000, envelope, footprint, 0);
+        let f16_affordable = match f16 {
+            ContextEnvelope::OverEnvelope { affordable, .. } => affordable,
+            other => panic!("expected f16 26 MiB/1K to exceed at 4M tokens, got {other:?}"),
+        };
+        assert_eq!(f16_affordable, 761_225);
+        memory.kv_mib_per_1k_tokens = Some(7);
+        let q4 = assess_context_envelope(&memory, 4_000_000, envelope, footprint, 0);
+        let q4_affordable = match q4 {
+            ContextEnvelope::OverEnvelope { affordable, .. } => affordable,
+            other => panic!("expected q4 7 MiB/1K to exceed at 4M tokens, got {other:?}"),
+        };
+        assert!(
+            q4_affordable > f16_affordable,
+            "lower per-token KV rate must afford more context: q4 {q4_affordable} vs f16 {f16_affordable}"
+        );
+        // An explicit override argument (non-zero) beats the recipe
+        // field, matching the S-36 caller-override contract; zero
+        // selects the recipe rate.
+        assert_eq!(effective_kv_mib_per_1k(&memory, 12), 12);
+        assert_eq!(effective_kv_mib_per_1k(&memory, 0), 7);
+        memory.kv_mib_per_1k_tokens = None;
+        assert_eq!(effective_kv_mib_per_1k(&memory, 0), KV_MIB_PER_1K_TOKENS);
+        assert_eq!(effective_kv_mib_per_1k(&memory, 12), 12);
+        // A zero recipe rate is rejected by RecipeMemory validation.
+        let mut bad = memory_with_assumption(Some(131_072));
+        bad.kv_mib_per_1k_tokens = Some(0);
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn tune_typed_speculation_and_kv_quant_parse_and_validate() {
+        let raw = r#"
+schema = "strixd.tune.v1"
+id = "gufo-typed"
+name = "Typed Tune"
+context_length = 262144
+speculation_mode = "dflash2"
+kv_cache_quant = "q8"
+vision = true
+"#;
+        let tune = Tune::from_toml(raw).expect("typed tune parses");
+        assert_eq!(tune.effective_speculation_mode(), SpeculationMode::Dflash2);
+        assert_eq!(tune.kv_cache_quant, Some(KvCacheQuant::Q8));
+        let json = serde_json::to_value(&tune).expect("serialize");
+        assert_eq!(json["speculation_mode"], "dflash2");
+        assert_eq!(json["kv_cache_quant"], "q8");
+        // Legacy boolean still parses and maps to Auto; absent fields
+        // stay omitted so existing seed stamps are unchanged.
+        let legacy = Tune::from_toml(
+            "schema = \"strixd.tune.v1\"\nid = \"legacy\"\nname = \"x\"\ncontext_length = 1\nspeculation = true\n",
+        )
+        .expect("legacy tune");
+        assert_eq!(legacy.effective_speculation_mode(), SpeculationMode::Auto);
+        assert_eq!(legacy.kv_cache_quant, None);
+        let serialized = serde_json::to_value(&legacy).expect("legacy serializes");
+        assert!(serialized.get("speculation_mode").is_none());
+        assert!(serialized.get("kv_cache_quant").is_none());
+
+        // Recipe validation requires drafter/vision components for
+        // named speculation/vision and gates named modes on runner
+        // draft_kinds.
+        let recipe = Recipe::from_toml(LIBOSMOS_RECIPE_TOML).expect("recipe");
+        let err = tune
+            .validate_for_recipe(&recipe)
+            .expect_err("drafter/vision required");
+        assert!(err.to_string().contains("drafter"), "{err}");
+        let mut with_components = recipe.clone();
+        with_components.drafter = Some(RecipeComponent {
+            tier: Some(ArtifactTier::ModelDir),
+            source: "hf://o/r/drafter.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        });
+        with_components.vision = Some(RecipeComponent {
+            tier: Some(ArtifactTier::ModelDir),
+            source: "hf://o/r/mmproj.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        });
+        tune.validate_for_recipe(&with_components)
+            .expect("components satisfy tune");
+        let supports = RunnerSupports {
+            draft_kinds: vec!["dspark".to_string()],
+            min_build: None,
+            accel: None,
+        };
+        let err = tune
+            .validate_for_recipe_and_supports(&with_components, Some(&supports))
+            .expect_err("runner draft_kinds must include mode");
+        assert!(
+            err.to_string().contains("supports.draft_kinds") && err.to_string().contains("dflash2"),
+            "{err}"
+        );
+        let supports_ok = RunnerSupports {
+            draft_kinds: vec!["dflash2".to_string()],
+            min_build: None,
+            accel: None,
+        };
+        tune.validate_for_recipe_and_supports(&with_components, Some(&supports_ok))
+            .expect("supported mode admits");
+        // Requires restart when typed mode/quant changes.
+        let mut changed = tune.clone();
+        changed.kv_cache_quant = Some(KvCacheQuant::Q4);
+        assert!(tune.requires_restart_from(&changed));
     }
 
     #[test]
@@ -3537,6 +3871,8 @@ revision = "art/1.0"
             (vec!["--ctx_size=4096"], "--ctx-size"),
             (vec!["--config=/tmp/pack"], "--config"),
             (vec!["--ctx", "4096"], "--ctx"),
+            (vec!["--speculative", "dflash2"], "--speculative"),
+            (vec!["--mmproj", "/tmp/mmproj.gguf"], "--mmproj"),
             (vec!["--model", "/tmp/m.gguf"], "--model"),
             (vec!["--context=4096"], "--context"),
             (vec!["-i"], "-i"),
@@ -3566,7 +3902,7 @@ revision = "art/1.0"
         // and anything after a bare `--` pass the save-time screen.
         let base = sample_tune();
         for extra_args in [
-            vec!["--speculative"],
+            vec!["--speculative-legacy"],
             vec!["--dflash2"],
             vec!["--flash-attn", "on"],
             vec!["--ports"],
@@ -4574,7 +4910,7 @@ sha256 = "{sha}"
       "context_length": 524288,
       "engine": "crucible-strix-halo",
       "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"]},
+      "launch": {"extra_args": ["--flash-attn"]},
       "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
       "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
       "revision": "4.05bpw_h6_ng6",
@@ -4595,7 +4931,7 @@ sha256 = "{sha}"
       "context_length": 524288,
       "engine": "crucible-strix-halo",
       "id": "crucible-strix-halo/flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"]},
+      "launch": {"extra_args": ["--flash-attn"]},
       "memory": {"estimated_ram_gib": 108.0, "min_host_ram_gib": 128},
       "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
       "revision": "4.05bpw_h6_ng6",
@@ -4607,7 +4943,7 @@ sha256 = "{sha}"
     {
       "context_length": 524288,
       "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"], "sentinel": false},
+      "launch": {"extra_args": ["--flash-attn"], "sentinel": false},
       "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
       "schema": "strixd.tune.v1"
     }
@@ -4636,7 +4972,7 @@ sha256 = "{sha}"
     {
       "context_length": 524288,
       "id": "crucible-strix-halo-flash-next-exl3-4.05bpw",
-      "launch": {"extra_args": ["--speculative"], "sentinel": false},
+      "launch": {"extra_args": ["--flash-attn"], "sentinel": false},
       "name": "Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)",
       "schema": "strixd.tune.v1"
     }
@@ -4764,7 +5100,7 @@ sha256 = "{sha}"
         let empty = r#"{"recipes": [], "schema": "strixd.catalog.v2", "tunes": [{"schema":"strixd.tune.v1","id":"t","name":"T","context_length":1}]}"#;
         assert!(RecipeCatalog::from_json(empty).is_err());
         let no_tunes = CATALOG_V2_SLIM_JSON.replace(
-            "\"tunes\": [\n    {\n      \"context_length\": 524288,\n      \"id\": \"crucible-strix-halo-flash-next-exl3-4.05bpw\",\n      \"launch\": {\"extra_args\": [\"--speculative\"], \"sentinel\": false},\n      \"name\": \"Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)\",\n      \"schema\": \"strixd.tune.v1\"\n    }\n  ]",
+            "\"tunes\": [\n    {\n      \"context_length\": 524288,\n      \"id\": \"crucible-strix-halo-flash-next-exl3-4.05bpw\",\n      \"launch\": {\"extra_args\": [\"--flash-attn\"], \"sentinel\": false},\n      \"name\": \"Qwen3.8-Flash-Next EXL3 4.05bpw (crucible-strix-halo)\",\n      \"schema\": \"strixd.tune.v1\"\n    }\n  ]",
             "\"tunes\": []",
         );
         assert!(
@@ -4964,7 +5300,7 @@ vision = true
             .effective_tune_for_assignment(&base_assignment)
             .expect("base effective tune");
         assert_eq!(base.tune.context_length, 524_288);
-        assert_eq!(base.tune.launch.extra_args, ["--speculative"]);
+        assert_eq!(base.tune.launch.extra_args, ["--flash-attn"]);
 
         // Thinking-only override: differs only there, recorded
         // without restart (no restart marker; reserved toggle not yet
@@ -5004,13 +5340,13 @@ vision = true
         // token merge), sentinel stays from the tune.
         let mut args = base_assignment.clone();
         args.overrides.launch = Some(TuneLaunchOverrides {
-            extra_args: Some(vec!["--flash-attn".to_string()]),
+            extra_args: Some(vec!["--flash-attn-2".to_string()]),
             sentinel: None,
         });
         let effective = catalog
             .effective_tune_for_assignment(&args)
             .expect("extra_args override");
-        assert_eq!(effective.tune.launch.extra_args, ["--flash-attn"]);
+        assert_eq!(effective.tune.launch.extra_args, ["--flash-attn-2"]);
         assert!(!effective.tune.launch.sentinel);
         assert_eq!(effective.sources.extra_args, TuneSource::Assignment);
         assert_eq!(effective.sources.sentinel, TuneSource::Tune);

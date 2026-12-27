@@ -1,0 +1,97 @@
+{
+  "schema": "strixd.ratchet-policy.v1",
+  "rules": {
+    "large_source_files": {
+      "description": "Rust source files above the 1500-line guideline (crates/*/src); split when touched or carry an explicit expiring exemption.",
+      "cap": 10,
+      "threshold_lines": 1500,
+      "exemptions": [
+        {
+          "path": "crates/strixd-runtime/src/adapters.rs",
+          "reason": "Pre-existing large adapter module; split per engine when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-runtime/src/downloader.rs",
+          "reason": "Pre-existing large downloader module; split transfer/verification helpers when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-gateway/src/anthropic.rs",
+          "reason": "Pre-existing Anthropic translation module; split request/response/stream translators when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-sysfs/src/lib.rs",
+          "reason": "Pre-existing telemetry/doctor module; split sysfs readers and doctor checks when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-cli/src/main.rs",
+          "reason": "Pre-existing CLI command module; split subcommand modules when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-store/src/lib.rs",
+          "reason": "Pre-existing store repository module; split repositories by aggregate when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-core/src/lib.rs",
+          "reason": "Pre-existing core schema module; split domain types by aggregate when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-gateway/src/api.rs",
+          "reason": "Pre-existing management API module; split handlers/routes when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-gateway/src/lib.rs",
+          "reason": "Pre-existing gateway/auth middleware module; split auth/routing when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-runtime/src/scheduler.rs",
+          "reason": "Pre-existing scheduler module; split LRU/budget/supervision logic when touched (MB-10 baseline).",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        }
+      ]
+    },
+    "strixd_env_names": {
+      "description": "Unique STRIXD_* environment variable names referenced in Rust crates; new behavioral toggles require an explicit policy review.",
+      "cap": 11,
+      "exemptions": []
+    },
+    "process_command_spawn_sites": {
+      "description": "Process spawn sites in non-test crate source (Command::new / TokioCommand::new); engine runtime spawns stay in the supervisor and CLI keeps its explicit launch/verification paths.",
+      "cap": 5,
+      "exemptions": [
+        {
+          "path": "crates/strixd-cli/src/main.rs",
+          "max": 2,
+          "reason": "Explicit serve/setup process launch and cosign verification in CLI.",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        },
+        {
+          "path": "crates/strixd-runtime/src/supervisor.rs",
+          "max": 3,
+          "reason": "Owned engine process spawn and graceful termination in the runtime supervisor.",
+          "owner": "strixd-maintainers",
+          "expires": "2027-06-30"
+        }
+      ]
+    }
+  }
+}

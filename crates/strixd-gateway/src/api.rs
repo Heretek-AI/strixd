@@ -1785,6 +1785,13 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
                 entry.insert("users".to_string(), json!(users));
                 let breaker = breakers.get(&slot.id).cloned().unwrap_or(Value::Null);
                 entry.insert("breaker".to_string(), breaker);
+                let liveness = state.liveness.slot_view(&slot.id);
+                if liveness.device_lost {
+                    entry.insert("device_lost".to_string(), json!(true));
+                }
+                if liveness.wedged {
+                    entry.insert("wedged".to_string(), json!(true));
+                }
             }
         }
     }
@@ -1872,7 +1879,10 @@ async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
         return slot_in_use_response(&id, in_use);
     }
     match state.backend.unload_slot(&id).await {
-        Ok(true) => Json(json!({ "id": id, "unloaded": true })).into_response(),
+        Ok(true) => {
+            state.liveness.clear_slot(&id);
+            Json(json!({ "id": id, "unloaded": true })).into_response()
+        }
         Ok(false) => not_found(&format!("slot {id} not found")),
         Err(error) => backend_error(&error),
     }
@@ -2592,6 +2602,8 @@ async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String
             "measured_on": assessment.measured_on,
             // S-36 advisory (additive): context-envelope verdict
             // + reason when the recipe declares an assumption.
+            "context_assumption": assessment.context_assumption,
+            "kv_mib_per_1k_tokens": assessment.kv_mib_per_1k_tokens,
             "context_advisory": assessment.context_advisory.as_ref().map(|advisory| json!({
                 "reason": advisory.reason(),
                 "over_envelope": matches!(advisory, strixd_core::ContextEnvelope::OverEnvelope { .. }),
@@ -3744,6 +3756,7 @@ async fn create_download(
     .await
 }
 
+#[allow(clippy::too_many_lines)] // download path validation + scoped resolution
 async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let request: DownloadRequest = match parse_json_body(&body) {
         Ok(request) => request,
@@ -3780,9 +3793,21 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let manager = TierStoreManager::new(state.effective_tier_store.clone());
     // Explicit dest_path resolves LITERALLY (`model.gguf@v2` stays
     // `model.gguf@v2`); source-name parsing (incl. `@revision`
-    // stripping) applies only when dest_path is absent.
+    // stripping) applies only when dest_path is absent. When the
+    // request names a recipe_id, downloads land in that recipe's
+    // sanitized subdir inside the Tier Store (F-M6-07); the legacy
+    // flat layout remains for anonymous downloads.
+    let recipe_id = request
+        .recipe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
     let dest_result = if let Some(file_name) = &request.dest_path {
-        manager.resolve_literal(tier, file_name)
+        if let Some(recipe_id) = recipe_id {
+            manager.resolve_recipe_literal(recipe_id, tier, file_name)
+        } else {
+            manager.resolve_literal(tier, file_name)
+        }
     } else {
         let artifact = RecipeArtifact {
             kind: "weights".to_string(),
@@ -3791,7 +3816,11 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
             revision: None,
             sha256: request.sha256.clone(),
         };
-        manager.resolve(&artifact)
+        if let Some(recipe_id) = recipe_id {
+            manager.resolve_recipe_download(recipe_id, &artifact)
+        } else {
+            manager.resolve(&artifact)
+        }
     };
     let dest = match dest_result {
         Ok(dest) => dest,

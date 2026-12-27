@@ -58,8 +58,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -81,24 +80,37 @@ use strixd_core::{
     SlotBreakerState, SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
 use strixd_runtime::{
-    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, PendingUnloadEvent,
-    PendingUnloadSchedule, RuntimeError, SlotScheduler,
+    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LaunchComponents, LiveFootprint,
+    PendingUnloadEvent, PendingUnloadSchedule, RuntimeError, SlotScheduler,
 };
 use strixd_store::{AssignmentRecord, SlotRecord, Store, TuneRecord};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+mod admission;
 pub mod anthropic;
 pub mod api;
 pub mod authz;
 pub mod connect;
+mod liveness;
+mod metrics;
+mod observability;
 pub mod origin;
 pub mod request_id;
 pub mod sse_bus;
 pub mod startup;
+pub(crate) mod stream;
 mod usage;
 
+use admission::{
+    AdmissionOutcome, AdmissionPermit, AdmissionRejection, AdmissionRequest, SlotAdmission,
+};
+use liveness::{GatewayLiveness, ProgressGuard};
+use metrics::GatewayMetrics;
+use stream::{DeferredErrorStyle, output_budget_stream, sse_heartbeat_stream};
+
+pub use admission::AdmissionPolicy;
 pub use anthropic::{
     AnthropicStreamTranslator, anthropic_request_to_openai, openai_response_to_anthropic,
 };
@@ -697,6 +709,12 @@ enum BackendCommand {
         expected: Route,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    /// Installs resolved recipe component paths (boot catalog
+    /// wiring) and confirms once applied.
+    SetComponentPaths {
+        paths: HashMap<String, LaunchComponents>,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
 }
 
 impl SchedulerBackend {
@@ -1197,6 +1215,27 @@ impl SchedulerBackend {
                 outcome,
                 reply,
             })
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+        response
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
+    }
+
+    /// Installs resolved `Recipe` component paths keyed by recipe id
+    /// (boot catalog wiring) and confirms once the worker applied it.
+    pub async fn set_component_paths(
+        &self,
+        paths: HashMap<String, LaunchComponents>,
+    ) -> Result<(), GatewayError> {
+        let Some(sender) = self.sender.clone() else {
+            return Err(GatewayError::Backend(
+                "scheduler backend is shut down".to_string(),
+            ));
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        sender
+            .send(BackendCommand::SetComponentPaths { paths, reply })
             .await
             .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
         response
@@ -2829,6 +2868,10 @@ impl SchedulerWorker {
                 };
                 let _ = reply.send(removed);
             }
+            BackendCommand::SetComponentPaths { paths, reply } => {
+                self.scheduler.set_component_paths(paths);
+                let _ = reply.send(());
+            }
         }
     }
 
@@ -3537,210 +3580,21 @@ fn live_probe_for(sysfs_root: PathBuf) -> strixd_runtime::LiveProbe {
     })
 }
 
-/// Default admission wait budget (S-30): a request that cannot
-/// get a permit within this budget sheds with 503 +
-/// `Retry-After` instead of queueing unboundedly behind a
-/// streaming generation.
+/// Default S-30 admission wait budget: a request that cannot get a
+/// permit within this budget sheds with `503` `admission_timeout` +
+/// `Retry-After`. Request deadlines (`X-Strixd-Request-Timeout-Ms`
+/// or the CLI `--request-timeout-ms`) use `408 deadline_exceeded`.
 pub(crate) const ADMISSION_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// Per-Slot admission queue entry state.
-#[derive(Default)]
-struct AdmissionSlot {
-    /// Permits currently held (including granted-but-not-yet-
-    /// resumed waiters, whose count the releaser transfers).
-    running: u32,
-    /// FIFO waiters by arrival id.
-    queue: std::collections::VecDeque<(u64, tokio::sync::oneshot::Sender<()>)>,
-}
-
-/// Gateway-side per-Slot request admission registry (S-30).
-///
-/// Deliberately NOT a worker command: queueing in the scheduler
-/// worker would head-of-line block loads behind a full slot
-/// (the S-29 failure mode). Permits are acquired in the HTTP
-/// handlers after `ensure_loaded` and held for the response
-/// lifetime (stream included) via [`AdmissionPermit`]'s drop.
-pub(crate) struct SlotAdmission {
-    slots: std::sync::Mutex<std::collections::HashMap<String, AdmissionSlot>>,
-    next_waiter_id: std::sync::atomic::AtomicU64,
-}
-
-/// One held admission permit. Dropping it releases the slot to
-/// the next FIFO waiter (or frees the count). Unlimited permits
-/// (`counted == false`) release as a no-op.
-pub(crate) struct AdmissionPermit {
-    registry: Arc<SlotAdmission>,
-    slot_id: String,
-    counted: bool,
-}
-
-impl Drop for AdmissionPermit {
-    fn drop(&mut self) {
-        if self.counted {
-            self.registry.release(&self.slot_id);
-        }
-    }
-}
-
-impl SlotAdmission {
-    fn new() -> Self {
-        Self {
-            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_waiter_id: std::sync::atomic::AtomicU64::new(1),
-        }
-    }
-
-    fn lock_slots(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, AdmissionSlot>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn permit(self: &Arc<Self>, slot_id: &str, counted: bool) -> AdmissionPermit {
-        AdmissionPermit {
-            registry: Arc::clone(self),
-            slot_id: slot_id.to_string(),
-            counted,
-        }
-    }
-
-    /// Acquire a permit for `slot_id` under `max_inflight`
-    /// (`None`/`0` = unlimited, permits never queue). Over-cap
-    /// acquirers wait FIFO; on `timeout` they shed (`None`) —
-    /// shed pre-engine, before any upstream call. A waiter
-    /// whose future is cancelled leaves its queue entry behind;
-    /// the releaser's failed send skips it (no count leaks: a
-    /// failed send never transfers the count).
-    async fn acquire(
-        self: &Arc<Self>,
-        slot_id: &str,
-        max_inflight: Option<u32>,
-        timeout: Duration,
-    ) -> Option<AdmissionPermit> {
-        let Some(max) = max_inflight.filter(|max| *max > 0) else {
-            return Some(self.permit(slot_id, false));
-        };
-        let waiter_id = self
-            .next_waiter_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-        {
-            let mut slots = self.lock_slots();
-            let slot = slots.entry(slot_id.to_string()).or_default();
-            if slot.queue.is_empty() && slot.running < max {
-                slot.running += 1;
-                return Some(self.permit(slot_id, true));
-            }
-            slot.queue.push_back((waiter_id, tx));
-        }
-        let mut cleanup = WaiterCleanup {
-            admission: self.as_ref(),
-            slot_id: slot_id.to_string(),
-            waiter_id,
-            armed: true,
-        };
-        tokio::select! {
-            biased;
-            granted = &mut rx => {
-                cleanup.armed = false;
-                if granted.is_ok() {
-                    Some(self.permit(slot_id, true))
-                } else {
-                    // Sender dropped without granting (registry
-                    // entry vanished): shed rather than count a
-                    // permit that was never transferred.
-                    None
-                }
-            }
-            () = tokio::time::sleep(timeout) => {
-                cleanup.armed = false;
-                let mut slots = self.lock_slots();
-                match slots.get_mut(slot_id) {
-                    Some(slot) => {
-                        if let Some(pos) =
-                            slot.queue.iter().position(|(id, _)| *id == waiter_id)
-                        {
-                            slot.queue.remove(pos);
-                            None
-                        } else {
-                            // The releaser popped and granted this
-                            // waiter under the same lock (send is
-                            // synchronous), so the count already
-                            // transferred: the buffered grant is
-                            // ours even though the timeout fired.
-                            Some(self.permit(slot_id, true))
-                        }
-                    }
-                    None => None,
-                }
-            }
-        }
-    }
-
-    /// Release one counted permit: hand the count to the next
-    /// FIFO waiter whose receiver is still alive, else free it.
-    fn release(&self, slot_id: &str) {
-        let mut slots = self.lock_slots();
-        release_locked(&mut slots, slot_id);
-    }
-}
-
-/// Release logic under an already-held registry lock, shared by
-/// [`SlotAdmission::release`] and the waiter drop guard.
-fn release_locked(slots: &mut std::collections::HashMap<String, AdmissionSlot>, slot_id: &str) {
-    let Some(slot) = slots.get_mut(slot_id) else {
-        return;
-    };
-    loop {
-        let Some((_, tx)) = slot.queue.pop_front() else {
-            slot.running = slot.running.saturating_sub(1);
-            break;
-        };
-        if tx.send(()).is_ok() {
-            return;
-        }
-        // Receiver gone (cancelled waiter): the count was
-        // never transferred; try the next waiter.
-    }
-    if slot.running == 0 && slot.queue.is_empty() {
-        slots.remove(slot_id);
-    }
-}
-
-/// Cancellation cleanup for one queued waiter (S-30 review):
-/// if the acquire future is dropped while queued, remove the
-/// entry immediately; if it was already granted (count
-/// transferred) but no permit was constructed yet, hand the
-/// count onward exactly like a permit drop, so capacity never
-/// leaks. Disarmed synchronously at permit construction.
-struct WaiterCleanup<'a> {
-    admission: &'a SlotAdmission,
-    slot_id: String,
-    waiter_id: u64,
-    armed: bool,
-}
-
-impl Drop for WaiterCleanup<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut slots = self.admission.lock_slots();
-        let Some(slot) = slots.get_mut(&self.slot_id) else {
-            return;
-        };
-        if let Some(pos) = slot.queue.iter().position(|(id, _)| *id == self.waiter_id) {
-            slot.queue.remove(pos);
-            if slot.running == 0 && slot.queue.is_empty() {
-                slots.remove(&self.slot_id);
-            }
-        } else {
-            release_locked(&mut slots, &self.slot_id);
-        }
-    }
-}
+/// Default SSE heartbeat interval (MB-05; `MBufo` `: ping` 15s).
+pub(crate) const DEFAULT_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// Default deferred stream-header delay (MB-05; `MBufo` 5s): after
+/// this long waiting for upstream headers on a stream request the
+/// gateway commits `200 text/event-stream` and emits heartbeats.
+pub(crate) const DEFAULT_STREAM_HEADERS_TIMEOUT: Duration =
+    strixd_core::budget::STREAM_HEADERS_TIMEOUT;
+/// Default per-response output byte limit while streaming (MB-05;
+/// `MBufo` 1 MiB). `0` disables the ceiling.
+pub(crate) const DEFAULT_STREAM_MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 
 /// Structured fields of the one-per-request route decision line
 /// (S-34, ADR-0006): `{alias, recipe, slot, reason}`. `recipe`/
@@ -4520,10 +4374,23 @@ pub struct GatewayState {
     telemetry_interval: Duration,
     runners_url: Option<String>,
     origin_policy: OriginPolicy,
-    /// Per-Slot admission registry (S-30), shared across clones
-    /// so permits/accounting are process-global per Slot.
+    /// Per-Slot admission registry (S-30/MB-05), shared across
+    /// clones so permits/accounting are process-global per Slot.
     admission: Arc<SlotAdmission>,
     admission_timeout: Duration,
+    /// Fair bounded admission policy (MB-05): global and per-client
+    /// pending caps. Defaults 16/16 (serve default per-client is
+    /// `--max-pending`, not `MBufo` header default 4).
+    admission_policy: AdmissionPolicy,
+    /// Optional per-request deadline budget (0 = none) applied from
+    /// dispatch start; header `X-Strixd-Request-Timeout-Ms` can
+    /// still set an earlier per-request deadline.
+    admission_request_timeout: Duration,
+    /// Process counters exposed on `/metrics`.
+    metrics: Arc<GatewayMetrics>,
+    /// Gateway-side liveness state (`device_lost` sticky + no-progress
+    /// stall watchdog) merged into status and dispatch gating.
+    liveness: Arc<GatewayLiveness>,
     /// Live-stream revocation registry (S-40), shared across clones.
     stream_registry: Arc<StreamRevocationRegistry>,
     /// Single-bus SSE event bus (S-41), shared across clones.
@@ -4532,6 +4399,17 @@ pub struct GatewayState {
     /// first chunk, and optional total stream lifetime.
     stream_idle_timeout: Duration,
     stream_total_timeout: Duration,
+    /// SSE heartbeat interval (MB-05; default 15s, zero disables).
+    sse_heartbeat_interval: Duration,
+    /// Deferred stream-header delay (MB-05; default 5s, zero
+    /// disables early header commit).
+    stream_headers_timeout: Duration,
+    /// Per-response streamed output byte ceiling (MB-05; default
+    /// 1 MiB, zero disables).
+    stream_max_output_bytes: u64,
+    /// Recipe/model paths for `/props` (admin-only; redacted for
+    /// inference-scoped callers).
+    model_paths: Arc<HashMap<String, PathBuf>>,
     /// Shared lineup-mutation boundary (S-59): serializes lineup
     /// converge/export with every other writer of assignments/routes
     /// (operator pin changes, route creation and its detached
@@ -4612,6 +4490,8 @@ impl GatewayState {
         // credentials in the SAME state the middleware enforces.
         validate_bind_auth(bind, &valid_keys, ui_token.as_deref())?;
         let event_bus = backend.event_bus();
+        let metrics = Arc::new(GatewayMetrics::new());
+        let liveness = Arc::new(GatewayLiveness::new(Duration::ZERO, Arc::clone(&metrics)));
         Ok(Self {
             routes: Arc::new(std::sync::Mutex::new(routes)),
             api_keys: valid_keys,
@@ -4632,10 +4512,18 @@ impl GatewayState {
             origin_policy: OriginPolicy::default(),
             admission: Arc::new(SlotAdmission::new()),
             admission_timeout: ADMISSION_WAIT_TIMEOUT,
+            admission_policy: AdmissionPolicy::default(),
+            admission_request_timeout: Duration::ZERO,
+            metrics,
+            liveness,
             stream_registry: Arc::new(StreamRevocationRegistry::new()),
             event_bus,
             stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
             stream_total_timeout: Duration::ZERO,
+            sse_heartbeat_interval: DEFAULT_SSE_HEARTBEAT_INTERVAL,
+            stream_headers_timeout: DEFAULT_STREAM_HEADERS_TIMEOUT,
+            stream_max_output_bytes: DEFAULT_STREAM_MAX_OUTPUT_BYTES,
+            model_paths: Arc::new(HashMap::new()),
             lineup_lock: Arc::new(tokio::sync::Mutex::new(())),
             startup_outcomes: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
@@ -4684,10 +4572,18 @@ impl GatewayState {
             origin_policy: self.origin_policy.clone(),
             admission: Arc::clone(&self.admission),
             admission_timeout: self.admission_timeout,
+            admission_policy: self.admission_policy,
+            admission_request_timeout: self.admission_request_timeout,
+            metrics: Arc::clone(&self.metrics),
+            liveness: Arc::clone(&self.liveness),
             stream_registry: Arc::clone(&self.stream_registry),
             event_bus: Arc::clone(&self.event_bus),
             stream_idle_timeout: self.stream_idle_timeout,
             stream_total_timeout: self.stream_total_timeout,
+            sse_heartbeat_interval: self.sse_heartbeat_interval,
+            stream_headers_timeout: self.stream_headers_timeout,
+            stream_max_output_bytes: self.stream_max_output_bytes,
+            model_paths: Arc::clone(&self.model_paths),
             lineup_lock: Arc::clone(&self.lineup_lock),
             startup_outcomes: Arc::clone(&self.startup_outcomes),
         }
@@ -4762,12 +4658,90 @@ impl GatewayState {
         self
     }
 
-    /// Acquire an admission permit for `target`'s Slot (S-30):
-    /// `Some(permit)` grants (held for the response lifetime by
-    /// the caller), `None` sheds pre-engine on timeout.
-    async fn acquire_admission(&self, target: &UpstreamTarget) -> Option<AdmissionPermit> {
+    /// Builder: sets the fair bounded admission policy (MB-05).
+    #[must_use]
+    pub fn with_admission_policy(mut self, policy: AdmissionPolicy) -> Self {
+        self.admission_policy = policy;
+        self
+    }
+
+    /// Builder: sets the per-request deadline budget (0 disables).
+    #[must_use]
+    pub fn with_admission_request_timeout(mut self, timeout: Duration) -> Self {
+        self.admission_request_timeout = timeout;
+        self
+    }
+
+    /// Builder: sets the SSE heartbeat interval (zero disables).
+    #[must_use]
+    pub fn with_sse_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.sse_heartbeat_interval = interval;
+        self
+    }
+
+    /// Builder: sets the deferred stream-header delay (zero disables).
+    #[must_use]
+    pub fn with_stream_headers_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_headers_timeout = timeout;
+        self
+    }
+
+    /// Builder: sets the streamed output byte ceiling (zero disables).
+    #[must_use]
+    pub fn with_stream_max_output_bytes(mut self, max_bytes: u64) -> Self {
+        self.stream_max_output_bytes = max_bytes;
+        self
+    }
+
+    /// Builder: installs model paths for admin-only `/props`.
+    #[must_use]
+    pub fn with_model_paths(mut self, model_paths: HashMap<String, PathBuf>) -> Self {
+        self.model_paths = Arc::new(model_paths);
+        self
+    }
+
+    /// Builder: enables the no-progress stall watchdog (zero disables).
+    #[must_use]
+    pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.liveness = Arc::new(GatewayLiveness::new(timeout, Arc::clone(&self.metrics)));
+        self
+    }
+
+    /// Effective per-request deadline: the earlier of the configured
+    /// dispatch budget and an `X-Strixd-Request-Timeout-Ms` header.
+    fn request_deadline(&self, headers: &HeaderMap, started: Instant) -> Option<Instant> {
+        let configured = (!self.admission_request_timeout.is_zero())
+            .then(|| started + self.admission_request_timeout);
+        let header = headers
+            .get("x-strixd-request-timeout-ms")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|millis| *millis > 0)
+            .map(|millis| started + Duration::from_millis(millis));
+        match (configured, header) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Acquire an admission permit for `target`'s Slot (S-30/MB-05).
+    async fn acquire_admission(
+        &self,
+        target: &UpstreamTarget,
+        client: &str,
+        deadline: Option<Instant>,
+    ) -> AdmissionOutcome {
         self.admission
-            .acquire(&target.slot_id, target.max_inflight, self.admission_timeout)
+            .admit(AdmissionRequest {
+                slot_id: target.slot_id.clone(),
+                max_inflight: target.max_inflight,
+                client: client.to_string(),
+                timeout: self.admission_timeout,
+                deadline,
+                policy: self.admission_policy,
+            })
             .await
     }
 
@@ -5077,21 +5051,128 @@ fn backend_unavailable(error: &GatewayError) -> Response {
     )
 }
 
-/// S-30 admission shed: the Slot's `max_inflight` budget was
-/// exhausted and the wait timed out — 503 + `Retry-After: 1`,
-/// generated before any upstream call (like the S-03 breaker
-/// refusal, it cannot clobber verbatim upstream errors).
-fn admission_shed_response(slot_id: &str) -> Response {
-    let mut response = openai_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        &format!("slot {slot_id} admission timeout: max_inflight exhausted; retry shortly"),
-        "server_error",
-        "admission_timeout",
+/// Stable admission rejection response (MB-05): 429 `queue_full` /
+/// `client_queue_full`, 503 `admission_timeout` (S-30 legacy), or
+/// 408 `deadline_exceeded`. `Retry-After: 1` only on retryable
+/// reasons. Generated pre-engine so it never clobbers verbatim
+/// upstream errors.
+pub(crate) fn admission_rejection_response(
+    reason: AdmissionRejection,
+    slot_id: &str,
+    anthropic: bool,
+) -> Response {
+    let message = reason.message(slot_id);
+    let mut response = if anthropic {
+        let kind = match reason {
+            AdmissionRejection::QueueFull | AdmissionRejection::ClientQueueFull => {
+                "rate_limit_error"
+            }
+            AdmissionRejection::DeadlineExceeded => "invalid_request_error",
+            AdmissionRejection::AdmissionTimeout => "overloaded_error",
+        };
+        anthropic::anthropic_error(reason.http_status(), kind, &message)
+    } else {
+        let kind = match reason {
+            AdmissionRejection::QueueFull | AdmissionRejection::ClientQueueFull => {
+                "rate_limit_error"
+            }
+            AdmissionRejection::DeadlineExceeded => "invalid_request_error",
+            AdmissionRejection::AdmissionTimeout => "server_error",
+        };
+        openai_error(reason.http_status(), &message, kind, reason.code())
+    };
+    if let Some(retry_after) = reason.retry_after() {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static(retry_after));
+    }
+    response
+}
+
+/// Sticky `device_lost` refusal: 503, no `Retry-After` (the Slot
+/// requires a restart/reload, retrying immediately cannot help).
+pub(crate) fn device_lost_response(slot_id: &str, anthropic: bool) -> Response {
+    let message = format!("slot {slot_id} GPU context lost (device_lost); restart required");
+    if anthropic {
+        anthropic::anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", &message)
+    } else {
+        openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &message,
+            "server_error",
+            "device_lost",
+        )
+    }
+}
+
+/// No-progress stall watchdog gate: 503 `slot_unresponsive` with
+/// `Retry-After: 1` so clients back off instead of piling onto a
+/// slot whose active work has made no progress.
+pub(crate) fn slot_unresponsive_response(slot_id: &str, anthropic: bool) -> Response {
+    let message = format!(
+        "slot {slot_id} is unresponsive: active requests made no progress within the stall watchdog window"
     );
+    let mut response = if anthropic {
+        anthropic::anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &message,
+        )
+    } else {
+        openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &message,
+            "server_error",
+            "slot_unresponsive",
+        )
+    };
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
+}
+
+/// Marks a Slot sticky `device_lost` when an upstream `503` body
+/// reports a lost GPU context. Shared by every inference proxy
+/// (`OpenAI`, native Anthropic, translated Anthropic).
+pub(crate) fn note_upstream_503_liveness(
+    state: &GatewayState,
+    slot_id: &str,
+    bytes: &[u8],
+) -> bool {
+    if liveness::body_indicates_device_lost(bytes) && state.liveness.mark_device_lost(slot_id) {
+        warn!(
+            slot_id = %slot_id,
+            "upstream reported device_lost; marking slot sticky device_lost"
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Buffers an upstream `503` body verbatim, records sticky
+/// `device_lost` liveness state, and returns the original status
+/// and content type.
+pub(crate) async fn upstream_503_response(
+    state: &GatewayState,
+    slot_id: &str,
+    response: reqwest::Response,
+    content_type: HeaderValue,
+    is_sse: bool,
+) -> Result<Response, GatewayError> {
+    let bytes = response.bytes().await.map_err(GatewayError::Upstream)?;
+    let _ = note_upstream_503_liveness(state, slot_id, &bytes);
+    let mut builder = Response::builder().status(StatusCode::SERVICE_UNAVAILABLE);
+    if let Some(map) = builder.headers_mut() {
+        map.insert(header::CONTENT_TYPE, content_type);
+        if is_sse {
+            map.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+    }
+    builder
+        .body(Body::from(bytes))
+        .map_err(|_| GatewayError::InvalidConfig("invalid upstream response".to_string()))
 }
 
 /// Ceiling for proxied inference request bodies (CWE-502 bounded parse).
@@ -5164,44 +5245,109 @@ fn validate_upstream_base(base_url: &str) -> Result<reqwest::Url, GatewayError> 
     Ok(url)
 }
 
+mod client_identity {
+    use crate::admission::ANONYMOUS_CLIENT;
+    use crate::authz::{ActorInfo, PresentedTier};
+
+    pub(crate) fn for_actor(actor: Option<&ActorInfo>) -> String {
+        let Some(actor) = actor else {
+            return ANONYMOUS_CLIENT.to_string();
+        };
+        match actor.tier {
+            PresentedTier::Loopback => "loopback".to_string(),
+            PresentedTier::UiToken => "ui_token".to_string(),
+            PresentedTier::Unauthenticated => "unauthenticated".to_string(),
+            PresentedTier::ApiKey | PresentedTier::ApiKeyAdmin => actor
+                .key_id
+                .clone()
+                .or_else(|| actor.fingerprint.as_ref().map(|fp| format!("key:{fp}")))
+                .unwrap_or_else(|| "api_key".to_string()),
+        }
+    }
+}
+
+fn admission_client(actor: Option<&ActorInfo>) -> String {
+    client_identity::for_actor(actor)
+}
+
 async fn proxy_completion(
     State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    proxy_with_model(&state, &headers, body, "/v1/chat/completions").await
+    proxy_with_model(
+        &state,
+        &headers,
+        body,
+        "/v1/chat/completions",
+        actor.as_ref().map(|Extension(actor)| actor),
+    )
+    .await
 }
 
 async fn proxy_responses(
     State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    proxy_with_model(&state, &headers, body, "/v1/responses").await
+    proxy_with_model(
+        &state,
+        &headers,
+        body,
+        "/v1/responses",
+        actor.as_ref().map(|Extension(actor)| actor),
+    )
+    .await
 }
 
 async fn proxy_embeddings(
     State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    proxy_with_model(&state, &headers, body, "/v1/embeddings").await
+    proxy_with_model(
+        &state,
+        &headers,
+        body,
+        "/v1/embeddings",
+        actor.as_ref().map(|Extension(actor)| actor),
+    )
+    .await
 }
 
 async fn proxy_rerank(
     State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    proxy_with_model(&state, &headers, body, "/v1/rerank").await
+    proxy_with_model(
+        &state,
+        &headers,
+        body,
+        "/v1/rerank",
+        actor.as_ref().map(|Extension(actor)| actor),
+    )
+    .await
 }
 
 async fn proxy_rerank_v2(
     State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    proxy_with_model(&state, &headers, body, "/v2/rerank").await
+    proxy_with_model(
+        &state,
+        &headers,
+        body,
+        "/v2/rerank",
+        actor.as_ref().map(|Extension(actor)| actor),
+    )
+    .await
 }
 
 /// Request-scoped eviction protection: marks the target Slot in-use
@@ -5266,29 +5412,31 @@ impl Drop for SlotGuard {
 /// detached task runs `finish_async` exactly once. Drop-only
 /// recording would lose the usage row whenever a client
 /// disconnects cleanly.
-struct GuardedStream<S> {
-    inner: S,
+struct GuardedStream {
+    inner: stream::ByteStream,
     outcome: OutcomeRecorder,
     guard: SlotGuard,
     permit: AdmissionPermit,
+    progress: ProgressGuard,
     finished: bool,
 }
 
-impl<S> futures_util::Stream for GuardedStream<S>
-where
-    S: futures_util::Stream<
-            Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
-        > + Unpin,
-{
-    type Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>;
+impl futures_util::Stream for GuardedStream {
+    type Item = stream::ByteStreamItem;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let result = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        let result = self.inner.as_mut().poll_next(cx);
         match &result {
             std::task::Poll::Ready(Some(item)) => {
+                if item
+                    .as_ref()
+                    .is_ok_and(|bytes| bytes.as_ref() != b": ping\n\n")
+                {
+                    self.progress.note_progress();
+                }
                 self.outcome.note_item(item);
             }
             std::task::Poll::Ready(None) => {
@@ -5304,12 +5452,13 @@ where
     }
 }
 
-impl<S> Drop for GuardedStream<S> {
+impl Drop for GuardedStream {
     fn drop(&mut self) {
         if !self.finished {
             self.finished = true;
             let _ = &self.guard;
             let _ = &self.permit;
+            let _ = &self.progress;
             let mut outcome = self.outcome.take_for_finish();
             outcome.finish_async(false);
         }
@@ -5322,6 +5471,7 @@ pub(crate) fn attach_guard_to_response(
     response: &mut Response,
     guard: SlotGuard,
     admission_permit: AdmissionPermit,
+    progress: ProgressGuard,
     mut outcome: OutcomeRecorder,
 ) {
     let placeholder = Response::builder()
@@ -5337,21 +5487,50 @@ pub(crate) fn attach_guard_to_response(
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         },
     );
+    let is_sse = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"));
+    let inner: stream::ByteStream = if is_sse {
+        if let Some(capture) = &outcome.usage {
+            let state = capture.state.clone();
+            let slot_id = capture.ctx.slot_id.clone().unwrap_or_default();
+            let stream = output_budget_stream(
+                mapped,
+                state.stream_max_output_bytes,
+                Some(Arc::clone(&state.metrics)),
+                &slot_id,
+            );
+            sse_heartbeat_stream(
+                stream,
+                state.sse_heartbeat_interval,
+                Some(Arc::clone(&state.metrics)),
+            )
+        } else {
+            Box::pin(mapped)
+        }
+    } else {
+        Box::pin(mapped)
+    };
     let stream = GuardedStream {
-        inner: mapped,
+        inner,
         outcome,
         guard,
         permit: admission_permit,
+        progress,
         finished: false,
     };
     *response = Response::from_parts(parts, Body::from_stream(stream));
 }
 
+#[allow(clippy::too_many_lines)]
 async fn proxy_with_model(
     state: &GatewayState,
     headers: &HeaderMap,
     body: axum::body::Bytes,
     path: &str,
+    actor: Option<&ActorInfo>,
 ) -> Response {
     let dispatch_started = Instant::now();
     let (model, stream) = match completion_meta(&body) {
@@ -5369,16 +5548,28 @@ async fn proxy_with_model(
         Ok(target) => target,
         Err(error) => return backend_unavailable(&error),
     };
-    // S-30: per-Slot admission after load, before dispatch.
-    // The eviction-protection mark is taken BEFORE the FIFO
-    // wait so a queued request's Slot cannot be evicted
-    // mid-wait (S-30 review); the guard drops on shed return.
-    // FIFO waiters shed pre-engine on timeout (503 +
-    // Retry-After); the permit is held for the stream lifetime
-    // alongside the slot guard.
+    // MB-05 liveness gate: sticky device_lost refuses without
+    // Retry-After; a wedged slot (active work, no progress) sheds
+    // pre-engine with slot_unresponsive + Retry-After.
+    if state.liveness.is_device_lost(&target.slot_id) {
+        return device_lost_response(&target.slot_id, false);
+    }
+    if state.liveness.is_wedged(&target.slot_id) {
+        return slot_unresponsive_response(&target.slot_id, false);
+    }
+    // S-30/MB-05: per-Slot fair bounded admission after load,
+    // before dispatch. The eviction-protection mark is taken
+    // BEFORE the wait so a queued request's Slot cannot be
+    // evicted mid-wait; the guard drops on shed return.
     let mut guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
-    let Some(admission_permit) = state.acquire_admission(&target).await else {
-        return admission_shed_response(&target.slot_id);
+    let client = admission_client(actor);
+    let deadline = state.request_deadline(headers, dispatch_started);
+    let admitted_at = Instant::now();
+    let admission_permit = match state.acquire_admission(&target, &client, deadline).await {
+        AdmissionOutcome::Granted(permit) => permit,
+        AdmissionOutcome::Rejected(reason) => {
+            return admission_rejection_response(reason, &target.slot_id, false);
+        }
     };
     if !guard.marked {
         // The pre-wait mark failed (slot raced away): retry
@@ -5387,9 +5578,25 @@ async fn proxy_with_model(
         // an unprotected, possibly stopped endpoint.
         guard = SlotGuard::acquire(Arc::clone(&state.backend), &model).await;
         if !guard.marked {
-            return admission_shed_response(&target.slot_id);
+            return admission_rejection_response(
+                AdmissionRejection::AdmissionTimeout,
+                &target.slot_id,
+                false,
+            );
         }
     }
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return admission_rejection_response(
+            AdmissionRejection::DeadlineExceeded,
+            &target.slot_id,
+            false,
+        );
+    }
+    let admission_ms = dispatch_started
+        .elapsed()
+        .saturating_sub(admitted_at.elapsed())
+        .as_secs_f64()
+        * 1000.0;
     let endpoint = match path {
         "/v1/responses" => usage::ENDPOINT_RESPONSES,
         "/v1/embeddings" => usage::ENDPOINT_EMBEDDINGS,
@@ -5401,8 +5608,12 @@ async fn proxy_with_model(
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let mut recorder =
-        OutcomeRecorder::new(Arc::clone(&state.backend), model.clone(), dispatch_started);
+    let mut recorder = OutcomeRecorder::new(
+        Arc::clone(&state.backend),
+        model.clone(),
+        dispatch_started,
+        Arc::clone(&state.metrics),
+    );
     recorder.usage = Some(UsageCapture {
         state: state.clone(),
         ctx: usage_ctx,
@@ -5413,7 +5624,8 @@ async fn proxy_with_model(
         saw_item: false,
         original_cell: Arc::new(std::sync::Mutex::new(usage::ExtractedUsage::default())),
     });
-    proxy_to_upstream_guarded(
+    let progress = state.liveness.begin(&target.slot_id);
+    let mut response = proxy_to_upstream_guarded(
         state,
         &target,
         path,
@@ -5423,10 +5635,17 @@ async fn proxy_with_model(
         DispatchGuards {
             slot_guard: guard,
             admission_permit,
+            progress,
             outcome: recorder,
         },
     )
-    .await
+    .await;
+    let upstream_ms = admitted_at.elapsed().as_secs_f64() * 1000.0;
+    observability::set_server_timing(
+        &mut response,
+        &[("admission", admission_ms), ("upstream", upstream_ms)],
+    );
+    response
 }
 
 /// Proxy variant that holds `guard` inside the streaming body: the
@@ -5440,6 +5659,7 @@ async fn proxy_with_model(
 struct DispatchGuards {
     slot_guard: SlotGuard,
     admission_permit: AdmissionPermit,
+    progress: ProgressGuard,
     /// S-37 outcome recorder: backend + original model name +
     /// request start. Dropping (stream end/error/cancel) records
     /// the outcome exactly once via `finished` take-semantics.
@@ -5453,6 +5673,7 @@ struct OutcomeRecorder {
     first_content_at: Option<Instant>,
     saw_error: bool,
     done: bool,
+    metrics: Arc<GatewayMetrics>,
     /// W2-04 usage-ledger capture: attribution context, the SSE
     /// usage tap, and the upstream HTTP status. Set at dispatch;
     /// `None` keeps the recorder S-37-only (unit tests, early
@@ -5477,7 +5698,12 @@ struct UsageCapture {
 }
 
 impl OutcomeRecorder {
-    fn new(backend: Arc<dyn SlotBackend>, model: String, started: Instant) -> Self {
+    fn new(
+        backend: Arc<dyn SlotBackend>,
+        model: String,
+        started: Instant,
+        metrics: Arc<GatewayMetrics>,
+    ) -> Self {
         Self {
             backend,
             model,
@@ -5485,6 +5711,7 @@ impl OutcomeRecorder {
             first_content_at: None,
             saw_error: false,
             done: false,
+            metrics,
             usage: None,
         }
     }
@@ -5558,7 +5785,12 @@ impl OutcomeRecorder {
     /// double-record; the shell starts `done` so its own Drop is
     /// a no-op — review fix for the double-counter bug).
     fn take_for_finish(&mut self) -> Self {
-        let mut shell = Self::new(Arc::clone(&self.backend), self.model.clone(), self.started);
+        let mut shell = Self::new(
+            Arc::clone(&self.backend),
+            self.model.clone(),
+            self.started,
+            Arc::clone(&self.metrics),
+        );
         shell.done = true;
         std::mem::replace(self, shell)
     }
@@ -5606,6 +5838,26 @@ impl OutcomeRecorder {
                 _ => usage::UsageOutcome::Ok,
             }
         };
+        self.metrics
+            .requests_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match &outcome {
+            usage::UsageOutcome::Ok => {
+                self.metrics
+                    .requests_ok
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            usage::UsageOutcome::Cancelled => {
+                self.metrics
+                    .requests_cancelled
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            usage::UsageOutcome::Error(_) => {
+                self.metrics
+                    .requests_failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let ttft_ms = self
             .first_content_at
             .map(|at| at.duration_since(self.started).as_secs_f64() * 1000.0);
@@ -5705,10 +5957,11 @@ async fn proxy_to_upstream_guarded(
         },
     );
     let stream = GuardedStream {
-        inner: mapped,
+        inner: Box::pin(mapped),
         outcome: guards.outcome,
         guard: guards.slot_guard,
         permit: guards.admission_permit,
+        progress: guards.progress,
         finished: false,
     };
     Response::from_parts(parts, Body::from_stream(stream))
@@ -5850,10 +6103,69 @@ where
     })
 }
 
+/// Wraps an upstream response byte stream with the shared S-33/MB-05
+/// lifecycle layers: stall guard (streamed successes), bounded output
+/// budget, and SSE `: ping` heartbeats.
+pub(crate) fn wrap_response_stream<S>(
+    stream: S,
+    state: &GatewayState,
+    slot_id: &str,
+    stall_guard: bool,
+    is_sse: bool,
+) -> stream::ByteStream
+where
+    S: futures_util::Stream<Item = stream::ByteStreamItem> + Send + 'static,
+{
+    let stream: stream::ByteStream = if stall_guard {
+        Box::pin(stall_guarded_stream(
+            stream,
+            state.stream_idle_timeout,
+            state.stream_total_timeout,
+            slot_id,
+        ))
+    } else {
+        Box::pin(stream)
+    };
+    let budget = if stall_guard {
+        state.stream_max_output_bytes
+    } else {
+        0
+    };
+    let stream = output_budget_stream(stream, budget, Some(Arc::clone(&state.metrics)), slot_id);
+    if is_sse {
+        sse_heartbeat_stream(
+            stream,
+            state.sse_heartbeat_interval,
+            Some(Arc::clone(&state.metrics)),
+        )
+    } else {
+        stream
+    }
+}
+
+pub(crate) fn sse_response(status: StatusCode, byte_stream: stream::ByteStream) -> Response {
+    let mut builder = Response::builder().status(status);
+    if let Some(map) = builder.headers_mut() {
+        map.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        map.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    builder
+        .body(Body::from_stream(byte_stream))
+        .unwrap_or_else(|_| {
+            backend_unavailable(&GatewayError::InvalidConfig(
+                "invalid upstream response".to_string(),
+            ))
+        })
+}
+
 /// Proxies raw request bytes to an upstream `path`, streaming the
 /// response back for `stream` requests (or upstream errors) and
 /// buffering it otherwise. Status/body forward verbatim. Shared by
 /// the `OpenAI` routes.
+#[allow(clippy::too_many_lines)]
 async fn proxy_to_upstream(
     state: &GatewayState,
     target: &UpstreamTarget,
@@ -5862,7 +6174,52 @@ async fn proxy_to_upstream(
     stream: bool,
     headers: &HeaderMap,
 ) -> Response {
-    let response = match send_upstream_bytes(state, target, path, body, headers).await {
+    let response = if stream && !state.stream_headers_timeout.is_zero() {
+        let (mut result_tx, mut result_rx) = tokio::sync::oneshot::channel();
+        let send_state = state.clone();
+        let send_target = target.clone();
+        let send_path = path.to_string();
+        let send_body = body.clone();
+        let send_headers = headers.clone();
+        tokio::spawn(async move {
+            let send = send_upstream_bytes(
+                &send_state,
+                &send_target,
+                &send_path,
+                send_body,
+                &send_headers,
+            );
+            tokio::pin!(send);
+            tokio::select! {
+                result = &mut send => {
+                    let _ = result_tx.send(result);
+                }
+                () = result_tx.closed() => {}
+            }
+        });
+        match tokio::time::timeout(state.stream_headers_timeout, &mut result_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(GatewayError::Backend(
+                "upstream send task cancelled".to_string(),
+            )),
+            Err(_elapsed) => {
+                // Deferred headers (MB-05): commit 200 SSE now and
+                // emit heartbeats while waiting for the upstream
+                // response headers.
+                let stream = stream::deferred_sse_stream(
+                    result_rx,
+                    DeferredErrorStyle::OpenAi,
+                    Some(Arc::clone(&state.metrics)),
+                    Some((Arc::clone(&state.liveness), target.slot_id.clone())),
+                );
+                let stream = wrap_response_stream(stream, state, &target.slot_id, true, true);
+                return sse_response(StatusCode::OK, stream);
+            }
+        }
+    } else {
+        send_upstream_bytes(state, target, path, body, headers).await
+    };
+    let response = match response {
         Ok(response) => response,
         Err(error) => return backend_unavailable(&error),
     };
@@ -5878,6 +6235,19 @@ async fn proxy_to_upstream(
                 HeaderValue::from_static("application/json")
             }
         });
+    // MB-05 sticky device_lost detection: inspect 503 bodies for
+    // the engine's lost-GPU-context signal and gate future dispatch.
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let is_sse = content_type
+            .to_str()
+            .is_ok_and(|value| value.contains("text/event-stream"));
+        return match upstream_503_response(state, &target.slot_id, response, content_type, is_sse)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => backend_unavailable(&error),
+        };
+    }
     // Upstream error statuses forward their body verbatim. S-11
     // boundary: pass-through fidelity for client-requested inference
     // responses (success and upstream-error bodies, streamed or
@@ -5888,23 +6258,16 @@ async fn proxy_to_upstream(
         let byte_stream = response.bytes_stream().map(|item| {
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         });
-        // S-33: stall-guard streamed successes (request streams);
-        // error bodies forward verbatim without the guard.
-        let byte_stream: futures_util::stream::BoxStream<
-            Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
-        > = if stream {
-            Box::pin(stall_guarded_stream(
-                byte_stream,
-                state.stream_idle_timeout,
-                state.stream_total_timeout,
-                &target.slot_id,
-            ))
-        } else {
-            Box::pin(byte_stream)
-        };
         let is_sse = content_type
             .to_str()
             .is_ok_and(|value| value.contains("text/event-stream"));
+        let byte_stream = wrap_response_stream(
+            byte_stream,
+            state,
+            &target.slot_id,
+            stream,
+            stream && is_sse,
+        );
         let mut builder = Response::builder().status(status);
         if let Some(map) = builder.headers_mut() {
             map.insert(header::CONTENT_TYPE, content_type);
@@ -6157,6 +6520,10 @@ pub fn build_router() -> Router {
 pub fn build_router_with_state(state: &GatewayState) -> Router {
     let v1 = Router::new()
         .route("/v1/models", get(list_models))
+        .route("/v1/slots", get(observability::slots))
+        .route("/props", get(observability::props))
+        .route("/slots", get(observability::slots))
+        .route("/metrics", get(observability::metrics))
         .route("/v1/chat/completions", post(proxy_completion))
         .route("/v1/responses", post(proxy_responses))
         .route("/v1/embeddings", post(proxy_embeddings))
@@ -6593,11 +6960,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         // Drop-guard cleanup removes the cancelled waiter
         // immediately, not at the next release.
-        {
-            let slots = registry.lock_slots();
-            let queued = slots.get("slot").map_or(0, |slot| slot.queue.len());
-            assert_eq!(queued, 0, "cancelled waiter must leave the queue");
-        }
+        assert_eq!(
+            registry.queued_depth("slot"),
+            0,
+            "cancelled waiter must leave the queue"
+        );
         let (send2, recv2) = tokio::sync::oneshot::channel::<Option<AdmissionPermit>>();
         let reg2 = Arc::clone(&registry);
         tokio::spawn(async move {
@@ -6843,6 +7210,7 @@ mod tests {
                 estimated_ram_gib: 1.0,
                 min_host_ram_gib: 16,
                 context_assumption: None,
+                kv_mib_per_1k_tokens: None,
                 source: strixd_core::FootprintSource::Estimated,
                 measured_on: None,
             },
@@ -6869,6 +7237,8 @@ mod tests {
             launch: strixd_core::TuneLaunch::default(),
             vision: false,
             speculation: false,
+            speculation_mode: None,
+            kv_cache_quant: None,
             enable_thinking: false,
         }
     }

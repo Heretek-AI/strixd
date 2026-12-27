@@ -222,23 +222,26 @@ impl EngineAdapter for RecordingAdapter {
 /// listener that never accepts (a surviving `Engine` from a
 /// previous daemon). Kept distinct from the self-binding fake
 /// child used elsewhere.
-async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
+async fn spawn_health_server_on(port: u16) -> Option<tokio::task::JoinHandle<()>> {
     // Bounded retry: a just-dropped predecessor backend's child
     // may still hold the slot port briefly while its supervisor
-    // stop drains (observed flake under parallel load).
+    // stop drains (observed flake under parallel load). If the
+    // port is persistently held by an external process (e.g. a
+    // live daemon on the test host/runner), treat it as already
+    // occupied instead of panicking: the test premise still holds.
+    const ATTEMPTS: u32 = 30;
     let mut attempt = 0;
     let listener = loop {
         attempt += 1;
         match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(listener) => break listener,
-            Err(error) if attempt < 100 => {
-                let _ = error;
+            Err(_) if attempt < ATTEMPTS => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            Err(error) => panic!("bind health server on slot port: {error}"),
+            Err(_) => return None,
         }
     };
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
@@ -254,7 +257,7 @@ async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
                 let _ = socket.flush().await;
             });
         }
-    })
+    }))
 }
 
 /// Bare persistent `Assignment` for `SchedulerBackend` tests
@@ -283,6 +286,8 @@ fn test_tune() -> Tune {
         launch: strixd_core::TuneLaunch::default(),
         vision: false,
         speculation: false,
+        speculation_mode: None,
+        kv_cache_quant: None,
         enable_thinking: false,
     }
 }
@@ -824,6 +829,9 @@ async fn slot_row_is_deleted_on_backend_shutdown() {
 #[tokio::test]
 async fn occupied_first_slot_port_is_skipped_by_allocator() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
+    // If an external process already owns the first slot port, that
+    // is an equally valid occupied-port premise; only our own
+    // occupant (when bound) needs abort cleanup.
     let occupant = spawn_health_server_on(FIRST_SLOT_PORT).await;
     let backend = fake_backend(None);
     let target = backend
@@ -846,7 +854,9 @@ async fn occupied_first_slot_port_is_skipped_by_allocator() {
         target.base_url
     );
     drop(backend);
-    occupant.abort();
+    if let Some(occupant) = occupant {
+        occupant.abort();
+    }
 }
 
 /// Container launch reaches the adapter with an image
@@ -4643,6 +4653,7 @@ impl EngineAdapter for HangingStartAdapter {
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
     let routes = vec![assignment_route("hang-model", "hang-model")];
     let recipe = fake_recipe();
     let recipes = HashMap::from([(recipe.id.clone(), recipe)]);

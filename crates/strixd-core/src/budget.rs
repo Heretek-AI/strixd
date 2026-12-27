@@ -51,6 +51,10 @@ pub const UPSTREAM_CONNECT_TIMEOUT_S: u64 = 10;
 pub const TERMINATE_CALL_TIMEOUT_S: u64 = 10;
 /// Bound for the native `kill` program call that delivers a signal.
 pub const SIGNAL_CALL_TIMEOUT_S: u64 = 2;
+/// Deferred stream-header delay (MB-05; `MBufo` 5s): how long a
+/// stream request waits for upstream headers before the gateway
+/// commits `200 text/event-stream` and emits heartbeats.
+pub const STREAM_HEADERS_TIMEOUT_S: u64 = 5;
 
 /// [`HEALTH_TIMEOUT_S`] as a [`Duration`].
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(HEALTH_TIMEOUT_S);
@@ -76,6 +80,8 @@ pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(UPSTREAM_CONN
 pub const TERMINATE_CALL_TIMEOUT: Duration = Duration::from_secs(TERMINATE_CALL_TIMEOUT_S);
 /// [`SIGNAL_CALL_TIMEOUT_S`] as a [`Duration`].
 pub const SIGNAL_CALL_TIMEOUT: Duration = Duration::from_secs(SIGNAL_CALL_TIMEOUT_S);
+/// [`STREAM_HEADERS_TIMEOUT_S`] as a [`Duration`].
+pub const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(STREAM_HEADERS_TIMEOUT_S);
 
 /// Worst-case seconds one `Slot` load may take: the shared health
 /// window (spawn poll, readiness probe) plus the opt-in sentinel's

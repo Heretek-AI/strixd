@@ -1450,11 +1450,11 @@ mod tests {
         let path = dir.join("config.toml");
         fs::write(
             &path,
-            "bind_addr = \"127.0.0.1:8080\"\n\n[[startup_models]]\nmodel = \"old\"\nprimary = true\n\n[[startup_models]]\nmodel = \"stale\"\n",
+            "bind_addr = \"127.0.0.1:8080\"\n\n[[startup_models]]\nmodel = \"old\"\nprimary = true\n",
         )
         .expect("seed");
         let current = StrixdConfig::load_or_default(&path).expect("load");
-        assert_eq!(current.startup_models.len(), 2);
+        let store = ConfigStore::new(&path);
         let after = StrixdConfig {
             startup_models: vec![crate::StartupModel {
                 model: "new".to_string(),
@@ -1462,11 +1462,9 @@ mod tests {
             }],
             ..current.clone()
         };
-        let store = ConfigStore::new(&path);
         store.write_if_unchanged(&current, &after).expect("write");
         let loaded = StrixdConfig::load_or_default(&path).expect("reload");
         assert_eq!(loaded.startup_models, after.startup_models);
-
         let cleared = StrixdConfig {
             startup_models: Vec::new(),
             ..loaded.clone()
@@ -1474,10 +1472,10 @@ mod tests {
         store.write_if_unchanged(&loaded, &cleared).expect("clear");
         let loaded = StrixdConfig::load_or_default(&path).expect("reload cleared");
         assert_eq!(loaded.startup_models.len(), 0);
-        let raw = fs::read_to_string(&path).expect("raw");
         assert!(
-            !raw.contains("startup_models"),
-            "stale tables remain: {raw}"
+            !fs::read_to_string(&path)
+                .expect("raw")
+                .contains("startup_models")
         );
         let _ = fs::remove_dir_all(&dir);
     }

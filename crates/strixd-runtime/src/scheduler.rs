@@ -87,11 +87,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
 use strixd_core::{
     ContextEnvelope, Engine, ExecutionMode, MemoryBudget, Recipe, Slot, SlotBreakerState,
-    SlotState, SlotTombstone, Tune, assess_context_envelope,
+    SlotState, SlotTombstone, Tune, assess_context_envelope, effective_kv_mib_per_1k,
 };
 use tracing::{info, warn};
 
-use crate::adapters::{EngineAdapter, LaunchRequest};
+use crate::adapters::{EngineAdapter, LaunchComponents, LaunchRequest};
 use crate::error::RuntimeError;
 use crate::supervisor::{SlotLaunch, SlotSupervisor};
 
@@ -159,6 +159,7 @@ struct LaunchSpec {
     recipe: Recipe,
     tune: Tune,
     model_path: PathBuf,
+    components: LaunchComponents,
     host: String,
     port: u16,
     mode: ExecutionMode,
@@ -178,6 +179,7 @@ fn make_launch_spec(
     recipe: &Recipe,
     tune: &Tune,
     model_path: &std::path::Path,
+    components: LaunchComponents,
     host: &str,
     port: u16,
     mode: ExecutionMode,
@@ -191,6 +193,7 @@ fn make_launch_spec(
         recipe: recipe.clone(),
         tune: tune.clone(),
         model_path: model_path.to_path_buf(),
+        components,
         host: host.to_string(),
         port,
         mode,
@@ -574,6 +577,11 @@ pub struct FitAssessment {
     pub memory_source: strixd_core::FootprintSource,
     /// ISO date the footprint was measured at, when declared.
     pub measured_on: Option<String>,
+    /// Declared `memory.context_assumption` used for the KV budget.
+    pub context_assumption: Option<u64>,
+    /// Effective KV-cache rate (MiB per 1K tokens) used by the fit
+    /// math: recipe override else the labelled fallback.
+    pub kv_mib_per_1k_tokens: u64,
 }
 
 /// Result of [`SlotScheduler::schedule_pending_unload`].
@@ -674,6 +682,10 @@ pub struct SlotScheduler {
     /// closed channel drops the wake (reconcile on later entry
     /// points still applies the buffered outcome).
     completion_wake: Option<tokio::sync::mpsc::Sender<()>>,
+    /// Resolved optional recipe component paths keyed by recipe id
+    /// (drafter/vision/overlays). Populated by boot catalog wiring;
+    /// empty means launches have no resolved components.
+    component_paths: HashMap<String, LaunchComponents>,
 }
 
 impl SlotScheduler {
@@ -735,7 +747,15 @@ impl SlotScheduler {
             probe_timeout: WATCHDOG_PROBE_TIMEOUT,
             deferred_evicted_victims: Vec::new(),
             completion_wake: None,
+            component_paths: HashMap::new(),
         }
+    }
+
+    /// Installs resolved optional `Recipe` component paths keyed by
+    /// recipe id (boot catalog wiring). Components are attached to
+    /// every `LaunchRequest` built for that recipe.
+    pub fn set_component_paths(&mut self, component_paths: HashMap<String, LaunchComponents>) {
+        self.component_paths = component_paths;
     }
 
     /// Registers a best-effort wake fired by detached starter
@@ -928,6 +948,8 @@ impl SlotScheduler {
                     context_advisory: None,
                     memory_source: recipe.memory.source,
                     measured_on: recipe.memory.measured_on.clone(),
+                    context_assumption: recipe.memory.context_assumption,
+                    kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
                 };
             }
         };
@@ -948,6 +970,8 @@ impl SlotScheduler {
             context_advisory: context_advisory.clone(),
             memory_source: recipe.memory.source,
             measured_on: recipe.memory.measured_on.clone(),
+            context_assumption: recipe.memory.context_assumption,
+            kv_mib_per_1k_tokens: effective_kv_mib_per_1k(&recipe.memory, 0),
         };
         if let Some(host_gib) = self.host_ram_gib
             && recipe.memory.min_host_ram_gib > host_gib
@@ -1298,7 +1322,7 @@ impl SlotScheduler {
     /// and eviction-stop `TerminationUnconfirmed`. Spawn/health
     /// failures are NOT returned here — they arrive via
     /// [`Self::poll_pending_outcome`].
-    #[allow(clippy::too_many_arguments)] // Flat launch parameters mandated by the M6 API.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Flat launch parameters mandated by the M6 API.
     pub async fn begin_load(
         &mut self,
         slot_id: &str,
@@ -1396,11 +1420,17 @@ impl SlotScheduler {
         } else {
             0
         };
+        let components = self
+            .component_paths
+            .get(&recipe.id)
+            .cloned()
+            .unwrap_or_default();
         let launch_spec = make_launch_spec(
             slot_id,
             recipe,
             tune,
             &model_path,
+            components.clone(),
             &host,
             port,
             mode,
@@ -1413,7 +1443,17 @@ impl SlotScheduler {
         // Build and validate the launch before evicting anything, so
         // an invalid request never destroys already-loaded Slots.
         let (health_url, readiness_url, command, mut provisional) = self.build_validated_launch(
-            slot_id, recipe, tune, model_path, host, port, mode, image, new_need, now_ms,
+            slot_id,
+            recipe,
+            tune,
+            model_path,
+            &components,
+            host,
+            port,
+            mode,
+            image,
+            new_need,
+            now_ms,
         )?;
         if replacing {
             provisional.pinned = old_pinned;
@@ -1673,6 +1713,7 @@ impl SlotScheduler {
         recipe: &Recipe,
         tune: &Tune,
         model_path: PathBuf,
+        components: &LaunchComponents,
         host: String,
         port: u16,
         mode: ExecutionMode,
@@ -1689,6 +1730,7 @@ impl SlotScheduler {
         request.mode = mode;
         request.container_image = image;
         request.slot_name = sanitize_slot_name(slot_id);
+        request.components = components.clone();
         let command = adapter.build_command(&request)?;
         let provisional = Slot {
             id: slot_id.to_string(),
@@ -2245,6 +2287,7 @@ impl SlotScheduler {
             &old.recipe,
             &old.tune,
             old.model_path.clone(),
+            &old.components,
             old.host.clone(),
             old.port,
             old.mode,
@@ -3964,6 +4007,7 @@ mod tests {
                 estimated_ram_gib,
                 min_host_ram_gib: 32,
                 context_assumption: None,
+                kv_mib_per_1k_tokens: None,
                 source: FootprintSource::default(),
                 measured_on: None,
             },
@@ -3990,6 +4034,8 @@ mod tests {
             launch: TuneLaunch::default(),
             vision: false,
             speculation: false,
+            speculation_mode: None,
+            kv_cache_quant: None,
             enable_thinking: false,
         }
     }
@@ -4006,7 +4052,7 @@ mod tests {
         big_ctx.context_length = 262_144;
         match scheduler.assess_context(&with_assumption, &big_ctx) {
             ContextEnvelope::OverEnvelope { affordable, .. } => {
-                assert_eq!(affordable, 128_000);
+                assert_eq!(affordable, 259_072);
             }
             other => panic!("expected OverEnvelope, got {other:?}"),
         }
@@ -4018,12 +4064,18 @@ mod tests {
                 context_length: 262_144
             }
         ));
-        // Fit assessment carries the advisory when declared.
+        // Fit assessment carries the advisory when declared; the
+        // declared assumption now fits its own budget when the
+        // envelope covers the footprint.
         let assessment = scheduler.assess_recipe(&with_assumption);
         assert!(matches!(
             assessment.context_advisory,
-            Some(ContextEnvelope::OverEnvelope { .. })
+            Some(ContextEnvelope::WithinEnvelope {
+                affordable: 259_072
+            })
         ));
+        assert_eq!(assessment.context_assumption, Some(131_072));
+        assert_eq!(assessment.kv_mib_per_1k_tokens, 8);
         let bare = scheduler.assess_recipe(&no_assumption);
         assert!(bare.context_advisory.is_none());
     }
@@ -5068,6 +5120,7 @@ mod tests {
                 recipe: recipe("p", 10.0),
                 tune: tune(),
                 model_path: PathBuf::new(),
+                components: LaunchComponents::default(),
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mode: ExecutionMode::Native,
@@ -8468,6 +8521,64 @@ mod tests {
         );
         unload_all(&mut plain).await;
         unload_all(&mut probed).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn component_paths_are_attached_to_launch_requests() {
+        struct CaptureAdapter {
+            seen: Arc<std::sync::Mutex<Vec<LaunchComponents>>>,
+        }
+        impl EngineAdapter for CaptureAdapter {
+            fn engine(&self) -> Engine {
+                Engine::LlamaCpp
+            }
+            fn binary_name(&self) -> &'static str {
+                "sleep"
+            }
+            fn health_url(&self, host: &str, port: u16) -> String {
+                format!("http://{host}:{port}/health")
+            }
+            fn build_command(
+                &self,
+                req: &LaunchRequest,
+            ) -> Result<crate::LaunchCommand, RuntimeError> {
+                self.seen
+                    .lock()
+                    .expect("capture lock")
+                    .push(req.components.clone());
+                Ok(crate::LaunchCommand {
+                    program: "sleep".to_string(),
+                    args: vec!["30".to_string()],
+                    env: Vec::new(),
+                    mode: req.mode,
+                    container_image: req.container_image.clone(),
+                    container_name: None,
+                })
+            }
+        }
+        let (port, server) = spawn_health_server().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let factory: AdapterFactory = Arc::new(move |_engine| {
+            Box::new(CaptureAdapter {
+                seen: Arc::clone(&recorded),
+            }) as Box<dyn EngineAdapter>
+        });
+        let mut scheduler = SlotScheduler::new(budget(4 * GIB), factory);
+        let components = LaunchComponents {
+            drafter_path: Some(PathBuf::from("/tier/gufo%2Ftest/drafter.gguf")),
+            vision_path: Some(PathBuf::from("/tier/gufo%2Ftest/mmproj.gguf")),
+            overlays: vec![crate::ResolvedOverlay {
+                kind: "overlay".to_string(),
+                path: PathBuf::from("/tier/gufo%2Ftest/overlay.gguf"),
+            }],
+        };
+        scheduler.set_component_paths(HashMap::from([("test/a".to_string(), components.clone())]));
+        load_ok(&mut scheduler, "a", 1.0, 1000, port).await;
+        let recorded = seen.lock().expect("capture lock").clone();
+        assert_eq!(recorded, vec![components]);
+        unload_all(&mut scheduler).await;
         server.abort();
     }
 }
