@@ -1,23 +1,53 @@
-# Third-party notices
+# Third-Party Notices
 
-## MBufo
+strixd's own source code is not covered by this file. This file records
+third-party code and documentation adapted from other MIT-licensed
+projects, with the original copyright and license text retained below.
 
-Portions of the Strix Halo host-memory guard (`strixd-sysfs::guard`,
-`strixd-sysfs::HostMemory` extensions, `strixd-core::host_guard`,
-`strixd-core::accounting`), the cache contract types/validators
-(`strixd-core::cache_contracts`), and the design documentation
-(`docs/strix-halo-memory-guard.md`, `docs/cache-contracts.md`,
-`docs/lossless-speculation.md`, `docs/npu-heterogeneous-playbook.md`) are
-adapted from MBufo:
+## MBufo (Gufo fork)
 
-- Source: <https://github.com/dardeaw/MBufo>
-- Pinned commit: `235c2736e5a3eb2a1a9e14245f09733e7db81d3b3`
-- Copyright (c) 2026 gufo contributors
-- License: MIT — full text retained in
-  [`licenses/MBufo-MIT.txt`](./licenses/MBufo-MIT.txt)
+Several maintainability scripts, tests, and documentation structures in
+this repository were adapted from MBufo (a fork of Gufo) at pinned commit
+`235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
+
+| Component | License | Source | Adapted files |
+| --- | --- | --- | --- |
+| MBufo (Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/check-docs.py`, `scripts/check-pr-title.py`, `scripts/check-notices.py`, `scripts/bench-report.py`, `scripts/prof.py`, `scripts/isa_mix.py`, `scripts/ratchet-audit.py`, `scripts/golden-parity.py`, `scripts/tool-ladder.py`, `scripts/test-impact.py`, `docs/BENCHMARKS.md`, `docs/TESTING.md`, `docs/GOLDEN-FIXTURES.md`, `docs/REFACTOR-LAYERING.md`, `docs/PROFILING.md` |
+| MBufo (Gufo fork) — Strix Halo host guard, session accounting, cache contracts, speculation & NPU docs | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-sysfs/src/guard.rs`, `crates/strixd-core/src/host_guard.rs`, `crates/strixd-core/src/accounting.rs`, `crates/strixd-core/src/cache_contracts.rs`, `docs/strix-halo-memory-guard.md`, `docs/cache-contracts.md`, `docs/lossless-speculation.md`, `docs/npu-heterogeneous-playbook.md` |
+
+No model weights, model-specific corpus claims, or license-encumbered
+conversion scripts were copied. Adapted files retain a provenance header
+and are validated against this table by `scripts/check-notices.py`.
 
 MBufo is itself a fork of Gufo; its own `NOTICE` and
 `THIRD_PARTY_NOTICES.md` list additional upstream works. No C++/HIP/NPU
 kernels, `.xclbin` assets, model weights, or Windows NPU plumbing were copied
-into strixd by this adaptation; only the documented contract semantics and
-native Rust reimplementations are included.
+into strixd by the MB-08 adaptation; only the documented contract semantics and
+native Rust reimplementations are included. The full MBufo MIT text is also
+retained in [`licenses/MBufo-MIT.txt`](./licenses/MBufo-MIT.txt).
+
+### MBufo / Gufo MIT License
+
+```text
+MIT License
+
+Copyright (c) 2026 gufo contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
