@@ -14,6 +14,8 @@
 //! supervisors keyed by slot id belongs to the scheduler milestone.
 
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -842,6 +844,18 @@ fn warn_termination_failed(signal: &str) {
 /// Terminates a container by name via the runtime CLI
 /// (`podman|docker stop|kill`), bounded. Signalling only the
 /// `run` client does NOT stop the container.
+/// Prepends the packaged runner bin directory to the inherited
+/// `PATH`, preserving the inherited bytes verbatim (including
+/// non-UTF-8 directories) through OS-string operations.
+fn merged_runner_path(runner_bin_dir: &Path, inherited: Option<&OsStr>) -> OsString {
+    let mut merged = OsString::from(runner_bin_dir.as_os_str());
+    if let Some(inherited) = inherited.filter(|value| !value.is_empty()) {
+        merged.push(":");
+        merged.push(inherited);
+    }
+    merged
+}
+
 /// Builds the child `Command`, resolving packaged native runner binaries under
 /// `/opt/strixd/runners/<engine>/bin` and prepending that directory to `PATH`.
 fn build_spawn_command(launch: &SlotLaunch) -> Command {
@@ -861,13 +875,10 @@ fn build_spawn_command(launch: &SlotLaunch) -> Command {
     };
     let mut command = Command::new(&resolved_program);
     if launch.command.mode == strixd_core::ExecutionMode::Native && runner_bin_dir.is_dir() {
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let merged_path = if existing_path.is_empty() {
-            runner_bin_dir.display().to_string()
-        } else {
-            format!("{}:{existing_path}", runner_bin_dir.display())
-        };
-        command.env("PATH", merged_path);
+        command.env(
+            "PATH",
+            merged_runner_path(&runner_bin_dir, std::env::var_os("PATH").as_deref()),
+        );
     }
     command
         .args(&launch.command.args)
@@ -1411,5 +1422,26 @@ mod tests {
             "http://[::1]:8080"
         );
         assert_eq!(upstream_origin("http://127.0.0.1:1"), "http://127.0.0.1:1");
+    }
+
+    #[test]
+    fn merged_runner_path_prepends_runner_bin_and_preserves_inherited_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let runner_bin = Path::new("/opt/strixd/runners/gufo/bin");
+        assert_eq!(
+            merged_runner_path(runner_bin, None),
+            OsString::from("/opt/strixd/runners/gufo/bin")
+        );
+        assert_eq!(
+            merged_runner_path(runner_bin, Some(OsStr::new(""))),
+            OsString::from("/opt/strixd/runners/gufo/bin")
+        );
+        let inherited = OsStr::from_bytes(b"/usr/bin:/opt/\xffbin");
+        let merged = merged_runner_path(runner_bin, Some(inherited));
+        assert_eq!(
+            merged.as_os_str().as_bytes(),
+            b"/opt/strixd/runners/gufo/bin:/usr/bin:/opt/\xffbin"
+        );
     }
 }
