@@ -7,6 +7,10 @@ observability surfaces, and liveness policy are adapted from
 [MBufo](https://github.com/dardeaw/MBufo) at committed source
 `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
 
+| Component | License | Source | Adapted files |
+| --- | --- | --- | --- |
+| MBufo (Gufo fork) | MIT | [MBufo](https://github.com/dardeaw/MBufo) commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-gateway/src/admission.rs`, `crates/strixd-gateway/src/stream.rs`, `crates/strixd-gateway/src/liveness.rs`, `crates/strixd-gateway/src/observability.rs`, `docs/RUNTIME_ROBUSTNESS.md` |
+
 AUDIT/ADAPTED FILES (ideas/code structure, rewritten in Rust):
 
 - `crates/strixd-gateway/src/admission.rs`

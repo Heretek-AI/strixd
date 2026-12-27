@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::http::StatusCode;
 use futures_util::stream::{BoxStream, Stream, StreamExt};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -20,6 +21,7 @@ use tokio::time::Sleep;
 use tracing::warn;
 
 use crate::GatewayError;
+use crate::liveness::{self, GatewayLiveness};
 use crate::metrics::GatewayMetrics;
 
 pub(crate) type ByteStreamItem = Result<Bytes, Box<dyn std::error::Error + Send + Sync>>;
@@ -194,10 +196,15 @@ pub(crate) fn deferred_sse_stream(
     pending: oneshot::Receiver<Result<reqwest::Response, GatewayError>>,
     style: DeferredErrorStyle,
     metrics: Option<Arc<GatewayMetrics>>,
+    liveness_state: Option<(Arc<GatewayLiveness>, String)>,
 ) -> ByteStream {
     let (tx, rx) = tokio::sync::mpsc::channel::<ByteStreamItem>(8);
     tokio::spawn(async move {
-        let Ok(result) = pending.await else {
+        let result = tokio::select! {
+            result = pending => result,
+            () = tx.closed() => return,
+        };
+        let Ok(result) = result else {
             let _ = tx
                 .send(Ok(style.error_frame("upstream request cancelled")))
                 .await;
@@ -214,6 +221,17 @@ pub(crate) fn deferred_sse_stream(
         };
         let status = response.status();
         if !status.is_success() {
+            if status == StatusCode::SERVICE_UNAVAILABLE
+                && let Some((monitor, slot_id)) = liveness_state.as_ref()
+                && let Ok(bytes) = response.bytes().await
+                && liveness::body_indicates_device_lost(&bytes)
+                && monitor.mark_device_lost(slot_id)
+            {
+                warn!(
+                    slot_id = %slot_id,
+                    "upstream reported device_lost after deferred stream headers"
+                );
+            }
             let _ = tx
                 .send(Ok(style.error_frame(&format!(
                     "upstream returned HTTP {} after stream headers were committed",

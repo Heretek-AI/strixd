@@ -252,6 +252,24 @@ pub(crate) async fn handle_messages(
     response
 }
 
+/// Shared Anthropic `503` passthrough: record sticky `device_lost`
+/// liveness state and return the upstream error body verbatim.
+async fn anthropic_service_unavailable(
+    state: &GatewayState,
+    target: &UpstreamTarget,
+    response: reqwest::Response,
+    content_type: axum::http::HeaderValue,
+) -> Response {
+    let is_sse = content_type
+        .to_str()
+        .is_ok_and(|value| value.contains("text/event-stream"));
+    match crate::upstream_503_response(state, &target.slot_id, response, content_type, is_sse).await
+    {
+        Ok(response) => response,
+        Err(error) => anthropic_backend_unavailable(&error),
+    }
+}
+
 /// Native `Anthropic` passthrough with `Anthropic`-shaped transport
 /// errors (the shared `OpenAI` proxy maps failures to the `OpenAI`
 /// envelope, which `Anthropic` SDKs cannot parse).
@@ -294,9 +312,17 @@ async fn proxy_native(
                     result_rx,
                     crate::stream::DeferredErrorStyle::Anthropic,
                     Some(std::sync::Arc::clone(&state.metrics)),
+                    Some((
+                        std::sync::Arc::clone(&state.liveness),
+                        target.slot_id.clone(),
+                    )),
                 );
-                let stream =
-                    crate::wrap_response_stream(stream, state, &target.slot_id, true, true);
+                let stream: crate::stream::ByteStream = Box::pin(crate::stall_guarded_stream(
+                    stream,
+                    state.stream_idle_timeout,
+                    state.stream_total_timeout,
+                    &target.slot_id,
+                ));
                 return crate::sse_response(StatusCode::OK, stream);
             }
         }
@@ -309,6 +335,9 @@ async fn proxy_native(
     };
     let status = response.status();
     let content_type = upstream_content_type(&response, stream);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return anthropic_service_unavailable(state, target, response, content_type).await;
+    }
     if stream || !status.is_success() {
         // S-33: same stall guard as the OpenAI proxy, on the
         // streamed-success path only (error bodies verbatim).
@@ -401,6 +430,9 @@ async fn proxy_translated(
         };
     let status = response.status();
     let content_type = upstream_content_type(&response, stream);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return anthropic_service_unavailable(state, target, response, content_type).await;
+    }
     // Upstream error statuses forward status/body verbatim.
     if !status.is_success() {
         let mapped = response.bytes_stream().map(|item| {

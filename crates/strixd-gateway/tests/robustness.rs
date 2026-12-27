@@ -33,10 +33,14 @@ struct TestBackend {
 
 impl TestBackend {
     fn new(port: u16, max_inflight: Option<u32>, slots: Vec<Slot>) -> Self {
+        Self::new_engine(port, max_inflight, slots, Engine::LlamaCpp)
+    }
+
+    fn new_engine(port: u16, max_inflight: Option<u32>, slots: Vec<Slot>, engine: Engine) -> Self {
         Self {
             target: UpstreamTarget {
                 base_url: format!("http://127.0.0.1:{port}"),
-                engine: Engine::LlamaCpp,
+                engine,
                 slot_id: "mock-slot".to_string(),
                 max_inflight,
             },
@@ -923,6 +927,320 @@ async fn props_redacts_model_path_and_metrics_requires_admin() {
         "chatcmpl-1"
     );
     wait_for_metrics_with_token(&base, Some("admin-token"), "strixd_requests_total 1").await;
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn oversized_request_timeout_header_does_not_overflow() {
+    let (port, upstream) = spawn_raw_upstream(|mut socket, _request| async move {
+        let _ = socket.write_all(&json_response("200 OK", OPENAI_OK)).await;
+        let _ = socket.flush().await;
+    })
+    .await;
+    let backend = Arc::new(TestBackend::new(port, None, Vec::new()));
+    let state = loopback_state(backend);
+    let (base, gateway) = spawn_gateway(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-strixd-request-timeout-ms", format!("{}", u64::MAX))
+        .json(&json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("oversized header must not crash the request");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("json")["id"],
+        "chatcmpl-1"
+    );
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn non_stream_anthropic_response_ignores_stream_output_budget() {
+    let body = serde_json::to_vec(&json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "x".repeat(256)},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+    }))
+    .expect("body");
+    let (port, upstream) = spawn_raw_upstream(move |mut socket, _request| {
+        let body = body.clone();
+        async move {
+            let _ = socket.write_all(&json_response("200 OK", &body)).await;
+            let _ = socket.flush().await;
+        }
+    })
+    .await;
+    let backend = Arc::new(TestBackend::new(port, None, Vec::new()));
+    let state = loopback_state(backend).with_stream_max_output_bytes(64);
+    let (base, gateway) = spawn_gateway(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(response.status().as_u16(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(2), response.text())
+        .await
+        .expect("body timeout")
+        .expect("non-stream anthropic body must not be budget-limited");
+    assert!(text.contains(&"x".repeat(256)), "{text}");
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn native_anthropic_deferred_stream_heartbeats_do_not_count_against_budget() {
+    let (port, upstream) = spawn_raw_upstream(|mut socket, _request| async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = socket.write_all(&sse_head()).await;
+        let _ = socket.write_all(b"data: ok\n\n").await;
+        let _ = socket.flush().await;
+    })
+    .await;
+    let backend = Arc::new(TestBackend::new_engine(
+        port,
+        None,
+        Vec::new(),
+        Engine::ProjectMaya,
+    ));
+    let state = loopback_state(backend)
+        .with_stream_headers_timeout(Duration::from_millis(25))
+        .with_sse_heartbeat_interval(Duration::from_millis(10))
+        .with_stream_max_output_bytes(12);
+    let (base, gateway) = spawn_gateway(state).await;
+    let payload = json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let text = tokio::time::timeout(Duration::from_secs(3), async {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/messages"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(response.status().as_u16(), 200);
+        response.text().await.expect("deferred native stream body")
+    })
+    .await
+    .expect("deferred native stream completes");
+    assert!(text.contains(": ping\n\n"), "{text}");
+    assert!(text.contains("data: ok"), "{text}");
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn anthropic_device_lost_is_sticky_for_native_and_translated() {
+    for (engine, success_body) in [
+        (
+            Engine::ProjectMaya,
+            br#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"test-model","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#.to_vec(),
+        ),
+        (Engine::LlamaCpp, OPENAI_OK.to_vec()),
+    ] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let (port, upstream) = spawn_raw_upstream(move |mut socket, _request| {
+            let count = Arc::clone(&count);
+            let success_body = success_body.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                let bytes = if index == 0 {
+                    json_response(
+                        "503 Service Unavailable",
+                        br#"{"error":{"code":"device_lost","message":"GPU context lost; restart required"}}"#,
+                    )
+                } else {
+                    json_response("200 OK", &success_body)
+                };
+                let _ = socket.write_all(&bytes).await;
+                let _ = socket.flush().await;
+            }
+        })
+        .await;
+        let backend = Arc::new(TestBackend::new_engine(
+            port,
+            None,
+            vec![slot_fixture("mock-slot")],
+            engine,
+        ));
+        let state = loopback_state(backend);
+        let (base, gateway) = spawn_gateway(state).await;
+        let client = reqwest::Client::new();
+        let payload = json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let first = client
+            .post(format!("{base}/v1/messages"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("first");
+        assert_eq!(first.status().as_u16(), 503, "{engine:?}");
+        assert!(first.text().await.expect("first body").contains("device_lost"));
+        let second = client
+            .post(format!("{base}/v1/messages"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("second");
+        assert_eq!(second.status().as_u16(), 503, "{engine:?}");
+        assert!(second.headers().get("retry-after").is_none(), "{engine:?}");
+        let second_body = second.text().await.expect("second body");
+        assert!(second_body.contains("device_lost"), "{engine:?}: {second_body}");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "{engine:?}: sticky gate must stop dispatch pre-engine"
+        );
+        let slots: Value = client
+            .get(format!("{base}/api/v1/slots"))
+            .send()
+            .await
+            .expect("slots")
+            .json()
+            .await
+            .expect("slots json");
+        assert_eq!(slots["slots"][0]["device_lost"], true, "{engine:?}: {slots}");
+        gateway.abort();
+        upstream.abort();
+    }
+}
+
+#[tokio::test]
+async fn deferred_stream_503_device_lost_marks_slot_sticky() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&requests);
+    let (port, upstream) = spawn_raw_upstream(move |mut socket, _request| {
+        let count = Arc::clone(&count);
+        async move {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = socket
+                    .write_all(&json_response(
+                        "503 Service Unavailable",
+                        br#"{"error":{"code":"device_lost","message":"GPU context lost; restart required"}}"#,
+                    ))
+                    .await;
+            } else {
+                let _ = socket.write_all(&json_response("200 OK", OPENAI_OK)).await;
+            }
+            let _ = socket.flush().await;
+        }
+    })
+    .await;
+    let backend = Arc::new(TestBackend::new(
+        port,
+        None,
+        vec![slot_fixture("mock-slot")],
+    ));
+    let state = loopback_state(backend)
+        .with_stream_headers_timeout(Duration::from_millis(25))
+        .with_sse_heartbeat_interval(Duration::from_secs(10));
+    let (base, gateway) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "model": "test-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let first = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("first");
+    assert_eq!(first.status().as_u16(), 200);
+    let first_text = first.text().await.expect("first body");
+    assert!(
+        first_text.contains("after stream headers were committed"),
+        "{first_text}"
+    );
+    wait_for_metrics(&base, "strixd_slot_device_lost_total 1").await;
+    let second = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("second");
+    assert_eq!(second.status().as_u16(), 503);
+    assert!(second.headers().get("retry-after").is_none());
+    let second_body = second.text().await.expect("second body");
+    assert!(second_body.contains("device_lost"), "{second_body}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    gateway.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn deferred_stream_client_disconnect_cancels_upstream_request() {
+    let closed = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&closed);
+    let (port, upstream) = spawn_raw_upstream(move |mut socket, _request| {
+        let flag = Arc::clone(&flag);
+        async move {
+            let mut buf = [0_u8; 64];
+            let result = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buf)).await;
+            if matches!(result, Ok(Ok(0) | Err(_))) {
+                flag.store(1, Ordering::SeqCst);
+            }
+        }
+    })
+    .await;
+    let backend = Arc::new(TestBackend::new(port, None, Vec::new()));
+    let state = loopback_state(backend)
+        .with_stream_headers_timeout(Duration::from_millis(25))
+        .with_sse_heartbeat_interval(Duration::from_millis(15));
+    let (base, gateway) = spawn_gateway(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "test-model",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("deferred headers");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut stream = response.bytes_stream();
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("heartbeat")
+        .expect("chunk");
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while closed.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        1,
+        "upstream request must be cancelled on client disconnect before headers"
+    );
     gateway.abort();
     upstream.abort();
 }

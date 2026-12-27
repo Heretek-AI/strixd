@@ -33,6 +33,10 @@ not codegen — the TS interfaces remain hand-owned).
 |---|---|---|
 | GET | `/healthz` | — (liveness probe) |
 | GET | `/v1/models` | — |
+| GET | `/v1/slots` | — |
+| GET | `/slots` | — |
+| GET | `/props` | — |
+| GET | `/metrics` | — |
 | POST | `/v1/chat/completions` | `streamChatCompletion` |
 | POST | `/v1/responses` | — |
 | POST | `/v1/embeddings` | — |

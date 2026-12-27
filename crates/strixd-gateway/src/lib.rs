@@ -5032,6 +5032,49 @@ pub(crate) fn slot_unresponsive_response(slot_id: &str, anthropic: bool) -> Resp
     response
 }
 
+/// Marks a Slot sticky `device_lost` when an upstream `503` body
+/// reports a lost GPU context. Shared by every inference proxy
+/// (`OpenAI`, native Anthropic, translated Anthropic).
+pub(crate) fn note_upstream_503_liveness(
+    state: &GatewayState,
+    slot_id: &str,
+    bytes: &[u8],
+) -> bool {
+    if liveness::body_indicates_device_lost(bytes) && state.liveness.mark_device_lost(slot_id) {
+        warn!(
+            slot_id = %slot_id,
+            "upstream reported device_lost; marking slot sticky device_lost"
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Buffers an upstream `503` body verbatim, records sticky
+/// `device_lost` liveness state, and returns the original status
+/// and content type.
+pub(crate) async fn upstream_503_response(
+    state: &GatewayState,
+    slot_id: &str,
+    response: reqwest::Response,
+    content_type: HeaderValue,
+    is_sse: bool,
+) -> Result<Response, GatewayError> {
+    let bytes = response.bytes().await.map_err(GatewayError::Upstream)?;
+    let _ = note_upstream_503_liveness(state, slot_id, &bytes);
+    let mut builder = Response::builder().status(StatusCode::SERVICE_UNAVAILABLE);
+    if let Some(map) = builder.headers_mut() {
+        map.insert(header::CONTENT_TYPE, content_type);
+        if is_sse {
+            map.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+    }
+    builder
+        .body(Body::from(bytes))
+        .map_err(|_| GatewayError::InvalidConfig("invalid upstream response".to_string()))
+}
+
 /// Ceiling for proxied inference request bodies (CWE-502 bounded parse).
 const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -5349,23 +5392,23 @@ pub(crate) fn attach_guard_to_response(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"));
-    let inner: stream::ByteStream = if let Some(capture) = &outcome.usage {
-        let state = capture.state.clone();
-        let slot_id = capture.ctx.slot_id.clone().unwrap_or_default();
-        let stream = output_budget_stream(
-            mapped,
-            state.stream_max_output_bytes,
-            Some(Arc::clone(&state.metrics)),
-            &slot_id,
-        );
-        if is_sse {
+    let inner: stream::ByteStream = if is_sse {
+        if let Some(capture) = &outcome.usage {
+            let state = capture.state.clone();
+            let slot_id = capture.ctx.slot_id.clone().unwrap_or_default();
+            let stream = output_budget_stream(
+                mapped,
+                state.stream_max_output_bytes,
+                Some(Arc::clone(&state.metrics)),
+                &slot_id,
+            );
             sse_heartbeat_stream(
                 stream,
                 state.sse_heartbeat_interval,
                 Some(Arc::clone(&state.metrics)),
             )
         } else {
-            stream
+            Box::pin(mapped)
         }
     } else {
         Box::pin(mapped)
@@ -6067,6 +6110,7 @@ async fn proxy_to_upstream(
                     result_rx,
                     DeferredErrorStyle::OpenAi,
                     Some(Arc::clone(&state.metrics)),
+                    Some((Arc::clone(&state.liveness), target.slot_id.clone())),
                 );
                 let stream = wrap_response_stream(stream, state, &target.slot_id, true, true);
                 return sse_response(StatusCode::OK, stream);
@@ -6094,27 +6138,14 @@ async fn proxy_to_upstream(
     // MB-05 sticky device_lost detection: inspect 503 bodies for
     // the engine's lost-GPU-context signal and gate future dispatch.
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        return match response.bytes().await {
-            Ok(bytes) => {
-                if liveness::body_indicates_device_lost(&bytes)
-                    && state.liveness.mark_device_lost(&target.slot_id)
-                {
-                    warn!(
-                        slot_id = %target.slot_id,
-                        "upstream reported device_lost; marking slot sticky device_lost"
-                    );
-                }
-                let mut builder = Response::builder().status(status);
-                if let Some(map) = builder.headers_mut() {
-                    map.insert(header::CONTENT_TYPE, content_type);
-                }
-                builder.body(Body::from(bytes)).unwrap_or_else(|_| {
-                    backend_unavailable(&GatewayError::InvalidConfig(
-                        "invalid upstream response".to_string(),
-                    ))
-                })
-            }
-            Err(error) => backend_unavailable(&GatewayError::Upstream(error)),
+        let is_sse = content_type
+            .to_str()
+            .is_ok_and(|value| value.contains("text/event-stream"));
+        return match upstream_503_response(state, &target.slot_id, response, content_type, is_sse)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => backend_unavailable(&error),
         };
     }
     // Upstream error statuses forward their body verbatim. S-11
