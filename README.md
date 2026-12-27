@@ -172,7 +172,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd web && bun install && bun test && bun run build
 ```
 
-See [GLOSSARY.md](./GLOSSARY.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, and milestone-by-milestone implementation guide.
+See [GLOSSARY.md](./GLOSSARY.md), [docs/README.md](./docs/README.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, architecture/contract docs, and milestone-by-milestone implementation guide. Adapted third-party material is recorded in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
 Maintainer references: [docs/STATUS.md](./docs/STATUS.md) (living status and
 guards), [docs/TESTING.md](./docs/TESTING.md) (change-to-check matrix and

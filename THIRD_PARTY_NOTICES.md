@@ -16,10 +16,18 @@ are adapted from MBufo as well (rewritten in Rust).
 | Component | License | Source | Adapted files |
 | --- | --- | --- | --- |
 | MBufo (Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/check-docs.py`, `scripts/check-pr-title.py`, `scripts/check-notices.py`, `scripts/bench-report.py`, `scripts/prof.py`, `scripts/isa_mix.py`, `scripts/ratchet-audit.py`, `scripts/golden-parity.py`, `scripts/tool-ladder.py`, `scripts/test-impact.py`, `docs/BENCHMARKS.md`, `docs/TESTING.md`, `docs/GOLDEN-FIXTURES.md`, `docs/REFACTOR-LAYERING.md`, `docs/PROFILING.md`, `crates/strixd-gateway/src/admission.rs`, `crates/strixd-gateway/src/stream.rs`, `crates/strixd-gateway/src/liveness.rs`, `crates/strixd-gateway/src/observability.rs`, `docs/RUNTIME_ROBUSTNESS.md` |
+| MBufo (Gufo fork) — Strix Halo host guard, session accounting, cache contracts, speculation & NPU docs | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-sysfs/src/guard.rs`, `crates/strixd-core/src/host_guard.rs`, `crates/strixd-core/src/accounting.rs`, `crates/strixd-core/src/cache_contracts.rs`, `docs/strix-halo-memory-guard.md`, `docs/cache-contracts.md`, `docs/lossless-speculation.md`, `docs/npu-heterogeneous-playbook.md` |
 
 No model weights, model-specific corpus claims, or license-encumbered
 conversion scripts were copied. Adapted files retain a provenance header
 and are validated against this table by `scripts/check-notices.py`.
+
+MBufo is itself a fork of Gufo; its own `NOTICE` and
+`THIRD_PARTY_NOTICES.md` list additional upstream works. No C++/HIP/NPU
+kernels, `.xclbin` assets, model weights, or Windows NPU plumbing were copied
+into strixd by the MB-08 adaptation; only the documented contract semantics and
+native Rust reimplementations are included. The full MBufo MIT text is also
+retained in [`licenses/MBufo-MIT.txt`](./licenses/MBufo-MIT.txt).
 
 ### MBufo / Gufo MIT License
 

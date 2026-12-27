@@ -74,6 +74,7 @@ use strixd_core::budget::{
     HEALTH_INTERVAL, HEALTH_TIMEOUT, REAP_WAIT, STOP_GRACE, UPSTREAM_CONNECT_TIMEOUT,
     UPSTREAM_READ_IDLE, lifecycle_timeout_s,
 };
+use strixd_core::host_guard::{HostGuardPolicy, HostGuardSnapshot, HostGuardStatus};
 use strixd_core::redaction::redact_log_line;
 use strixd_core::{
     ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, Route, Slot,
@@ -537,6 +538,12 @@ pub struct MemoryStatus {
     pub live_total_bytes: Option<u64>,
     pub host_ram_gib: Option<u64>,
     pub headroom_bytes: u64,
+    /// Promised-but-unwritten slot bytes (estimated slot promise minus live
+    /// used footprint) when live counters are available (MB-08).
+    pub outstanding_promised_bytes: Option<u64>,
+    /// Host memory guard counters/thresholds (MB-08); `None` when no host
+    /// memory snapshot was injected.
+    pub host_guard: Option<HostGuardStatus>,
 }
 
 pub struct SchedulerBackend {
@@ -985,6 +992,8 @@ impl SchedulerBackend {
             PathBuf::from("/sys"),
             Vec::new(),
             Vec::new(),
+            HostGuardPolicy::default(),
+            None,
         )
     }
 
@@ -1035,6 +1044,8 @@ impl SchedulerBackend {
             sysfs_root,
             Vec::new(),
             Vec::new(),
+            HostGuardPolicy::default(),
+            None,
         )
     }
 
@@ -1068,6 +1079,8 @@ impl SchedulerBackend {
         sysfs_root: PathBuf,
         kits: Vec<strixd_core::CatalogKit>,
         shipped_tunes: Vec<Tune>,
+        host_guard_policy: HostGuardPolicy,
+        host_guard_probe: Option<strixd_runtime::HostGuardProbe>,
     ) -> Self {
         let watchdog_interval = if watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -1091,6 +1104,8 @@ impl SchedulerBackend {
             Some(host) => (host.live_pool_bytes(), host.host_ram_gib()),
             None => (None, None),
         };
+        let host_guard_snapshot = host_guard_snapshot_for(host_memory.as_ref());
+        warn_if_host_guard_below_floor(host_guard_snapshot, host_guard_policy);
         let (sender, receiver) = tokio::sync::mpsc::channel::<BackendCommand>(64);
         let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
         recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
@@ -1109,6 +1124,9 @@ impl SchedulerBackend {
                         live_pool_bytes,
                         host_ram_gib,
                     )
+                    .with_host_guard(host_guard_snapshot)
+                    .with_host_guard_probe(host_guard_probe)
+                    .with_host_guard_policy(host_guard_policy)
                     .with_idle_ttl(idle_ttl)
                     .with_live_probe(live_probe_for(sysfs_root));
                     // S-29 starter-completion wake: detached starter
@@ -2455,18 +2473,26 @@ impl SchedulerWorker {
 
     fn memory_status_snapshot(&mut self) -> MemoryStatus {
         let budget = self.scheduler.budget();
+        let estimated_used_bytes = self.scheduler.used_bytes();
         let live = self.scheduler.current_footprint();
+        let outstanding_promised_bytes = live.map(|footprint| {
+            strixd_core::accounting::StateLedger::new(estimated_used_bytes, footprint.used_bytes, 0)
+                .outstanding_bytes()
+        });
+        let host_guard = self.scheduler.host_guard_status();
         MemoryStatus {
             configured_max_bytes: budget.max_bytes,
             configured_reserve_bytes: budget.reserve_bytes,
             configured_allocatable_bytes: budget.allocatable_bytes(),
             live_pool_bytes: self.scheduler.live_pool_bytes(),
             effective_allocatable_bytes: self.scheduler.allocatable(),
-            estimated_used_bytes: self.scheduler.used_bytes(),
+            estimated_used_bytes,
             live_used_bytes: live.map(|footprint| footprint.used_bytes),
             live_total_bytes: live.map(|footprint| footprint.total_bytes),
             host_ram_gib: self.scheduler.host_ram_gib(),
             headroom_bytes: self.scheduler.headroom_bytes(),
+            outstanding_promised_bytes,
+            host_guard,
         }
     }
 
@@ -3539,6 +3565,34 @@ impl StreamRevocationRegistry {
 #[allow(dead_code)]
 fn slot_id_for_alias(alias: &str) -> String {
     slot_id_for_assignment(alias)
+}
+
+/// Builds a host memory guard snapshot from the sysfs reading (MB-08):
+/// returns `None` when no host snapshot or no guard counter is known.
+fn host_guard_snapshot_for(
+    host_memory: Option<&strixd_sysfs::HostMemory>,
+) -> Option<HostGuardSnapshot> {
+    let snapshot = host_memory
+        .map(|host| HostGuardSnapshot::new(host.gpu_usable_free_bytes(), host.order9_free_bytes))?;
+    snapshot.is_known().then_some(snapshot)
+}
+
+/// Boot-time warning when the host guard starts below its floor: new Slot
+/// loads will be refused by admission until free memory recovers.
+fn warn_if_host_guard_below_floor(snapshot: Option<HostGuardSnapshot>, policy: HostGuardPolicy) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let status = snapshot.status(policy);
+    if status.ok == Some(false) {
+        warn!(
+            gpu_usable_free_bytes = ?status.gpu_usable_free_bytes,
+            reserve_bytes = status.reserve_bytes,
+            order9_free_bytes = ?status.order9_free_bytes,
+            buddy_margin_bytes = status.buddy_margin_bytes,
+            "host memory guard below floor: new Slot loads will be refused until host free memory recovers"
+        );
+    }
 }
 
 /// Build the scheduler's live-footprint probe (S-32) over a

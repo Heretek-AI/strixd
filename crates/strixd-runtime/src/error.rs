@@ -139,6 +139,23 @@ pub enum RuntimeError {
         /// `strixd_sysfs::host_ram_gib_from_bytes`).
         host_ram_gib: u64,
     },
+    #[error("host memory guard refused load for recipe {recipe_id}: {detail}")]
+    HostMemoryGuard {
+        /// `Recipe` id whose load was refused.
+        recipe_id: String,
+        /// Human-readable evidence naming measured bytes and thresholds.
+        detail: String,
+        /// Bytes the load requested against the guard (need + headroom).
+        needed_bytes: u64,
+        /// Measured `MemFree - CmaFree` in bytes, when known.
+        gpu_usable_free_bytes: Option<u64>,
+        /// Configured host reserve in bytes.
+        reserve_bytes: u64,
+        /// Measured order-9 buddy block bytes, when known.
+        order9_free_bytes: Option<u64>,
+        /// Configured contiguous-block margin in bytes.
+        buddy_margin_bytes: u64,
+    },
     #[error(
         "slot {slot_id} is crash-looping after repeated load failures; \
          retry after {retry_after_secs}s"

@@ -2552,31 +2552,65 @@ async fn restore_tune_inner(state: GatewayState, id: String) -> Response {
     }
 }
 
+/// Optional `GET /api/v1/recipes/{id}/fit` query for demand-mapped
+/// session accounting (MB-08): `?sessions=N` returns `session_fit`
+/// computed by `strixd_core::accounting::fit_sessions`.
+#[derive(Debug, Default, Deserialize)]
+struct RecipeFitQuery {
+    sessions: Option<u64>,
+}
+
 /// `GET /api/v1/recipes/{id}/fit` (S-32): advisory fit assessment
 /// for one catalog `Recipe` — read-only, never loads or evicts.
 /// `verdict` is `fits`/`tight`/`exceeds`/`unknown` (unknown when
 /// live counters are unavailable; never `fits` on estimates
 /// alone). `404`-shaped backend error when the recipe is not in
-/// the catalog the worker loaded.
-async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+/// the catalog the worker loaded. Optional `?sessions=N` adds
+/// MB-08 demand-mapped session accounting (`session_fit`).
+async fn get_recipe_fit(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    Query(query): Query<RecipeFitQuery>,
+) -> Response {
     match state.backend.assess_fit(&id).await {
-        Ok(assessment) => Json(json!({
-            "recipe_id": assessment.recipe_id,
-            "verdict": assessment.verdict.as_str(),
-            "reason": assessment.reason,
-            "need_bytes": assessment.need_bytes,
-            "free_bytes": assessment.free_bytes,
-            "allocatable_bytes": assessment.allocatable_bytes,
-            // S-36 advisory (additive): context-envelope verdict
-            // + reason when the recipe declares an assumption.
-            "context_assumption": assessment.context_assumption,
-            "kv_mib_per_1k_tokens": assessment.kv_mib_per_1k_tokens,
-            "context_advisory": assessment.context_advisory.as_ref().map(|advisory| json!({
-                "reason": advisory.reason(),
-                "over_envelope": matches!(advisory, strixd_core::ContextEnvelope::OverEnvelope { .. }),
-            })),
-        }))
-        .into_response(),
+        Ok(assessment) => {
+            let mut body = json!({
+                "recipe_id": assessment.recipe_id,
+                "verdict": assessment.verdict.as_str(),
+                "reason": assessment.reason,
+                "need_bytes": assessment.need_bytes,
+                "free_bytes": assessment.free_bytes,
+                "allocatable_bytes": assessment.allocatable_bytes,
+                "demand_bytes": assessment.demand_bytes,
+                "context_assumption": assessment.context_assumption,
+                "kv_mib_per_1k_tokens": assessment.kv_mib_per_1k_tokens,
+                // S-36 advisory (additive): context-envelope verdict
+                // + reason when the recipe declares an assumption.
+                "context_advisory": assessment.context_advisory.as_ref().map(|advisory| json!({
+                    "reason": advisory.reason(),
+                    "over_envelope": matches!(advisory, strixd_core::ContextEnvelope::OverEnvelope { .. }),
+                })),
+            });
+            if let Some(sessions) = query.sessions {
+                let demand_bytes = assessment.demand_bytes.unwrap_or(0);
+                let fit = strixd_core::accounting::fit_sessions(
+                    sessions,
+                    assessment.need_bytes,
+                    demand_bytes,
+                    assessment.allocatable_bytes,
+                );
+                body["session_fit"] = json!({
+                    "sessions": sessions,
+                    "session_bytes": assessment.need_bytes,
+                    "demand_bytes": demand_bytes,
+                    "capacity_bytes": assessment.allocatable_bytes,
+                    "kind": fit.kind.as_str(),
+                    "full_sessions": fit.full_sessions,
+                    "cap_bytes": fit.cap_bytes,
+                });
+            }
+            Json(body).into_response()
+        }
         Err(error) => backend_error(&error),
     }
 }
