@@ -46,6 +46,34 @@ enum Command {
         /// explicit `--bind` always wins over the config file.
         #[arg(long)]
         bind: Option<String>,
+        /// Maximum queued admission waiters per Slot (MB-05;
+        /// default 16, 0 disables the global cap).
+        #[arg(long, default_value_t = 16)]
+        max_pending: usize,
+        /// Maximum queued admission waiters per client (defaults
+        /// to `--max-pending`, matching `MBufo` serve defaults).
+        #[arg(long)]
+        max_pending_per_client: Option<usize>,
+        /// Per-request deadline in ms from dispatch start
+        /// (`408 deadline_exceeded`; 0 disables).
+        #[arg(long, default_value_t = 0)]
+        request_timeout_ms: u64,
+        /// No-progress stall watchdog window in ms (0 disables;
+        /// otherwise >= 60000 to match `MBufo`'s minimum).
+        #[arg(long, default_value_t = 0)]
+        stall_timeout_ms: u64,
+        /// SSE heartbeat `: ping` interval in ms (0 disables;
+        /// default 15000).
+        #[arg(long, default_value_t = 15_000)]
+        sse_heartbeat_ms: u64,
+        /// Deferred stream-header delay in ms (0 disables; default
+        /// 5000).
+        #[arg(long, default_value_t = 5000)]
+        stream_headers_timeout_ms: u64,
+        /// Per-response streamed output byte ceiling (0 disables;
+        /// default 1 MiB).
+        #[arg(long, default_value_t = 1_048_576)]
+        stream_max_output_bytes: u64,
     },
     /// Inspect Strix Halo host readiness (`TTM`, `ROCm`, GPU groups, `NVMe`).
     Doctor {
@@ -1437,8 +1465,41 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
+#[derive(Debug, Clone)]
+struct ServeOptions {
+    bind: Option<String>,
+    max_pending: usize,
+    max_pending_per_client: Option<usize>,
+    request_timeout_ms: u64,
+    stall_timeout_ms: u64,
+    sse_heartbeat_ms: u64,
+    stream_headers_timeout_ms: u64,
+    stream_max_output_bytes: u64,
+}
+
+/// Resolves `--stall-timeout-ms` to the gateway watchdog duration:
+/// 0 disables; non-zero values below 60000 are rejected (`MBufo`
+/// minimum) to avoid false-positive stalls during long prefill.
+fn resolve_stall_timeout_ms(stall_timeout_ms: u64) -> Result<std::time::Duration> {
+    if stall_timeout_ms == 0 {
+        return Ok(std::time::Duration::ZERO);
+    }
+    if stall_timeout_ms < 60_000 {
+        bail!("--stall-timeout-ms must be 0 (disabled) or at least 60000 ms");
+    }
+    Ok(std::time::Duration::from_millis(stall_timeout_ms))
+}
+
 #[allow(clippy::too_many_lines)] // boot wiring sequence (catalog, components, store, gateway)
-async fn run_serve(bind: Option<&str>) -> Result<()> {
+async fn run_serve(options: ServeOptions) -> Result<()> {
+    let bind = options.bind.as_deref();
+    let stall_timeout = resolve_stall_timeout_ms(options.stall_timeout_ms)?;
+    let admission_policy = strixd_gateway::AdmissionPolicy {
+        max_pending: options.max_pending,
+        max_pending_per_client: options
+            .max_pending_per_client
+            .unwrap_or(options.max_pending),
+    };
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
     // store under the data dir, boot reconciliation of stale
@@ -1516,6 +1577,7 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     // S-26/S-63: bind unbound valid assignments to derived tunes,
     // quarantine invalid operator-edited entries with reasons.
     let assignment_load = persisted_assignments(&store, &recipes, &resolver).await;
+    let gateway_model_paths = model_paths.clone();
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
@@ -1569,7 +1631,16 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     ))
     .with_stream_total_timeout(std::time::Duration::from_secs(
         file_config.stream_total_timeout_secs,
-    ));
+    ))
+    .with_admission_policy(admission_policy)
+    .with_admission_request_timeout(std::time::Duration::from_millis(options.request_timeout_ms))
+    .with_stall_timeout(stall_timeout)
+    .with_sse_heartbeat_interval(std::time::Duration::from_millis(options.sse_heartbeat_ms))
+    .with_stream_headers_timeout(std::time::Duration::from_millis(
+        options.stream_headers_timeout_ms,
+    ))
+    .with_stream_max_output_bytes(options.stream_max_output_bytes)
+    .with_model_paths(gateway_model_paths);
     info!(bind = %bind_addr, store = %db_path.display(), "starting strixd gateway");
     strixd_gateway::serve(state).await?;
     Ok(())
@@ -2234,7 +2305,28 @@ async fn run_command(cli: Cli) -> Result<()> {
     let token = cli.token.clone();
     let command = cli.command;
     match command {
-        Command::Serve { bind } => run_serve(bind.as_deref()).await?,
+        Command::Serve {
+            bind,
+            max_pending,
+            max_pending_per_client,
+            request_timeout_ms,
+            stall_timeout_ms,
+            sse_heartbeat_ms,
+            stream_headers_timeout_ms,
+            stream_max_output_bytes,
+        } => {
+            run_serve(ServeOptions {
+                bind,
+                max_pending,
+                max_pending_per_client,
+                request_timeout_ms,
+                stall_timeout_ms,
+                sse_heartbeat_ms,
+                stream_headers_timeout_ms,
+                stream_max_output_bytes,
+            })
+            .await?;
+        }
         Command::Doctor {
             json,
             write_report,
@@ -3643,6 +3735,45 @@ mod tests {
                 command: TunesCommand::Restore { id }
             } if id == "tune-a"
         ));
+    }
+
+    #[test]
+    fn stall_timeout_validation_accepts_zero_or_at_least_60s() {
+        assert_eq!(
+            resolve_stall_timeout_ms(0).expect("disabled ok"),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            resolve_stall_timeout_ms(60_000).expect("min ok"),
+            std::time::Duration::from_secs(60)
+        );
+        let error = resolve_stall_timeout_ms(59_999).expect_err("below minimum refused");
+        assert!(error.to_string().contains("at least 60000"), "{error}");
+    }
+
+    #[test]
+    fn serve_flags_parse_mb05_defaults() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["strixd", "serve"]).expect("serve parses");
+        match cli.command {
+            Command::Serve {
+                max_pending,
+                max_pending_per_client,
+                stall_timeout_ms,
+                sse_heartbeat_ms,
+                stream_headers_timeout_ms,
+                stream_max_output_bytes,
+                ..
+            } => {
+                assert_eq!(max_pending, 16);
+                assert_eq!(max_pending_per_client, None);
+                assert_eq!(stall_timeout_ms, 0);
+                assert_eq!(sse_heartbeat_ms, 15_000);
+                assert_eq!(stream_headers_timeout_ms, 5_000);
+                assert_eq!(stream_max_output_bytes, 1_048_576);
+            }
+            other => panic!("not Serve: {other:?}"),
+        }
     }
 
     #[test]
