@@ -627,7 +627,7 @@ export function MemoryBudgetPanel({
         {total > 0 ? (
           <>
             <div
-              className="mt-3 flex h-2.5 overflow-hidden rounded-sm border border-line"
+              className="mt-3 flex h-3 overflow-hidden rounded-sm border border-line"
               role="img"
               aria-label={`Estimated memory by Slot: ${slots
                 .map((slot) => `${slot.id} ${formatMemoryGiB(slot.estimated_ram_bytes)}`)
@@ -704,7 +704,7 @@ export function DashboardView() {
       {/* p-1 insets the scrollable region so the 4px focus-visible
           ring (2px outline + 2px offset in index.css) of the
           full-width banner/error is not clipped at its edges. */}
-      <div className="mt-4 min-h-[4.875rem] p-1">
+      <div className="mt-4 h-[6.125rem] overflow-auto p-1 md:h-[4.875rem]">
         {doctorQuery.isPending ? (
           <SkeletonRegion label="Loading Doctor report…">
             <div
