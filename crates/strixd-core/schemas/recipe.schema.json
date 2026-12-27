@@ -138,12 +138,20 @@
         "min_host_ram_gib"
       ],
       "type": "object"
+    },
+    "RecipeTask": {
+      "description": "Declarative model definition binding weights to an `Engine`\n(`strixd.recipe.v2`, S-26 slim break).\n\nA slim `Recipe` carries file facts only: identity, `engine`,\nwhich bytes (`revision`/`sha256`/`artifacts`/components), and\n`memory` footprint provenance. How it runs (`context_length`,\nlaunch flags, toggles) lives on a `Tune` bound by an\n`Assignment` (ADR-0005 Q2).\nInference modality / serving task for a `Recipe`.\n\nDefaults to `Llm` when omitted in `strixd.recipe.v2` so all\nexisting text/chat recipes remain backward compatible.",
+      "enum": [
+        "llm",
+        "embedding",
+        "rerank"
+      ],
+      "type": "string"
     }
   },
   "$id": "strixd.recipe.v2",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Declarative model definition binding weights to an `Engine`\n(`strixd.recipe.v2`, S-26 slim break).\n\nA slim `Recipe` carries file facts only: identity, `engine`,\nwhich bytes (`revision`/`sha256`/`artifacts`/components), and\n`memory` footprint provenance. How it runs (`context_length`,\nlaunch flags, toggles) lives on a `Tune` bound by an\n`Assignment` (ADR-0005 Q2).",
   "properties": {
     "artifacts": {
       "items": {
@@ -196,6 +204,9 @@
         "string",
         "null"
       ]
+    },
+    "task": {
+      "$ref": "#/$defs/RecipeTask"
     },
     "vision": {
       "anyOf": [

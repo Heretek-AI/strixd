@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use strixd_core::{
+    RecipeTask,
     Engine, ExecutionMode, Recipe, Tune, first_managed_flag_offense, managed_flag_for_token,
 };
 
@@ -570,9 +571,9 @@ impl EngineAdapter for EngineSpec {
     }
 }
 
-/// `libosmos`: `osmos-api --config <pack> --host --port --ctx`.
+/// `libosmos`: `osmos-api --config <pack> --host --port --ctx [--engine <osmos-serve>]`.
 fn build_libosmos_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
-    Ok(vec![
+    let args = vec![
         "--config".to_string(),
         model_arg(req)?,
         "--host".to_string(),
@@ -581,7 +582,8 @@ fn build_libosmos_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, Ru
         req.port.to_string(),
         "--ctx".to_string(),
         ctx.to_string(),
-    ])
+    ];
+    Ok(args)
 }
 
 /// `project-maya`: the documented HTTP entry point is the `maya.sh`
@@ -620,20 +622,25 @@ fn build_project_maya_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>
     ])
 }
 
-/// `gufo`: `gufo serve --host --port llm --model <gguf> --context`.
+/// `gufo`: `gufo serve --host --port <llm|embedding|rerank> --model <path> [--context <ctx>]`.
+///
+/// Companion modalities (`embedding`, `rerank`) do not accept `--context`.
 fn build_gufo_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
-    Ok(vec![
+    let mut args = vec![
         "serve".to_string(),
         "--host".to_string(),
         req.host.clone(),
         "--port".to_string(),
         req.port.to_string(),
-        "llm".to_string(),
+        req.recipe.task.as_str().to_string(),
         "--model".to_string(),
         model_arg(req)?,
-        "--context".to_string(),
-        ctx.to_string(),
-    ])
+    ];
+    if req.recipe.task == RecipeTask::Llm {
+        args.push("--context".to_string());
+        args.push(ctx.to_string());
+    }
+    Ok(args)
 }
 
 /// `crucible-strix-halo`: `crucible serve <checkpoint> --host --port --ctx`.
@@ -806,6 +813,7 @@ mod tests {
             id: "test/model".to_string(),
             name: "Test Model".to_string(),
             engine,
+            task: strixd_core::RecipeTask::Llm,
             revision: None,
             sha256: None,
             memory: RecipeMemory {
@@ -1586,5 +1594,23 @@ mod tests {
             command_b.args.last().map(String::as_str),
             Some("--speculative")
         );
+    }
+
+    #[test]
+    fn gufo_companion_tasks_omit_context() {
+        for (task, subcmd) in [
+            (RecipeTask::Embedding, "embedding"),
+            (RecipeTask::Rerank, "rerank"),
+        ] {
+            let mut req = request(Engine::Gufo, ExecutionMode::Native);
+            req.recipe.task = task;
+            let cmd = gufo_adapter().build_command(&req).expect("build command");
+            assert!(cmd.args.iter().any(|a| a == subcmd), "{:?}", cmd.args);
+            assert!(
+                !cmd.args.iter().any(|a| a == "--context"),
+                "companion task {subcmd} must not pass --context: {:?}",
+                cmd.args
+            );
+        }
     }
 }

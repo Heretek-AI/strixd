@@ -271,14 +271,7 @@ impl SlotSupervisor {
         slot.pid = None;
         self.slot = Some(slot);
 
-        let mut command = Command::new(&launch.command.program);
-        command
-            .args(&launch.command.args)
-            .envs(launch.command.env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
+        let mut command = build_spawn_command(&launch);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -849,6 +842,43 @@ fn warn_termination_failed(signal: &str) {
 /// Terminates a container by name via the runtime CLI
 /// (`podman|docker stop|kill`), bounded. Signalling only the
 /// `run` client does NOT stop the container.
+/// Builds the child `Command`, resolving packaged native runner binaries under
+/// `/opt/strixd/runners/<engine>/bin` and prepending that directory to `PATH`.
+fn build_spawn_command(launch: &SlotLaunch) -> Command {
+    let runner_bin_dir = std::path::PathBuf::from("/opt/strixd/runners")
+        .join(launch.slot.engine.as_str())
+        .join("bin");
+    let resolved_program = if launch.command.mode == strixd_core::ExecutionMode::Native
+        && !launch.command.program.contains('/')
+        && runner_bin_dir.join(&launch.command.program).is_file()
+    {
+        runner_bin_dir
+            .join(&launch.command.program)
+            .display()
+            .to_string()
+    } else {
+        launch.command.program.clone()
+    };
+    let mut command = Command::new(&resolved_program);
+    if launch.command.mode == strixd_core::ExecutionMode::Native && runner_bin_dir.is_dir() {
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let merged_path = if existing_path.is_empty() {
+            runner_bin_dir.display().to_string()
+        } else {
+            format!("{}:{existing_path}", runner_bin_dir.display())
+        };
+        command.env("PATH", merged_path);
+    }
+    command
+        .args(&launch.command.args)
+        .envs(launch.command.env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    command
+}
+
 async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
     let verb = if signal == "-KILL" { "kill" } else { "stop" };
     let run = Command::new(runtime)

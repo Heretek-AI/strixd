@@ -3798,6 +3798,7 @@ mod tests {
             id: format!("test/{slot_id}"),
             name: "Test Model".to_string(),
             engine: Engine::LlamaCpp,
+            task: strixd_core::RecipeTask::Llm,
             revision: None,
             sha256: None,
             memory: RecipeMemory {

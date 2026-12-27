@@ -317,6 +317,24 @@ fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) 
             );
         }
     };
+    // Systemd DynamicUser=yes + StateDirectory=strixd materializes
+    // /var/lib/strixd as a symlink to private/strixd (or /var/lib/private/strixd).
+    // Follow only that well-known systemd state_dir symlink; arbitrary symlinks
+    // remain non-fixable drift.
+    let metadata = if entry.id == "state_dir"
+        && metadata.file_type().is_symlink()
+        && fs::read_link(&path).is_ok_and(|target| {
+            let s = target.to_string_lossy();
+            s == "private/strixd" || s.ends_with("/private/strixd")
+        })
+    {
+        match fs::metadata(&path) {
+            Ok(target_meta) => target_meta,
+            Err(_) => metadata,
+        }
+    } else {
+        metadata
+    };
     let mode = metadata.mode() & 0o7777;
     let owner = metadata.uid();
     let group = metadata.gid();
@@ -833,5 +851,29 @@ mod tests {
         );
         assert_eq!(parse_effective_uid("Uid:\tgarbage\n"), None);
         assert_eq!(parse_effective_uid(""), None);
+    }
+
+    #[test]
+    fn audit_allows_systemd_dynamic_user_state_dir_symlink() {
+        let root = temp_root("systemd-dynamic-state");
+        let private_dir = root.join("var/lib/private/strixd");
+        fs::create_dir_all(&private_dir).expect("create private state dir");
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::os::unix::fs::symlink("private/strixd", root.join("var/lib/strixd"))
+            .expect("create systemd DynamicUser symlink");
+        let audit = audit_permissions(&root, &service_identity());
+        let state_dir = audit
+            .entries
+            .iter()
+            .find(|entry| entry.entry.id == "state_dir")
+            .expect("state_dir row");
+        assert!(
+            !state_dir
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("found symlink")),
+            "systemd state_dir symlink should be followed: {:?}",
+            state_dir.problem
+        );
     }
 }

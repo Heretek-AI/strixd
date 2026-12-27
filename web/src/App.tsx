@@ -77,22 +77,41 @@ export function App() {
   return (
     <div className="min-h-screen bg-bg text-fg">
       <div className="flex min-h-screen">
-        <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-line p-4 md:flex">
-          <p className="text-lg font-semibold tracking-tight">strixd</p>
-          <p className="mt-1 text-xs text-faint">Strix Halo control plane</p>
-          <NavList label="Primary" currentView={route.view} className="mt-6 flex flex-col gap-1" />
+        <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-line bg-surface/60 p-5 md:flex">
+          <div className="border-b border-line pb-4">
+            <div className="flex items-center gap-2">
+              <span className="text-blood text-lg leading-none" aria-hidden="true">
+                ⛧
+              </span>
+              <p className="font-display text-xl font-bold tracking-[0.12em] text-fg uppercase">
+                strixd
+              </p>
+            </div>
+            <p className="label-mono mt-1.5">Heretek-AI · Strix Halo</p>
+          </div>
+          <NavList label="Primary" currentView={route.view} className="mt-5 flex flex-col gap-1" />
+          <div className="mt-auto border-t border-line pt-4">
+            <p className="font-mono text-[10px] tracking-[0.1em] text-mute uppercase whitespace-nowrap">
+              gfx1151 · RDNA 3.5 · XDNA 2
+            </p>
+          </div>
         </aside>
 
         <div className="min-w-0 flex-1">
-          <header className="sticky top-0 z-10 border-b border-line bg-bg/95 px-4 py-3 md:px-8">
+          <header className="sticky top-0 z-10 border-b border-line bg-bg/95 px-4 py-3 backdrop-blur-xs md:px-8">
             <div className="flex items-center justify-between gap-4">
-              <p className="text-base font-semibold md:hidden">strixd</p>
-              <p className="hidden text-sm text-mute md:block">
-                AMD Strix Halo (`gfx1151`) inference control plane
+              <p className="flex items-center gap-1.5 font-display text-base font-bold tracking-[0.12em] uppercase md:hidden">
+                <span className="text-blood" aria-hidden="true">
+                  ⛧
+                </span>
+                <span>strixd</span>
               </p>
-              <p className="flex items-center gap-2 text-sm text-fg-3">
+              <p className="label-mono hidden md:block">
+                AMD Strix Halo <span className="text-fg-2">gfx1151</span> · Inference Control Plane
+              </p>
+              <p className="flex items-center gap-2 rounded-sm border border-line bg-surface px-2.5 py-1 font-mono text-xs text-fg-2">
                 <span
-                  className={`inline-block h-2.5 w-2.5 rounded-full ${statusDotClass(doctorQuery.data, doctorQuery.isError)}`}
+                  className={`inline-block h-2 w-2 rounded-full ${statusDotClass(doctorQuery.data, doctorQuery.isError)}`}
                   aria-hidden="true"
                 />
                 <span>{doctorHeaderWord(doctorQuery)}</span>

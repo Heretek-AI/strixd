@@ -41,9 +41,9 @@ export const AREAS = [
 // by areas.test.ts, and NavList below consumes the route type.
 
 const ACTIVE_LINK_CLASS =
-  "rounded-md bg-inverse px-3 py-2 text-left text-sm font-medium text-inverse-fg";
+  "rounded-sm border-l-2 border-blood bg-raised px-3 py-2 text-left font-mono text-xs uppercase tracking-[0.12em] font-medium text-fg";
 const IDLE_LINK_CLASS =
-  "rounded-md px-3 py-2 text-left text-sm text-fg-3 hover:bg-surface hover:text-fg";
+  "rounded-sm border-l-2 border-transparent px-3 py-2 text-left font-mono text-xs uppercase tracking-[0.12em] text-mute hover:border-line-strong hover:bg-surface hover:text-fg transition-colors";
 
 /// The one nav markup generator for both shell navs: anchors via
 /// links.viewHref (hash navigation, not buttons), `aria-current`

@@ -5023,6 +5023,30 @@ async fn proxy_responses(
     proxy_with_model(&state, &headers, body, "/v1/responses").await
 }
 
+async fn proxy_embeddings(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v1/embeddings").await
+}
+
+async fn proxy_rerank(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v1/rerank").await
+}
+
+async fn proxy_rerank_v2(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v2/rerank").await
+}
+
 /// Request-scoped eviction protection: marks the target Slot in-use
 /// on creation and releases exactly once when dropped (response body
 /// completion, error, or cancellation detaches the stream). The
@@ -5959,6 +5983,9 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(proxy_completion))
         .route("/v1/responses", post(proxy_responses))
+        .route("/v1/embeddings", post(proxy_embeddings))
+        .route("/v1/rerank", post(proxy_rerank))
+        .route("/v2/rerank", post(proxy_rerank_v2))
         .route("/v1/messages", post(anthropic::handle_messages))
         // Explicit request-body ceiling for proxy endpoints (axum's
         // implicit default is 2 MiB; state it instead of inheriting).
@@ -6628,6 +6655,7 @@ mod tests {
             id: "recipes/test".to_string(),
             name: "Test Recipe".to_string(),
             engine: Engine::LlamaCpp,
+            task: strixd_core::RecipeTask::Llm,
             revision: None,
             sha256: None,
             memory: strixd_core::RecipeMemory {
