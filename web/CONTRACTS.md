@@ -50,6 +50,10 @@ not codegen — the TS interfaces remain hand-owned).
 | GET | `/api/v1/recipes` | `getRecipes` |
 | GET | `/api/v1/recipes/{id}/fit` | `getRecipeFit` |
 | GET | `/api/v1/memory` | `getMemoryStatus` |
+| GET | `/api/v1/connect` | `getConnect` |
+| GET | `/api/v1/settings/status` | `getSettingsStatus` |
+| GET, PUT | `/api/v1/startup-models` | `getStartupModels`, `updateStartupModels` |
+| GET | `/api/v1/models/scan` | `getLocalModelScan` |
 | GET | `/api/v1/runners` | `getRunners` |
 | GET, POST | `/api/v1/routes` | `getRoutes`, `createRoute` |
 | GET | `/api/v1/routes/{alias}` | — |

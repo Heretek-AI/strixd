@@ -1,6 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
-import { type ApiKeyRecord, createRoute, deleteKey, getRoutes, listKeys } from "../api";
+import {
+  type ApiKeyRecord,
+  type ConnectRoute,
+  createRoute,
+  deleteKey,
+  getConnect,
+  getRoutes,
+  getSettingsStatus,
+  listKeys,
+} from "../api";
+import { copyText } from "../lib/clipboard";
 import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
 import { errorMessage } from "../lib/errors";
 import { parseRecipeIds } from "../lib/format";
@@ -10,7 +20,10 @@ import { EmptyState } from "../ui/EmptyState";
 import { Table } from "../ui/Table";
 import { QueryError } from "./QueryError";
 
-function snippetCopies(origin: string): { label: string; text: string }[] {
+/// Generic snippets shown before any Route exists (or when the
+/// connect payload has no routes): once Routes exist the gateway's
+/// `/api/v1/connect` builds per-model snippets from the live catalog.
+function fallbackSnippets(origin: string): { id: string; label: string; text: string }[] {
   const openAi = [
     `curl ${origin}/v1/chat/completions \\`,
     `  -H "Authorization: Bearer $STRIXD_API_KEY" \\`,
@@ -26,9 +39,127 @@ function snippetCopies(origin: string): { label: string; text: string }[] {
     `  -d '{"model":"<Assignment name>","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'`,
   ].join("\n");
   return [
-    { label: "OpenAI", text: openAi },
-    { label: "Anthropic", text: anthropic },
+    { id: "openai", label: "OpenAI", text: openAi },
+    { id: "anthropic", label: "Anthropic", text: anthropic },
   ];
+}
+
+function RouteConnectCard({
+  route,
+  copiedKey,
+  onCopy,
+}: {
+  route: ConnectRoute;
+  copiedKey: string | null;
+  onCopy: (text: string, key: string) => void;
+}) {
+  return (
+    <article className="rounded-lg border border-line bg-surface p-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h4 className="font-medium text-fg">{route.alias}</h4>
+        <span className="text-xs text-faint">
+          {route.task ?? "unresolved"} · {route.engine ?? "unknown engine"}
+        </span>
+      </div>
+      <dl className="mt-2 grid gap-1 text-xs text-fg-3">
+        <div className="flex flex-wrap gap-2">
+          <dt className="text-faint">OpenAI base URL</dt>
+          <dd className="break-all font-mono">{route.openai_base_url}</dd>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <dt className="text-faint">Anthropic base URL</dt>
+          <dd className="break-all font-mono">{route.anthropic_base_url}</dd>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <dt className="text-faint">Model id</dt>
+          <dd className="break-all font-mono">{route.alias}</dd>
+        </div>
+      </dl>
+      <div className="mt-3 grid gap-3">
+        {route.snippets.map((snippet) => {
+          const key = `${route.alias}:${snippet.id}`;
+          return (
+            <div key={snippet.id} className="rounded-md border border-line bg-bg p-3">
+              <div className="flex items-center justify-between gap-2">
+                <h5 className="text-sm font-medium text-fg-2">{snippet.label}</h5>
+                <button
+                  type="button"
+                  onClick={() => onCopy(snippet.text, key)}
+                  className="rounded-md bg-raised px-3 py-1 text-xs text-fg-2 hover:bg-hover"
+                >
+                  {copiedKey === key ? "Copied" : "Copy"}
+                </button>
+              </div>
+              <pre className="mt-2 overflow-x-auto font-mono text-xs text-fg-3">{snippet.text}</pre>
+            </div>
+          );
+        })}
+      </div>
+    </article>
+  );
+}
+
+/// Settings status contract (PB-05/PB-06, MB-06): ports, restart flag and
+/// secret-presence booleans only — the gateway never returns secret values.
+function SettingsStatusPanel() {
+  const statusQuery = useQuery({
+    queryKey: ["settingsStatus"],
+    queryFn: getSettingsStatus,
+    retry: false,
+  });
+  const status = statusQuery.data;
+  return (
+    <section
+      className="mt-8 rounded-lg border border-line bg-surface p-4"
+      aria-label="Settings status"
+    >
+      <h3 className="font-medium">Settings status</h3>
+      <p className="mt-1 text-sm text-mute">
+        Running versus configured port and secret-presence state. Secret values are never returned
+        here — only whether a UI token or API key is configured.
+      </p>
+      {statusQuery.isPending ? (
+        <p className="mt-3 text-sm text-mute">Loading settings status…</p>
+      ) : null}
+      {statusQuery.isError ? (
+        <p className="mt-3 text-sm text-fg-3">
+          Settings status unavailable — is the config file path configured?
+        </p>
+      ) : null}
+      {status !== undefined ? (
+        <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
+          <div className="flex gap-2">
+            <dt className="text-faint">Config path</dt>
+            <dd className="break-all font-mono text-xs text-fg-3">
+              {status.config_path ?? "built-in defaults"}
+            </dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="text-faint">Running port</dt>
+            <dd className="text-fg-2">{status.running_port}</dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="text-faint">Configured port</dt>
+            <dd className="text-fg-2">
+              {status.configured_port === null ? "unknown" : status.configured_port}
+            </dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="text-faint">Restart required</dt>
+            <dd className="text-fg-2">{status.restart_required ? "yes" : "no"}</dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="text-faint">UI token</dt>
+            <dd className="text-fg-2">{status.secrets.ui_token_set ? "set" : "not set"}</dd>
+          </div>
+          <div className="flex gap-2">
+            <dt className="text-faint">API key</dt>
+            <dd className="text-fg-2">{status.secrets.api_key_set ? "set" : "not set"}</dd>
+          </div>
+        </dl>
+      ) : null}
+    </section>
+  );
 }
 
 export function RoutesView() {
@@ -43,6 +174,10 @@ export function RoutesView() {
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080";
+  const connectQuery = useQuery({
+    queryKey: ["connect", origin],
+    queryFn: () => getConnect(origin),
+  });
 
   const createRouteMutation = useMutation({
     mutationFn: createRoute,
@@ -52,6 +187,7 @@ export function RoutesView() {
       setTuneRefInput("");
       setFormError(null);
       await queryClient.invalidateQueries({ queryKey: ["routes"] });
+      await queryClient.invalidateQueries({ queryKey: ["connect"] });
     },
   });
 
@@ -103,12 +239,8 @@ export function RoutesView() {
   }
 
   async function onCopy(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedLabel(label);
-    } catch {
-      setCopiedLabel(null);
-    }
+    const ok = await copyText(text);
+    setCopiedLabel(ok ? label : null);
   }
 
   const mutationError = createRouteMutation.isError
@@ -116,6 +248,8 @@ export function RoutesView() {
     : null;
 
   const routeFormValid = alias.trim().length > 0 && parseRecipeIds(recipeIdsInput).length > 0;
+  const connectRoutes = connectQuery.data?.routes ?? [];
+  const hasConnectRoutes = connectRoutes.length > 0;
 
   return (
     <section aria-label="Routes and API">
@@ -269,26 +403,56 @@ export function RoutesView() {
       </div>
 
       <ApiKeysPanel />
+      <SettingsStatusPanel />
 
-      <div className="mt-8 grid gap-4 lg:grid-cols-2">
-        {snippetCopies(origin).map((snippet) => (
-          <div key={snippet.label} className="rounded-lg border border-line bg-surface p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="font-medium">{snippet.label} snippet</h3>
-              <button
-                type="button"
-                onClick={() => onCopy(snippet.text, snippet.label)}
-                className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
-              >
-                {copiedLabel === snippet.label ? "Copied" : "Copy"}
-              </button>
-            </div>
-            <pre className="mt-3 overflow-x-auto rounded-md bg-bg p-3 font-mono text-xs text-fg-3">
-              {snippet.text}
-            </pre>
+      <section className="mt-8" aria-label="Connect snippets">
+        <h3 className="font-medium">Connect snippets</h3>
+        <p className="mt-1 text-sm text-mute">
+          Copyable OpenAI, Anthropic and curl examples generated per Route from the live catalog.
+          Snippets reference <code className="font-mono text-xs">$STRIXD_API_KEY</code> and never
+          embed a credential.
+        </p>
+        {connectQuery.isPending ? (
+          <p className="mt-3 text-sm text-mute">Loading Connect snippets…</p>
+        ) : null}
+        {connectQuery.isError ? (
+          <p className="mt-3 text-sm text-fg-3">
+            Dynamic snippets unavailable — showing generic endpoint examples.
+          </p>
+        ) : null}
+        {hasConnectRoutes ? (
+          <div className="mt-3 grid gap-4 lg:grid-cols-2">
+            {connectRoutes.map((route) => (
+              <RouteConnectCard
+                key={route.alias}
+                route={route}
+                copiedKey={copiedLabel}
+                onCopy={(text, key) => void onCopy(text, key)}
+              />
+            ))}
           </div>
-        ))}
-      </div>
+        ) : (
+          <div className="mt-3 grid gap-4 lg:grid-cols-2">
+            {fallbackSnippets(origin).map((snippet) => (
+              <div key={snippet.id} className="rounded-lg border border-line bg-surface p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="font-medium">{snippet.label} snippet</h4>
+                  <button
+                    type="button"
+                    onClick={() => void onCopy(snippet.text, snippet.id)}
+                    className="rounded-md bg-raised px-3 py-1.5 text-sm text-fg-2 hover:bg-hover"
+                  >
+                    {copiedLabel === snippet.id ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <pre className="mt-3 overflow-x-auto rounded-md bg-bg p-3 font-mono text-xs text-fg-3">
+                  {snippet.text}
+                </pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </section>
   );
 }

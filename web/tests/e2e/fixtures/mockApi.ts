@@ -24,6 +24,7 @@ import type {
   Recipe,
   RecipeFit,
   Slot,
+  StartupModel,
   TelemetrySnapshot,
   TuneDocument,
   TuneSnapshot,
@@ -1001,6 +1002,98 @@ export async function installMockApi(
     }
     return false;
   };
+  const connectEndpoints = {
+    models: "/v1/models",
+    chat_completions: "/v1/chat/completions",
+    responses: "/v1/responses",
+    messages: "/v1/messages",
+    embeddings: "/v1/embeddings",
+    rerank: "/v1/rerank",
+  };
+  const handleSettingsStatus: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/settings/status" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, {
+        config_path: "/etc/strixd/config.toml",
+        config_readable: true,
+        running_port: 8080,
+        configured_port: 8080,
+        restart_required: false,
+        secrets: { ui_token_set: false, api_key_set: false },
+        auth: { bind_loopback: true, auth_required: false },
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const handleLocalScan: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/models/scan" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, { scan_roots: [], entries: [] });
+      return true;
+    }
+    return false;
+  };
+
+  let startupModels: StartupModel[] = [{ model: SMOKE_ROUTE_ALIAS, primary: true }];
+  const handleStartupModels: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/startup-models" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, { models: startupModels, outcomes: [] });
+      return true;
+    }
+    if (ctx.path === "/api/v1/startup-models" && ctx.method === "PUT") {
+      const rawModels = Array.isArray(ctx.body?.models) ? ctx.body.models : [];
+      startupModels = rawModels
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            typeof entry === "object" && entry !== null && typeof entry.model === "string",
+        )
+        .map((entry, index) => ({
+          model: String(entry.model).trim(),
+          ...(entry.primary === true || index === 0 ? { primary: true } : {}),
+        }));
+      await fulfillJson(ctx.route, { models: startupModels, requires_restart: true });
+      return true;
+    }
+    return false;
+  };
+
+  const handleConnect: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/connect" && ctx.method === "GET") {
+      const base = "http://localhost:4173";
+      const records = routes.map((route) => ({
+        alias: route.alias,
+        assignment_name: route.assignment_name,
+        recipe_id: route.recipe_id ?? null,
+        engine: "llama-cpp",
+        task: "llm",
+        openai_base_url: `${base}/v1`,
+        anthropic_base_url: base,
+        endpoints: connectEndpoints,
+        snippets: [
+          {
+            id: "curl",
+            label: "curl",
+            language: "bash",
+            text: `curl -sS ${base}/v1/chat/completions -d '{"model":"${route.alias}"}'`,
+          },
+          {
+            id: "openai_sdk",
+            label: "OpenAI SDK",
+            language: "python",
+            text: `client.chat.completions.create(model="${route.alias}")`,
+          },
+        ],
+      }));
+      await fulfillJson(ctx.route, {
+        base_url: base,
+        endpoints: connectEndpoints,
+        routes: records,
+      });
+      return true;
+    }
+    return false;
+  };
+
   const handleRecipeFit: MockRouteHandler = async (ctx) => {
     if (
       ctx.seg.length === 5 &&
@@ -1030,6 +1123,10 @@ export async function installMockApi(
   const handlers: MockRouteHandler[] = [
     handleAuthStatus,
     handleMemory,
+    handleStartupModels,
+    handleLocalScan,
+    handleSettingsStatus,
+    handleConnect,
     handleRecipeFit,
     handleTelemetry,
     handleUsage,

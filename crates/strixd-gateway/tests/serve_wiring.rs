@@ -1437,12 +1437,13 @@ impl EngineAdapter for FlakyAdapter {
     }
 }
 
-/// Failed-load sweep (`CodeRabbit` #93 finding 6): the scheduler
-/// evicts A to make room for B, then B's spawn fails — A's
-/// persisted row must still be swept, and the original load
-/// error must propagate unchanged.
+/// Failed-load transactional restore (MB-06, correcting `MBufo`'s
+/// evict-before-load defect): the scheduler evicts A to make room for B,
+/// then B's spawn fails — A is respawned and its persisted row survives,
+/// while the failed B never persists a row and the original error
+/// propagates unchanged.
 #[tokio::test]
-async fn evicted_row_is_swept_even_when_replacement_load_fails() {
+async fn failed_load_restores_evicted_slot_row() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
     let dir = unique_temp_dir("sweep-fail");
     let store = Store::connect(&dir.join("strixd.db"))
@@ -1511,14 +1512,22 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
         failed.is_err(),
         "broken child must fail the load: {failed:?}"
     );
-    // …but A's evicted row was still swept (finding 6).
-    assert_eq!(
-        store
-            .get_slot("model-a")
+    // …but A was transactionally restored, so its persisted row remains.
+    let restored = store
+        .get_slot("model-a")
+        .await
+        .expect("get a after failed b");
+    assert!(
+        restored.is_some(),
+        "evicted victim model-a must be restored and keep its row"
+    );
+    assert!(
+        backend
+            .list_slots()
             .await
-            .expect("get a after failed b"),
-        None,
-        "evicted row must be swept even when the replacement load fails"
+            .iter()
+            .any(|slot| slot.id == "model-a"),
+        "restored victim must be present in the scheduler"
     );
     assert_eq!(
         store.get_slot("model-b").await.expect("get b"),

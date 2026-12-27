@@ -96,6 +96,7 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("idle_ttl_secs"),
     settings_field("stream_idle_timeout_secs"),
     settings_field("stream_total_timeout_secs"),
+    settings_field("startup_models"),
 ];
 
 /// Leaves whose JSON `null` means "remove" (the `Option` fields).
@@ -661,21 +662,31 @@ impl Drop for TempGuard {
 
 fn toml_edit_value(value: &toml::Value) -> toml_edit::Item {
     match value {
-        toml::Value::String(text) => toml_edit::Item::Value(text.clone().into()),
-        toml::Value::Integer(int) => toml_edit::Item::Value((*int).into()),
-        toml::Value::Float(float) => toml_edit::Item::Value(toml_edit::Value::from(*float)),
-        toml::Value::Boolean(flag) => toml_edit::Item::Value((*flag).into()),
-        toml::Value::Datetime(stamp) => toml_edit::Item::Value(toml_edit::Value::from(*stamp)),
-        toml::Value::Array(items) => toml_edit::Item::Value(toml_edit::Value::Array(
-            items
-                .iter()
-                .map(|item| match toml_edit_value(item) {
-                    toml_edit::Item::Value(inner) => inner,
-                    _ => toml_edit::Value::from(""),
-                })
-                .collect(),
-        )),
         toml::Value::Table(_) => toml_edit::Item::None,
+        other => toml_edit::Item::Value(toml_edit_inline_value(other)),
+    }
+}
+
+/// Converts a TOML value to a `toml_edit::Value`, using inline tables
+/// inside arrays (arrays of tables such as `startup_models` serialize
+/// as `[{ model = "…", primary = true }]`, which serde round-trips).
+fn toml_edit_inline_value(value: &toml::Value) -> toml_edit::Value {
+    match value {
+        toml::Value::String(text) => text.clone().into(),
+        toml::Value::Integer(int) => (*int).into(),
+        toml::Value::Float(float) => toml_edit::Value::from(*float),
+        toml::Value::Boolean(flag) => (*flag).into(),
+        toml::Value::Datetime(stamp) => toml_edit::Value::from(*stamp),
+        toml::Value::Array(items) => {
+            toml_edit::Value::Array(items.iter().map(toml_edit_inline_value).collect())
+        }
+        toml::Value::Table(map) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (key, child) in map {
+                table.insert(key, toml_edit_inline_value(child));
+            }
+            toml_edit::Value::InlineTable(table)
+        }
     }
 }
 
@@ -1032,6 +1043,10 @@ mod tests {
             idle_ttl_secs: 900,
             stream_idle_timeout_secs: 240,
             stream_total_timeout_secs: 900,
+            startup_models: vec![crate::StartupModel {
+                model: "fast-chat".to_string(),
+                primary: true,
+            }],
             ..StrixdConfig::default()
         }
     }
@@ -1400,6 +1415,32 @@ mod tests {
         // error and must not touch the original.
         assert!(result.is_err(), "readonly dir write must fail");
         assert_eq!(fs::read_to_string(&path).expect("read"), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_round_trips_startup_models_array_of_tables() {
+        let dir = unique_temp_dir("startup-models");
+        let path = dir.join("config.toml");
+        fs::write(&path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed");
+        let current = StrixdConfig::load_or_default(&path).expect("load");
+        let after = StrixdConfig {
+            startup_models: vec![
+                crate::StartupModel {
+                    model: "primary-model".to_string(),
+                    primary: true,
+                },
+                crate::StartupModel {
+                    model: "extra-model".to_string(),
+                    primary: false,
+                },
+            ],
+            ..current.clone()
+        };
+        let store = ConfigStore::new(&path);
+        store.write_if_unchanged(&current, &after).expect("write");
+        let loaded = StrixdConfig::load_or_default(&path).expect("reload");
+        assert_eq!(loaded.startup_models, after.startup_models);
         let _ = fs::remove_dir_all(&dir);
     }
 

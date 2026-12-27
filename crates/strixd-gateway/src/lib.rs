@@ -92,9 +92,11 @@ use tracing::{info, warn};
 pub mod anthropic;
 pub mod api;
 pub mod authz;
+pub mod connect;
 pub mod origin;
 pub mod request_id;
 pub mod sse_bus;
+pub mod startup;
 mod usage;
 
 pub use anthropic::{
@@ -108,6 +110,7 @@ pub use origin::{
 pub use request_id::{
     MAX_REQUEST_ID_LEN, RequestId, is_valid_request_id, mint_request_id, resolve_request_id,
 };
+pub use startup::{StartupOutcome, StartupOutcomeStatus};
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -4510,6 +4513,10 @@ pub struct GatewayState {
     /// (operator pin changes, route creation and its detached
     /// settlement/rollback).
     lineup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-entry startup auto-load outcomes (PB-09/MB-06), shared with
+    /// the detached boot-restore task and surfaced by
+    /// `GET /api/v1/startup-models`.
+    startup_outcomes: Arc<std::sync::Mutex<Vec<StartupOutcome>>>,
 }
 
 impl GatewayState {
@@ -4606,6 +4613,7 @@ impl GatewayState {
             stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
             stream_total_timeout: Duration::ZERO,
             lineup_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_outcomes: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -4657,6 +4665,43 @@ impl GatewayState {
             stream_idle_timeout: self.stream_idle_timeout,
             stream_total_timeout: self.stream_total_timeout,
             lineup_lock: Arc::clone(&self.lineup_lock),
+            startup_outcomes: Arc::clone(&self.startup_outcomes),
+        }
+    }
+
+    /// Current per-entry startup auto-load outcomes (empty before the
+    /// boot restore task starts).
+    #[must_use]
+    pub fn startup_outcomes(&self) -> Vec<StartupOutcome> {
+        self.startup_outcomes
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Spawns the detached boot restore for the configured
+    /// `startup_models` set: primary first, per-entry failures logged
+    /// and recorded non-fatally. Returns the task handle so tests can
+    /// await it; production boot fires-and-forgets it so listener bind
+    /// is never blocked by heavy model loads.
+    #[must_use]
+    pub fn spawn_startup_models(&self) -> tokio::task::JoinHandle<Vec<StartupOutcome>> {
+        let backend = Arc::clone(&self.backend);
+        let entries = self.config.startup_models.clone();
+        let outcomes = Arc::clone(&self.startup_outcomes);
+        tokio::spawn(async move { startup::load_startup_models(backend, &entries, outcomes).await })
+    }
+
+    /// Spawns the startup restore only when `startup_models` is non-empty;
+    /// `None` for the common empty case (boot leaves no background task).
+    #[must_use]
+    pub fn maybe_spawn_startup_models(
+        &self,
+    ) -> Option<tokio::task::JoinHandle<Vec<StartupOutcome>>> {
+        if self.config.startup_models.is_empty() {
+            None
+        } else {
+            Some(self.spawn_startup_models())
         }
     }
 
