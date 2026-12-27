@@ -191,6 +191,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/v1/rerank",
             "/v2/rerank",
             "/v1/messages",
+            "/v1/messages/count_tokens",
         ],
     },
     RouteRun {
@@ -576,6 +577,10 @@ mod tests {
         );
         assert_eq!(
             classify(&Method::POST, "/v1/messages"),
+            RouteClass::Inference
+        );
+        assert_eq!(
+            classify(&Method::POST, "/v1/messages/count_tokens"),
             RouteClass::Inference
         );
         // MB-05 observability compatibility surfaces: inference

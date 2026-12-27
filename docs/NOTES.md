@@ -6573,6 +6573,63 @@ no load path, no supported claim.
 - S-70 remainder (docs showcase / code-split / Vite 7) stays
   trigger-gated in #86.
 
+## MB-04 — reasoning/sampling contract, API fidelity, loop guard & preflight
+
+- **Reasoning capability contract** (`crates/strixd-core/src/reasoning.rs`,
+  adapted from MBufo `src/core/reasoning.hpp` at `235c2736` under MIT; see
+  `THIRD_PARTY_NOTICES.md`): `ReasoningEffort`, `ThinkingSupport`,
+  `ReasoningCapability`, `ReasoningFamily`, `capability_for_family`
+  (Qwen/Flash-Next, Qwen4, DeepSeek, GPT-OSS, Inkling, Laguna, Llama,
+  Glimmer, Gemma4, LFM3, Hy4-Flash, NemoChonk), and fail-fast
+  `resolve_effective_reasoning` (default fill, explicit-off refusal on
+  always-on families, off-means-lowest-effort, effort collapse, budget
+  clamp/unsupported-budget absence). Dialect parsers cover Chat
+  (`thinking`, `reasoning_effort`, `chat_template_kwargs`,
+  canonical/legacy budgets), Responses (`reasoning.effort`), and Anthropic
+  (`thinking.type`/`budget_tokens`/`display`, `output_config.effort`).
+  `GET /v1/models` now emits additive `reasoning` + models.dev-shaped
+  `reasoning_options` and `sampling_defaults` metadata; unmapped families
+  stay `support: "unknown"` (pass-through).
+- **Sampling presets** (`crates/strixd-core/src/sampling.rs`, adapted from
+  MBufo `text_sampling_defaults.hpp`): presence-aware `SamplingOverrides`
+  (explicit zero wins), thinking-aware Qwen presets and per-family presets,
+  deterministic filter order (penalties → temperature → top-k → top-p →
+  min-p), resolved defaults metadata, and opt-in `STRIXD_SAMPLING_PRESETS=1`
+  injection on `/v1/chat/completions` (default path remains byte-exact
+  pass-through). See `docs/AGENT_CLIENTS.md`.
+- **Anthropic/Responses fidelity** (`crates/strixd-gateway/src/anthropic.rs`,
+  `responses.rs`): translated `/v1/messages` now preserves `thinking`
+  (`enable_thinking`), `budget_tokens` (`reasoning_budget_tokens`),
+  `output_config.effort` (`reasoning_effort`), `top_k`, validated
+  `stop_sequences` (≤64), and maps `stop_sequence` stop reasons; mapped
+  families fail fast with the Anthropic envelope and echo
+  `X-Strixd-Reasoning-Applied`. `/v1/responses` streams are normalized to
+  typed `event:` frames with monotonic `sequence_number` (valid frames stay
+  byte-exact). New `POST /v1/messages/count_tokens` is zero-side-effect
+  (no load/LRU/admission/usage; 501 when unsupported/unloaded) and has a
+  matching `Inference` route-class row.
+- **Repeated-history loop guard** (`crates/strixd-gateway/src/loop_guard.rs`,
+  adapted from MBufo `CollapseConsecutiveRepeatedHistory`): opt-in
+  `STRIXD_LOOP_GUARD=1` wash of consecutive repeated tool-call/result units
+  (period-1 and A-B-A-B cycles, signature ignores ids/argument order/
+  `description`/trailing whitespace; system/developer/image units never
+  collapsed; end-of-history keeps first+last). Default pass-through bytes
+  are never parsed or mutated.
+- **Preflight + error taxonomy** (`crates/strixd-gateway/src/preflight.rs`,
+  `crates/strixd-core/src/validation.rs`): opt-in `STRIXD_PREFLIGHT=1`
+  shared request validator (token-field spelling, stop limits, sampling
+  ranges incl. neutral `mirostat=0`/`typical_p=1`, `response_format`/
+  Responses `text.format` envelope + bounded schema keyword/depth/size
+  checks, reasoning resolution, embeddings/rerank request shapes) and
+  stable `ErrorCode` table (status/Retry-After/Anthropic type). No C++
+  constraint engine copied; engine constrained decoding stays
+  capability-gated. Pooling/rerank scoring helpers live in
+  `crates/strixd-core/src/pooling.rs` (GGUF pooling mapping 1/2/3,
+  shape-safe pooling, L2 norm refusal, sigmoid/yes-no/sequence head NaN on
+  degenerate input, stable descending rank ties); gateway response
+  validation remains a noted follow-up.
+
+
 ## MB-08 — Strix Halo UMA host guard, session accounting, cache contracts & NPU playbook
 
 Sources: MBufo audit findings F-M3-03/04/05/06/08/14 and F-M4-11, pinned
