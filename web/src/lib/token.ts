@@ -12,12 +12,30 @@ function storageValue(storage: Storage): string | null {
   }
 }
 
+function decodeStoredToken(raw: string | null): string | null {
+  if (raw === null) {
+    return null;
+  }
+  if (!raw.startsWith("v1:")) {
+    return raw;
+  }
+  try {
+    return decodeURIComponent(raw.slice(3));
+  } catch {
+    return null;
+  }
+}
+
+function encodeStoredToken(token: string): string {
+  return `v1:${encodeURIComponent(token).replace(/'/g, "%27")}`;
+}
+
 export function storedToken(): string | null {
   const session = typeof sessionStorage === "undefined" ? null : storageValue(sessionStorage);
   if (session !== null) {
-    return session;
+    return decodeStoredToken(session);
   }
-  return typeof localStorage === "undefined" ? null : storageValue(localStorage);
+  return typeof localStorage === "undefined" ? null : decodeStoredToken(storageValue(localStorage));
 }
 
 export function hasStoredToken(): boolean {
@@ -42,12 +60,13 @@ export function saveToken(token: string, options: { sessionOnly?: boolean } = {}
     return false;
   }
   const sessionOnly = options.sessionOnly === true;
+  const stored = encodeStoredToken(trimmed);
   try {
     if (sessionOnly) {
-      sessionStorage.setItem(TOKEN_KEY, trimmed);
+      sessionStorage.setItem(TOKEN_KEY, stored);
       localStorage.removeItem(TOKEN_KEY);
     } else {
-      localStorage.setItem(TOKEN_KEY, trimmed);
+      localStorage.setItem(TOKEN_KEY, stored);
       sessionStorage.removeItem(TOKEN_KEY);
     }
     return true;

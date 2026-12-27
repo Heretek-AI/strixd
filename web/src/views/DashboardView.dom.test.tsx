@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { doctorHeaderWord } from "../App";
+import { authHeaderWord, doctorHeaderWord } from "../App";
 import type { DoctorReport, Slot, SlotTombstone } from "../api";
 import { click, mount, settle } from "../test/mount";
 import { DeadSlotsPanel, DoctorBanner, MemoryBudgetPanel, SlotCard } from "./DashboardView";
@@ -156,6 +156,43 @@ describe("doctorHeaderWord", () => {
         data: reportWith(check("kfd", "pass")),
       }),
     ).toBe("Gateway · checks pass");
+  });
+});
+
+describe("authHeaderWord", () => {
+  test("maps access posture to honest header labels", () => {
+    expect(authHeaderWord(undefined, true)).toBe("Checking…");
+    expect(authHeaderWord(undefined, false)).toBe("Auth unknown");
+    expect(
+      authHeaderWord(
+        { bind_loopback: true, auth_required: false, presented_tier: "loopback" },
+        false,
+      ),
+    ).toBe("Local access");
+    expect(
+      authHeaderWord(
+        { bind_loopback: false, auth_required: true, presented_tier: "ui_token" },
+        false,
+      ),
+    ).toBe("Signed in");
+    expect(
+      authHeaderWord(
+        { bind_loopback: false, auth_required: true, presented_tier: "api_key" },
+        false,
+      ),
+    ).toBe("API key");
+    expect(
+      authHeaderWord(
+        { bind_loopback: false, auth_required: true, presented_tier: "api_key_admin" },
+        false,
+      ),
+    ).toBe("Admin key");
+    expect(
+      authHeaderWord(
+        { bind_loopback: false, auth_required: true, presented_tier: "unauthenticated" },
+        false,
+      ),
+    ).toBe("Sign in");
   });
 });
 

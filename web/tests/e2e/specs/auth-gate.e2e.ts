@@ -37,7 +37,7 @@ test("unauthenticated Tailnet load shows one auth gate, then Dashboard after sig
 
   await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Change token" })).toContainText("Signed in");
-  expect(await page.evaluate(() => localStorage.getItem("strixd-token"))).toBe(VALID_TOKEN);
+  expect(await page.evaluate(() => localStorage.getItem("strixd-token"))).toBe(`v1:${VALID_TOKEN}`);
 });
 
 test("invalid token shows inline error and keeps the gate open without storing it", async ({
@@ -64,7 +64,9 @@ test("session-only sign-in uses sessionStorage and keeps the token out of localS
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
   await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
-  expect(await page.evaluate(() => sessionStorage.getItem("strixd-token"))).toBe(VALID_TOKEN);
+  expect(await page.evaluate(() => sessionStorage.getItem("strixd-token"))).toBe(
+    `v1:${VALID_TOKEN}`,
+  );
   expect(await page.evaluate(() => localStorage.getItem("strixd-token"))).toBeNull();
 });
 

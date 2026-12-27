@@ -29,14 +29,19 @@ beforeEach(() => {
 describe("token storage (PB-01)", () => {
   test("default save uses localStorage; sessionOnly uses sessionStorage", () => {
     expect(saveToken("persisted-token")).toBe(true);
-    expect(localStorage.getItem("strixd-token")).toBe("persisted-token");
+    expect(localStorage.getItem("strixd-token")).toBe("v1:persisted-token");
     expect(sessionStorage.getItem("strixd-token")).toBeNull();
+    expect(storedToken()).toBe("persisted-token");
 
     expect(saveToken("session-token", { sessionOnly: true })).toBe(true);
-    expect(sessionStorage.getItem("strixd-token")).toBe("session-token");
+    expect(sessionStorage.getItem("strixd-token")).toBe("v1:session-token");
     expect(localStorage.getItem("strixd-token")).toBeNull();
     expect(storedToken()).toBe("session-token");
     expect(hasStoredToken()).toBe(true);
+
+    expect(saveToken("legacy?token&x=1")).toBe(true);
+    expect(localStorage.getItem("strixd-token")).toBe("v1:legacy%3Ftoken%26x%3D1");
+    expect(storedToken()).toBe("legacy?token&x=1");
   });
 
   test("clearToken clears both storages and invalid tokens are rejected", () => {

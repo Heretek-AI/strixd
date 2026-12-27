@@ -12,9 +12,9 @@ function restoreToken(variant: GateVariant, previousToken: string | null): void 
   }
 }
 
-function verifyError(caught: unknown): string {
-  if (caught instanceof Error) {
-    return `Could not verify the token: ${caught.message}`;
+function verifyError(error_: unknown): string {
+  if (error_ instanceof Error) {
+    return `Could not verify the token: ${error_.message}`;
   }
   return "Could not verify the token with the gateway.";
 }
@@ -30,9 +30,9 @@ async function verifyStoredToken(
       return { ok: false, error: "Token rejected by the gateway. Check the token and try again." };
     }
     return { ok: true };
-  } catch (caught) {
+  } catch (error_) {
     restoreToken(variant, previousToken);
-    return { ok: false, error: verifyError(caught) };
+    return { ok: false, error: verifyError(error_) };
   }
 }
 
@@ -57,14 +57,14 @@ export function AuthGate({
   onAuthenticated,
   onClose,
   onCleared,
-}: {
+}: Readonly<{
   status: AuthStatus | undefined;
   expired?: boolean;
   variant?: GateVariant;
   onAuthenticated: () => void;
   onClose?: () => void;
   onCleared?: () => void;
-}) {
+}>) {
   const [tokenInput, setTokenInput] = useState("");
   const [remember, setRemember] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -184,18 +184,14 @@ export function AuthGate({
 
   if (variant === "modal") {
     return (
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-bg/80 p-4 backdrop-blur-xs"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="auth-gate-title"
-      >
-        <form
-          onSubmit={onSubmit}
-          className="slate w-full max-w-md rounded-sm border border-line bg-surface p-5"
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/80 p-4 backdrop-blur-xs">
+        <dialog
+          open
+          aria-labelledby="auth-gate-title"
+          className="slate m-0 w-full max-w-md rounded-sm border border-line bg-surface p-5 text-fg"
         >
-          {fields}
-        </form>
+          <form onSubmit={onSubmit}>{fields}</form>
+        </dialog>
       </div>
     );
   }
