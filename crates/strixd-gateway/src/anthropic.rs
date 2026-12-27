@@ -127,8 +127,10 @@ fn anthropic_meta(raw: &Bytes) -> Result<(String, bool, Value), Response> {
 }
 
 /// Handles `POST /v1/messages` inside the same auth scope as `/v1/*`.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_messages(
     State(state): State<GatewayState>,
+    actor: Option<axum::extract::Extension<crate::authz::ActorInfo>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -151,34 +153,50 @@ pub(crate) async fn handle_messages(
         Ok(target) => target,
         Err(error) => return anthropic_backend_unavailable(&error),
     };
-    // S-30: per-Slot admission (mirrors the OpenAI handler);
-    // shed pre-engine on timeout with 503 + `Retry-After`.
-    // Eviction protection is marked BEFORE the FIFO wait so the
-    // Slot cannot be evicted mid-wait (released on shed return).
-    let admission_shed = |slot_id: &str| {
-        let mut shed = anthropic_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            &format!("slot {slot_id} admission timeout: max_inflight exhausted; retry shortly"),
-        );
-        shed.headers_mut().insert(
-            axum::http::header::RETRY_AFTER,
-            axum::http::HeaderValue::from_static("1"),
-        );
-        shed
-    };
-    // Request-scoped eviction protection (released when the
-    // response body completes/errors/cancels — see SlotGuard).
+    // MB-05 liveness gate (same sticky device_lost / wedged
+    // semantics as the OpenAI proxy, Anthropic envelopes).
+    if state.liveness.is_device_lost(&target.slot_id) {
+        return crate::device_lost_response(&target.slot_id, true);
+    }
+    if state.liveness.is_wedged(&target.slot_id) {
+        return crate::slot_unresponsive_response(&target.slot_id, true);
+    }
+    // S-30/MB-05: per-Slot fair bounded admission (mirrors the
+    // OpenAI handler); eviction protection is marked BEFORE the
+    // wait so the Slot cannot be evicted mid-wait.
     let mut guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
-    let Some(admission_permit) = state.acquire_admission(&target).await else {
-        return admission_shed(&target.slot_id);
+    let client =
+        crate::admission_client(actor.as_ref().map(|axum::extract::Extension(actor)| actor));
+    let deadline = state.request_deadline(&headers, dispatch_started);
+    let admitted_at = std::time::Instant::now();
+    let admission_permit = match state.acquire_admission(&target, &client, deadline).await {
+        crate::AdmissionOutcome::Granted(permit) => permit,
+        crate::AdmissionOutcome::Rejected(reason) => {
+            return crate::admission_rejection_response(reason, &target.slot_id, true);
+        }
     };
     if !guard.marked {
         guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
         if !guard.marked {
-            return admission_shed(&target.slot_id);
+            return crate::admission_rejection_response(
+                crate::AdmissionRejection::AdmissionTimeout,
+                &target.slot_id,
+                true,
+            );
         }
     }
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return crate::admission_rejection_response(
+            crate::AdmissionRejection::DeadlineExceeded,
+            &target.slot_id,
+            true,
+        );
+    }
+    let admission_ms = dispatch_started
+        .elapsed()
+        .saturating_sub(admitted_at.elapsed())
+        .as_secs_f64()
+        * 1000.0;
     // Attribution resolved BEFORE the upstream await (review):
     // a lineup remap mid-flight must not re-attribute this row.
     let usage_ctx = crate::usage::UsageContext::resolve(
@@ -200,6 +218,7 @@ pub(crate) async fn handle_messages(
         std::sync::Arc::clone(&state.backend),
         model.clone(),
         dispatch_started,
+        std::sync::Arc::clone(&state.metrics),
     );
     recorder.usage = Some(crate::UsageCapture {
         state: state.clone(),
@@ -218,12 +237,18 @@ pub(crate) async fn handle_messages(
         saw_item: false,
         original_cell: std::sync::Arc::clone(&original_cell),
     });
+    let progress = state.liveness.begin(&target.slot_id);
     let mut response = if strixd_runtime::supports_native_anthropic(target.engine) {
         proxy_native(&state, &target, body, stream, &headers).await
     } else {
         proxy_translated(&state, &target, &headers, &parsed, stream, &original_cell).await
     };
-    crate::attach_guard_to_response(&mut response, guard, admission_permit, recorder);
+    let upstream_ms = admitted_at.elapsed().as_secs_f64() * 1000.0;
+    crate::observability::set_server_timing(
+        &mut response,
+        &[("admission", admission_ms), ("upstream", upstream_ms)],
+    );
+    crate::attach_guard_to_response(&mut response, guard, admission_permit, progress, recorder);
     response
 }
 
@@ -237,11 +262,51 @@ async fn proxy_native(
     stream: bool,
     headers: &HeaderMap,
 ) -> Response {
-    let response =
-        match crate::send_upstream_bytes(state, target, "/v1/messages", body, headers).await {
-            Ok(response) => response,
-            Err(error) => return anthropic_backend_unavailable(&error),
-        };
+    let response = if stream && !state.stream_headers_timeout.is_zero() {
+        let (mut result_tx, mut result_rx) = tokio::sync::oneshot::channel();
+        let send_state = state.clone();
+        let send_target = target.clone();
+        let send_body = body.clone();
+        let send_headers = headers.clone();
+        tokio::spawn(async move {
+            let send = crate::send_upstream_bytes(
+                &send_state,
+                &send_target,
+                "/v1/messages",
+                send_body,
+                &send_headers,
+            );
+            tokio::pin!(send);
+            tokio::select! {
+                result = &mut send => {
+                    let _ = result_tx.send(result);
+                }
+                () = result_tx.closed() => {}
+            }
+        });
+        match tokio::time::timeout(state.stream_headers_timeout, &mut result_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(GatewayError::Backend(
+                "upstream send task cancelled".to_string(),
+            )),
+            Err(_elapsed) => {
+                let stream = crate::stream::deferred_sse_stream(
+                    result_rx,
+                    crate::stream::DeferredErrorStyle::Anthropic,
+                    Some(std::sync::Arc::clone(&state.metrics)),
+                );
+                let stream =
+                    crate::wrap_response_stream(stream, state, &target.slot_id, true, true);
+                return crate::sse_response(StatusCode::OK, stream);
+            }
+        }
+    } else {
+        crate::send_upstream_bytes(state, target, "/v1/messages", body, headers).await
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return anthropic_backend_unavailable(&error),
+    };
     let status = response.status();
     let content_type = upstream_content_type(&response, stream);
     if stream || !status.is_success() {
