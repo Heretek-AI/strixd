@@ -1,0 +1,28 @@
+{
+  "schema": "strixd.bench-report/1",
+  "tables": {
+    "single-stream": {
+      "description": "Single-stream prefill and decode measurements for one loaded route (per context depth).",
+      "row_header": "Context tokens",
+      "row_labels": ["2048", "8192", "32768", "131072"],
+      "columns": [
+        {
+          "key": "prefill_tok_s",
+          "header": "Prefill tok/s",
+          "format": "number",
+          "digits": 1,
+          "align": "---:",
+          "better": "higher"
+        },
+        {
+          "key": "decode_tok_s",
+          "header": "Decode tok/s",
+          "format": "number",
+          "digits": 1,
+          "align": "---:",
+          "better": "higher"
+        }
+      ]
+    }
+  }
+}
