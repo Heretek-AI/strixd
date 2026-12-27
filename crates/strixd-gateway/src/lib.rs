@@ -92,8 +92,11 @@ use tracing::{info, warn};
 pub mod anthropic;
 pub mod api;
 pub mod authz;
+pub mod loop_guard;
 pub mod origin;
+pub mod preflight;
 pub mod request_id;
+pub mod responses;
 pub mod sse_bus;
 mod usage;
 
@@ -193,6 +196,20 @@ impl From<RuntimeError> for GatewayError {
     }
 }
 
+/// Environment switch enabling optional per-model sampling preset
+/// injection on `/v1/chat/completions` (default off; pass-through
+/// request bytes remain byte-exact).
+pub const SAMPLING_PRESETS_ENV: &str = "STRIXD_SAMPLING_PRESETS";
+
+fn sampling_presets_enabled_from_env() -> bool {
+    std::env::var(SAMPLING_PRESETS_ENV).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
 /// Sanitized `Retry-After` seconds for a crash-loop refusal: the
 /// scheduler always reports `> 0`, but the gateway never emits `0`
 /// while a refusal is in force (S-03).
@@ -228,6 +245,17 @@ pub trait SlotBackend: Send + Sync {
 
     /// Records use of the `Slot` behind `alias` (LRU touch).
     fn touch(&self, alias: &str) -> BackendFuture<()>;
+
+    /// Returns the already-loaded, dispatch-ready `Slot` target for
+    /// `alias` WITHOUT loading, LRU-touching, admitting, or recording
+    /// usage (zero-side-effect read used by
+    /// `/v1/messages/count_tokens`). Default `Ok(None)`.
+    fn loaded_target(
+        &self,
+        _alias: &str,
+    ) -> BackendFuture<Result<Option<UpstreamTarget>, GatewayError>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Marks `alias`'s Slot in-use (eviction-protected) for one
     /// in-flight request. Default: no-op `true` (mock backends).
@@ -580,6 +608,10 @@ enum BackendCommand {
     Ensure {
         alias: String,
         reply: tokio::sync::oneshot::Sender<Result<UpstreamTarget, GatewayError>>,
+    },
+    LoadedTarget {
+        alias: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<UpstreamTarget>, GatewayError>>,
     },
     Touch {
         model: String,
@@ -2722,6 +2754,9 @@ impl SchedulerWorker {
             BackendCommand::Ensure { alias, reply } => {
                 self.begin_ensure(&alias, reply).await;
             }
+            BackendCommand::LoadedTarget { alias, reply } => {
+                let _ = reply.send(self.loaded_target_for(&alias));
+            }
             BackendCommand::Touch { model } => self.touch_model(&model),
             BackendCommand::AddAssignment { assignment } => self.apply_assignment(assignment),
             BackendCommand::SetQuarantinedAssignments { entries, reply } => {
@@ -2874,6 +2909,45 @@ impl SchedulerWorker {
         self.routes
             .get(model)
             .map(|route| route.assignment_name.clone())
+    }
+
+    /// Zero-side-effect read for `/v1/messages/count_tokens`:
+    /// resolves an already-loaded dispatch-ready Slot without
+    /// loading, touching LRU, admitting, or allocating a port.
+    fn loaded_target_for(&mut self, model: &str) -> Result<Option<UpstreamTarget>, GatewayError> {
+        if let Some(error) = self.quarantined_error(model) {
+            return Err(error);
+        }
+        let Some(assignment_name) = self.resolve_assignment_name(model) else {
+            return Ok(None);
+        };
+        if let Some(error) = self.quarantined_error(&assignment_name) {
+            return Err(error);
+        }
+        let Some(assignment) = self.assignments.get(&assignment_name).cloned() else {
+            return Ok(None);
+        };
+        let slot_id = slot_id_for_assignment(&assignment_name);
+        let Some(port) = self.ports.get(&slot_id).copied() else {
+            return Ok(None);
+        };
+        let Some(slot) = self
+            .scheduler
+            .list_slots()
+            .into_iter()
+            .find(|slot| slot.id == slot_id)
+        else {
+            return Ok(None);
+        };
+        if !SlotScheduler::is_ready_for_dispatch(&slot) {
+            return Ok(None);
+        }
+        Ok(Some(UpstreamTarget {
+            base_url: format!("http://127.0.0.1:{port}"),
+            engine: slot.engine,
+            slot_id,
+            max_inflight: assignment.max_inflight,
+        }))
     }
 
     /// `logs_for` blocks briefly on the starter-thread control channel
@@ -3775,6 +3849,29 @@ impl SlotBackend for SchedulerBackend {
         })
     }
 
+    fn loaded_target(
+        &self,
+        alias: &str,
+    ) -> BackendFuture<Result<Option<UpstreamTarget>, GatewayError>> {
+        let sender = self.sender.clone();
+        let alias = alias.to_string();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::LoadedTarget { alias, reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
     fn touch(&self, alias: &str) -> BackendFuture<()> {
         // The worker resolves the model name (assignment-first,
         // then alias) to the assignment-derived slot id (S-25).
@@ -4505,6 +4602,13 @@ pub struct GatewayState {
     /// first chunk, and optional total stream lifetime.
     stream_idle_timeout: Duration,
     stream_total_timeout: Duration,
+    /// Opt-in strict preflight validation (`STRIXD_PREFLIGHT`).
+    preflight_enabled: bool,
+    /// Opt-in repeated-history loop guard (`STRIXD_LOOP_GUARD`).
+    loop_guard_enabled: bool,
+    /// Opt-in per-model sampling preset injection
+    /// (`STRIXD_SAMPLING_PRESETS`); default off preserves raw bytes.
+    sampling_presets_enabled: bool,
     /// Shared lineup-mutation boundary (S-59): serializes lineup
     /// converge/export with every other writer of assignments/routes
     /// (operator pin changes, route creation and its detached
@@ -4605,6 +4709,9 @@ impl GatewayState {
             event_bus,
             stream_idle_timeout: strixd_core::budget::HEALTH_TIMEOUT,
             stream_total_timeout: Duration::ZERO,
+            preflight_enabled: preflight::preflight_enabled_from_env(),
+            loop_guard_enabled: loop_guard::loop_guard_enabled_from_env(),
+            sampling_presets_enabled: sampling_presets_enabled_from_env(),
             lineup_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -4656,6 +4763,9 @@ impl GatewayState {
             event_bus: Arc::clone(&self.event_bus),
             stream_idle_timeout: self.stream_idle_timeout,
             stream_total_timeout: self.stream_total_timeout,
+            preflight_enabled: self.preflight_enabled,
+            loop_guard_enabled: self.loop_guard_enabled,
+            sampling_presets_enabled: self.sampling_presets_enabled,
             lineup_lock: Arc::clone(&self.lineup_lock),
         }
     }
@@ -4691,6 +4801,74 @@ impl GatewayState {
     pub fn with_stream_total_timeout(mut self, timeout: Duration) -> Self {
         self.stream_total_timeout = timeout;
         self
+    }
+
+    /// Enables opt-in strict preflight validation (tests/builder).
+    #[must_use]
+    pub fn with_preflight_enabled(mut self, enabled: bool) -> Self {
+        self.preflight_enabled = enabled;
+        self
+    }
+
+    /// Enables the opt-in repeated-history loop guard.
+    #[must_use]
+    pub fn with_loop_guard_enabled(mut self, enabled: bool) -> Self {
+        self.loop_guard_enabled = enabled;
+        self
+    }
+
+    /// Enables opt-in sampling preset injection (mutates request JSON
+    /// only when enabled; default pass-through stays byte-exact).
+    #[must_use]
+    pub fn with_sampling_presets_enabled(mut self, enabled: bool) -> Self {
+        self.sampling_presets_enabled = enabled;
+        self
+    }
+
+    pub(crate) const fn preflight_enabled(&self) -> bool {
+        self.preflight_enabled
+    }
+
+    pub(crate) const fn loop_guard_enabled(&self) -> bool {
+        self.loop_guard_enabled
+    }
+
+    pub(crate) const fn sampling_presets_enabled(&self) -> bool {
+        self.sampling_presets_enabled
+    }
+
+    /// Ordered candidate identifiers for one model/assignment/alias
+    /// (model, assignment, recipe id, recipe name) used for
+    /// conservative reasoning/sampling capability inference.
+    async fn model_identifiers(&self, model: &str) -> Vec<String> {
+        if strixd_core::reasoning::infer_family(model)
+            != strixd_core::reasoning::ReasoningFamily::Unknown
+        {
+            return vec![model.to_string()];
+        }
+        let assignments = self.backend.list_assignments().await.unwrap_or_default();
+        let recipes = self.backend.recipes().await;
+        let mut identifiers = collect_model_identifiers(model, &assignments, &recipes);
+        for route in self.routes_snapshot() {
+            if route.alias == model || route.assignment_name == model {
+                for identifier in
+                    collect_model_identifiers(&route.assignment_name, &assignments, &recipes)
+                {
+                    if !identifiers.contains(&identifier) {
+                        identifiers.push(identifier);
+                    }
+                }
+            }
+        }
+        identifiers
+    }
+
+    pub(crate) async fn reasoning_capability_for_model(
+        &self,
+        model: &str,
+    ) -> strixd_core::reasoning::ReasoningCapability {
+        let identifiers = self.model_identifiers(model).await;
+        strixd_core::reasoning::capability_for_identifiers(identifiers.iter().map(String::as_str))
     }
 
     /// Acquire an admission permit for `target`'s Slot (S-30):
@@ -4870,6 +5048,34 @@ struct ModelEntry {
     object: &'static str,
     created: u64,
     owned_by: &'static str,
+    /// `ReasoningCapability` JSON shape (`unknown` for unmapped families).
+    reasoning: Value,
+    /// models.dev-shaped `reasoning_options` array.
+    reasoning_options: Value,
+    /// Resolved sampling preset defaults metadata (metadata-only; the
+    /// gateway does not inject these unless explicitly opted in).
+    sampling_defaults: Value,
+}
+
+fn collect_model_identifiers(
+    model: &str,
+    assignments: &[Assignment],
+    recipes: &[Recipe],
+) -> Vec<String> {
+    let mut identifiers = vec![model.to_string()];
+    if let Some(assignment) = assignments
+        .iter()
+        .find(|assignment| assignment.name == model)
+    {
+        identifiers.push(assignment.recipe_id.clone());
+        if let Some(recipe) = recipes
+            .iter()
+            .find(|recipe| recipe.id == assignment.recipe_id)
+        {
+            identifiers.push(recipe.name.clone());
+        }
+    }
+    identifiers
 }
 
 async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
@@ -4885,6 +5091,8 @@ async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
         .await
         .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
         .unwrap_or_default();
+    let assignments = state.backend.list_assignments().await.unwrap_or_default();
+    let recipes = state.backend.recipes().await;
     let mut seen: Vec<String> = Vec::new();
     let mut data: Vec<ModelEntry> = Vec::new();
     for route in state.routes_snapshot() {
@@ -4895,22 +5103,43 @@ async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
             continue;
         }
         seen.push(route.assignment_name.clone());
+        let identifiers = collect_model_identifiers(&route.assignment_name, &assignments, &recipes);
+        let capability = strixd_core::reasoning::capability_for_identifiers(
+            identifiers.iter().map(String::as_str),
+        );
+        let sampling_defaults = strixd_core::sampling::resolved_sampling_metadata_for_identifiers(
+            identifiers.iter().map(String::as_str),
+            None,
+        );
         data.push(ModelEntry {
             id: route.assignment_name.clone(),
             object: "model",
             created: 0,
             owned_by: "strixd",
+            reasoning: capability.to_json(),
+            reasoning_options: capability.options_json(),
+            sampling_defaults,
         });
     }
     Json(json!({ "object": "list", "data": data }))
 }
 
 fn openai_error(status: StatusCode, message: &str, kind: &str, code: &str) -> Response {
+    openai_error_with_param(status, message, kind, code, None)
+}
+
+fn openai_error_with_param(
+    status: StatusCode,
+    message: &str,
+    kind: &str,
+    code: &str,
+    param: Option<&str>,
+) -> Response {
     let body = json!({
         "error": {
             "message": message,
             "type": kind,
-            "param": Value::Null,
+            "param": param,
             "code": code,
         }
     });
@@ -5045,7 +5274,7 @@ fn invalid_request_body(error: &dyn std::fmt::Display) -> Response {
 /// request bytes: the body must fit `MAX_PROXY_BODY_BYTES` and is
 /// read through `serde_json::Deserializer` (default recursion limit,
 /// trailing-data check), mirroring `serde_json::from_slice` semantics.
-fn completion_meta(raw: &axum::body::Bytes) -> Result<(String, bool), Response> {
+fn parse_proxy_body(raw: &axum::body::Bytes) -> Result<(String, bool, Value), Response> {
     if raw.len() > MAX_PROXY_BODY_BYTES {
         return Err(invalid_request_body(&"request body exceeds 32 MiB limit"));
     }
@@ -5076,7 +5305,24 @@ fn completion_meta(raw: &axum::body::Bytes) -> Result<(String, bool), Response> 
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok((model.to_string(), stream))
+    Ok((model.to_string(), stream, value))
+}
+
+fn preflight_failure_response(failure: &preflight::PreflightFailure) -> Response {
+    let kind = match failure.code.status() {
+        StatusCode::BAD_REQUEST
+        | StatusCode::NOT_FOUND
+        | StatusCode::CONFLICT
+        | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
+        _ => "server_error",
+    };
+    openai_error_with_param(
+        failure.code.status(),
+        &failure.message,
+        kind,
+        failure.code.as_str(),
+        failure.param,
+    )
 }
 
 fn validate_upstream_base(base_url: &str) -> Result<reqwest::Url, GatewayError> {
@@ -5278,6 +5524,7 @@ pub(crate) fn attach_guard_to_response(
     *response = Response::from_parts(parts, Body::from_stream(stream));
 }
 
+#[allow(clippy::too_many_lines)]
 async fn proxy_with_model(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -5285,7 +5532,7 @@ async fn proxy_with_model(
     path: &str,
 ) -> Response {
     let dispatch_started = Instant::now();
-    let (model, stream) = match completion_meta(&body) {
+    let (model, stream, parsed_body) = match parse_proxy_body(&body) {
         Ok(meta) => meta,
         Err(response) => return response,
     };
@@ -5295,6 +5542,88 @@ async fn proxy_with_model(
         // per inference request, ADR-0006).
         log_route_decision(&model, None, None, "unresolved: unknown model");
         return model_not_found(&model);
+    }
+    let identifiers = state.model_identifiers(&model).await;
+    let capability =
+        strixd_core::reasoning::capability_for_identifiers(identifiers.iter().map(String::as_str));
+    let mut forwarded_body = body.clone();
+    let mut reasoning_applied: Option<strixd_core::reasoning::ReasoningApplied> = None;
+    if state.preflight_enabled() {
+        let result = match path {
+            "/v1/chat/completions" => preflight::validate_chat_request(&parsed_body, &capability),
+            "/v1/responses" => preflight::validate_responses_request(&parsed_body, &capability),
+            "/v1/embeddings" => preflight::validate_embeddings_request(&parsed_body).map(|()| None),
+            "/v1/rerank" | "/v2/rerank" => {
+                preflight::validate_rerank_request(&parsed_body).map(|()| None)
+            }
+            _ => Ok(None),
+        };
+        match result {
+            Ok(applied) => reasoning_applied = applied,
+            Err(failure) => return preflight_failure_response(&failure),
+        }
+    } else if matches!(path, "/v1/chat/completions" | "/v1/responses")
+        && preflight::mapped_capability(&capability)
+    {
+        // Capability-gated fail-fast for mapped model families; the
+        // request bytes still pass through unchanged (no mutation).
+        let parsed_reasoning = if path == "/v1/chat/completions" {
+            strixd_core::reasoning::parse_chat_reasoning(&parsed_body)
+        } else {
+            strixd_core::reasoning::parse_responses_reasoning(&parsed_body)
+        };
+        match parsed_reasoning
+            .map_err(|error| error.to_string())
+            .and_then(|mut options| {
+                strixd_core::reasoning::resolve_effective_reasoning(
+                    &capability,
+                    &mut options,
+                    &strixd_core::reasoning::ReasoningOptions::default(),
+                )
+                .map_err(|error| error.to_string())
+            }) {
+            Ok(applied) => reasoning_applied = Some(applied),
+            Err(message) => {
+                return openai_error_with_param(
+                    StatusCode::BAD_REQUEST,
+                    &message,
+                    "invalid_request_error",
+                    preflight::ErrorCode::InvalidReasoning.as_str(),
+                    None,
+                );
+            }
+        }
+    }
+    if path == "/v1/chat/completions"
+        && (state.loop_guard_enabled() || state.sampling_presets_enabled())
+    {
+        let mut mutated = parsed_body.clone();
+        let mut changed = false;
+        if state.loop_guard_enabled() {
+            let report = loop_guard::wash_chat_body(&mut mutated);
+            changed |= report.changed;
+        }
+        if state.sampling_presets_enabled() {
+            let preset = strixd_core::sampling::preset_for_identifiers(
+                identifiers.iter().map(String::as_str),
+            );
+            if preset != strixd_core::sampling::TextModelPreset::Unspecified {
+                let thinking = strixd_core::reasoning::parse_chat_reasoning(&parsed_body)
+                    .ok()
+                    .and_then(|options| options.enabled);
+                let (configured, overrides) = preflight::extract_request_sampling(&parsed_body);
+                let resolved = strixd_core::sampling::resolve_text_sampling(
+                    preset,
+                    thinking,
+                    &configured,
+                    &overrides,
+                );
+                changed |= strixd_core::sampling::inject_resolved_sampling(&mut mutated, &resolved);
+            }
+        }
+        if changed && let Ok(bytes) = serde_json::to_vec(&mutated) {
+            forwarded_body = axum::body::Bytes::from(bytes);
+        }
     }
     let target = match state.backend.ensure_loaded(&model).await {
         Ok(target) => target,
@@ -5344,11 +5673,11 @@ async fn proxy_with_model(
         saw_item: false,
         original_cell: Arc::new(std::sync::Mutex::new(usage::ExtractedUsage::default())),
     });
-    proxy_to_upstream_guarded(
+    let mut response = proxy_to_upstream_guarded(
         state,
         &target,
         path,
-        body,
+        forwarded_body,
         stream,
         headers,
         DispatchGuards {
@@ -5357,7 +5686,11 @@ async fn proxy_with_model(
             outcome: recorder,
         },
     )
-    .await
+    .await;
+    if let Some(applied) = reasoning_applied {
+        preflight::attach_reasoning_header(&mut response, &applied);
+    }
+    response
 }
 
 /// Proxy variant that holds `guard` inside the streaming body: the
@@ -5824,12 +6157,17 @@ async fn proxy_to_upstream(
         let byte_stream: futures_util::stream::BoxStream<
             Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
         > = if stream {
-            Box::pin(stall_guarded_stream(
+            let guarded = Box::pin(stall_guarded_stream(
                 byte_stream,
                 state.stream_idle_timeout,
                 state.stream_total_timeout,
                 &target.slot_id,
-            ))
+            ));
+            if path == "/v1/responses" {
+                Box::pin(responses::normalize_responses_stream(guarded))
+            } else {
+                guarded
+            }
         } else {
             Box::pin(byte_stream)
         };
@@ -5939,6 +6277,10 @@ fn origin_forbidden(path: &str) -> Response {
     )
 }
 
+fn is_anthropic_envelope_path(path: &str) -> bool {
+    path == "/v1/messages" || path == "/v1/messages/count_tokens"
+}
+
 async fn require_auth(
     State(state): State<GatewayState>,
     mut request: Request<Body>,
@@ -6036,7 +6378,7 @@ async fn require_auth(
             _ => matches!(tier, PresentedTier::ApiKeyAdmin | PresentedTier::UiToken),
         };
         if !admitted {
-            if request.uri().path() == "/v1/messages" {
+            if is_anthropic_envelope_path(request.uri().path()) {
                 return anthropic::anthropic_error(
                     StatusCode::FORBIDDEN,
                     "authentication_error",
@@ -6059,7 +6401,7 @@ async fn require_auth(
     }
     // `/v1/messages` clients get the `Anthropic` error envelope
     // even for auth rejections; `/v1/*` `OpenAI` routes keep theirs.
-    if request.uri().path() == "/v1/messages" {
+    if is_anthropic_envelope_path(request.uri().path()) {
         return anthropic::anthropic_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -6094,6 +6436,10 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .route("/v1/rerank", post(proxy_rerank))
         .route("/v2/rerank", post(proxy_rerank_v2))
         .route("/v1/messages", post(anthropic::handle_messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::handle_count_tokens),
+        )
         // Explicit request-body ceiling for proxy endpoints (axum's
         // implicit default is 2 MiB; long-context and multimodal
         // payloads need the stated 32 MiB ceiling).

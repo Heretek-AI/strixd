@@ -9,7 +9,11 @@ use thiserror::Error;
 pub mod budget;
 pub mod config_store;
 pub mod lineup;
+pub mod pooling;
+pub mod reasoning;
 pub mod redaction;
+pub mod sampling;
+pub mod validation;
 
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
 

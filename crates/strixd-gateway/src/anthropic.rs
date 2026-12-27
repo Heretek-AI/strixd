@@ -35,6 +35,9 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 
+use strixd_core::reasoning::{ReasoningApplied, ReasoningCapability, ThinkingSupport};
+
+use crate::preflight::{PreflightFailure, attach_reasoning_header, validate_messages_controls};
 use crate::{GatewayError, GatewayState, UpstreamTarget};
 
 /// Builds an `Anthropic`-enveloped error response.
@@ -98,6 +101,14 @@ fn anthropic_backend_unavailable(error: &GatewayError) -> Response {
     )
 }
 
+fn anthropic_failure(failure: &PreflightFailure) -> Response {
+    anthropic_error(
+        failure.code.status(),
+        failure.code.anthropic_type(),
+        &failure.message,
+    )
+}
+
 /// Extracts `model`/`stream` (and the parsed body, reused by the
 /// translator) without reserializing for the native path.
 fn anthropic_meta(raw: &Bytes) -> Result<(String, bool, Value), Response> {
@@ -147,6 +158,11 @@ pub(crate) async fn handle_messages(
             &format!("model {model:?} not found"),
         );
     }
+    let capability = state.reasoning_capability_for_model(&model).await;
+    let reasoning_applied = match validate_messages_controls(&parsed, &capability, false) {
+        Ok(applied) => applied,
+        Err(failure) => return anthropic_failure(&failure),
+    };
     let target = match state.backend.ensure_loaded(&model).await {
         Ok(target) => target,
         Err(error) => return anthropic_backend_unavailable(&error),
@@ -221,10 +237,99 @@ pub(crate) async fn handle_messages(
     let mut response = if strixd_runtime::supports_native_anthropic(target.engine) {
         proxy_native(&state, &target, body, stream, &headers).await
     } else {
-        proxy_translated(&state, &target, &headers, &parsed, stream, &original_cell).await
+        proxy_translated(
+            &state,
+            &target,
+            &headers,
+            &parsed,
+            stream,
+            &original_cell,
+            (&capability, &reasoning_applied),
+        )
+        .await
     };
     crate::attach_guard_to_response(&mut response, guard, admission_permit, recorder);
     response
+}
+
+fn count_tokens_unsupported(model: &str) -> Response {
+    anthropic_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "api_error",
+        &format!(
+            "token counting is not supported for model {model:?} on this route; no engine load was attempted"
+        ),
+    )
+}
+
+/// Handles `POST /v1/messages/count_tokens`.
+///
+/// Zero side effects: validates the request, resolves reasoning against
+/// the model capability, and only forwards to an already-loaded native
+/// Anthropic Slot (`SlotBackend::loaded_target`) — never loads a model,
+/// touches LRU, admits a request, or records a usage row. Unsupported
+/// or unloaded targets answer `501` with the Anthropic error envelope.
+pub(crate) async fn handle_count_tokens(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (model, _stream, parsed) = match anthropic_meta(&body) {
+        Ok(meta) => meta,
+        Err(response) => return response,
+    };
+    if state.find_route(&model).is_none() {
+        crate::log_route_decision(&model, None, None, "unresolved: unknown model");
+        return anthropic_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            &format!("model {model:?} not found"),
+        );
+    }
+    let capability = state.reasoning_capability_for_model(&model).await;
+    if let Err(failure) = validate_messages_controls(&parsed, &capability, true) {
+        return anthropic_failure(&failure);
+    }
+    let target = match state.backend.loaded_target(&model).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return count_tokens_unsupported(&model),
+        Err(error) => return anthropic_backend_unavailable(&error),
+    };
+    if !strixd_runtime::supports_native_anthropic(target.engine) {
+        return count_tokens_unsupported(&model);
+    }
+    let response = match crate::send_upstream_bytes(
+        &state,
+        &target,
+        "/v1/messages/count_tokens",
+        body,
+        &headers,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return anthropic_backend_unavailable(&error),
+    };
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    match response.bytes().await {
+        Ok(bytes) => {
+            let mut builder = Response::builder().status(status);
+            if let Some(map) = builder.headers_mut() {
+                map.insert(header::CONTENT_TYPE, content_type);
+            }
+            builder.body(Body::from(bytes)).unwrap_or_else(|_| {
+                anthropic_backend_unavailable(&GatewayError::InvalidConfig(
+                    "invalid upstream response".to_string(),
+                ))
+            })
+        }
+        Err(error) => anthropic_backend_unavailable(&GatewayError::Upstream(error)),
+    }
 }
 
 /// Native `Anthropic` passthrough with `Anthropic`-shaped transport
@@ -325,8 +430,14 @@ async fn proxy_translated(
     request: &Value,
     stream: bool,
     original_cell: &std::sync::Arc<std::sync::Mutex<crate::usage::ExtractedUsage>>,
+    reasoning: (&ReasoningCapability, &ReasoningApplied),
 ) -> Response {
-    let translated = anthropic_request_to_openai(request);
+    let (capability, reasoning) = reasoning;
+    let mut translated = anthropic_request_to_openai(request);
+    apply_resolved_reasoning_to_request(request, &mut translated, capability, reasoning);
+    if state.loop_guard_enabled() {
+        let _ = crate::loop_guard::wash_chat_body(&mut translated);
+    }
     let raw = Bytes::from(serde_json::to_vec(&translated).unwrap_or_default());
     let response =
         match crate::send_upstream_bytes(state, target, "/v1/chat/completions", raw, headers).await
@@ -375,13 +486,15 @@ async fn proxy_translated(
                 HeaderValue::from_static("text/event-stream"),
             )
             .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        return builder
+        let mut response = builder
             .body(Body::from_stream(translated_stream))
             .unwrap_or_else(|_| {
                 anthropic_backend_unavailable(&GatewayError::InvalidConfig(
                     "invalid upstream response".to_string(),
                 ))
             });
+        attach_reasoning_header(&mut response, reasoning);
+        return response;
     }
     match response.bytes().await {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -401,11 +514,13 @@ async fn proxy_translated(
                     );
                 }
                 let out = serde_json::to_vec(&anthropic).unwrap_or_default();
-                builder.body(Body::from(out)).unwrap_or_else(|_| {
+                let mut response = builder.body(Body::from(out)).unwrap_or_else(|_| {
                     anthropic_backend_unavailable(&GatewayError::InvalidConfig(
                         "invalid upstream response".to_string(),
                     ))
-                })
+                });
+                attach_reasoning_header(&mut response, reasoning);
+                response
             }
             Err(error) => anthropic_error(
                 StatusCode::BAD_GATEWAY,
@@ -708,6 +823,7 @@ pub fn anthropic_request_to_openai(request: &Value) -> Value {
     out["messages"] = json!(translate_messages(request));
     copy_scalar_fields(request, &mut out);
     copy_stream_fields(request, &mut out);
+    copy_thinking_fields(request, &mut out);
     out
 }
 
@@ -746,7 +862,7 @@ fn append_turn(messages: &mut Vec<Value>, turn: &Value) {
 }
 
 fn copy_scalar_fields(request: &Value, out: &mut Value) {
-    for key in ["max_tokens", "temperature", "top_p"] {
+    for key in ["max_tokens", "temperature", "top_p", "top_k"] {
         if let Some(value) = request.get(key)
             && !value.is_null()
         {
@@ -757,6 +873,93 @@ fn copy_scalar_fields(request: &Value, out: &mut Value) {
         && !stops.is_null()
     {
         out["stop"] = stops.clone();
+    }
+}
+
+fn chat_template_kwargs_mut(out: &mut Value) -> &mut serde_json::Map<String, Value> {
+    if !out
+        .get("chat_template_kwargs")
+        .is_some_and(Value::is_object)
+    {
+        out["chat_template_kwargs"] = json!({});
+    }
+    out["chat_template_kwargs"]
+        .as_object_mut()
+        .expect("chat_template_kwargs is an object")
+}
+
+/// Preserves Anthropic `thinking`/`output_config` controls in the
+/// translated Chat Completions request instead of dropping them.
+fn copy_thinking_fields(request: &Value, out: &mut Value) {
+    if let Some(thinking) = request.get("thinking").and_then(Value::as_object) {
+        match thinking.get("type").and_then(Value::as_str) {
+            Some("enabled") => {
+                chat_template_kwargs_mut(out).insert("enable_thinking".to_string(), json!(true));
+            }
+            Some("disabled") => {
+                chat_template_kwargs_mut(out).insert("enable_thinking".to_string(), json!(false));
+            }
+            // `adaptive` leaves the engine default in charge.
+            _ => {}
+        }
+        if thinking.get("type").and_then(Value::as_str) == Some("enabled")
+            && let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_u64)
+        {
+            out["reasoning_budget_tokens"] = json!(budget);
+        }
+    }
+    if let Some(effort) = request
+        .get("output_config")
+        .and_then(|value| value.get("effort"))
+        .and_then(Value::as_str)
+    {
+        out["reasoning_effort"] = json!(effort);
+    }
+}
+
+/// Overlays the resolved effective reasoning values onto the translated
+/// upstream request for mapped model families. Unknown families keep
+/// the direct wire translation unchanged.
+fn apply_resolved_reasoning_to_request(
+    request: &Value,
+    out: &mut Value,
+    capability: &ReasoningCapability,
+    applied: &ReasoningApplied,
+) {
+    if capability.support == ThinkingSupport::Unknown {
+        return;
+    }
+    let thinking_kind = request
+        .get("thinking")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str);
+    let has_explicit_toggle = matches!(thinking_kind, Some("enabled" | "disabled"));
+    let has_effort = request
+        .get("output_config")
+        .and_then(|value| value.get("effort"))
+        .is_some_and(|value| !value.is_null());
+    if has_explicit_toggle {
+        chat_template_kwargs_mut(out).insert("enable_thinking".to_string(), json!(applied.enabled));
+    }
+    if !applied.enabled {
+        if let Some(object) = out.as_object_mut() {
+            object.remove("reasoning_effort");
+            object.remove("reasoning_budget_tokens");
+        }
+        return;
+    }
+    if has_effort || has_explicit_toggle {
+        out["reasoning_effort"] = json!(applied.effort.as_str());
+    }
+    if let Some(budget) = applied.budget_tokens {
+        out["reasoning_budget_tokens"] = json!(budget);
+    } else if request
+        .get("thinking")
+        .and_then(|value| value.get("budget_tokens"))
+        .is_some()
+        && let Some(object) = out.as_object_mut()
+    {
+        object.remove("reasoning_budget_tokens");
     }
 }
 
@@ -885,8 +1088,10 @@ fn append_block_turn(messages: &mut Vec<Value>, role: &str, blocks: &[Value]) {
 
 fn map_stop_reason(finish_reason: Option<&str>) -> &'static str {
     match finish_reason {
-        Some("tool_calls") => "tool_use",
+        Some("tool_calls" | "function_call") => "tool_use",
         Some("length") => "max_tokens",
+        Some("stop_sequence") => "stop_sequence",
+        Some("content_filter") => "refusal",
         _ => "end_turn",
     }
 }
@@ -970,13 +1175,25 @@ pub fn openai_response_to_anthropic(response: &Value) -> Value {
         }
     }
     let usage = response.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
+    let stop_sequence = choice
+        .get("stop_sequence")
+        .and_then(Value::as_str)
+        .or_else(|| response.get("stop_sequence").and_then(Value::as_str));
+    let stop_reason =
+        if stop_sequence.is_some() && matches!(finish_reason, Some("stop" | "stop_sequence")) {
+            "stop_sequence"
+        } else {
+            map_stop_reason(finish_reason)
+        };
     json!({
         "id": response.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or("msg_unknown"),
         "type": "message",
         "role": "assistant",
         "model": response.get("model").and_then(Value::as_str).unwrap_or("unknown"),
         "content": content,
-        "stop_reason": map_stop_reason(choice.get("finish_reason").and_then(Value::as_str)),
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_sequence,
         "usage": {
             "input_tokens": usage_tokens(&usage, "prompt_tokens"),
             "output_tokens": usage_tokens(&usage, "completion_tokens"),
@@ -1032,6 +1249,7 @@ pub struct AnthropicStreamTranslator {
     model: String,
     phase: Phase,
     stop_reason: Option<String>,
+    stop_sequence: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
     /// Whether the upstream actually reported each count (W2-04
@@ -1061,6 +1279,7 @@ impl AnthropicStreamTranslator {
             model: "unknown".to_string(),
             phase: Phase::Initial,
             stop_reason: None,
+            stop_sequence: None,
             input_tokens: 0,
             output_tokens: 0,
             saw_prompt_tokens: false,
@@ -1371,7 +1590,17 @@ impl AnthropicStreamTranslator {
 
     fn push_finish_reason(&mut self, choice: &Value, events: &mut Vec<String>) {
         if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            self.stop_reason = Some(map_stop_reason(Some(finish_reason)).to_string());
+            if let Some(stop_sequence) = choice.get("stop_sequence").and_then(Value::as_str) {
+                self.stop_sequence = Some(stop_sequence.to_string());
+            }
+            let stop_reason = if self.stop_sequence.is_some()
+                && matches!(finish_reason, "stop" | "stop_sequence")
+            {
+                "stop_sequence"
+            } else {
+                map_stop_reason(Some(finish_reason))
+            };
+            self.stop_reason = Some(stop_reason.to_string());
             self.close_open_block(events);
             // message_delta is DEFERRED to finish(): a usage-only
             // trailing chunk (choices:[]) may still follow and must
@@ -1523,7 +1752,10 @@ impl AnthropicStreamTranslator {
                 "message_delta",
                 &json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason},
+                    "delta": {
+                        "stop_reason": stop_reason,
+                        "stop_sequence": self.stop_sequence,
+                    },
                     "usage": {
                         "input_tokens": self.input_tokens,
                         "output_tokens": self.output_tokens,
@@ -1962,5 +2194,90 @@ mod tests {
         let out = anthropic_request_to_openai(&request);
         assert_eq!(out["tool_choice"], "auto");
         assert_eq!(out["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn request_thinking_and_effort_are_preserved_in_translation() {
+        let request: Value = serde_json::from_str(
+            r#"{"model":"m","max_tokens":64,"top_k":20,"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("request json");
+        let out = anthropic_request_to_openai(&request);
+        assert_eq!(out["top_k"], 20);
+        assert_eq!(out["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(out["reasoning_budget_tokens"], 1024);
+        assert_eq!(out["reasoning_effort"], "high");
+
+        let disabled: Value = serde_json::from_str(
+            r#"{"model":"m","max_tokens":8,"thinking":{"type":"disabled"},"messages":[]}"#,
+        )
+        .expect("disabled json");
+        let out = anthropic_request_to_openai(&disabled);
+        assert_eq!(out["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn resolved_reasoning_maps_qwen_max_to_xhigh_and_clamps_budget() {
+        let mut capability = strixd_core::reasoning::capability_for_family(
+            strixd_core::reasoning::ReasoningFamily::Qwen,
+        );
+        capability.max_budget_tokens = Some(512);
+        let request: Value = serde_json::from_str(
+            r#"{"model":"qwen","max_tokens":8,"thinking":{"type":"enabled","budget_tokens":4096},"output_config":{"effort":"max"},"messages":[]}"#,
+        )
+        .expect("request json");
+        let mut options =
+            strixd_core::reasoning::parse_anthropic_reasoning(&request).expect("parse reasoning");
+        let applied = strixd_core::reasoning::resolve_effective_reasoning(
+            &capability,
+            &mut options,
+            &strixd_core::reasoning::ReasoningOptions::default(),
+        )
+        .expect("resolve");
+        let mut out = anthropic_request_to_openai(&request);
+        apply_resolved_reasoning_to_request(&request, &mut out, &capability, &applied);
+        assert_eq!(out["reasoning_effort"], "xhigh");
+        assert_eq!(out["reasoning_budget_tokens"], 512);
+        assert_eq!(out["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(applied.effort_mapped);
+        assert!(applied.budget_clamped);
+    }
+
+    #[test]
+    fn adaptive_thinking_leaves_enable_toggle_unspecified() {
+        let request: Value = serde_json::from_str(
+            r#"{"model":"m","max_tokens":8,"thinking":{"type":"adaptive"},"messages":[]}"#,
+        )
+        .expect("request json");
+        let out = anthropic_request_to_openai(&request);
+        assert!(
+            out.get("chat_template_kwargs").is_none(),
+            "adaptive must not force enable_thinking: {out}"
+        );
+        let capability = strixd_core::reasoning::capability_for_family(
+            strixd_core::reasoning::ReasoningFamily::Qwen,
+        );
+        let mut options =
+            strixd_core::reasoning::parse_anthropic_reasoning(&request).expect("parse");
+        let applied = strixd_core::reasoning::resolve_effective_reasoning(
+            &capability,
+            &mut options,
+            &strixd_core::reasoning::ReasoningOptions::default(),
+        )
+        .expect("resolve");
+        let mut out = anthropic_request_to_openai(&request);
+        apply_resolved_reasoning_to_request(&request, &mut out, &capability, &applied);
+        assert!(out.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn response_stop_sequence_maps_to_anthropic_stop_reason() {
+        let response: Value = serde_json::from_str(
+            r#"{"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop","stop_sequence":"END"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        )
+        .expect("response json");
+        let out = openai_response_to_anthropic(&response);
+        assert_eq!(out["stop_reason"], "stop_sequence");
+        assert_eq!(out["stop_sequence"], "END");
     }
 }

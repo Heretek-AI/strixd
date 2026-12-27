@@ -173,3 +173,5 @@ cd web && bun install && bun test && bun run build
 ```
 
 See [GLOSSARY.md](./GLOSSARY.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, and milestone-by-milestone implementation guide.
+
+Client configuration guidance: [docs/AGENT_CLIENTS.md](./docs/AGENT_CLIENTS.md).

@@ -191,6 +191,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/v1/rerank",
             "/v2/rerank",
             "/v1/messages",
+            "/v1/messages/count_tokens",
         ],
     },
     RouteRun {
