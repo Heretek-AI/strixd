@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .client import LiveClient, extract_cached_tokens, extract_draft_counts
-from .report import atomic_write_json
+from .report import atomic_write_json, atomic_write_text
 
 FAIRNESS_SCHEMA = "strixd.bench-probe.fairness.v1"
 
@@ -520,12 +520,10 @@ def run_pp_ladder(
             )
         if settle > 0:
             time.sleep(settle)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = out_path.with_name(f".{out_path.name}.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
-    os.replace(temporary, out_path)
+    atomic_write_text(
+        out_path,
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+    )
     return rows, ok
 
 
@@ -609,12 +607,10 @@ def run_decode_probe(
             )
         if settle > 0:
             time.sleep(settle)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = out_path.with_name(f".{out_path.name}.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
-    os.replace(temporary, out_path)
+    atomic_write_text(
+        out_path,
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+    )
     return rows, ok
 
 

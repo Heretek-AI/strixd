@@ -26,7 +26,6 @@ import math
 import os
 import statistics
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.error
@@ -35,6 +34,10 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+from .client import validate_base_url
+from .report import atomic_write_json
+from .safe_paths import resolve_existing_path
 
 
 BENCHMARK_SCHEMA = "strixd.serving-benchmark.v1"
@@ -196,7 +199,8 @@ def load_prompt_suite(
     categories: set[str] | None = None,
     excluded_categories: set[str] | None = None,
 ) -> list[PromptCase]:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    resolved = resolve_existing_path(path)
+    document = json.loads(resolved.read_text(encoding="utf-8"))
     prompts = document.get("prompts") if isinstance(document, dict) else None
     if not isinstance(prompts, list) or not prompts:
         raise ValueError("suite must contain a non-empty prompts array")
@@ -822,7 +826,8 @@ def reference_hashes_from_report(report: dict[str, Any]) -> dict[str, str]:
 
 
 def load_reference_report(path: Path) -> dict[str, Any]:
-    report = json.loads(path.read_text(encoding="utf-8"))
+    resolved = resolve_existing_path(path)
+    report = json.loads(resolved.read_text(encoding="utf-8"))
     workload = report.get("workload", {}) if isinstance(report, dict) else {}
     return {
         "source": "report",
@@ -1393,6 +1398,7 @@ def run_corpus_benchmark(
 
 
 def discover_model(base_url: str, timeout_seconds: float) -> str:
+    base_url = validate_base_url(base_url)
     request = urllib.request.Request(
         base_url.rstrip("/") + "/v1/models",
         headers={**_authorization_headers(), "Accept": "application/json"},
@@ -1456,7 +1462,7 @@ def load_fingerprint(path: Path | None) -> dict[str, Any]:
             "no --fingerprint file supplied (strixd has no diagnose --fingerprint command)"
         )
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(resolve_existing_path(path).read_text(encoding="utf-8"))
     except OSError as exc:
         # OSError messages embed the supplied local path; keep the
         # privacy-safe report free of filesystem paths.
@@ -1497,21 +1503,7 @@ def source_identity(root: Path) -> tuple[str, bool]:
 
 
 def atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(value, output, indent=2, sort_keys=True)
-            output.write("\n")
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+    atomic_write_json(path, value)
 
 
 def _median(summary: dict[str, float | None]) -> str:
@@ -1859,7 +1851,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--prompt-repeat is not used with --suite")
     prompt = args.prompt or DEFAULT_PROMPT
     if args.prompt_file is not None:
-        prompt = args.prompt_file.read_text(encoding="utf-8")
+        prompt = resolve_existing_path(args.prompt_file).read_text(encoding="utf-8")
     prompt = "\n\n".join(prompt for _ in range(prompt_repeat))
 
     if args.token_env:
@@ -1868,12 +1860,13 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"--token-env {args.token_env!r} is not set or empty")
         os.environ["OPENAI_API_KEY"] = token
     root = Path(__file__).resolve().parents[2]
-    model = args.model or discover_model(args.base_url, args.timeout)
+    base_url = validate_base_url(args.base_url)
+    model = args.model or discover_model(base_url, args.timeout)
     fingerprint = load_fingerprint(args.fingerprint)
     revision, dirty = source_identity(root)
     if args.suite is None:
         report = run_benchmark(
-            base_url=args.base_url,
+            base_url=base_url,
             model=model,
             prompt=prompt,
             workload_id=args.workload_id,
@@ -1892,9 +1885,10 @@ def main(argv: list[str] | None = None) -> int:
             notes=args.note,
         )
     else:
-        suite_bytes = args.suite.read_bytes()
+        suite_path = resolve_existing_path(args.suite)
+        suite_bytes = suite_path.read_bytes()
         cases = load_prompt_suite(
-            args.suite,
+            suite_path,
             quick=args.quick,
             limit=args.limit,
             selected=set(args.case) if args.case else None,
@@ -1907,7 +1901,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.reference_report is not None:
             reference = load_reference_report(args.reference_report)
         report = run_corpus_benchmark(
-            base_url=args.base_url,
+            base_url=base_url,
             model=model,
             cases=cases,
             workload_id=args.workload_id,
@@ -1939,7 +1933,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.benchmark_out is not None:
         atomic_json(args.benchmark_out, records)
     if args.post_benchmark:
-        api_url = (args.api_url or args.base_url).rstrip("/")
+        api_url = validate_base_url(args.api_url or args.base_url).rstrip("/")
         token = os.environ.get("OPENAI_API_KEY", "")
         for body in records:
             request = urllib.request.Request(

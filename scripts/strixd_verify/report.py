@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from . import safe_paths
+
 
 def utc_now_rfc3339() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -42,21 +44,32 @@ def build_wrapper(
     return document
 
 
-def atomic_write_json(path: Path | str, value: Any) -> None:
-    """Write JSON atomically (same-directory temp file + os.replace)."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+def atomic_write_text(path: Path | str, text: str) -> None:
+    """Write UTF-8 text atomically through a scanned parent directory."""
+    parent, leaf = safe_paths.output_target(path)
     descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+        prefix=".strixd-verify-", suffix=".tmp", dir=parent
     )
+    created_placeholder = False
+    target: Path | None = None
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(value, output, indent=2, sort_keys=True)
-            output.write("\n")
+            output.write(text)
+        target, created_placeholder = safe_paths.create_placeholder(parent, leaf)
         os.replace(temporary, target)
     except BaseException:
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
+        if created_placeholder and target is not None:
+            try:
+                os.unlink(target)
+            except FileNotFoundError:
+                pass
         raise
+
+
+def atomic_write_json(path: Path | str, value: Any) -> None:
+    """Write JSON atomically (same-directory temp file + os.replace)."""
+    atomic_write_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")

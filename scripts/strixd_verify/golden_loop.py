@@ -31,6 +31,7 @@ from .cli_common import resolve_token
 from .client import LiveClient, ServerError
 from .live_gate import ALL_SUITES, GateReport, run_live_gate
 from .report import atomic_write_json, build_wrapper
+from .safe_paths import ensure_directory, resolve_existing_path
 
 GOLDEN_LOOP_SCHEMA = "strixd.golden-loop.v1"
 FORBIDDEN_PORTS = {8080, 8741, 8742}
@@ -50,7 +51,8 @@ class Target:
 
 
 def load_manifest(path: Path) -> list[Target]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    manifest_path = resolve_existing_path(path)
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
     rows = data.get("targets") if isinstance(data, dict) else data
     if not isinstance(rows, list) or not rows:
         raise ValueError("manifest must contain a non-empty targets list")
@@ -257,7 +259,7 @@ def run_golden_loop(
         validate_loopback_url(url)
 
     if not dry_run:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = ensure_directory(out_dir)
     summaries: list[dict[str, Any]] = []
     any_fail = False
     for target in targets:

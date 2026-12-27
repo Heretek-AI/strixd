@@ -11,6 +11,7 @@ from .cli_common import parse_suites, resolve_token
 from .client import LiveClient, ServerError
 from .conformance import ALL_SUITES, report_to_dict, run_conformance
 from .report import atomic_write_json
+from .safe_paths import resolve_existing_path
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,8 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     baseline_doc = None
     if args.baseline is not None:
         try:
-            baseline_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            baseline = resolve_existing_path(args.baseline)
+            baseline_doc = json.loads(baseline.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             print(f"error: cannot read baseline {args.baseline}: {exc}", file=sys.stderr)
             return 2
 
