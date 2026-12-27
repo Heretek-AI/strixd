@@ -229,7 +229,6 @@ pub struct MockBackend {
     slots: Arc<Mutex<Vec<Slot>>>,
     logs: Vec<String>,
     recipes: Vec<Recipe>,
-    assignments: Vec<Assignment>,
     /// Optional effective-tune fixture returned by `effective_tune` (S-27).
     effective_tune: Option<EffectiveTune>,
     /// Assignments passed to `validate_assignment` (S-26 route
@@ -281,7 +280,6 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
-            assignments: Vec::new(),
             effective_tune: None,
             validated_assignments: Arc::new(Mutex::new(Vec::new())),
             validate_error: None,
@@ -309,7 +307,6 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
-            assignments: Vec::new(),
             effective_tune: None,
             validated_assignments: Arc::new(Mutex::new(Vec::new())),
             validate_error: None,
@@ -332,7 +329,6 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
-            assignments: Vec::new(),
             effective_tune: None,
             validated_assignments: Arc::new(Mutex::new(Vec::new())),
             validate_error: None,
@@ -358,7 +354,6 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
-            assignments: Vec::new(),
             effective_tune: None,
             validated_assignments: Arc::new(Mutex::new(Vec::new())),
             validate_error: None,
@@ -381,7 +376,6 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
-            assignments: Vec::new(),
             effective_tune: None,
             validated_assignments: Arc::new(Mutex::new(Vec::new())),
             validate_error: None,
@@ -407,7 +401,6 @@ impl MockBackend {
             slots: Arc::new(Mutex::new(Vec::new())),
             logs: Vec::new(),
             recipes: Vec::new(),
-            assignments: Vec::new(),
             effective_tune: None,
             validated_assignments: Arc::new(Mutex::new(Vec::new())),
             validate_error: None,
@@ -466,13 +459,6 @@ impl MockBackend {
     #[must_use]
     pub fn with_recipes(mut self, recipes: Vec<Recipe>) -> Self {
         self.recipes = recipes;
-        self
-    }
-
-    /// Sets the `Assignment`s returned by `list_assignments`.
-    #[must_use]
-    pub fn with_assignments(mut self, assignments: Vec<Assignment>) -> Self {
-        self.assignments = assignments;
         self
     }
 

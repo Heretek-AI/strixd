@@ -44,6 +44,7 @@ fn recipe(id: &str, task: RecipeTask) -> Recipe {
             estimated_ram_gib: 1.0,
             min_host_ram_gib: 32,
             context_assumption: None,
+            kv_mib_per_1k_tokens: None,
             source: FootprintSource::default(),
             measured_on: None,
         },

@@ -3017,7 +3017,7 @@ async fn connect_info(
 async fn settings_status(State(state): State<GatewayState>) -> Response {
     let running_bind = state.bind;
     let running_port = running_bind.port();
-    let boot_config = state.config.clone();
+    let boot_config = state.config_snapshot();
     let (disk_config, config_readable) = match &state.config_path {
         Some(path) => match ConfigStore::new(path).load() {
             Ok(config) => (Some(config), true),
@@ -3106,7 +3106,8 @@ async fn list_startup_models(State(state): State<GatewayState>) -> Response {
         .config_path
         .as_ref()
         .and_then(|path| ConfigStore::new(path).load().ok());
-    let source = disk_config.as_ref().unwrap_or(&state.config);
+    let boot_config = state.config_snapshot();
+    let source = disk_config.as_ref().unwrap_or(&boot_config);
     let models = crate::startup::ordered_startup_models(&source.startup_models);
     Json(json!({
         "models": models,
@@ -3135,7 +3136,7 @@ async fn update_startup_models(
         || "startup_models".to_string(),
         |path| path.display().to_string(),
     );
-    let before = serde_json::to_value(&state.config.startup_models).ok();
+    let before = serde_json::to_value(state.config_snapshot().startup_models).ok();
     audited(
         state.clone(),
         AuditCtx(actor, request_id),

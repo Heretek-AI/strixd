@@ -4792,7 +4792,7 @@ impl GatewayState {
     #[must_use]
     pub fn spawn_startup_models(&self) -> tokio::task::JoinHandle<Vec<StartupOutcome>> {
         let backend = Arc::clone(&self.backend);
-        let entries = self.config.startup_models.clone();
+        let entries = self.config_snapshot().startup_models;
         let outcomes = Arc::clone(&self.startup_outcomes);
         tokio::spawn(async move { startup::load_startup_models(backend, &entries, outcomes).await })
     }
@@ -4803,7 +4803,7 @@ impl GatewayState {
     pub fn maybe_spawn_startup_models(
         &self,
     ) -> Option<tokio::task::JoinHandle<Vec<StartupOutcome>>> {
-        if self.config.startup_models.is_empty() {
+        if self.config_snapshot().startup_models.is_empty() {
             None
         } else {
             Some(self.spawn_startup_models())
