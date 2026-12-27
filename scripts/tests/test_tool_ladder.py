@@ -163,6 +163,32 @@ class CheckTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_out_path_cannot_escape_cwd(self):
+        with tempfile.TemporaryDirectory() as outer:
+            root = Path(outer)
+            cwd = root / "work"
+            cwd.mkdir()
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--model",
+                    "test-route",
+                    "--lengths",
+                    "0",
+                    "--dry-run",
+                    "--out",
+                    "../escape.json",
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("escapes current directory", result.stderr)
+            self.assertFalse((root / "escape.json").exists())
+
     def test_dry_run_and_http_mock(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "report.json"

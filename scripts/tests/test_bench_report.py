@@ -81,12 +81,13 @@ class BenchReportTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_script(self, *args):
+    def run_script(self, *args, cwd=None):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
             capture_output=True,
             text=True,
             check=False,
+            cwd=cwd,
         )
 
     def render(self, *extra):
@@ -173,6 +174,26 @@ class BenchReportTests(unittest.TestCase):
         result = self.render()
         self.assertEqual(result.returncode, 1)
         self.assertIn("unbalanced", result.stderr)
+
+    def test_check_fails_when_table_marker_is_missing(self):
+        self.doc_path.write_text("# Benchmarks\n\nNo table markers here.\n", encoding="utf-8")
+        result = self.render("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing marker", result.stdout)
+
+    def test_relative_paths_cannot_escape_cwd(self):
+        with tempfile.TemporaryDirectory() as outer:
+            root = Path(outer)
+            cwd = root / "work"
+            cwd.mkdir()
+            (root / "outside.json").write_text(
+                json.dumps(MANIFEST), encoding="utf-8"
+            )
+            result = self.run_script(
+                "render", "--manifest", "../outside.json", cwd=cwd
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("escapes current directory", result.stderr)
 
     def test_tables_cli_and_real_repo_check(self):
         listing = self.run_script(

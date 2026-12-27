@@ -7,6 +7,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,22 @@ class IsaMixTests(unittest.TestCase):
         self.assertEqual(labels["barrier"], 1)
         self.assertEqual(labels["branch"], 1)
         self.assertIn("v_fma_f32", {row["opcode"] for row in summary["top_opcodes"]})
+
+    def test_listing_path_cannot_escape_cwd(self):
+        with tempfile.TemporaryDirectory() as outer:
+            root = Path(outer)
+            cwd = root / "work"
+            cwd.mkdir()
+            (root / "outside.s").write_text("", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "../outside.s"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("escapes current directory", result.stderr)
 
     def test_cli_listing_filter_and_json(self):
         listing = subprocess.run(

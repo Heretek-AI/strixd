@@ -42,6 +42,21 @@ class FixtureError(ValueError):
     """Raised for malformed fixture JSON."""
 
 
+def resolve_fixture_path(raw: str | Path) -> Path:
+    """Resolve a fixture path and keep relative arguments inside the cwd."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / candidate).resolve()
+        if not resolved.is_relative_to(cwd):
+            raise FixtureError(f"fixture path escapes current directory: {raw!r}")
+    else:
+        resolved = candidate.resolve()
+    if not resolved.is_file():
+        raise FixtureError(f"fixture not found: {raw!r}")
+    return resolved
+
+
 def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -163,10 +178,11 @@ def main(argv: list[str] | None = None) -> int:
             today = dt.date.fromisoformat(args.today)
         else:
             today = dt.datetime.now(dt.timezone.utc).date()
+        fixture_path = resolve_fixture_path(args.fixture)
         try:
-            data = json.loads(args.fixture.read_text(encoding="utf-8"))
+            data = json.loads(fixture_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as error:
-            raise FixtureError(f"{args.fixture}: invalid JSON: {error}") from error
+            raise FixtureError(f"{fixture_path}: invalid JSON: {error}") from error
         errors, summary = validate_fixture(data, today)
     except (FixtureError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

@@ -75,6 +75,31 @@ class GoldenParityTests(unittest.TestCase):
         errors, _summary = golden_parity.validate_fixture(broken, self.today)
         self.assertTrue(any("schema must be" in error for error in errors), errors)
 
+    def test_fixture_path_cannot_escape_cwd(self):
+        with tempfile.TemporaryDirectory() as outer:
+            root = Path(outer)
+            cwd = root / "work"
+            cwd.mkdir()
+            (root / "fixture.json").write_text(
+                EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "validate",
+                    "../fixture.json",
+                    "--today",
+                    TODAY,
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("escapes current directory", result.stderr)
+
     def test_cli_summary_and_json(self):
         ok = subprocess.run(
             [

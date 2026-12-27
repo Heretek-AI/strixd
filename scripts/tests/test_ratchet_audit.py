@@ -192,6 +192,39 @@ class RatchetAuditTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("expected schema", result.stderr)
 
+    def test_policy_path_cannot_escape_cwd(self):
+        with tempfile.TemporaryDirectory() as outer:
+            root = Path(outer)
+            cwd = root / "work"
+            cwd.mkdir()
+            (root / "policy.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "strixd.ratchet-policy.v1",
+                        "rules": {"strixd_env_names": {"cap": 0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--root",
+                    str(cwd),
+                    "--policy",
+                    "../policy.json",
+                    "--today",
+                    TODAY,
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("escapes current directory", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

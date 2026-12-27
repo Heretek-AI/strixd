@@ -89,6 +89,19 @@ class ReportError(ValueError):
     """Raised for manifest/artifact/doc validation failures."""
 
 
+def _resolve_cli_path(raw: str | Path, what: str) -> Path:
+    """Resolve a CLI path and keep relative arguments inside the cwd."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / candidate).resolve()
+        if not resolved.is_relative_to(cwd):
+            raise ReportError(f"{what}: path escapes current directory: {raw!r}")
+    else:
+        resolved = candidate.resolve()
+    return resolved
+
+
 def _require_mapping(value: Any, what: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ReportError(f"{what}: expected JSON object")
@@ -102,6 +115,7 @@ def _require_string(value: Any, what: str) -> str:
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
+    path = _resolve_cli_path(path, "manifest")
     if not path.is_file():
         raise ReportError(f"manifest not found: {path}")
     try:
@@ -221,6 +235,7 @@ def _is_finite_number(value: Any) -> bool:
 def load_artifact(
     path: Path, table_id: str, spec: dict[str, Any]
 ) -> dict[str, Any] | None:
+    path = _resolve_cli_path(path, "artifact")
     if not path.exists():
         return None
     try:
@@ -517,9 +532,13 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest_path = args.manifest or DEFAULT_MANIFEST
     try:
+        manifest_path = _resolve_cli_path(manifest_path, "manifest")
         manifest = load_manifest(manifest_path)
         tables = manifest["tables"]
-        artifacts_dir = args.artifacts_dir or (manifest_path.parent / ARTIFACTS_REL)
+        artifacts_dir = _resolve_cli_path(
+            args.artifacts_dir or (manifest_path.parent / ARTIFACTS_REL),
+            "artifacts directory",
+        )
         if args.command == "tables":
             listing = {}
             for table_id, spec in tables.items():
@@ -537,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{table_id:28} {row['rows']:>3} rows  {state}")
             return 0
 
-        doc_path = args.doc or DEFAULT_DOC
+        doc_path = _resolve_cli_path(args.doc or DEFAULT_DOC, "document")
         if not doc_path.is_file():
             raise ReportError(f"document not found: {doc_path}")
         document = doc_path.read_text(encoding="utf-8")
@@ -551,6 +570,12 @@ def main(argv: list[str] | None = None) -> int:
             document, manifest, artifacts_dir, only
         )
         if args.check:
+            if missing:
+                print(
+                    f"{doc_path}: missing marker(s) for table(s): "
+                    + ", ".join(missing)
+                )
+                return 1
             if updated != document:
                 print(f"{doc_path}: benchmark tables are out of date")
                 return 1

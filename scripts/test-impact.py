@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -40,6 +41,8 @@ from typing import Any
 
 MANIFEST_SCHEMA = 1
 PLAN_SCHEMA = "strixd.impact-plan.v1"
+GIT_REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/@{}~^:+-]*")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 # Single registry of test suites; scripts/tests/impact.json must declare
 # exactly these suites so the manifest cannot drift from runnable commands.
@@ -151,20 +154,68 @@ def validate(manifest: Any, names: list[str] | tuple[str, ...] = SUITES) -> None
         raise ManifestError("Invalid behavior tags")
 
 
-def changed_paths(repo: str | Path, base: str, head: str) -> list[str]:
-    """Return changed paths with no rename detection (delete + add retained)."""
+def _resolve_cli_path(raw: str | Path, what: str) -> Path:
+    """Resolve a CLI path and keep relative arguments inside the cwd."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / candidate).resolve()
+        if not resolved.is_relative_to(cwd):
+            raise ManifestError(f"{what}: path escapes current directory: {raw!r}")
+    else:
+        resolved = candidate.resolve()
+    return resolved
+
+
+def _resolve_commit(repo: Path, ref: str, what: str) -> str:
+    """Resolve a CLI revision to a full commit hash before git diff uses it."""
+    if not isinstance(ref, str) or not GIT_REF_RE.fullmatch(ref):
+        raise ManifestError(f"{what}: invalid git revision: {ref!r}")
     try:
         output = subprocess.check_output(
             [
                 "git",
                 "-C",
                 str(repo),
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                f"{ref}^{{commit}}",
+            ],
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.decode("utf-8", errors="replace").strip()
+        raise ManifestError(
+            f"{what}: cannot resolve git revision {ref!r}: {detail or error.returncode}"
+        ) from error
+    commit = output.decode("utf-8", errors="replace").strip()
+    if not COMMIT_RE.fullmatch(commit):
+        raise ManifestError(
+            f"{what}: git did not return a full commit hash for {ref!r}"
+        )
+    return commit
+
+
+def changed_paths(repo: str | Path, base: str, head: str) -> list[str]:
+    """Return changed paths with no rename detection (delete + add retained)."""
+    repo_path = _resolve_cli_path(repo, "repository")
+    if not repo_path.is_dir():
+        raise ManifestError(f"repository not found: {repo}")
+    base_commit = _resolve_commit(repo_path, base, "base")
+    head_commit = _resolve_commit(repo_path, head, "head")
+    try:
+        output = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(repo_path),
                 "diff",
                 "--name-only",
                 "--no-renames",
                 "-z",
-                base,
-                head,
+                base_commit,
+                head_commit,
                 "--",
             ],
             stderr=subprocess.PIPE,
@@ -296,10 +347,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
+        manifest_path = _resolve_cli_path(args.manifest, "manifest")
+        if not manifest_path.is_file():
+            raise ManifestError(f"manifest not found: {args.manifest}")
         try:
-            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as error:
-            raise ManifestError(f"{args.manifest}: invalid JSON: {error}") from error
+            raise ManifestError(f"{manifest_path}: invalid JSON: {error}") from error
         validate(manifest, suite_names())
         if any((args.repo, args.base, args.head)):
             if not all((args.repo, args.base, args.head)) or args.paths:
@@ -313,7 +367,12 @@ def main(argv: list[str] | None = None) -> int:
         result.update(base=args.base, head=args.head)
         content = json.dumps(result, indent=2, sort_keys=True) + "\n"
         if args.output:
-            args.output.write_text(content, encoding="utf-8")
+            output_path = _resolve_cli_path(args.output, "output")
+            if not output_path.parent.is_dir():
+                raise ManifestError(
+                    f"output directory does not exist: {output_path.parent}"
+                )
+            output_path.write_text(content, encoding="utf-8")
         else:
             print(content, end="")
     except (ManifestError, OSError, KeyError) as error:

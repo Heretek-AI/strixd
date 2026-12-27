@@ -33,6 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 REPORT_SCHEMA = "strixd.tool-ladder.v1"
@@ -197,6 +198,28 @@ def http_call(
     if not isinstance(parsed, dict):
         raise RuntimeError("response is not a JSON object")
     return time.perf_counter() - started, parsed
+
+
+def resolve_out_path(raw: str | Path) -> Path:
+    """Resolve a report output path and keep relative arguments inside the cwd."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / candidate).resolve()
+        if not resolved.is_relative_to(cwd):
+            raise ValueError(f"output path escapes current directory: {raw!r}")
+    else:
+        resolved = candidate.resolve()
+    if not resolved.parent.is_dir():
+        raise ValueError(f"output directory does not exist: {resolved.parent}")
+    return resolved
+
+
+def write_report(raw_path: str | Path, report: dict[str, Any]) -> None:
+    path = resolve_out_path(raw_path)
+    path.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def dry_run_report(lengths: list[int], reps: int) -> dict[str, Any]:
@@ -445,12 +468,16 @@ def main(argv: list[str] | None = None) -> int:
     if not lengths or any(length < 0 for length in lengths):
         parser.error("--lengths must contain non-negative integers")
 
+    if args.out:
+        try:
+            resolve_out_path(args.out)
+        except ValueError as error:
+            parser.error(str(error))
+
     if args.dry_run:
         report = dry_run_report(lengths, args.reps)
         if args.out:
-            with open(args.out, "w", encoding="utf-8") as handle:
-                json.dump(report, handle, indent=2, sort_keys=True)
-                handle.write("\n")
+            write_report(args.out, report)
         print(format_summary(report))
         return 0
 
@@ -467,9 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(format_summary(report))
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        write_report(args.out, report)
     return 1 if report["failed"] else 0
 
 

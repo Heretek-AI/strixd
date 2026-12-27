@@ -163,6 +163,58 @@ class ImpactPlannerTests(unittest.TestCase):
         self.assertTrue(document["advisory"])
         self.assertIn("cargo-store", {row["suite"] for row in document["selected"]})
 
+    def test_cli_rejects_manifest_and_output_path_escape(self):
+        with tempfile.TemporaryDirectory() as outer:
+            root = Path(outer)
+            cwd = root / "work"
+            cwd.mkdir()
+            (root / "outside.json").write_text(
+                json.dumps(self.manifest), encoding="utf-8"
+            )
+            escaped = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--manifest",
+                    "../outside.json",
+                    "docs/NOTES.md",
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(escaped.returncode, 2)
+            self.assertIn("escapes current directory", escaped.stderr)
+            output = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--manifest",
+                    str(MANIFEST),
+                    "docs/NOTES.md",
+                    "--output",
+                    "../out.json",
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(output.returncode, 2)
+            self.assertIn("escapes current directory", output.stderr)
+            self.assertFalse((root / "out.json").exists())
+
+    def test_git_revisions_are_resolved_and_option_like_refs_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(impact.ManifestError) as caught:
+                impact.changed_paths(root, "--output=evil", "HEAD")
+            self.assertIn("invalid git revision", str(caught.exception))
+            with self.assertRaises(impact.ManifestError) as caught:
+                impact._resolve_commit(root, "bad ref", "head")
+            self.assertIn("invalid git revision", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

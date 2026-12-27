@@ -60,7 +60,21 @@ def parse_day(value: str, what: str) -> dt.date:
         raise PolicyError(f"{what}: invalid date {value!r}: {error}") from error
 
 
+def _resolve_policy_path(raw: str | Path) -> Path:
+    """Resolve a policy path and keep relative arguments inside the cwd."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / candidate).resolve()
+        if not resolved.is_relative_to(cwd):
+            raise PolicyError(f"policy path escapes current directory: {raw!r}")
+    else:
+        resolved = candidate.resolve()
+    return resolved
+
+
 def load_policy(path: Path) -> dict[str, Any]:
+    path = _resolve_policy_path(path)
     if not path.is_file():
         raise PolicyError(f"policy not found: {path}")
     try:

@@ -26,6 +26,21 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+def resolve_listing_path(raw: str | Path) -> Path:
+    """Resolve a listing path and keep relative arguments inside the cwd."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        cwd = Path.cwd().resolve()
+        resolved = (cwd / candidate).resolve()
+        if not resolved.is_relative_to(cwd):
+            raise ValueError(f"listing path escapes current directory: {raw!r}")
+    else:
+        resolved = candidate.resolve()
+    if not resolved.exists():
+        raise ValueError(f"listing not found: {raw!r}")
+    return resolved
+
+
 CATEGORIES = (
     ("matrix (wmma)", ("v_wmma",)),
     ("global load", ("global_load", "buffer_load", "flat_load")),
@@ -150,7 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.listing:
         parser.print_help()
         return 2
-    text = Path(args.listing).read_text(encoding="utf-8")
+    try:
+        listing_path = resolve_listing_path(args.listing)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    text = listing_path.read_text(encoding="utf-8")
     found = kernels(text)
     if not found:
         print("no kernels found")
