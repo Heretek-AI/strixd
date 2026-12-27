@@ -6,8 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod accounting;
 pub mod budget;
+pub mod cache_contracts;
 pub mod config_store;
+pub mod host_guard;
 pub mod lineup;
 pub mod pooling;
 pub mod reasoning;
@@ -489,6 +492,12 @@ pub struct StrixdConfig {
     pub container_image: Option<String>,
     #[serde(default = "default_memory_budget")]
     pub memory_budget: MemoryBudget,
+    /// Host memory guard thresholds for load admission and
+    /// `strixd doctor` guidance (MB-08): `MemFree - CmaFree`
+    /// reserve (default 4 GiB) and contiguous order-9 block
+    /// margin (default 512 MiB). Consumed at scheduler build.
+    #[serde(default)]
+    pub host_guard: host_guard::HostGuardPolicy,
     #[serde(default = "default_tier_store")]
     pub tier_store: TierStore,
     /// Idle-slot TTL in seconds (S-31): unpinned, unused Slots
@@ -530,6 +539,7 @@ impl Default for StrixdConfig {
             catalog_path: None,
             container_image: None,
             memory_budget: default_memory_budget(),
+            host_guard: host_guard::HostGuardPolicy::default(),
             tier_store: default_tier_store(),
             idle_ttl_secs: 0,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
@@ -875,6 +885,13 @@ pub struct RunnerSupports {
     /// a non-empty token when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accel: Option<String>,
+    /// Optional prompt-cache capability declaration (MB-08):
+    /// modes (`ram`, `disk`), identity scope, component cache
+    /// flags/descriptors. Absent on older runners; present claims
+    /// are validated and become publication-gate acceptance
+    /// criteria (see `docs/cache-contracts.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<cache_contracts::PromptCacheCapabilities>,
 }
 
 impl RunnerSupports {
@@ -897,6 +914,9 @@ impl RunnerSupports {
             return Err(validation(format!(
                 "{context}.supports.accel must be a non-empty string without whitespace"
             )));
+        }
+        if let Some(prompt_cache) = &self.prompt_cache {
+            prompt_cache.validate(&format!("{context}.supports.prompt_cache"))?;
         }
         Ok(())
     }
@@ -3329,6 +3349,7 @@ vision = true
             draft_kinds: vec!["dspark".to_string()],
             min_build: None,
             accel: None,
+            prompt_cache: None,
         };
         let err = tune
             .validate_for_recipe_and_supports(&with_components, Some(&supports))
@@ -3341,6 +3362,7 @@ vision = true
             draft_kinds: vec!["dflash2".to_string()],
             min_build: None,
             accel: None,
+            prompt_cache: None,
         };
         tune.validate_for_recipe_and_supports(&with_components, Some(&supports_ok))
             .expect("supported mode admits");
@@ -4505,6 +4527,7 @@ sha256 = "{sha}"
             draft_kinds: vec![],
             min_build: None,
             accel: Some(" ".to_string()),
+            prompt_cache: None,
         });
         let err = manifest
             .validate()
@@ -4567,6 +4590,7 @@ sha256 = "{sha}"
             draft_kinds: vec![],
             min_build: Some(0),
             accel: None,
+            prompt_cache: None,
         });
         let err = manifest
             .validate()
@@ -4620,6 +4644,7 @@ sha256 = "{sha}"
             draft_kinds: vec!["a b".to_string()],
             min_build: None,
             accel: None,
+            prompt_cache: None,
         });
         let err = manifest
             .validate()
@@ -5480,5 +5505,76 @@ vision = true
         assert_eq!(SlotState::Stopping.as_str(), "stopping");
         assert_eq!(SlotState::Stopped.as_str(), "stopped");
         assert_eq!(SlotState::Failed.as_str(), "failed");
+    }
+
+    #[test]
+    fn host_guard_config_defaults_and_overrides_parse() {
+        let default = StrixdConfig::default();
+        assert_eq!(default.host_guard.reserve_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(default.host_guard.buddy_margin_bytes, 512 * 1024 * 1024);
+
+        let raw = format!(
+            "{VALID_CONFIG_TOML}\n[host_guard]\nreserve_bytes = 2147483648\nbuddy_margin_bytes = 134217728\n"
+        );
+        let cfg = StrixdConfig::from_toml(&raw).expect("host_guard config parses");
+        assert_eq!(cfg.host_guard.reserve_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.host_guard.buddy_margin_bytes, 128 * 1024 * 1024);
+
+        let partial = format!("{VALID_CONFIG_TOML}\n[host_guard]\nreserve_bytes = 6442450944\n");
+        let cfg = StrixdConfig::from_toml(&partial).expect("partial host_guard parses");
+        assert_eq!(cfg.host_guard.reserve_bytes, 6 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.host_guard.buddy_margin_bytes, 512 * 1024 * 1024);
+
+        let patch = serde_json::json!({
+            "host_guard": { "reserve_bytes": 3_221_225_472_u64 }
+        });
+        let changeset =
+            config_store::compute_changeset(&cfg, &patch).expect("host_guard settings patch");
+        assert_eq!(changeset.merged().host_guard.reserve_bytes, 3_221_225_472);
+        assert!(changeset.requires_restart());
+    }
+
+    #[test]
+    fn runner_supports_prompt_cache_parses_validates_and_round_trips() {
+        let raw = runners_json_with_first_supports(
+            r#"{"draft_kinds": [], "prompt_cache": {"modes": ["ram", "disk"], "identity_scoped": true, "capabilities": {"continuation": true, "persistent_encoding": true, "shared_restore": false}}}"#,
+        );
+        let manifest = RunnerManifest::from_json(&raw).expect("prompt_cache parses");
+        let supports = manifest.runners[0]
+            .supports
+            .as_ref()
+            .expect("supports present");
+        let cache = supports
+            .prompt_cache
+            .as_ref()
+            .expect("prompt_cache present");
+        assert!(cache.supports_mode(cache_contracts::CacheMode::Ram));
+        assert!(cache.supports_mode(cache_contracts::CacheMode::Disk));
+        assert!(cache.identity_scoped);
+        assert!(cache.capabilities.continuation);
+        assert!(cache.capabilities.persistent_encoding);
+        let serialized = serde_json::to_string(&manifest).expect("manifest serializes");
+        assert!(serialized.contains(r#""prompt_cache""#), "{serialized}");
+        let reparsed = RunnerManifest::from_json(&serialized).expect("round-trip");
+        assert_eq!(reparsed, manifest);
+
+        // Invalid claims fail with the contextual path.
+        let unscoped = runners_json_with_first_supports(
+            r#"{"draft_kinds": [], "prompt_cache": {"modes": ["disk"], "identity_scoped": false}}"#,
+        );
+        let err = RunnerManifest::from_json(&unscoped).expect_err("disk needs identity scope");
+        assert!(
+            err.to_string()
+                .contains("supports.prompt_cache.identity_scoped"),
+            "unexpected error: {err}"
+        );
+
+        let no_modes =
+            runners_json_with_first_supports(r#"{"draft_kinds": [], "prompt_cache": {}}"#);
+        let err = RunnerManifest::from_json(&no_modes).expect_err("modes required");
+        assert!(
+            err.to_string().contains("supports.prompt_cache.modes"),
+            "unexpected error: {err}"
+        );
     }
 }
