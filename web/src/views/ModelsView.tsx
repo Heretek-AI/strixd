@@ -1,15 +1,17 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
 import {
   createDownload,
   type DownloadRecord,
   type DownloadTier,
   getDownloads,
+  getRecipeFit,
   getRecipes,
   type Recipe,
   unpackRecipes,
 } from "../api";
 import { errorMessage } from "../lib/errors";
+import { fitSentence } from "../lib/fit";
 import { formatBytes, hasActiveDownloads, percentUsed, shortDigest } from "../lib/format";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
@@ -63,6 +65,35 @@ export function ModelsView() {
   const unpacked = recipesQuery.data !== undefined ? unpackRecipes(recipesQuery.data) : undefined;
   const recipes = unpacked?.recipes;
   const kits = unpacked?.kits ?? [];
+  const [onlyFitting, setOnlyFitting] = useState(true);
+  const fitQueries = useQueries({
+    queries: (recipes ?? []).map((recipe) => ({
+      queryKey: ["recipeFit", recipe.id],
+      queryFn: () => getRecipeFit(recipe.id),
+      retry: false,
+    })),
+  });
+  const fitsById = new Map<
+    string,
+    { data?: Awaited<ReturnType<typeof getRecipeFit>>; isError: boolean; isPending: boolean }
+  >();
+  (recipes ?? []).forEach((recipe, index) => {
+    const query = fitQueries[index];
+    if (query !== undefined) {
+      fitsById.set(recipe.id, {
+        data: query.data,
+        isError: query.isError,
+        isPending: query.isPending,
+      });
+    }
+  });
+  const visibleRecipes = (recipes ?? []).filter((recipe) => {
+    if (!onlyFitting) {
+      return true;
+    }
+    const fit = fitsById.get(recipe.id)?.data;
+    return fit === undefined || fit.verdict !== "exceeds";
+  });
 
   return (
     <section aria-label="Models and Recipes">
@@ -103,49 +134,73 @@ export function ModelsView() {
         </section>
       ) : null}
 
+      {recipes !== undefined && recipes.length > 0 ? (
+        <label className="mt-4 flex items-center gap-2 text-sm text-fg-3">
+          <input
+            type="checkbox"
+            checked={onlyFitting}
+            onChange={(event) => setOnlyFitting(event.target.checked)}
+            className="h-4 w-4 accent-blood"
+          />
+          <span>
+            Only show recipes that fit this host ({visibleRecipes.length} of {recipes.length})
+          </span>
+        </label>
+      ) : null}
+
       <div className="mt-6 grid gap-4 md:grid-cols-2">
-        {recipes?.map((recipe) => (
-          <article key={recipe.id} className="rounded-lg border border-line bg-surface p-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h3 className="font-medium text-fg">{recipe.name}</h3>
-              <span className="text-xs text-faint">{recipe.id}</span>
-            </div>
-            <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
-              <div>
-                <dt className="text-faint">Engine</dt>
-                <dd className="text-fg-2">{recipe.engine}</dd>
+        {visibleRecipes.map((recipe) => {
+          const fit = fitsById.get(recipe.id);
+          return (
+            <article key={recipe.id} className="rounded-lg border border-line bg-surface p-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="font-medium text-fg">{recipe.name}</h3>
+                <span className="text-xs text-faint">{recipe.id}</span>
               </div>
-              <div>
-                <dt className="text-faint">Memory</dt>
-                <dd className="text-fg-2">
-                  {formatBytes(recipe.memory.estimated_ram_gib * 1024 ** 3)}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-faint">Revision</dt>
-                <dd className="text-fg-2">{recipe.revision ?? "—"}</dd>
-              </div>
-              <div>
-                <dt className="text-faint">SHA-256</dt>
-                <dd className="font-mono text-xs text-fg-3">{shortDigest(recipe.sha256)}</dd>
-              </div>
-              <div>
-                <dt className="text-faint">Artifacts</dt>
-                <dd className="text-fg-2">{recipe.artifacts.length}</dd>
-              </div>
-            </dl>
-            <ul className="mt-3 flex flex-wrap gap-2" aria-label="Artifact tiers">
-              {recipe.artifacts.map((artifact) => (
-                <li
-                  key={`${artifact.kind}-${artifact.tier}-${artifact.source}`}
-                  className="rounded-full bg-raised px-2 py-0.5 text-xs text-fg-3"
-                >
-                  {artifact.kind}: {artifact.tier}
-                </li>
-              ))}
-            </ul>
-          </article>
-        ))}
+              <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                <div>
+                  <dt className="text-faint">Engine</dt>
+                  <dd className="text-fg-2">{recipe.engine}</dd>
+                </div>
+                <div>
+                  <dt className="text-faint">Memory</dt>
+                  <dd className="text-fg-2">
+                    {formatBytes(recipe.memory.estimated_ram_gib * 1024 ** 3)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-faint">Revision</dt>
+                  <dd className="text-fg-2">{recipe.revision ?? "—"}</dd>
+                </div>
+                <div>
+                  <dt className="text-faint">SHA-256</dt>
+                  <dd className="font-mono text-xs text-fg-3">{shortDigest(recipe.sha256)}</dd>
+                </div>
+                <div>
+                  <dt className="text-faint">Artifacts</dt>
+                  <dd className="text-fg-2">{recipe.artifacts.length}</dd>
+                </div>
+              </dl>
+              <ul className="mt-3 flex flex-wrap gap-2" aria-label="Artifact tiers">
+                {recipe.artifacts.map((artifact) => (
+                  <li
+                    key={`${artifact.kind}-${artifact.tier}-${artifact.source}`}
+                    className="rounded-full bg-raised px-2 py-0.5 text-xs text-fg-3"
+                  >
+                    {artifact.kind}: {artifact.tier}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-3 rounded-sm border border-line bg-bg px-3 py-2 text-xs text-fg-3">
+                {fit?.data !== undefined
+                  ? fitSentence(fit.data)
+                  : fit?.isError
+                    ? "Fit unknown — live memory counters are unavailable."
+                    : "Checking fit…"}
+              </p>
+            </article>
+          );
+        })}
       </div>
 
       <h3 className="mt-10 text-lg font-medium">Downloads</h3>

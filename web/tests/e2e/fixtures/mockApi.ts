@@ -18,9 +18,11 @@ import type {
   getRunners,
   getSlotLogs,
   getSlots,
+  MemoryStatus,
   PromptRecord,
   pinSlot,
   Recipe,
+  RecipeFit,
   Slot,
   TelemetrySnapshot,
   TuneDocument,
@@ -257,6 +259,8 @@ const defaultTelemetry: TelemetrySnapshot = {
 export interface MockApiOverrides {
   doctor?: DoctorReport;
   authStatus?: AuthStatus | ((request: Request) => AuthStatus);
+  memory?: MemoryStatus;
+  recipeFits?: Record<string, RecipeFit>;
   slots?: Slot[];
   tombstones?: SlotsEnvelope["tombstones"];
   recipes?: Recipe[];
@@ -977,8 +981,56 @@ export async function installMockApi(
     return false;
   };
 
+  const GIB = 1024 ** 3;
+  const defaultMemoryStatus: MemoryStatus = {
+    configured_max_bytes: 110 * GIB,
+    configured_reserve_bytes: 8 * GIB,
+    configured_allocatable_bytes: 102 * GIB,
+    live_pool_bytes: 96 * GIB,
+    effective_allocatable_bytes: 96 * GIB,
+    estimated_used_bytes: 8 * GIB,
+    live_used_bytes: 12 * GIB,
+    live_total_bytes: 96 * GIB,
+    host_ram_gib: 96,
+    headroom_bytes: 0,
+  };
+  const handleMemory: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/memory" && ctx.method === "GET") {
+      await fulfillJson(ctx.route, overrides.memory ?? defaultMemoryStatus);
+      return true;
+    }
+    return false;
+  };
+  const handleRecipeFit: MockRouteHandler = async (ctx) => {
+    if (
+      ctx.seg.length === 5 &&
+      ctx.seg[0] === "api" &&
+      ctx.seg[1] === "v1" &&
+      ctx.seg[2] === "recipes" &&
+      ctx.seg[3] !== undefined &&
+      ctx.seg[4] === "fit" &&
+      ctx.method === "GET"
+    ) {
+      const id = decodeURIComponent(ctx.seg[3]);
+      const fit = overrides.recipeFits?.[id] ?? {
+        recipe_id: id,
+        verdict: "fits",
+        reason: "fits within the current memory budget",
+        need_bytes: 8 * GIB,
+        free_bytes: 54 * GIB,
+        allocatable_bytes: 96 * GIB,
+        context_advisory: null,
+      };
+      await fulfillJson(ctx.route, fit);
+      return true;
+    }
+    return false;
+  };
+
   const handlers: MockRouteHandler[] = [
     handleAuthStatus,
+    handleMemory,
+    handleRecipeFit,
     handleTelemetry,
     handleUsage,
     handleTunes,

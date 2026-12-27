@@ -58,6 +58,29 @@ export interface AuthStatus {
   presented_tier: string;
 }
 
+export interface MemoryStatus {
+  configured_max_bytes: number;
+  configured_reserve_bytes: number;
+  configured_allocatable_bytes: number;
+  live_pool_bytes: number | null;
+  effective_allocatable_bytes: number;
+  estimated_used_bytes: number;
+  live_used_bytes: number | null;
+  live_total_bytes: number | null;
+  host_ram_gib: number | null;
+  headroom_bytes: number;
+}
+
+export interface RecipeFit {
+  recipe_id: string;
+  verdict: "fits" | "tight" | "exceeds" | "unknown";
+  reason: string;
+  need_bytes: number;
+  free_bytes: number | null;
+  allocatable_bytes: number;
+  context_advisory: { reason: string; over_envelope: boolean } | null;
+}
+
 export type DoctorSeverity = "ok" | "warn" | "fail";
 
 export interface TelemetrySnapshot {
@@ -409,6 +432,8 @@ type ApiKind =
   | "slotUnload"
   | "slotLogs"
   | "recipes"
+  | "recipeFit"
+  | "memory"
   | "runners"
   | "routes"
   | "downloads"
@@ -535,6 +560,16 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
       }
       case "recipes": {
         const url = new URL("/api/v1/recipes", origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "recipeFit": {
+        const url = new URL(`/api/v1/recipes/${encodeURIComponent(segments[0] ?? "")}/fit`, origin);
+        assertTrustedOrigin(url);
+        return fetch(url, options);
+      }
+      case "memory": {
+        const url = new URL("/api/v1/memory", origin);
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
@@ -762,6 +797,14 @@ type RecipesResponse = Recipe[] | { recipes: Recipe[]; kits: CatalogKit[] };
 
 export function getRecipes(): Promise<RecipesResponse> {
   return request<RecipesResponse>("recipes", []);
+}
+
+export function getRecipeFit(id: string): Promise<RecipeFit> {
+  return request<RecipeFit>("recipeFit", [id]);
+}
+
+export function getMemoryStatus(): Promise<MemoryStatus> {
+  return request<MemoryStatus>("memory", []);
 }
 
 /// Normalize a `GET /api/v1/recipes` response (bare array or

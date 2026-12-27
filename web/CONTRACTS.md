@@ -48,7 +48,8 @@ not codegen — the TS interfaces remain hand-owned).
 | DELETE | `/api/v1/slots/{id}` | `unloadSlot` |
 | GET | `/api/v1/slots/{id}/logs` | `getSlotLogs` |
 | GET | `/api/v1/recipes` | `getRecipes` |
-| GET | `/api/v1/recipes/{id}/fit` | — |
+| GET | `/api/v1/recipes/{id}/fit` | `getRecipeFit` |
+| GET | `/api/v1/memory` | `getMemoryStatus` |
 | GET | `/api/v1/runners` | `getRunners` |
 | GET, POST | `/api/v1/routes` | `getRoutes`, `createRoute` |
 | GET | `/api/v1/routes/{alias}` | — |
