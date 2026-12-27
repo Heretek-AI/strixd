@@ -1763,6 +1763,13 @@ async fn list_slots(State(state): State<GatewayState>) -> Response {
                 entry.insert("users".to_string(), json!(users));
                 let breaker = breakers.get(&slot.id).cloned().unwrap_or(Value::Null);
                 entry.insert("breaker".to_string(), breaker);
+                let liveness = state.liveness.slot_view(&slot.id);
+                if liveness.device_lost {
+                    entry.insert("device_lost".to_string(), json!(true));
+                }
+                if liveness.wedged {
+                    entry.insert("wedged".to_string(), json!(true));
+                }
             }
         }
     }
@@ -1841,7 +1848,10 @@ async fn unload_slot(
 
 async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
     match state.backend.unload_slot(&id).await {
-        Ok(true) => Json(json!({ "id": id, "unloaded": true })).into_response(),
+        Ok(true) => {
+            state.liveness.clear_slot(&id);
+            Json(json!({ "id": id, "unloaded": true })).into_response()
+        }
         Ok(false) => not_found(&format!("slot {id} not found")),
         Err(error) => backend_error(&error),
     }

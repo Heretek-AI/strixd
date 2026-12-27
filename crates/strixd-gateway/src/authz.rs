@@ -179,7 +179,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Get,
         class: RouteClass::Inference,
-        patterns: &["/v1/models"],
+        patterns: &["/v1/models", "/v1/slots", "/props", "/slots"],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -199,6 +199,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
         patterns: &[
             "/api/v1/health",
             "/api/v1/doctor",
+            "/metrics",
             "/api/v1/telemetry/stream",
             "/api/v1/slots",
             "/api/v1/slots/{id}/logs",
@@ -577,6 +578,12 @@ mod tests {
             classify(&Method::POST, "/v1/messages"),
             RouteClass::Inference
         );
+        // MB-05 observability compatibility surfaces: inference
+        // metadata probes are Inference; /metrics is admin-only.
+        assert_eq!(classify(&Method::GET, "/props"), RouteClass::Inference);
+        assert_eq!(classify(&Method::GET, "/slots"), RouteClass::Inference);
+        assert_eq!(classify(&Method::GET, "/v1/slots"), RouteClass::Inference);
+        assert_eq!(classify(&Method::GET, "/metrics"), RouteClass::Management);
     }
 
     #[test]
