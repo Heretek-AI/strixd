@@ -107,6 +107,7 @@ impl TierStoreManager {
         tier: ArtifactTier,
         file_name: &str,
     ) -> Result<PathBuf, RuntimeError> {
+        validate_staging_name(file_name, file_name)?;
         self.resolve_path(tier, None, file_name, true)
     }
 
@@ -121,6 +122,7 @@ impl TierStoreManager {
         tier: ArtifactTier,
         file_name: &str,
     ) -> Result<PathBuf, RuntimeError> {
+        validate_staging_name(file_name, file_name)?;
         let subdir = Self::recipe_subdir(recipe_id)?;
         self.resolve_path(tier, Some(&subdir), file_name, true)
     }
@@ -956,6 +958,25 @@ mod tests {
         assert_eq!(
             std::fs::read(&legacy).expect("legacy still conflict copy"),
             b"second-legacy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn literal_staging_names_are_rejected_in_flat_and_recipe_scopes() {
+        let root = temp_root("literal-part");
+        let mgr = manager(root.clone(), None);
+        assert!(matches!(
+            mgr.resolve_literal(ArtifactTier::ModelDir, "model.gguf.part"),
+            Err(RuntimeError::PathEscape { .. })
+        ));
+        assert!(matches!(
+            mgr.resolve_recipe_literal("gufo/qwen", ArtifactTier::ModelDir, "model.gguf.part"),
+            Err(RuntimeError::PathEscape { .. })
+        ));
+        assert!(
+            mgr.resolve_recipe_literal("gufo/qwen", ArtifactTier::ModelDir, "model.gguf")
+                .is_ok()
         );
         let _ = std::fs::remove_dir_all(&root);
     }

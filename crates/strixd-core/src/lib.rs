@@ -269,15 +269,17 @@ pub const fn kv_bytes_for(context_length: u64, kv_mib_per_1k: u64) -> u64 {
 }
 
 /// Effective KV-cache rate (MiB per 1K tokens) for one recipe
-/// memory declaration: an explicit `kv_mib_per_1k_tokens` wins,
-/// otherwise the caller override (`kv_mib_per_1k_override`, when
-/// non-zero), otherwise the labelled [`KV_MIB_PER_1K_TOKENS`]
-/// fallback.
+/// memory declaration: an explicit non-zero caller override wins
+/// (the S-36 caller-override contract), otherwise the recipe's
+/// declared `kv_mib_per_1k_tokens`, otherwise the labelled
+/// [`KV_MIB_PER_1K_TOKENS`] fallback.
 #[must_use]
 pub const fn effective_kv_mib_per_1k(memory: &RecipeMemory, kv_mib_per_1k_override: u64) -> u64 {
+    if kv_mib_per_1k_override > 0 {
+        return kv_mib_per_1k_override;
+    }
     match memory.kv_mib_per_1k_tokens {
         Some(rate) if rate > 0 => rate,
-        _ if kv_mib_per_1k_override > 0 => kv_mib_per_1k_override,
         _ => KV_MIB_PER_1K_TOKENS,
     }
 }
@@ -304,7 +306,8 @@ pub enum ContextEnvelope {
         affordable: u64,
         /// Bytes the KV cache needs at `context_length`.
         kv_bytes_needed: u64,
-        /// Bytes available for KV after the weights.
+        /// Bytes available for KV after base weights (the
+        /// footprint minus the assumption's KV share).
         kv_bytes_available: u64,
     },
     /// No `context_assumption` declared: the footprint was
@@ -1580,7 +1583,8 @@ impl Tune {
     /// ADR-0005 Q4).
     ///
     /// Restart-required: `context_length`, `launch` (`extra_args`,
-    /// `sentinel`), `vision`, `speculation`, and `engine`.
+    /// `sentinel`), `vision`, `speculation`/`speculation_mode`,
+    /// `kv_cache_quant`, and `engine`.
     /// `enable_thinking` is the sole non-restart key: a change
     /// limited to it reuses the running `Slot` (the reserved toggle
     /// is recorded on the slot, not yet consumed by engine argv).
@@ -1606,6 +1610,8 @@ const TUNE_ONLY_RECIPE_KEYS: &[&str] = &[
     "launch",
     "tune_ref",
     "speculation",
+    "speculation_mode",
+    "kv_cache_quant",
     "enable_thinking",
 ];
 
@@ -3250,8 +3256,10 @@ mod tests {
             "lower per-token KV rate must afford more context: q4 {q4_affordable} vs f16 {f16_affordable}"
         );
         // An explicit override argument (non-zero) beats the recipe
-        // field, matching the S-36 caller-override contract.
-        assert_eq!(effective_kv_mib_per_1k(&memory, 12), 7);
+        // field, matching the S-36 caller-override contract; zero
+        // selects the recipe rate.
+        assert_eq!(effective_kv_mib_per_1k(&memory, 12), 12);
+        assert_eq!(effective_kv_mib_per_1k(&memory, 0), 7);
         memory.kv_mib_per_1k_tokens = None;
         assert_eq!(effective_kv_mib_per_1k(&memory, 0), KV_MIB_PER_1K_TOKENS);
         assert_eq!(effective_kv_mib_per_1k(&memory, 12), 12);

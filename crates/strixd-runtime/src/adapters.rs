@@ -311,6 +311,14 @@ fn validate_components(engine: Engine, req: &LaunchRequest) -> Result<(), Runtim
             engine.as_str()
         )));
     }
+    if req.components.overlays.len() < req.recipe.overlays.len() {
+        return Err(invalid(format!(
+            "recipe {} declares {} overlay component(s) but only {} were resolved",
+            req.recipe.id,
+            req.recipe.overlays.len(),
+            req.components.overlays.len()
+        )));
+    }
     let requested = req.tune.vision || mode.is_enabled() || !req.components.overlays.is_empty();
     if requested && !engine_supports_components(engine) {
         return Err(invalid(format!(
@@ -2178,6 +2186,27 @@ mod tests {
             .build_command(&maya)
             .expect_err("maya components");
         assert!(err.to_string().contains("does not support recipe"), "{err}");
+
+        // Declared overlays whose resolution failed must not be
+        // silently dropped at launch (fail closed).
+        let mut unresolved = component_request(Engine::Gufo, ExecutionMode::Native, &dir);
+        unresolved
+            .recipe
+            .overlays
+            .push(strixd_core::RecipeComponent {
+                tier: Some(strixd_core::ArtifactTier::ModelDir),
+                source: "local://overlay.gguf".to_string(),
+                revision: None,
+                sha256: None,
+            });
+        unresolved.components.overlays.clear();
+        let err = gufo_adapter()
+            .build_command(&unresolved)
+            .expect_err("unresolved overlay must fail closed");
+        assert!(
+            err.to_string().contains("overlay") && err.to_string().contains("resolved"),
+            "{err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
