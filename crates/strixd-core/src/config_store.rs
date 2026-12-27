@@ -1445,6 +1445,44 @@ mod tests {
     }
 
     #[test]
+    fn writer_replaces_and_clears_existing_array_of_tables_startup_models() {
+        let dir = unique_temp_dir("startup-models-aot");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "bind_addr = \"127.0.0.1:8080\"\n\n[[startup_models]]\nmodel = \"old\"\nprimary = true\n\n[[startup_models]]\nmodel = \"stale\"\n",
+        )
+        .expect("seed");
+        let current = StrixdConfig::load_or_default(&path).expect("load");
+        assert_eq!(current.startup_models.len(), 2);
+        let after = StrixdConfig {
+            startup_models: vec![crate::StartupModel {
+                model: "new".to_string(),
+                primary: true,
+            }],
+            ..current.clone()
+        };
+        let store = ConfigStore::new(&path);
+        store.write_if_unchanged(&current, &after).expect("write");
+        let loaded = StrixdConfig::load_or_default(&path).expect("reload");
+        assert_eq!(loaded.startup_models, after.startup_models);
+
+        let cleared = StrixdConfig {
+            startup_models: Vec::new(),
+            ..loaded.clone()
+        };
+        store.write_if_unchanged(&loaded, &cleared).expect("clear");
+        let loaded = StrixdConfig::load_or_default(&path).expect("reload cleared");
+        assert_eq!(loaded.startup_models.len(), 0);
+        let raw = fs::read_to_string(&path).expect("raw");
+        assert!(
+            !raw.contains("startup_models"),
+            "stale tables remain: {raw}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn leftover_temp_file_does_not_affect_load() {
         // Structural kill-9 proof: a writer killed after creating
         // its temp but before rename leaves old-or-new complete

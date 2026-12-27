@@ -156,6 +156,17 @@ pub enum GatewayError {
     /// No live `Slot` has the requested id (management-API `404`).
     #[error("slot not found: {0}")]
     SlotNotFound(String),
+    /// Refused unload while requests are in flight (`409`,
+    /// `slot_in_use`): the scheduler checks and unloads in one
+    /// worker command so no request can mark the `Slot` in-use in
+    /// between.
+    #[error("slot {slot_id} has {in_use} in-flight request(s); drain before unloading")]
+    SlotInUse {
+        /// Identifier of the busy `Slot`.
+        slot_id: String,
+        /// Live in-flight request count at refusal time.
+        in_use: u32,
+    },
     /// A persisted `Assignment` entry was quarantined at load
     /// (S-63): naming it is a structured refusal (`409`,
     /// `assignment_quarantined`) carrying the quarantine reason
@@ -1331,6 +1342,10 @@ fn clone_gateway_error(error: &GatewayError) -> GatewayError {
             slot_id: slot_id.clone(),
         },
         GatewayError::SlotNotFound(slot_id) => GatewayError::SlotNotFound(slot_id.clone()),
+        GatewayError::SlotInUse { slot_id, in_use } => GatewayError::SlotInUse {
+            slot_id: slot_id.clone(),
+            in_use: *in_use,
+        },
         GatewayError::AssignmentQuarantined { name, reason } => {
             GatewayError::AssignmentQuarantined {
                 name: name.clone(),
@@ -2826,6 +2841,15 @@ impl SchedulerWorker {
         slot_id: String,
         reply: tokio::sync::oneshot::Sender<Result<bool, GatewayError>>,
     ) {
+        // Atomic in-use guard: this worker command is serialized
+        // with `MarkInUse` commands, so checking here (not only in
+        // the HTTP handler before the command round-trip) closes
+        // the race where a request starts between check and unload.
+        let in_use = self.scheduler.in_use_count(&slot_id);
+        if in_use > 0 {
+            let _ = reply.send(Err(GatewayError::SlotInUse { slot_id, in_use }));
+            return;
+        }
         let result = self
             .scheduler
             .unload(&slot_id)
@@ -6182,6 +6206,10 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
 pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
     validate_bind_auth(state.bind, &state.api_keys, state.ui_token_hash.as_deref())?;
     let listener = TcpListener::bind(state.bind).await?;
+    // Boot restore starts only after auth validation and the listener
+    // bind both succeeded, so a refused boot (missing credentials or
+    // an occupied port) never launches heavy model loads.
+    let _startup_task = state.maybe_spawn_startup_models();
     let router = build_router_with_state(&state);
     axum::serve(listener, router).await?;
     Ok(())

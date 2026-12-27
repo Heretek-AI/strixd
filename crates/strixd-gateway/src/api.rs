@@ -357,9 +357,24 @@ fn not_found(message: &str) -> Response {
     )
 }
 
+fn slot_in_use_response(id: &str, in_use: u32) -> Response {
+    let body = json!({
+        "error": {
+            "message": format!("slot {id} has {in_use} in-flight request(s); drain before unloading"),
+            "type": "invalid_request_error",
+            "code": "slot_in_use",
+            "details": { "in_use": in_use },
+        }
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 fn backend_error(error: &GatewayError) -> Response {
     if let GatewayError::SlotNotFound(slot_id) = error {
         return not_found(&format!("slot {slot_id} not found"));
+    }
+    if let GatewayError::SlotInUse { slot_id, in_use } = error {
+        return slot_in_use_response(slot_id, *in_use);
     }
     if let GatewayError::AssignmentQuarantined { name, reason } = error {
         // S-63: naming a quarantined persisted Assignment is a
@@ -1854,15 +1869,7 @@ async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
     if let Some(in_use) = state.backend.in_use_count(&id).await
         && in_use > 0
     {
-        let body = json!({
-            "error": {
-                "message": format!("slot {id} has {in_use} in-flight request(s); drain before unloading"),
-                "type": "invalid_request_error",
-                "code": "slot_in_use",
-                "details": { "in_use": in_use },
-            }
-        });
-        return (StatusCode::CONFLICT, Json(body)).into_response();
+        return slot_in_use_response(&id, in_use);
     }
     match state.backend.unload_slot(&id).await {
         Ok(true) => Json(json!({ "id": id, "unloaded": true })).into_response(),

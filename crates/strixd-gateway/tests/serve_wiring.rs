@@ -1539,6 +1539,49 @@ async fn failed_load_restores_evicted_slot_row() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// In-use unload guard (MB-06): the scheduler worker refuses to
+/// unload a Slot with in-flight requests as one serialized command,
+/// so a request cannot start between the HTTP precheck and unload.
+#[tokio::test]
+async fn unload_refuses_busy_slot_atomically_in_scheduler_worker() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let backend = fake_backend(None);
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake-model");
+    let slot_id = backend
+        .mark_in_use_slot("fake-model")
+        .await
+        .expect("slot id");
+    let error = backend
+        .unload_slot(&slot_id)
+        .await
+        .expect_err("busy slot unload must be refused");
+    assert!(
+        matches!(
+            &error,
+            strixd_gateway::GatewayError::SlotInUse { in_use: 1, .. }
+        ),
+        "expected SlotInUse with in_use=1, got {error:?}"
+    );
+    assert!(
+        backend
+            .list_slots()
+            .await
+            .iter()
+            .any(|slot| slot.id == "fake-model"),
+        "busy slot must stay loaded"
+    );
+    backend.unmark_in_use_slot(&slot_id).await;
+    assert!(
+        backend
+            .unload_slot("fake-model")
+            .await
+            .expect("unload after drain")
+    );
+}
+
 /// Stale-row sweep (`CodeRabbit` #93 finding 5): a `running` row
 /// for a slot the scheduler already pruned (dead child) is
 /// deleted by an explicit unload returning `Ok(false)`, and by

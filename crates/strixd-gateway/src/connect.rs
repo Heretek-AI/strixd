@@ -84,19 +84,61 @@ pub fn shell_single_quote(value: &str) -> String {
 }
 
 /// Validates and normalizes a caller-supplied origin/base URL:
-/// `http://` or `https://`, no whitespace, non-empty authority.
-/// Returns `None` for anything else so it is never echoed into a
-/// generated command.
+/// `http://` or `https://`, ASCII URL-safe authority/path characters
+/// only, no whitespace/control/quotes/shell metacharacters, no query
+/// or fragment, and a non-empty host. Returns `None` for anything else
+/// so untrusted input is never echoed unsafely into generated commands.
 #[must_use]
 pub fn normalize_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.is_empty() {
         return None;
     }
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))?;
-    if rest.is_empty() || rest.starts_with('/') || rest.contains('"') || rest.contains('\'') {
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    // Conservative URL-safe alphabet (authority + optional path/prefix).
+    // Excludes whitespace, quotes, backslashes, backticks, `$`, `;`, `&`,
+    // `?`, `#`, and other characters that could break a shell/Python
+    // snippet or alter the endpoint path when concatenated with `/v1/...`.
+    if !rest.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'@' | b'[' | b']' | b'%'
+            )
+    }) {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, suffix) = after_bracket.split_once(']')?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, Some(port)),
+            Some(_) => return None,
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    if port.is_some_and(|port| port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit())) {
         return None;
     }
     Some(trimmed.to_string())
@@ -145,20 +187,24 @@ fn llm_snippets(base: &str, model: &str) -> Vec<Snippet> {
         "max_tokens": 256,
         "messages": [{"role": "user", "content": "Hello"}],
     });
+    let chat_url = shell_single_quote(&format!("{base}/v1/chat/completions"));
+    let messages_url = shell_single_quote(&format!("{base}/v1/messages"));
+    let openai_base = json_string(&format!("{base}/v1"));
+    let anthropic_base = json_string(base);
     let curl = format!(
-        "curl -sS {base}/v1/chat/completions \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        "curl -sS {chat_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
         json_literal(&body_chat)
     );
     let anthropic = format!(
-        "curl -sS {base}/v1/messages \\\n  -H \"x-api-key: $STRIXD_API_KEY\" \\\n  -H \"anthropic-version: 2023-06-01\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        "curl -sS {messages_url} \\\n  -H \"x-api-key: $STRIXD_API_KEY\" \\\n  -H \"anthropic-version: 2023-06-01\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
         json_literal(&body_messages)
     );
     let openai_sdk = format!(
-        "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{base}/v1\",\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nresp = client.chat.completions.create(\n    model={},\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(resp.choices[0].message.content)",
+        "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url={openai_base},\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nresp = client.chat.completions.create(\n    model={},\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(resp.choices[0].message.content)",
         json_string(model)
     );
     let anthropic_sdk = format!(
-        "import os\nimport anthropic\n\nclient = anthropic.Anthropic(\n    base_url=\"{base}\",\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nmessage = client.messages.create(\n    model={},\n    max_tokens=256,\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(message.content[0].text)",
+        "import os\nimport anthropic\n\nclient = anthropic.Anthropic(\n    base_url={anthropic_base},\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nmessage = client.messages.create(\n    model={},\n    max_tokens=256,\n    messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}],\n)\nprint(message.content[0].text)",
         json_string(model)
     );
     vec![
@@ -171,12 +217,14 @@ fn llm_snippets(base: &str, model: &str) -> Vec<Snippet> {
 
 fn embedding_snippets(base: &str, model: &str) -> Vec<Snippet> {
     let body = json!({"model": model, "input": "Hello"});
+    let curl_url = shell_single_quote(&format!("{base}/v1/embeddings"));
+    let openai_base = json_string(&format!("{base}/v1"));
     let curl = format!(
-        "curl -sS {base}/v1/embeddings \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
         json_literal(&body)
     );
     let openai_sdk = format!(
-        "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"{base}/v1\",\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nresp = client.embeddings.create(model={}, input=\"Hello\")\nprint(resp.data[0].embedding)",
+        "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url={openai_base},\n    api_key=os.environ[\"STRIXD_API_KEY\"],\n)\nresp = client.embeddings.create(model={}, input=\"Hello\")\nprint(resp.data[0].embedding)",
         json_string(model)
     );
     vec![
@@ -191,8 +239,9 @@ fn rerank_snippets(base: &str, model: &str) -> Vec<Snippet> {
         "query": "Hello",
         "documents": ["Hello world", "Goodbye world"],
     });
+    let curl_url = shell_single_quote(&format!("{base}/v1/rerank"));
     let curl = format!(
-        "curl -sS {base}/v1/rerank \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
         json_literal(&body)
     );
     vec![snippet("curl", "curl", "bash", curl)]
@@ -334,11 +383,57 @@ mod tests {
             normalize_base_url("https://proxy.example/"),
             Some("https://proxy.example".to_string())
         );
+        assert_eq!(
+            normalize_base_url("http://[::1]:9000"),
+            Some("http://[::1]:9000".to_string())
+        );
         assert_eq!(normalize_base_url("ftp://host"), None);
         assert_eq!(normalize_base_url("http://"), None);
         assert_eq!(normalize_base_url("http://a b"), None);
         assert_eq!(normalize_base_url("http:///x"), None);
         assert_eq!(normalize_base_url("http://h\"x"), None);
+        // Command-injection / URL-confusion inputs are refused outright.
+        for bad in [
+            "http://host;id",
+            "http://host$(id)",
+            "http://host`id`",
+            "http://host\\escape",
+            "http://host/path?x=1",
+            "http://host/#frag",
+            "http://user@host",
+            "http://:8080",
+            "http://[::1",
+        ] {
+            assert_eq!(normalize_base_url(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn snippets_shell_quote_and_json_quote_the_base_url() {
+        let value = build_connect(
+            "127.0.0.1:8080".parse().expect("addr"),
+            Some("http://[::1]:8080"),
+            &[route("fast-chat")],
+            &[assignment("fast-chat", "recipes/llm")],
+            &[recipe("recipes/llm", RecipeTask::Llm)],
+        );
+        let curl = &value.routes[0].snippets[0].text;
+        assert!(
+            curl.contains("curl -sS 'http://[::1]:8080/v1/chat/completions'"),
+            "{curl}"
+        );
+        let sdk = &value.routes[0].snippets[1].text;
+        assert!(sdk.contains("base_url=\"http://[::1]:8080/v1\""), "{sdk}");
+        let anthropic = &value.routes[0].snippets[2].text;
+        assert!(
+            anthropic.contains("curl -sS 'http://[::1]:8080/v1/messages'"),
+            "{anthropic}"
+        );
+        let anthropic_sdk = &value.routes[0].snippets[3].text;
+        assert!(
+            anthropic_sdk.contains("base_url=\"http://[::1]:8080\""),
+            "{anthropic_sdk}"
+        );
     }
 
     #[test]
