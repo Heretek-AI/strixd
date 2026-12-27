@@ -4851,11 +4851,11 @@ impl GatewayState {
         let mut identifiers = collect_model_identifiers(model, &assignments, &recipes);
         for route in self.routes_snapshot() {
             if route.alias == model || route.assignment_name == model {
-                for identifier in
-                    collect_model_identifiers(&route.assignment_name, &assignments, &recipes)
-                {
-                    if !identifiers.contains(&identifier) {
-                        identifiers.push(identifier);
+                for candidate in [&route.assignment_name, &route.alias] {
+                    for identifier in collect_model_identifiers(candidate, &assignments, &recipes) {
+                        if !identifiers.contains(&identifier) {
+                            identifiers.push(identifier);
+                        }
                     }
                 }
             }
@@ -5103,7 +5103,13 @@ async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
             continue;
         }
         seen.push(route.assignment_name.clone());
-        let identifiers = collect_model_identifiers(&route.assignment_name, &assignments, &recipes);
+        let mut identifiers =
+            collect_model_identifiers(&route.assignment_name, &assignments, &recipes);
+        for identifier in collect_model_identifiers(&route.alias, &assignments, &recipes) {
+            if !identifiers.contains(&identifier) {
+                identifiers.push(identifier);
+            }
+        }
         let capability = strixd_core::reasoning::capability_for_identifiers(
             identifiers.iter().map(String::as_str),
         );
@@ -5608,9 +5614,14 @@ async fn proxy_with_model(
                 identifiers.iter().map(String::as_str),
             );
             if preset != strixd_core::sampling::TextModelPreset::Unspecified {
-                let thinking = strixd_core::reasoning::parse_chat_reasoning(&parsed_body)
-                    .ok()
-                    .and_then(|options| options.enabled);
+                let thinking = reasoning_applied
+                    .as_ref()
+                    .map(|applied| applied.enabled)
+                    .or_else(|| {
+                        strixd_core::reasoning::parse_chat_reasoning(&parsed_body)
+                            .ok()
+                            .and_then(|options| options.enabled)
+                    });
                 let (configured, overrides) = preflight::extract_request_sampling(&parsed_body);
                 let resolved = strixd_core::sampling::resolve_text_sampling(
                     preset,
@@ -6254,7 +6265,7 @@ const ORIGIN_FORBIDDEN_MESSAGE: &str = "request Origin is not allowed";
 /// everything else (`/v1/*`) → `OpenAI` shape. All carry code
 /// identity `origin_forbidden` where the envelope has a code.
 fn origin_forbidden(path: &str) -> Response {
-    if path == "/v1/messages" {
+    if is_anthropic_envelope_path(path) {
         return anthropic::anthropic_error(
             StatusCode::FORBIDDEN,
             "api_error",

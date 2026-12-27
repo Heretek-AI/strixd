@@ -2,7 +2,7 @@
 //! carries a `type` is emitted as a typed `event:` frame with a
 //! monotonic `sequence_number` starting at 0.
 //!
-//! Adapted from the typed Responses stream contract in `MBufo`
+//! Adapted from `MBufo`'s typed Responses stream contract
 //! `src/cli/serve/chat_responses.hpp` at commit
 //! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (Copyright (c) 2026 gufo
 //! contributors, MIT License). See `THIRD_PARTY_NOTICES.md`.

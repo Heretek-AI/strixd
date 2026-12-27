@@ -578,6 +578,10 @@ mod tests {
             classify(&Method::POST, "/v1/messages"),
             RouteClass::Inference
         );
+        assert_eq!(
+            classify(&Method::POST, "/v1/messages/count_tokens"),
+            RouteClass::Inference
+        );
     }
 
     #[test]

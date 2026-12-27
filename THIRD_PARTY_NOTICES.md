@@ -32,6 +32,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Adapted files
+
+| Component | License | Source | Adapted files |
+| --- | --- | --- | --- |
+| MBufo (gufo fork) | MIT | https://github.com/dardeaw/MBufo at `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-core/src/reasoning.rs`, `crates/strixd-core/src/sampling.rs`, `crates/strixd-core/src/validation.rs`, `crates/strixd-core/src/pooling.rs`, `crates/strixd-gateway/src/preflight.rs`, `crates/strixd-gateway/src/loop_guard.rs`, `crates/strixd-gateway/src/responses.rs`, `crates/strixd-gateway/src/anthropic.rs`, `crates/strixd-gateway/src/lib.rs`, `docs/AGENT_CLIENTS.md`, `docs/NOTES.md` |
+
 MBufo itself is a fork of gufo and carries additional third-party notices in
 its `NOTICE` and `THIRD_PARTY_NOTICES.md`; only the original Rust adaptations
 and documentation text of this repository are derived from it. No MBufo

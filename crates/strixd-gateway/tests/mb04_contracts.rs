@@ -275,7 +275,7 @@ async fn count_tokens_is_zero_side_effect_and_501_when_unsupported_or_unloaded()
     let body: Value = response.json().await.expect("json");
     assert_eq!(body["type"], "error");
 
-    // Unloaded/unsupported engine: 501 Anthropic envelope, no load.
+    // Unsupported engine: 501 Anthropic envelope, no load.
     let mock2 = spawn_mock(openai_responder()).await;
     let inner2: Arc<dyn SlotBackend> = Arc::new(MockBackend::new(&mock2, Engine::LlamaCpp));
     let tracking2 = Arc::new(TrackingBackend {
@@ -309,6 +309,58 @@ async fn count_tokens_is_zero_side_effect_and_501_when_unsupported_or_unloaded()
     handle2.abort();
     mock.stop();
     mock2.stop();
+}
+
+#[tokio::test]
+async fn count_tokens_resolves_assignment_ids_and_unloaded_native_is_501() {
+    let mock = spawn_mock(openai_responder()).await;
+    let client = reqwest::Client::new();
+
+    // Assignment-name model ids (the ids /v1/models advertises) resolve
+    // even when the route alias differs.
+    let alias_state = loopback_state(
+        vec![strixd_core::Route {
+            alias: "legacy-alias".to_string(),
+            assignment_name: "canonical-id".to_string(),
+            legacy_recipe_ids_json: None,
+        }],
+        Arc::new(MockBackend::new(&mock, Engine::CrucibleStrixHalo)),
+        Vec::new(),
+    );
+    let (alias_base, alias_handle) = spawn_gateway(alias_state).await;
+    let response = client
+        .post(format!("{alias_base}/v1/messages/count_tokens"))
+        .json(&json!({
+            "model": "canonical-id",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("assignment id count tokens");
+    assert_eq!(response.status().as_u16(), 200);
+
+    // Unloaded native slot: 501 Anthropic envelope, no load attempted.
+    let unloaded_state = loopback_state(
+        vec![test_route("unloaded-native-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (unloaded_base, unloaded_handle) = spawn_gateway(unloaded_state).await;
+    let response = client
+        .post(format!("{unloaded_base}/v1/messages/count_tokens"))
+        .json(&json!({
+            "model": "unloaded-native-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("unloaded count tokens");
+    assert_eq!(response.status().as_u16(), 501);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["type"], "error");
+    alias_handle.abort();
+    unloaded_handle.abort();
+    mock.stop();
 }
 
 #[tokio::test]
@@ -472,6 +524,63 @@ async fn loop_guard_and_sampling_presets_are_opt_in_and_default_stays_untouched(
     handle.abort();
     handle2.abort();
     handle3.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn sampling_presets_use_resolved_thinking_state() {
+    let mock = spawn_mock(openai_responder()).await;
+    let client = reqwest::Client::new();
+    // Qwen4 always thinks: explicit disabled resolves to lowest-effort thinking,
+    // so the thinking-on preset (temperature 1.0 / top_k 20) applies.
+    let state = loopback_state(
+        vec![test_route("qwen4-model")],
+        backend_for(&mock, Engine::LlamaCpp),
+        Vec::new(),
+    )
+    .with_sampling_presets_enabled(true);
+    let (base, handle) = spawn_gateway(state).await;
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "qwen4-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }))
+        .send()
+        .await
+        .expect("qwen4 chat");
+    assert_eq!(response.status().as_u16(), 200);
+    let forwarded: Value = serde_json::from_slice(&mock.captured()[0].body).expect("forwarded");
+    assert_eq!(forwarded["temperature"], 1.0);
+    assert_eq!(forwarded["top_k"], 20);
+    assert!(forwarded.get("presence_penalty").is_none());
+
+    // Qwen minimal effort resolves to thinking off: non-thinking preset applies.
+    let state = loopback_state(
+        vec![test_route("qwen-model")],
+        backend_for(&mock, Engine::LlamaCpp),
+        Vec::new(),
+    )
+    .with_sampling_presets_enabled(true);
+    let (base, handle2) = spawn_gateway(state).await;
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "qwen-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "minimal"
+        }))
+        .send()
+        .await
+        .expect("qwen minimal chat");
+    assert_eq!(response.status().as_u16(), 200);
+    let forwarded: Value = serde_json::from_slice(&mock.captured()[1].body).expect("forwarded");
+    assert_eq!(forwarded["temperature"], 0.7);
+    assert_eq!(forwarded["top_k"], 40);
+    assert_eq!(forwarded["presence_penalty"], 1.5);
+    handle.abort();
+    handle2.abort();
     mock.stop();
 }
 

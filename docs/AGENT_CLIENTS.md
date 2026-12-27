@@ -64,10 +64,11 @@ Chat/Responses clients can send any of:
 
 `none`, `enable_thinking: false`, and `disabled` are equivalent where the
 model family allows disabling thinking. Reasoning-only families (for
-example GPT-OSS, Inkling, NemoChonk, Qwen4's lowest-effort behavior) reject
-an explicit disable with `400 invalid_reasoning` instead of silently
-ignoring it. On mapped families the gateway resolves effort to the nearest
-native step at or below the request, clamps budgets, and echoes what was
+example GPT-OSS, Inkling, NemoChonk) reject an explicit disable with `400
+invalid_reasoning` instead of silently ignoring it; Qwen4 always thinks, so
+its off/none/zero-budget controls raise to the lowest native effort. On
+mapped families the gateway resolves effort to the nearest native step at or
+below the request, clamps budgets, and echoes what was
 applied in the `X-Strixd-Reasoning-Applied` response header
 (`on effort=<level> [effort_mapped] [budget_clamped]` or `off`). The
 translated Anthropic `/v1/messages` path maps `thinking`, `budget_tokens`,
@@ -100,8 +101,9 @@ tooling and benchmarks can inspect defaults without mutating request bytes.
 ## Repeated-history washing
 
 When enabled (`STRIXD_LOOP_GUARD=1`), the gateway collapses each consecutive
-run of identical assistant tool-call + following tool-result units, keeping
-the first unit with an appended counter note (a verbatim two-step A-B-A-B
+run of identical history units (such as an assistant tool-call plus its
+following tool-result messages), keeping the first unit with an appended
+counter note (a verbatim two-step A-B-A-B
 cycle collapses the same way). Signatures ignore per-call ids, argument key
 order, `description` labels, and trailing whitespace. Only *consecutive*
 exact repeats collapse; system/developer turns and image-bearing messages
@@ -119,7 +121,7 @@ is untouched; only the upstream prompt copy is washed.
 - stop limits (`stop` up to 4 on Chat; `stop_sequences` up to 64 on
   Messages; each 1–4096 UTF-8 bytes, total ≤ 16384),
 - sampling range checks and neutral sampler handling (`mirostat: 0`,
-  `typical_p: 1.0` accepted; active unsupported samplers rejected
+  `typical_p: 1.0` accepted; active `mirostat` / `typical_p` rejected
   `unsupported_sampling`),
 - `response_format` / Responses `text.format` envelope and bounded
   JSON-schema keyword/depth/size checks (`invalid_response_format`),

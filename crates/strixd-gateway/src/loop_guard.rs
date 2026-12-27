@@ -1,6 +1,6 @@
 //! Opt-in consecutive repeated-history loop guard.
 //!
-//! Ported from `MBufo` `src/cli/serve/chat_request.cpp`
+//! Adapted from `MBufo` `src/cli/serve/chat_request.cpp`
 //! (`CollapseConsecutiveRepeatedHistory` and signature helpers) at commit
 //! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (Copyright (c) 2026 gufo
 //! contributors, MIT License). See `THIRD_PARTY_NOTICES.md`.
@@ -228,13 +228,16 @@ fn append_note(messages: &mut [Value], index: usize, removed: usize) {
     let note = format!(
         "\n[Repeated consecutively {removed} more time(s) in the original history; the duplicates were omitted by the server to break a repetition loop.]"
     );
-    let Some(message) = messages.get_mut(index) else {
+    let Some(Value::Object(message)) = messages.get_mut(index) else {
         return;
     };
     match message.get_mut("content") {
         Some(Value::String(text)) => text.push_str(&note),
         Some(value @ Value::Null) => *value = Value::String(note),
-        _ => {}
+        Some(_) => {}
+        None => {
+            message.insert("content".to_string(), Value::String(note));
+        }
     }
 }
 

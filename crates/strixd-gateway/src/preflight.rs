@@ -1,7 +1,7 @@
 //! Opt-in gateway request preflight layer and stable per-endpoint
 //! error-code/status taxonomy.
 //!
-//! Adapted in part from `MBufo`'s one shared compatibility validator
+//! Adapted from `MBufo`'s one shared compatibility validator
 //! (`src/cli/serve/http_server.cpp`, `chat_request.cpp`,
 //! `response_format.hpp`, `sampling_request.hpp`) at commit
 //! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (Copyright (c) 2026 gufo
@@ -318,9 +318,13 @@ fn check_single_token_field(
             ));
         }
     }
-    if let Some(value) = body.get(canonical)
-        && !value.is_null()
-    {
+    for field in allowed {
+        let Some(value) = body.get(*field) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
         let valid = value.as_f64().is_some_and(|number| {
             number.is_finite()
                 && number.fract() == 0.0
@@ -330,8 +334,8 @@ fn check_single_token_field(
         if !valid {
             return Err(PreflightFailure::new(
                 ErrorCode::InvalidRequest,
-                Some(canonical),
-                format!("'{canonical}' must be a positive integer"),
+                Some(field),
+                format!("'{field}' must be a positive integer"),
             ));
         }
     }
@@ -349,7 +353,7 @@ fn validate_sampling(body: &Value) -> Result<(), PreflightFailure> {
         ("repeat_last_n", 0.0, f64::from(u32::MAX), true),
         ("frequency_penalty", -2.0, 2.0, false),
         ("presence_penalty", -2.0, 2.0, false),
-        ("seed", -1.0, 9_223_372_036_854_775_807.0, true),
+        ("seed", -1.0, 9_007_199_254_740_991.0, true),
     ] {
         let Some(value) = body.get(field) else {
             continue;
@@ -376,25 +380,34 @@ fn validate_sampling(body: &Value) -> Result<(), PreflightFailure> {
             ));
         }
     }
-    if let Some(mirostat) = body.get("mirostat")
-        && !mirostat.is_null()
-        && mirostat.as_i64() != Some(0)
-    {
-        return Err(PreflightFailure::new(
-            ErrorCode::UnsupportedSampling,
-            Some("mirostat"),
-            "'mirostat' must be 0 (unsupported sampler enabled)",
-        ));
-    }
-    if let Some(typical_p) = body.get("typical_p")
-        && !typical_p.is_null()
-        && typical_p.as_f64() != Some(1.0)
-    {
-        return Err(PreflightFailure::new(
-            ErrorCode::UnsupportedSampling,
-            Some("typical_p"),
-            "'typical_p' must be 1.0 (unsupported sampler enabled)",
-        ));
+    for field in ["mirostat", "typical_p"] {
+        let Some(value) = body.get(field) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let Some(number) = value.as_f64().filter(|number| number.is_finite()) else {
+            return Err(PreflightFailure::new(
+                ErrorCode::InvalidSampling,
+                Some(field),
+                format!("'{field}' must be a finite number"),
+            ));
+        };
+        if field == "mirostat" && number > 0.0 {
+            return Err(PreflightFailure::new(
+                ErrorCode::UnsupportedSampling,
+                Some("mirostat"),
+                "'mirostat' must be 0 (unsupported sampler enabled)",
+            ));
+        }
+        if field == "typical_p" && number < 1.0 {
+            return Err(PreflightFailure::new(
+                ErrorCode::UnsupportedSampling,
+                Some("typical_p"),
+                "'typical_p' must be 1.0 (unsupported sampler enabled)",
+            ));
+        }
     }
     Ok(())
 }
@@ -405,6 +418,13 @@ fn resolve_reasoning(
 ) -> Result<ReasoningApplied, PreflightFailure> {
     resolve_effective_reasoning(capability, options, &ReasoningOptions::default())
         .map_err(|error| reasoning_failure(&error))
+}
+
+fn valid_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|byte| {
+            (0x21..=0x7e).contains(&byte) && !matches!(byte, b'<' | b'>' | b'"' | b'\\')
+        })
 }
 
 fn validate_tools_openai(body: &Value, responses: bool) -> Result<(), PreflightFailure> {
@@ -431,25 +451,45 @@ fn validate_tools_openai(body: &Value, responses: bool) -> Result<(), PreflightF
         };
         let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "function" {
-            let function = object
-                .get("function")
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    PreflightFailure::new(
-                        ErrorCode::InvalidRequest,
-                        Some("tools"),
-                        "function tool requires a 'function' object",
-                    )
-                })?;
+            // Chat Completions nests the function under "function";
+            // Responses uses the flat tool object (and some clients send
+            // parametersJsonSchema instead of parameters).
+            let function = if responses {
+                match object.get("function") {
+                    Some(Value::Object(function)) => function,
+                    Some(_) => {
+                        return Err(PreflightFailure::new(
+                            ErrorCode::InvalidRequest,
+                            Some("tools"),
+                            "'function' must be an object",
+                        ));
+                    }
+                    None => object,
+                }
+            } else {
+                object
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        PreflightFailure::new(
+                            ErrorCode::InvalidRequest,
+                            Some("tools"),
+                            "function tool requires a 'function' object",
+                        )
+                    })?
+            };
             let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() || name.contains('\0') {
+            if !valid_tool_name(name) {
                 return Err(PreflightFailure::new(
                     ErrorCode::InvalidRequest,
                     Some("tools"),
-                    "function tool name must be a non-empty string",
+                    "function names require 1-64 printable ASCII characters excluding space, angle brackets, double quote and backslash",
                 ));
             }
-            if let Some(parameters) = function.get("parameters")
+            let parameters = function
+                .get("parameters")
+                .or_else(|| function.get("parametersJsonSchema"));
+            if let Some(parameters) = parameters
                 && !parameters.is_null()
                 && !parameters.is_object()
                 && !parameters.is_boolean()
@@ -470,12 +510,7 @@ fn validate_tools_openai(body: &Value, responses: bool) -> Result<(), PreflightF
                     "function strict must be a boolean or null",
                 ));
             }
-        } else if !responses
-            || !matches!(
-                kind,
-                "web_search" | "file_search" | "computer_use_preview" | "namespace"
-            )
-        {
+        } else if !responses {
             return Err(PreflightFailure::new(
                 ErrorCode::UnsupportedParameter,
                 Some("tools"),
@@ -599,6 +634,7 @@ pub fn validate_messages_controls(
 ) -> Result<ReasoningApplied, PreflightFailure> {
     check_object(body)?;
     check_model(body, true)?;
+    check_single_token_field(body, &["max_tokens"], "max_tokens")?;
     if count_tokens {
         if let Some(stream) = body.get("stream")
             && !stream.is_null()
@@ -859,6 +895,16 @@ mod tests {
         assert_eq!(failure.code, ErrorCode::UnsupportedParameter);
         assert!(failure.message.contains("max_tokens"));
 
+        for invalid_token in [
+            json!({"model": "qwen-model", "messages": [], "max_completion_tokens": -1}),
+            json!({"model": "qwen-model", "messages": [], "max_completion_tokens": 1.5}),
+        ] {
+            let failure =
+                validate_chat_request(&invalid_token, &cap).expect_err("bad completion tokens");
+            assert_eq!(failure.code, ErrorCode::InvalidRequest);
+            assert_eq!(failure.param, Some("max_completion_tokens"));
+        }
+
         let bad_stop = json!({
             "model": "qwen-model",
             "messages": [],
@@ -882,14 +928,6 @@ mod tests {
                 .code,
             ErrorCode::UnsupportedSampling
         );
-        let neutral = json!({
-            "model": "qwen-model",
-            "messages": [],
-            "mirostat": 0,
-            "typical_p": 1.0
-        });
-        assert!(validate_chat_request(&neutral, &cap).is_ok());
-
         let always_on = capability_for_family(ReasoningFamily::GptOss);
         let disable = json!({
             "model": "gpt-oss",
@@ -901,6 +939,51 @@ mod tests {
                 .expect_err("always on")
                 .code,
             ErrorCode::InvalidReasoning
+        );
+    }
+
+    #[test]
+    fn preflight_neutral_samplers_and_tool_names() {
+        let cap = capability_for_family(ReasoningFamily::Qwen);
+        let neutral = json!({
+            "model": "qwen-model",
+            "messages": [],
+            "mirostat": 0.0,
+            "typical_p": 1.0
+        });
+        assert!(validate_chat_request(&neutral, &cap).is_ok());
+        let bad_type = json!({
+            "model": "qwen-model",
+            "messages": [],
+            "mirostat": "zero"
+        });
+        assert_eq!(
+            validate_chat_request(&bad_type, &cap)
+                .expect_err("non-numeric mirostat")
+                .code,
+            ErrorCode::InvalidSampling
+        );
+        let active_typical = json!({
+            "model": "qwen-model",
+            "messages": [],
+            "typical_p": 0.9
+        });
+        assert_eq!(
+            validate_chat_request(&active_typical, &cap)
+                .expect_err("active typical_p")
+                .code,
+            ErrorCode::UnsupportedSampling
+        );
+        let bad_tool_name = json!({
+            "model": "qwen-model",
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "bad name"}}]
+        });
+        assert_eq!(
+            validate_chat_request(&bad_tool_name, &cap)
+                .expect_err("spaces in tool name")
+                .code,
+            ErrorCode::InvalidRequest
         );
     }
 
@@ -937,6 +1020,24 @@ mod tests {
                 .code,
             ErrorCode::UnsupportedParameter
         );
+        let flat_tools = json!({
+            "model": "qwen-model",
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "run", "parametersJsonSchema": {"type": "object"}},
+                {"type": "web_search"}
+            ]
+        });
+        assert!(validate_responses_request(&flat_tools, &cap).is_ok());
+        let nested = json!({
+            "model": "qwen-model",
+            "messages": [],
+            "tools": [
+                {"type": "function", "function": {"name": "run", "parameters": {"type": "object"}}}
+            ]
+        });
+        assert!(validate_chat_request(&nested, &cap).is_ok());
+
         let bad_schema = json!({
             "model": "qwen-model",
             "input": "hi",
@@ -953,6 +1054,28 @@ mod tests {
     #[test]
     fn messages_controls_validate_thinking_and_stop_limits() {
         let cap = capability_for_family(ReasoningFamily::Qwen4);
+        let wrong_token = json!({
+            "model": "qwen4-model",
+            "max_output_tokens": 32,
+            "messages": []
+        });
+        assert_eq!(
+            validate_messages_controls(&wrong_token, &cap, false)
+                .expect_err("wrong token spelling")
+                .code,
+            ErrorCode::UnsupportedParameter
+        );
+        let invalid_token = json!({
+            "model": "qwen4-model",
+            "max_tokens": 0,
+            "messages": []
+        });
+        assert_eq!(
+            validate_messages_controls(&invalid_token, &cap, false)
+                .expect_err("invalid max_tokens")
+                .code,
+            ErrorCode::InvalidRequest
+        );
         let body = json!({
             "model": "qwen4-model",
             "max_tokens": 32,

@@ -309,6 +309,24 @@ async fn inference_surfaces_use_their_own_403_envelopes() {
         "Anthropic envelope carries no code field: {body}"
     );
 
+    // count_tokens is on the Anthropic envelope too.
+    let response = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("Origin", attacker)
+        .bearer_auth("secret")
+        .json(&json!({ "model": "test-model", "messages": [] }))
+        .send()
+        .await
+        .expect("count_tokens request");
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.expect("count_tokens json");
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "api_error");
+    assert!(
+        body["error"].get("code").is_none(),
+        "Anthropic envelope carries no code field: {body}"
+    );
+
     // GET is exempt: cross-origin models list with a valid
     // credential still answers 200.
     let response = client

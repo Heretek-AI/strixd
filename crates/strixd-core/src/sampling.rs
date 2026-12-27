@@ -1,7 +1,7 @@
 //! Per-model sampling presets with value-independent override presence
 //! semantics, deterministic filter order, and resolved-defaults metadata.
 //!
-//! Ported/adapted from `MBufo` `src/core/text_sampling_defaults.hpp` and
+//! Adapted from `MBufo` `src/core/text_sampling_defaults.hpp` and
 //! `src/core/sampling.hpp` at commit
 //! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (Copyright (c) 2026
 //! gufo contributors, MIT License). See `THIRD_PARTY_NOTICES.md`.

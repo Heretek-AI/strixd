@@ -1,7 +1,7 @@
 //! Machine-readable reasoning capability contract and fail-fast
 //! effective-reasoning resolution.
 //!
-//! Ported/adapted from `MBufo` `src/core/reasoning.hpp` and the request
+//! Adapted from `MBufo` `src/core/reasoning.hpp` and the request
 //! parsers in `src/cli/serve/chat_request.cpp` and
 //! `src/cli/serve/http_server.cpp` at commit
 //! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (Copyright (c) 2026

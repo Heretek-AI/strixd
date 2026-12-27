@@ -39,6 +39,7 @@ not codegen — the TS interfaces remain hand-owned).
 | POST | `/v1/rerank` | — |
 | POST | `/v2/rerank` | — |
 | POST | `/v1/messages` | — |
+| POST | `/v1/messages/count_tokens` | — |
 | GET | `/api/v1/health` | — |
 | GET | `/api/v1/auth/status` | — |
 | GET | `/api/v1/doctor` | `getDoctor` |

@@ -148,7 +148,7 @@ pub(crate) async fn handle_messages(
         Ok(meta) => meta,
         Err(response) => return response,
     };
-    if state.find_route(&model).is_none() {
+    if !state.resolve_model(&model) {
         // S-34: mirror the OpenAI handler — log the decision at
         // this early-rejection boundary (see lib.rs).
         crate::log_route_decision(&model, None, None, "unresolved: unknown model");
@@ -278,7 +278,7 @@ pub(crate) async fn handle_count_tokens(
         Ok(meta) => meta,
         Err(response) => return response,
     };
-    if state.find_route(&model).is_none() {
+    if !state.resolve_model(&model) {
         crate::log_route_decision(&model, None, None, "unresolved: unknown model");
         return anthropic_error(
             StatusCode::NOT_FOUND,
