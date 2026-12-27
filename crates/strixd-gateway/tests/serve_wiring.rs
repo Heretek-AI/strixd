@@ -222,23 +222,26 @@ impl EngineAdapter for RecordingAdapter {
 /// listener that never accepts (a surviving `Engine` from a
 /// previous daemon). Kept distinct from the self-binding fake
 /// child used elsewhere.
-async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
+async fn spawn_health_server_on(port: u16) -> Option<tokio::task::JoinHandle<()>> {
     // Bounded retry: a just-dropped predecessor backend's child
     // may still hold the slot port briefly while its supervisor
-    // stop drains (observed flake under parallel load).
+    // stop drains (observed flake under parallel load). If the
+    // port is persistently held by an external process (e.g. a
+    // live daemon on the test host/runner), treat it as already
+    // occupied instead of panicking: the test premise still holds.
+    const ATTEMPTS: u32 = 30;
     let mut attempt = 0;
     let listener = loop {
         attempt += 1;
         match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(listener) => break listener,
-            Err(error) if attempt < 100 => {
-                let _ = error;
+            Err(_) if attempt < ATTEMPTS => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            Err(error) => panic!("bind health server on slot port: {error}"),
+            Err(_) => return None,
         }
     };
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
@@ -254,7 +257,7 @@ async fn spawn_health_server_on(port: u16) -> tokio::task::JoinHandle<()> {
                 let _ = socket.flush().await;
             });
         }
-    })
+    }))
 }
 
 /// Bare persistent `Assignment` for `SchedulerBackend` tests
@@ -283,6 +286,8 @@ fn test_tune() -> Tune {
         launch: strixd_core::TuneLaunch::default(),
         vision: false,
         speculation: false,
+        speculation_mode: None,
+        kv_cache_quant: None,
         enable_thinking: false,
     }
 }
@@ -392,6 +397,8 @@ fn fake_backend_with_watchdog_interval(
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     )
 }
 
@@ -824,6 +831,9 @@ async fn slot_row_is_deleted_on_backend_shutdown() {
 #[tokio::test]
 async fn occupied_first_slot_port_is_skipped_by_allocator() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
+    // If an external process already owns the first slot port, that
+    // is an equally valid occupied-port premise; only our own
+    // occupant (when bound) needs abort cleanup.
     let occupant = spawn_health_server_on(FIRST_SLOT_PORT).await;
     let backend = fake_backend(None);
     let target = backend
@@ -846,7 +856,9 @@ async fn occupied_first_slot_port_is_skipped_by_allocator() {
         target.base_url
     );
     drop(backend);
-    occupant.abort();
+    if let Some(occupant) = occupant {
+        occupant.abort();
+    }
 }
 
 /// Container launch reaches the adapter with an image
@@ -1308,6 +1320,7 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
                 cgroup_limit_bytes: None,
                 gtt_total_bytes: Some(32 * gib),
                 vram_total_bytes: Some(64 * gib),
+                ..strixd_sysfs::HostMemory::default()
             }),
             assignments,
             test_resolver(),
@@ -1437,12 +1450,39 @@ impl EngineAdapter for FlakyAdapter {
     }
 }
 
-/// Failed-load sweep (`CodeRabbit` #93 finding 6): the scheduler
-/// evicts A to make room for B, then B's spawn fails — A's
-/// persisted row must still be swept, and the original load
-/// error must propagate unchanged.
+async fn wait_restored_row_pid(backend: &SchedulerBackend, store: &Store) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let live = backend
+            .list_slots()
+            .await
+            .into_iter()
+            .find(|slot| slot.id == "model-a" && slot.state == strixd_core::SlotState::Running);
+        if let Some(live) = live {
+            let stored = store
+                .get_slot("model-a")
+                .await
+                .expect("get restored a row")
+                .expect("restored row present");
+            if stored.pid == live.pid {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restored slot row never refreshed with the new Running PID"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Failed-load transactional restore (MB-06, correcting `MBufo`'s
+/// evict-before-load defect): the scheduler evicts A to make room for B,
+/// then B's spawn fails — A is respawned and its persisted row survives,
+/// while the failed B never persists a row and the original error
+/// propagates unchanged.
 #[tokio::test]
-async fn evicted_row_is_swept_even_when_replacement_load_fails() {
+async fn failed_load_restores_evicted_slot_row() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
     let dir = unique_temp_dir("sweep-fail");
     let store = Store::connect(&dir.join("strixd.db"))
@@ -1511,15 +1551,24 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
         failed.is_err(),
         "broken child must fail the load: {failed:?}"
     );
-    // …but A's evicted row was still swept (finding 6).
-    assert_eq!(
-        store
-            .get_slot("model-a")
-            .await
-            .expect("get a after failed b"),
-        None,
-        "evicted row must be swept even when the replacement load fails"
+    // …but A was transactionally restored, so its persisted row remains.
+    let restored = store
+        .get_slot("model-a")
+        .await
+        .expect("get a after failed b");
+    assert!(
+        restored.is_some(),
+        "evicted victim model-a must be restored and keep its row"
     );
+    assert!(
+        backend
+            .list_slots()
+            .await
+            .iter()
+            .any(|slot| slot.id == "model-a"),
+        "restored victim must be present in the scheduler"
+    );
+    wait_restored_row_pid(&backend, &store).await;
     assert_eq!(
         store.get_slot("model-b").await.expect("get b"),
         None,
@@ -1528,6 +1577,49 @@ async fn evicted_row_is_swept_even_when_replacement_load_fails() {
     drop(backend);
     store.pool().close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In-use unload guard (MB-06): the scheduler worker refuses to
+/// unload a Slot with in-flight requests as one serialized command,
+/// so a request cannot start between the HTTP precheck and unload.
+#[tokio::test]
+async fn unload_refuses_busy_slot_atomically_in_scheduler_worker() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let backend = fake_backend(None);
+    backend
+        .ensure_loaded("fake-model")
+        .await
+        .expect("load fake-model");
+    let slot_id = backend
+        .mark_in_use_slot("fake-model")
+        .await
+        .expect("slot id");
+    let error = backend
+        .unload_slot(&slot_id)
+        .await
+        .expect_err("busy slot unload must be refused");
+    assert!(
+        matches!(
+            &error,
+            strixd_gateway::GatewayError::SlotInUse { in_use: 1, .. }
+        ),
+        "expected SlotInUse with in_use=1, got {error:?}"
+    );
+    assert!(
+        backend
+            .list_slots()
+            .await
+            .iter()
+            .any(|slot| slot.id == "fake-model"),
+        "busy slot must stay loaded"
+    );
+    backend.unmark_in_use_slot(&slot_id).await;
+    assert!(
+        backend
+            .unload_slot("fake-model")
+            .await
+            .expect("unload after drain")
+    );
 }
 
 /// Stale-row sweep (`CodeRabbit` #93 finding 5): a `running` row
@@ -2014,6 +2106,8 @@ fn gated_backend(
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     ))
 }
 
@@ -3356,6 +3450,94 @@ async fn gateway_pending_join_with_different_tune_is_refused() {
 }
 
 #[tokio::test]
+async fn host_guard_probe_is_re_evaluated_for_fit_and_memory_status() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let recipe = fake_recipe();
+    let mut recipes = HashMap::new();
+    recipes.insert(recipe.id.clone(), recipe);
+    let mut model_paths = HashMap::new();
+    model_paths.insert("recipes/test".to_string(), PathBuf::from("model.gguf"));
+    let routes = vec![Route {
+        alias: "fake-model".to_string(),
+        assignment_name: "fake-model".to_string(),
+        legacy_recipe_ids_json: None,
+    }];
+    let assignments = assignments_for_routes(&routes, "recipes/test");
+    let gib = 1024 * 1024 * 1024_u64;
+    let live = Arc::new(std::sync::Mutex::new(
+        strixd_core::host_guard::HostGuardSnapshot::new(Some(gib), Some(0)),
+    ));
+    let probe_live = Arc::clone(&live);
+    let backend = SchedulerBackend::with_tune_resolver(
+        MemoryBudget {
+            max_bytes: 32 * gib,
+            reserve_bytes: 0,
+        },
+        script_factory(),
+        routes,
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Native,
+        None,
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        strixd_gateway::DEFAULT_WATCHDOG_INTERVAL,
+        strixd_core::budget::HEALTH_TIMEOUT,
+        strixd_core::budget::HEALTH_INTERVAL,
+        assignments,
+        test_resolver(),
+        std::time::Duration::ZERO,
+        PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
+        Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        Some(Arc::new(move || {
+            *probe_live.lock().expect("guard probe lock")
+        })),
+    );
+    let refused = backend
+        .assess_fit("recipes/test")
+        .await
+        .expect("assess succeeds");
+    assert_eq!(refused.verdict.as_str(), "exceeds");
+    assert!(
+        refused.reason.contains("host memory guard"),
+        "{}",
+        refused.reason
+    );
+    assert_eq!(
+        backend
+            .memory_status()
+            .await
+            .expect("memory status")
+            .host_guard
+            .expect("host guard status")
+            .ok,
+        Some(false)
+    );
+
+    *live.lock().expect("guard probe lock") =
+        strixd_core::host_guard::HostGuardSnapshot::new(Some(32 * gib), Some(8 * gib));
+    let recovered = backend
+        .assess_fit("recipes/test")
+        .await
+        .expect("assess succeeds");
+    assert_eq!(recovered.verdict.as_str(), "unknown");
+    assert_eq!(
+        backend
+            .memory_status()
+            .await
+            .expect("memory status")
+            .host_guard
+            .expect("host guard status")
+            .ok,
+        Some(true)
+    );
+    drop(backend);
+}
+
+#[tokio::test]
 async fn assess_fit_reports_unknown_without_live_counters() {
     // S-32: fake_backend injects a nonexistent sysfs root, so
     // the live probe returns None and the assessor reports
@@ -4591,6 +4773,7 @@ impl EngineAdapter for HangingStartAdapter {
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
     let routes = vec![assignment_route("hang-model", "hang-model")];
     let recipe = fake_recipe();
     let recipes = HashMap::from([(recipe.id.clone(), recipe)]);
@@ -4624,6 +4807,8 @@ async fn lineup_converge_pending_slot_cleanup_is_deferred_and_nonblocking() {
         std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
         Vec::new(),
         Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
     ));
     let state = GatewayState::with_store(
         routes,

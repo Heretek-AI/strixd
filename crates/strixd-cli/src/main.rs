@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use strixd_core::{Recipe, RecipeCatalog, Route, StrixdConfig, TierStore, TuneResolver};
 use strixd_gateway::{GatewayState, SchedulerBackend};
 use strixd_runtime::TierStoreManager;
@@ -46,8 +47,37 @@ enum Command {
         /// explicit `--bind` always wins over the config file.
         #[arg(long)]
         bind: Option<String>,
+        /// Maximum queued admission waiters per Slot (MB-05;
+        /// default 16, 0 disables the global cap).
+        #[arg(long, default_value_t = 16)]
+        max_pending: usize,
+        /// Maximum queued admission waiters per client (defaults
+        /// to `--max-pending`, matching `MBufo` serve defaults).
+        #[arg(long)]
+        max_pending_per_client: Option<usize>,
+        /// Per-request deadline in ms from dispatch start
+        /// (`408 deadline_exceeded`; 0 disables).
+        #[arg(long, default_value_t = 0)]
+        request_timeout_ms: u64,
+        /// No-progress stall watchdog window in ms (0 disables;
+        /// otherwise >= 60000 to match `MBufo`'s minimum).
+        #[arg(long, default_value_t = 0)]
+        stall_timeout_ms: u64,
+        /// SSE heartbeat `: ping` interval in ms (0 disables;
+        /// default 15000).
+        #[arg(long, default_value_t = 15_000)]
+        sse_heartbeat_ms: u64,
+        /// Deferred stream-header delay in ms (0 disables; default
+        /// 5000).
+        #[arg(long, default_value_t = 5000)]
+        stream_headers_timeout_ms: u64,
+        /// Per-response streamed output byte ceiling (0 disables;
+        /// default 1 MiB).
+        #[arg(long, default_value_t = 1_048_576)]
+        stream_max_output_bytes: u64,
     },
     /// Inspect Strix Halo host readiness (`TTM`, `ROCm`, GPU groups, `NVMe`).
+    #[command(alias = "diagnose")]
     Doctor {
         /// Print the report as pretty JSON.
         #[arg(long)]
@@ -60,6 +90,14 @@ enum Command {
         /// paths (S-68). Requires root; read-only without this flag.
         #[arg(long)]
         fix: bool,
+        /// Print a canonical machine fingerprint (`strixd.machine-fingerprint.v1`)
+        /// and exit without checking host readiness.
+        #[arg(long)]
+        fingerprint: bool,
+        /// Validate a previously written `strixd.install-report.v1`
+        /// JSON artifact, then exit non-zero when tampered or malformed.
+        #[arg(long = "validate-report", visible_alias = "validate-artifact")]
+        validate_report: Option<PathBuf>,
     },
     /// Authenticate a signed channel manifest (`stable.json` /
     /// `nightly.json`) against its cosign bundle BEFORE parsing it,
@@ -978,10 +1016,17 @@ async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
 fn catalog_maps(
     catalog: &RecipeCatalog,
     tier_store: &TierStore,
-) -> (HashMap<String, Recipe>, HashMap<String, PathBuf>) {
+) -> (
+    HashMap<String, Recipe>,
+    HashMap<String, PathBuf>,
+    HashMap<String, strixd_runtime::LaunchComponents>,
+) {
+    use strixd_runtime::{LaunchComponents, ResolvedOverlay};
+
     let manager = TierStoreManager::new(tier_store.clone());
     let mut recipes = HashMap::new();
     let mut model_paths = HashMap::new();
+    let mut components_by_recipe: HashMap<String, LaunchComponents> = HashMap::new();
     for recipe in &catalog.recipes {
         let primary = recipe
             .artifacts
@@ -989,7 +1034,7 @@ fn catalog_maps(
             .find(|artifact| artifact.kind == "weights")
             .or_else(|| recipe.artifacts.first());
         if let Some(artifact) = primary {
-            match manager.resolve_launch_path(artifact) {
+            match manager.resolve_recipe_artifact(&recipe.id, artifact) {
                 Ok(path) => {
                     model_paths.insert(recipe.id.clone(), path);
                 }
@@ -1002,9 +1047,55 @@ fn catalog_maps(
                 }
             }
         }
+        let mut components = LaunchComponents::default();
+        if let Some(drafter) = &recipe.drafter {
+            match manager.resolve_recipe_component_launch(&recipe.id, drafter) {
+                Ok(path) => components.drafter_path = Some(path),
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe drafter component did not resolve in the Tier Store"
+                    );
+                }
+            }
+        }
+        if let Some(vision) = &recipe.vision {
+            match manager.resolve_recipe_component_launch(&recipe.id, vision) {
+                Ok(path) => components.vision_path = Some(path),
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe vision component did not resolve in the Tier Store"
+                    );
+                }
+            }
+        }
+        for overlay in &recipe.overlays {
+            match manager.resolve_recipe_component_launch(&recipe.id, overlay) {
+                Ok(path) => components.overlays.push(ResolvedOverlay {
+                    kind: "overlay".to_string(),
+                    path,
+                }),
+                Err(error) => {
+                    warn!(
+                        recipe_id = %recipe.id,
+                        error = %error,
+                        "catalog recipe overlay component did not resolve in the Tier Store"
+                    );
+                }
+            }
+        }
+        if !components.overlays.is_empty()
+            || components.drafter_path.is_some()
+            || components.vision_path.is_some()
+        {
+            components_by_recipe.insert(recipe.id.clone(), components);
+        }
         recipes.insert(recipe.id.clone(), recipe.clone());
     }
-    (recipes, model_paths)
+    (recipes, model_paths, components_by_recipe)
 }
 
 /// Builds the scheduler backend from daemon config: the
@@ -1054,6 +1145,11 @@ fn build_scheduler_backend(
             );
         }
     }
+    let host_guard_probe: strixd_runtime::HostGuardProbe = Arc::new(|| {
+        let (gpu_usable_free_bytes, order9_free_bytes) =
+            strixd_sysfs::guard::read_host_guard_fields(Path::new("/proc"));
+        strixd_core::host_guard::HostGuardSnapshot::new(gpu_usable_free_bytes, order9_free_bytes)
+    });
     SchedulerBackend::with_tune_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
@@ -1074,6 +1170,8 @@ fn build_scheduler_backend(
         std::path::PathBuf::from("/sys"),
         kits,
         shipped_tunes,
+        config.host_guard,
+        Some(host_guard_probe),
     )
 }
 
@@ -1384,7 +1482,50 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
-async fn run_serve(bind: Option<&str>) -> Result<()> {
+async fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            anyhow::anyhow!("failed to create data dir {}: {error}", parent.display())
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ServeOptions {
+    bind: Option<String>,
+    max_pending: usize,
+    max_pending_per_client: Option<usize>,
+    request_timeout_ms: u64,
+    stall_timeout_ms: u64,
+    sse_heartbeat_ms: u64,
+    stream_headers_timeout_ms: u64,
+    stream_max_output_bytes: u64,
+}
+
+/// Resolves `--stall-timeout-ms` to the gateway watchdog duration:
+/// 0 disables; non-zero values below 60000 are rejected (`MBufo`
+/// minimum) to avoid false-positive stalls during long prefill.
+fn resolve_stall_timeout_ms(stall_timeout_ms: u64) -> Result<std::time::Duration> {
+    if stall_timeout_ms == 0 {
+        return Ok(std::time::Duration::ZERO);
+    }
+    if stall_timeout_ms < 60_000 {
+        bail!("--stall-timeout-ms must be 0 (disabled) or at least 60000 ms");
+    }
+    Ok(std::time::Duration::from_millis(stall_timeout_ms))
+}
+
+#[allow(clippy::too_many_lines)] // boot wiring sequence (catalog, components, store, gateway)
+async fn run_serve(options: ServeOptions) -> Result<()> {
+    let bind = options.bind.as_deref();
+    let stall_timeout = resolve_stall_timeout_ms(options.stall_timeout_ms)?;
+    let admission_policy = strixd_gateway::AdmissionPolicy {
+        max_pending: options.max_pending,
+        max_pending_per_client: options
+            .max_pending_per_client
+            .unwrap_or(options.max_pending),
+    };
     // S-01 wiring: config file (Memory Budget, Tier Store,
     // execution_mode/default_channel, catalog_path), the SQLite
     // store under the data dir, boot reconciliation of stale
@@ -1416,11 +1557,7 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
             "cannot determine data directory: set STATE_DIRECTORY (system service), XDG_DATA_HOME or HOME"
         )
     })?;
-    if let Some(parent) = db_path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            anyhow::anyhow!("failed to create data dir {}: {error}", parent.display())
-        })?;
-    }
+    ensure_parent_dir(&db_path).await?;
     let store = Store::connect(&db_path).await.map_err(|error| {
         anyhow::anyhow!("failed to open store at {}: {error}", db_path.display())
     })?;
@@ -1443,8 +1580,8 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         })?),
         None => None,
     };
-    let (recipes, model_paths) = catalog.as_ref().map_or_else(
-        || (HashMap::new(), HashMap::new()),
+    let (recipes, model_paths, component_paths) = catalog.as_ref().map_or_else(
+        || (HashMap::new(), HashMap::new(), HashMap::new()),
         |catalog| {
             info!(count = catalog.recipes.len(), "loaded recipe catalog");
             catalog_maps(catalog, &file_config.tier_store)
@@ -1462,6 +1599,7 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     // S-26/S-63: bind unbound valid assignments to derived tunes,
     // quarantine invalid operator-edited entries with reasons.
     let assignment_load = persisted_assignments(&store, &recipes, &resolver).await;
+    let gateway_model_paths = model_paths.clone();
     let backend = Arc::new(build_scheduler_backend(
         &file_config,
         routes.clone(),
@@ -1473,6 +1611,14 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
         shipped_tunes.clone(),
         Some(store.clone()),
     ));
+    if !component_paths.is_empty() {
+        backend
+            .set_component_paths(component_paths)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("failed to install catalog component paths: {error}")
+            })?;
+    }
     install_boot_state(
         &backend,
         assignment_load.quarantined,
@@ -1507,7 +1653,16 @@ async fn run_serve(bind: Option<&str>) -> Result<()> {
     ))
     .with_stream_total_timeout(std::time::Duration::from_secs(
         file_config.stream_total_timeout_secs,
-    ));
+    ))
+    .with_admission_policy(admission_policy)
+    .with_admission_request_timeout(std::time::Duration::from_millis(options.request_timeout_ms))
+    .with_stall_timeout(stall_timeout)
+    .with_sse_heartbeat_interval(std::time::Duration::from_millis(options.sse_heartbeat_ms))
+    .with_stream_headers_timeout(std::time::Duration::from_millis(
+        options.stream_headers_timeout_ms,
+    ))
+    .with_stream_max_output_bytes(options.stream_max_output_bytes)
+    .with_model_paths(gateway_model_paths);
     info!(bind = %bind_addr, store = %db_path.display(), "starting strixd gateway");
     strixd_gateway::serve(state).await?;
     Ok(())
@@ -1967,6 +2122,300 @@ fn install_report_path(db_path: &std::path::Path) -> std::path::PathBuf {
     db_path.with_file_name("install-report.json")
 }
 
+/// Routes `strixd help [command...]` to the same clap help surface as
+/// `strixd <command...> --help` (PB-13/MB-06), including nested
+/// subcommands (`help slots list`). Only the leading `help` token is
+/// rewritten; later occurrences are ordinary arguments.
+fn normalize_help_args(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args.get(1).and_then(|arg| arg.to_str()) == Some("help") {
+        args.remove(1);
+        args.push(OsString::from("--help"));
+    }
+    args
+}
+
+/// Build revision string: runtime `STRIXD_BUILD_REVISION` wins over a
+/// compile-time `option_env!("STRIXD_BUILD_REVISION")` stamp so
+/// packaged builds and source builds both report provenance.
+fn build_revision() -> Option<String> {
+    std::env::var("STRIXD_BUILD_REVISION")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| option_env!("STRIXD_BUILD_REVISION").map(str::to_string))
+        .map(|value| value.trim().to_string())
+}
+
+fn version_line(version: &str, revision: Option<&str>) -> String {
+    let revision = revision
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown");
+    format!("strixd {version} (revision {revision})")
+}
+
+/// Validates one `doctor.checks[]` entry; returns whether it is a `fail`.
+fn validate_doctor_check(value: &Value, index: usize) -> Result<bool> {
+    let check = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("install report checks[{index}] must be an object"))?;
+    for field in ["name", "id", "detail"] {
+        if check.get(field).and_then(Value::as_str).is_none() {
+            bail!("install report checks[{index}].{field} must be a string");
+        }
+    }
+    let status = check
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("install report checks[{index}].status missing"))?;
+    if !matches!(status, "pass" | "warn" | "fail") {
+        bail!("install report checks[{index}].status {status:?} is not pass|warn|fail");
+    }
+    let severity = check
+        .get("severity")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("install report checks[{index}].severity missing"))?;
+    if !matches!(severity, "ok" | "warn" | "fail" | "critical") {
+        bail!("install report checks[{index}].severity {severity:?} is invalid");
+    }
+    let confidence = check
+        .get("confidence")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("install report checks[{index}].confidence missing"))?;
+    if !matches!(confidence, "high" | "medium" | "low") {
+        bail!("install report checks[{index}].confidence {confidence:?} is invalid");
+    }
+    let evidence = check
+        .get("evidence")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("install report checks[{index}].evidence must be array"))?;
+    if !evidence.iter().all(Value::is_string) {
+        bail!("install report checks[{index}].evidence entries must be strings");
+    }
+    let next_steps = check
+        .get("next_steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow::anyhow!("install report checks[{index}].next_steps must be array")
+        })?;
+    for step in next_steps {
+        let step = step.as_object().ok_or_else(|| {
+            anyhow::anyhow!("install report checks[{index}].next_steps entries must be objects")
+        })?;
+        if step.get("id").and_then(Value::as_str).is_none()
+            || step.get("label").and_then(Value::as_str).is_none()
+            || !matches!(step.get("command"), Some(Value::Null | Value::String(_)))
+            || !matches!(
+                step.get("stdin"),
+                None | Some(Value::Null | Value::String(_))
+            )
+        {
+            bail!("install report checks[{index}].next_steps entry has invalid shape");
+        }
+    }
+    if check.get("fixable").and_then(Value::as_bool).is_none() {
+        bail!("install report checks[{index}].fixable must be boolean");
+    }
+    Ok(status == "fail")
+}
+
+/// Validates a `strixd.install-report.v1` artifact (PB-03/MB-06):
+/// schema/field types, status vocabularies, `doctor.ok` consistency,
+/// and the secret-shape guard. Returns a compact summary on success;
+/// any deviation is a hard error so CI can gate on the exit status.
+fn validate_install_report(text: &str) -> Result<Value> {
+    const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+    if text.len() > MAX_REPORT_BYTES {
+        bail!("install report exceeds {MAX_REPORT_BYTES} bytes");
+    }
+    if text.contains("Bearer ") || text.contains("STRIXD_API_KEYS") {
+        bail!("install report refused: payload contains secret-shaped content");
+    }
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| anyhow::anyhow!("install report is not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("install report must be a JSON object"))?;
+    if object.get("schema").and_then(Value::as_str) != Some("strixd.install-report.v1") {
+        bail!("install report schema must be strixd.install-report.v1");
+    }
+    if object
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        bail!("install report missing string field generated_at");
+    }
+    let strixd_version = object
+        .get("strixd_version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("install report missing string field strixd_version"))?;
+    let schema_version = object
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("install report missing integer field schema_version"))?;
+    let min_schema_version = object
+        .get("min_schema_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            anyhow::anyhow!("install report missing integer field min_schema_version")
+        })?;
+    if min_schema_version == 0 || min_schema_version > schema_version {
+        bail!("install report schema_version/min_schema_version are inconsistent");
+    }
+    let doctor = object
+        .get("doctor")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("install report missing doctor object"))?;
+    let claimed_ok = doctor
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| anyhow::anyhow!("install report missing boolean doctor.ok"))?;
+    if !matches!(doctor.get("amd_card"), Some(Value::Null | Value::String(_))) {
+        bail!("install report doctor.amd_card must be string or null");
+    }
+    let checks = doctor
+        .get("checks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("install report missing doctor.checks array"))?;
+    let mut computed_ok = true;
+    for (index, check) in checks.iter().enumerate() {
+        if validate_doctor_check(check, index)? {
+            computed_ok = false;
+        }
+    }
+    if claimed_ok != computed_ok {
+        bail!(
+            "install report doctor.ok={claimed_ok} contradicts check statuses (computed ok={computed_ok})"
+        );
+    }
+    Ok(json!({
+        "valid": true,
+        "schema": "strixd.install-report.v1",
+        "strixd_version": strixd_version,
+        "schema_version": schema_version,
+        "checks": checks.len(),
+        "doctor_ok": claimed_ok,
+    }))
+}
+
+fn run_validate_report_command(path: &Path, json: bool) -> Result<()> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        anyhow::anyhow!("failed to read install report {}: {error}", path.display())
+    })?;
+    let summary = validate_install_report(&text)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "valid install report: schema={} strixd={} checks={} doctor_ok={}",
+            summary["schema"].as_str().unwrap_or(""),
+            summary["strixd_version"].as_str().unwrap_or(""),
+            summary["checks"].as_u64().unwrap_or(0),
+            summary["doctor_ok"].as_bool().unwrap_or(false)
+        );
+    }
+    Ok(())
+}
+
+fn parse_os_release(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        if let Some(value) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = value.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_cpu_model(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        if line.starts_with("model name")
+            && let Some((_, value)) = line.split_once(':')
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_mem_total_kib(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn host_ram_gib_from_kib(kib: u64) -> u64 {
+    (kib.saturating_mul(1024)) / (1024 * 1024 * 1024)
+}
+
+fn sha256_hex_text(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_payload(
+    strixd_version: &str,
+    store_schema_version: u32,
+    os: &str,
+    kernel: &str,
+    arch: &str,
+    cpu_model: &str,
+    host_ram_gib: u64,
+) -> Value {
+    let canonical = json!({
+        "schema": "strixd.machine-fingerprint.v1",
+        "strixd_version": strixd_version,
+        "store_schema_version": store_schema_version,
+        "os": os,
+        "kernel": kernel,
+        "arch": arch,
+        "cpu_model": cpu_model,
+        "host_ram_gib": host_ram_gib,
+    });
+    let digest = sha256_hex_text(&canonical.to_string());
+    let mut payload = canonical;
+    payload["digest"] = json!(digest);
+    payload
+}
+
+fn machine_fingerprint() -> Value {
+    let os_raw = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let os = parse_os_release(&os_raw).unwrap_or_else(|| "unknown".to_string());
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|value| value.trim().to_string())
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let cpu_raw = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let cpu = parse_cpu_model(&cpu_raw).unwrap_or_else(|| "unknown".to_string());
+    let mem_raw = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let host_ram_gib = parse_mem_total_kib(&mem_raw).map_or(0, host_ram_gib_from_kib);
+    fingerprint_payload(
+        env!("CARGO_PKG_VERSION"),
+        strixd_store::schema_version(),
+        &os,
+        &kernel,
+        std::env::consts::ARCH,
+        &cpu,
+        host_ram_gib,
+    )
+}
+
 /// Writes `strixd.install-report.v1` (S-46): versions + the full
 /// doctor diagnosis (which already names failed checks such as
 /// missing `/dev/kfd`) to the well-known path beside the DB.
@@ -2163,7 +2612,15 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
-    let cli = Cli::parse();
+    let args = normalize_help_args(std::env::args_os().collect());
+    if args.len() == 2 && matches!(args[1].to_str(), Some("--version" | "-V")) {
+        println!(
+            "{}",
+            version_line(env!("CARGO_PKG_VERSION"), build_revision().as_deref())
+        );
+        return Ok(());
+    }
+    let cli = Cli::parse_from(args);
     run_command(cli).await
 }
 
@@ -2172,12 +2629,43 @@ async fn run_command(cli: Cli) -> Result<()> {
     let token = cli.token.clone();
     let command = cli.command;
     match command {
-        Command::Serve { bind } => run_serve(bind.as_deref()).await?,
+        Command::Serve {
+            bind,
+            max_pending,
+            max_pending_per_client,
+            request_timeout_ms,
+            stall_timeout_ms,
+            sse_heartbeat_ms,
+            stream_headers_timeout_ms,
+            stream_max_output_bytes,
+        } => {
+            run_serve(ServeOptions {
+                bind,
+                max_pending,
+                max_pending_per_client,
+                request_timeout_ms,
+                stall_timeout_ms,
+                sse_heartbeat_ms,
+                stream_headers_timeout_ms,
+                stream_max_output_bytes,
+            })
+            .await?;
+        }
         Command::Doctor {
             json,
             write_report,
             fix,
-        } => run_doctor(json, write_report, fix).await?,
+            fingerprint,
+            validate_report,
+        } => {
+            if let Some(path) = validate_report {
+                run_validate_report_command(&path, json)?;
+            } else if fingerprint {
+                println!("{}", serde_json::to_string_pretty(&machine_fingerprint())?);
+            } else {
+                run_doctor(json, write_report, fix).await?;
+            }
+        }
         Command::VerifyChannel {
             manifest,
             bundle,
@@ -2846,19 +3334,16 @@ mod tests {
             model_dir: model_dir.clone(),
             nvme_tier_dir: None,
         };
-        let (recipes, model_paths) = catalog_maps(&catalog, &tier_store);
+        let (recipes, model_paths, components) = catalog_maps(&catalog, &tier_store);
         assert!(recipes.contains_key("recipes/test"));
+        assert!(components.is_empty());
         let model_path = model_paths
             .get("recipes/test")
             .expect("model path derived from primary artifact");
-        assert_eq!(
-            model_path.parent(),
-            Some(
-                std::fs::canonicalize(&model_dir)
-                    .expect("canonical model dir")
-                    .as_path()
-            )
-        );
+        let scoped_dir = std::fs::canonicalize(&model_dir)
+            .expect("canonical model dir")
+            .join(strixd_runtime::TierStoreManager::recipe_subdir("recipes/test").expect("subdir"));
+        assert_eq!(model_path.parent(), Some(scoped_dir.as_path()));
         assert_eq!(
             model_path.file_name().and_then(|name| name.to_str()),
             Some("model.gguf")
@@ -2934,7 +3419,7 @@ mod tests {
             model_dir: model_dir.clone(),
             nvme_tier_dir: None,
         };
-        let (_recipes, model_paths) = catalog_maps(&catalog, &tier_store);
+        let (_recipes, model_paths, _components) = catalog_maps(&catalog, &tier_store);
         let model_path = model_paths
             .get("libosmos/pack-fixture")
             .expect("directory pack artifact must derive a launch path");
@@ -3587,6 +4072,45 @@ mod tests {
     }
 
     #[test]
+    fn stall_timeout_validation_accepts_zero_or_at_least_60s() {
+        assert_eq!(
+            resolve_stall_timeout_ms(0).expect("disabled ok"),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            resolve_stall_timeout_ms(60_000).expect("min ok"),
+            std::time::Duration::from_secs(60)
+        );
+        let error = resolve_stall_timeout_ms(59_999).expect_err("below minimum refused");
+        assert!(error.to_string().contains("at least 60000"), "{error}");
+    }
+
+    #[test]
+    fn serve_flags_parse_mb05_defaults() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["strixd", "serve"]).expect("serve parses");
+        match cli.command {
+            Command::Serve {
+                max_pending,
+                max_pending_per_client,
+                stall_timeout_ms,
+                sse_heartbeat_ms,
+                stream_headers_timeout_ms,
+                stream_max_output_bytes,
+                ..
+            } => {
+                assert_eq!(max_pending, 16);
+                assert_eq!(max_pending_per_client, None);
+                assert_eq!(stall_timeout_ms, 0);
+                assert_eq!(sse_heartbeat_ms, 15_000);
+                assert_eq!(stream_headers_timeout_ms, 5_000);
+                assert_eq!(stream_max_output_bytes, 1_048_576);
+            }
+            other => panic!("not Serve: {other:?}"),
+        }
+    }
+
+    #[test]
     fn unit_directory_modes_match_permission_table() {
         let unit = include_str!("../../../packaging/strixd.service");
         assert!(unit.contains("StateDirectoryMode=0750"));
@@ -3598,5 +4122,293 @@ mod tests {
                 .expect("permission row");
             assert_eq!(row.mode, 0o750, "{id}");
         }
+    }
+
+    #[test]
+    fn normalize_help_args_routes_top_level_and_nested_help() {
+        let os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert_eq!(
+            normalize_help_args(os(&["strixd", "help"])),
+            os(&["strixd", "--help"])
+        );
+        assert_eq!(
+            normalize_help_args(os(&["strixd", "help", "slots"])),
+            os(&["strixd", "slots", "--help"])
+        );
+        assert_eq!(
+            normalize_help_args(os(&["strixd", "help", "slots", "list"])),
+            os(&["strixd", "slots", "list", "--help"])
+        );
+        // Only the leading `help` is rewritten.
+        assert_eq!(
+            normalize_help_args(os(&["strixd", "slots", "help"])),
+            os(&["strixd", "slots", "help"])
+        );
+    }
+
+    #[test]
+    fn version_line_includes_revision_or_unknown() {
+        assert_eq!(
+            version_line("0.2.1", Some("235c2736e5a3")),
+            "strixd 0.2.1 (revision 235c2736e5a3)"
+        );
+        assert_eq!(
+            version_line("0.2.1", None),
+            "strixd 0.2.1 (revision unknown)"
+        );
+        assert_eq!(
+            version_line("0.2.1", Some("  ")),
+            "strixd 0.2.1 (revision unknown)"
+        );
+    }
+
+    #[test]
+    fn fingerprint_is_canonical_stable_and_changes_with_host_facts() {
+        let a = fingerprint_payload(
+            "0.2.1",
+            10,
+            "Debian GNU/Linux 13",
+            "7.0.14-36-pve",
+            "x86_64",
+            "AMD Ryzen AI Max+ 395",
+            120,
+        );
+        let b = fingerprint_payload(
+            "0.2.1",
+            10,
+            "Debian GNU/Linux 13",
+            "7.0.14-36-pve",
+            "x86_64",
+            "AMD Ryzen AI Max+ 395",
+            120,
+        );
+        assert_eq!(a, b);
+        assert_eq!(a["schema"], "strixd.machine-fingerprint.v1");
+        assert_eq!(a["digest"].as_str().expect("digest").len(), 64);
+        let c = fingerprint_payload(
+            "0.2.1",
+            10,
+            "Debian GNU/Linux 13",
+            "7.0.15-1-pve",
+            "x86_64",
+            "AMD Ryzen AI Max+ 395",
+            120,
+        );
+        assert_ne!(a["digest"], c["digest"]);
+    }
+
+    #[test]
+    fn proc_parsers_read_os_cpu_and_memory_facts() {
+        assert_eq!(
+            parse_os_release("NAME=Debian\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n"),
+            Some("Debian GNU/Linux 13 (trixie)".to_string())
+        );
+        assert_eq!(
+            parse_cpu_model("processor\t: 0\nmodel name\t: AMD Ryzen AI Max+ 395\n"),
+            Some("AMD Ryzen AI Max+ 395".to_string())
+        );
+        assert_eq!(
+            parse_mem_total_kib("MemTotal:       131072000 kB\nMemFree: 1 kB\n"),
+            Some(131_072_000)
+        );
+        assert_eq!(host_ram_gib_from_kib(131_072 * 1024), 128);
+    }
+
+    fn valid_install_report() -> String {
+        json!({
+            "schema": "strixd.install-report.v1",
+            "generated_at": "2026-12-27T00:00:00Z",
+            "strixd_version": "0.2.1",
+            "schema_version": 10,
+            "min_schema_version": 10,
+            "doctor": {
+                "ok": true,
+                "amd_card": "card1",
+                "checks": [{
+                    "name": "amd_gpu_card",
+                    "id": "amd_gpu_card",
+                    "status": "pass",
+                    "severity": "ok",
+                    "confidence": "high",
+                    "detail": "AMD card present",
+                    "evidence": ["/sys/class/drm/card1"],
+                    "next_steps": [{
+                        "id": "recheck",
+                        "label": "Re-run doctor",
+                        "command": null
+                    }],
+                    "fixable": false
+                }]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn validate_install_report_accepts_written_shape_and_rejects_tampering() {
+        let valid = validate_install_report(&valid_install_report()).expect("valid");
+        assert_eq!(valid["valid"], true);
+        assert_eq!(valid["checks"], 1);
+
+        let wrong_schema = valid_install_report().replace("install-report.v1", "install-report.v2");
+        let err = validate_install_report(&wrong_schema).expect_err("schema");
+        assert!(err.to_string().contains("schema"), "{err}");
+
+        let bad_status = valid_install_report().replace("\"pass\"", "\"passed\"");
+        let err = validate_install_report(&bad_status).expect_err("status");
+        assert!(err.to_string().contains("status"), "{err}");
+
+        let inconsistent = valid_install_report().replace("\"ok\":true", "\"ok\":false");
+        let err = validate_install_report(&inconsistent).expect_err("ok mismatch");
+        assert!(err.to_string().contains("doctor.ok"), "{err}");
+
+        let garbage = "{not json";
+        let err = validate_install_report(garbage).expect_err("garbage");
+        assert!(err.to_string().contains("valid JSON"), "{err}");
+
+        let secret = valid_install_report().replace("AMD card present", "Bearer leaked");
+        let err = validate_install_report(&secret).expect_err("secret");
+        assert!(err.to_string().contains("secret-shaped"), "{err}");
+
+        let bad_generated = valid_install_report().replace("\"2026-12-27T00:00:00Z\"", "[]");
+        let err = validate_install_report(&bad_generated).expect_err("generated_at type");
+        assert!(err.to_string().contains("generated_at"), "{err}");
+
+        let bad_stdin =
+            valid_install_report().replace("\"command\":null", "\"command\":null,\"stdin\":42");
+        let err = validate_install_report(&bad_stdin).expect_err("stdin type");
+        assert!(err.to_string().contains("next_steps"), "{err}");
+
+        let null_stdin =
+            valid_install_report().replace("\"command\":null", "\"command\":null,\"stdin\":null");
+        validate_install_report(&null_stdin).expect("explicit null stdin is valid");
+    }
+
+    #[test]
+    fn agent_clients_doc_is_linked_and_attributed() {
+        let doc = include_str!("../../../docs/AGENT_CLIENTS.md");
+        assert!(doc.contains("dardeaw/MBufo"));
+        assert!(doc.contains("235c2736e5a3eb2a1a9e14245f09733e7db81d3b"));
+        assert!(doc.contains("MIT License"));
+        assert!(doc.contains("GET /v1/models"));
+        assert!(doc.contains("GET /api/v1/connect"));
+        let readme = include_str!("../../../README.md");
+        assert!(
+            readme.contains("docs/AGENT_CLIENTS.md"),
+            "README must link the agent-client guidance"
+        );
+    }
+
+    #[test]
+    fn diagnose_alias_and_doctor_flags_parse() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["strixd", "diagnose", "--fingerprint"])
+            .expect("diagnose alias parses");
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                fingerprint: true,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "strixd",
+            "doctor",
+            "--json",
+            "--validate-report",
+            "/tmp/report.json",
+        ])
+        .expect("validate-report parses");
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: true,
+                validate_report: Some(_),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "strixd",
+            "diagnose",
+            "--json",
+            "--validate-artifact",
+            "/tmp/report.json",
+        ])
+        .expect("validate-artifact alias parses");
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: true,
+                validate_report: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn catalog_maps_resolves_components_into_recipe_subdirs() {
+        let dir = unique_temp_dir("catalog-components");
+        let model_dir = dir.join("models");
+        let catalog = RecipeCatalog::from_json(
+            r#"{
+  "recipes": [
+    {
+      "artifacts": [
+        {"kind": "weights", "source": "hf://example/Qwen4/model.gguf", "tier": "model_dir"}
+      ],
+      "drafter": {"source": "hf://example/Qwen4/drafter.gguf", "tier": "model_dir"},
+      "engine": "gufo",
+      "id": "gufo/qwen4-test",
+      "memory": {"context_assumption": 262144, "estimated_ram_gib": 38.0, "min_host_ram_gib": 64},
+      "name": "Qwen4 Test",
+      "overlays": [
+        {"source": "hf://example/Qwen4/overlay.gguf", "tier": "model_dir"}
+      ],
+      "schema": "strixd.recipe.v2",
+      "vision": {"source": "hf://example/Qwen4/mmproj.gguf", "tier": "model_dir"}
+    }
+  ],
+  "schema": "strixd.catalog.v2",
+  "tunes": [
+    {
+      "context_length": 262144,
+      "id": "gufo-qwen4-test",
+      "launch": {"extra_args": [], "sentinel": false},
+      "name": "Qwen4 Test",
+      "schema": "strixd.tune.v1",
+      "speculation_mode": "dflash2"
+    }
+  ]
+}"#,
+        )
+        .expect("component catalog");
+        let tier_store = TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        };
+        let (recipes, model_paths, components) = catalog_maps(&catalog, &tier_store);
+        assert!(recipes.contains_key("gufo/qwen4-test"));
+        let subdir = strixd_runtime::TierStoreManager::recipe_subdir("gufo/qwen4-test")
+            .expect("recipe subdir");
+        let canonical = std::fs::canonicalize(&model_dir).expect("canonical model dir");
+        let model_path = model_paths.get("gufo/qwen4-test").expect("model path");
+        assert_eq!(model_path, &canonical.join(&subdir).join("model.gguf"));
+        let resolved = components
+            .get("gufo/qwen4-test")
+            .expect("component map entry");
+        assert_eq!(
+            resolved.drafter_path,
+            Some(canonical.join(&subdir).join("drafter.gguf"))
+        );
+        assert_eq!(
+            resolved.vision_path,
+            Some(canonical.join(&subdir).join("mmproj.gguf"))
+        );
+        assert_eq!(resolved.overlays.len(), 1);
+        assert_eq!(
+            resolved.overlays[0].path,
+            canonical.join(&subdir).join("overlay.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

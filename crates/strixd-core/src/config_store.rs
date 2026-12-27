@@ -79,6 +79,7 @@ const fn settings_field(path: &'static str) -> SettingField {
 /// is `Immediate`: operator per-model tool defaults are read on
 /// the next MCP tool call and updated through the runtime overlay
 /// by `PUT /api/v1/tool-defaults` / config apply without restart.
+/// `startup_models` is read at boot and is `RestartRequired`.
 /// The completeness ratchet test in this module flattens a
 /// fully-populated config and asserts set equality with this
 /// table, so a new `StrixdConfig` field without a row fails CI.
@@ -90,6 +91,8 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("container_image"),
     settings_field("memory_budget.max_bytes"),
     settings_field("memory_budget.reserve_bytes"),
+    settings_field("host_guard.reserve_bytes"),
+    settings_field("host_guard.buddy_margin_bytes"),
     settings_field("tier_store.model_dir"),
     settings_field("tier_store.nvme_tier_dir"),
     settings_field("idle_ttl_secs"),
@@ -102,6 +105,7 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
         apply_class: ApplyClass::Immediate,
         owned_by: Owner::Settings,
     },
+    settings_field("startup_models"),
 ];
 
 /// Leaves whose JSON `null` means "remove" (the `Option` fields).
@@ -1075,6 +1079,10 @@ mod tests {
                     )]),
                 }],
             },
+            startup_models: vec![crate::StartupModel {
+                model: "fast-chat".to_string(),
+                primary: true,
+            }],
             ..StrixdConfig::default()
         }
     }
@@ -1447,6 +1455,32 @@ mod tests {
         // error and must not touch the original.
         assert!(result.is_err(), "readonly dir write must fail");
         assert_eq!(fs::read_to_string(&path).expect("read"), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_round_trips_startup_models_array_of_tables() {
+        let dir = unique_temp_dir("startup-models");
+        let path = dir.join("config.toml");
+        fs::write(&path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed");
+        let current = StrixdConfig::load_or_default(&path).expect("load");
+        let after = StrixdConfig {
+            startup_models: vec![
+                crate::StartupModel {
+                    model: "primary-model".to_string(),
+                    primary: true,
+                },
+                crate::StartupModel {
+                    model: "extra-model".to_string(),
+                    primary: false,
+                },
+            ],
+            ..current.clone()
+        };
+        let store = ConfigStore::new(&path);
+        store.write_if_unchanged(&current, &after).expect("write");
+        let loaded = StrixdConfig::load_or_default(&path).expect("reload");
+        assert_eq!(loaded.startup_models, after.startup_models);
         let _ = fs::remove_dir_all(&dir);
     }
 

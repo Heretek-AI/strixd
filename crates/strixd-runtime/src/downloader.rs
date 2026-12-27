@@ -1464,6 +1464,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recipe_scoped_download_creates_nested_subdir_and_renames_atomically() {
+        let root = temp_root("recipe-scoped");
+        let manager = TierStoreManager::new(TierStore {
+            model_dir: root.clone(),
+            nvme_tier_dir: None,
+        });
+        let artifact = RecipeArtifact {
+            kind: "weights".to_string(),
+            tier: ArtifactTier::ModelDir,
+            source: "https://example.com/model.gguf".to_string(),
+            revision: None,
+            sha256: None,
+        };
+        let dest = manager
+            .resolve_recipe_download("gufo/qwen4-35b-a3b", &artifact)
+            .expect("scoped destination");
+        assert!(dest.ends_with("gufo%2Fqwen4-35b-a3b/model.gguf"));
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::new(reqwest::Client::new());
+        let result = downloader
+            .download(&server.url, &dest, Some(sha256_of(CONTENT)), sender, None)
+            .await
+            .expect("scoped download");
+        assert_eq!(result, dest);
+        assert_eq!(std::fs::read(&dest).expect("scoped bytes"), CONTENT);
+        assert!(
+            std::fs::metadata(part_path(&dest)).is_err(),
+            ".part must be renamed away"
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn resume_sends_range_and_appends() {
         let root = temp_root("resume");
         let dest = resolved_dest(&root);

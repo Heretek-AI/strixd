@@ -33,12 +33,17 @@ not codegen — the TS interfaces remain hand-owned).
 |---|---|---|
 | GET | `/healthz` | — (liveness probe) |
 | GET | `/v1/models` | — |
+| GET | `/v1/slots` | — |
+| GET | `/slots` | — |
+| GET | `/props` | — |
+| GET | `/metrics` | — |
 | POST | `/v1/chat/completions` | `streamChatCompletion` |
 | POST | `/v1/responses` | — |
 | POST | `/v1/embeddings` | — |
 | POST | `/v1/rerank` | — |
 | POST | `/v2/rerank` | — |
 | POST | `/v1/messages` | — |
+| POST | `/v1/messages/count_tokens` | — |
 | GET | `/api/v1/health` | — |
 | GET | `/api/v1/auth/status` | — |
 | GET | `/api/v1/doctor` | `getDoctor` |
@@ -50,6 +55,10 @@ not codegen — the TS interfaces remain hand-owned).
 | GET | `/api/v1/recipes` | `getRecipes` |
 | GET | `/api/v1/recipes/{id}/fit` | `getRecipeFit` |
 | GET | `/api/v1/memory` | `getMemoryStatus` |
+| GET | `/api/v1/connect` | `getConnect` |
+| GET | `/api/v1/settings/status` | `getSettingsStatus` |
+| GET, PUT | `/api/v1/startup-models` | `getStartupModels`, `updateStartupModels` |
+| GET | `/api/v1/models/scan` | `getLocalModelScan` |
 | GET | `/api/v1/runners` | `getRunners` |
 | GET, POST | `/api/v1/routes` | `getRoutes`, `createRoute` |
 | GET | `/api/v1/routes/{alias}` | — |
@@ -80,6 +89,8 @@ not codegen — the TS interfaces remain hand-owned).
 | POST | `/api/v1/lineups/converge` | — |
 | GET, POST, PUT, DELETE | `/api/v1/tool-defaults` | — |
 | GET, POST | `/mcp/admin` | — |
+
+MB-08 additive endpoints: `GET /api/v1/recipes/{id}/fit?sessions=N` adds `session_fit` (`fit_sessions` shared-KV-cap accounting); `GET /api/v1/memory` adds `outstanding_promised_bytes` and `host_guard` (promised-vs-mapped bytes and host memory guard status). Both are optional additive fields; existing consumers are unchanged.
 
 Routes marked `—` exist on the gateway with no web client fn
 yet (keys/config/audit/events landed server-side first); add

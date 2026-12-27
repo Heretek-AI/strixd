@@ -1,44 +1,51 @@
 # Third-Party Notices
 
-This repository's own code is licensed under Apache-2.0 (see the
-workspace manifest). This file records third-party code and contract
-text adapted into this repository; the upstream license and copyright
-notice is retained below.
+strixd's own source code is not covered by this file. This file records
+third-party code and documentation adapted from other MIT-licensed
+projects, with the original copyright and license text retained below.
+
+## MBufo (Gufo fork)
+
+Several maintainability scripts, tests, documentation structures, and
+gateway/core contract modules in this repository were adapted from MBufo
+(a fork of Gufo) at pinned commit
+`235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
+
+Gateway admission, stream lifecycle, liveness, and observability modules
+are adapted from MBufo as well (rewritten in Rust), along with the
+`docs/AGENT_CLIENTS.md` guidance structure. The MCP tool-surface contract,
+tool-defaults schema/validation (narrowed to capabilities strixd serves),
+and typed MCP error/result handling are adapted from MBufo's MCP server
+organs, validator, errors, and contract tests.
 
 | Component | License | Source | Adapted files |
 | --- | --- | --- | --- |
-| MBufo (`dardeaw/MBufo`) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-core/src/tool_defaults.rs`, `crates/strixd-gateway/src/mcp.rs`, `crates/strixd-gateway/tests/mcp.rs`, `docs/MCP.md` |
+| MBufo (Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/check-docs.py`, `scripts/check-pr-title.py`, `scripts/check-notices.py`, `scripts/bench-report.py`, `scripts/prof.py`, `scripts/isa_mix.py`, `scripts/ratchet-audit.py`, `scripts/golden-parity.py`, `scripts/tool-ladder.py`, `scripts/test-impact.py`, `docs/BENCHMARKS.md`, `docs/TESTING.md`, `docs/GOLDEN-FIXTURES.md`, `docs/REFACTOR-LAYERING.md`, `docs/PROFILING.md`, `docs/RUNTIME_ROBUSTNESS.md`, `crates/strixd-core/src/reasoning.rs`, `crates/strixd-core/src/sampling.rs`, `crates/strixd-core/src/validation.rs`, `crates/strixd-core/src/pooling.rs`, `crates/strixd-gateway/src/preflight.rs`, `crates/strixd-gateway/src/loop_guard.rs`, `crates/strixd-gateway/src/responses.rs`, `crates/strixd-gateway/src/anthropic.rs`, `crates/strixd-gateway/src/lib.rs`, `crates/strixd-gateway/src/admission.rs`, `crates/strixd-gateway/src/stream.rs`, `crates/strixd-gateway/src/liveness.rs`, `crates/strixd-gateway/src/observability.rs`, `docs/AGENT_CLIENTS.md`, `docs/NOTES.md` |
+| MBufo (Gufo fork) — MCP tool-surface contract & tool defaults | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-core/src/tool_defaults.rs`, `crates/strixd-gateway/src/mcp.rs`, `crates/strixd-gateway/tests/mcp.rs`, `docs/MCP.md` |
+| MBufo (Gufo fork) — Strix Halo host guard, session accounting, cache contracts, speculation & NPU docs | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-sysfs/src/guard.rs`, `crates/strixd-core/src/host_guard.rs`, `crates/strixd-core/src/accounting.rs`, `crates/strixd-core/src/cache_contracts.rs`, `docs/strix-halo-memory-guard.md`, `docs/cache-contracts.md`, `docs/lossless-speculation.md`, `docs/npu-heterogeneous-playbook.md` |
 
-No model weights, model-specific engine code, or license-encumbered
-conversion scripts were copied. Unsafe MBufo defaults (default `0.0.0.0`
-bind, optional auth by default, DNS-rebinding protection disabled,
-arbitrary local path reads from LLM arguments, unpinned transitive
-dependencies) were rejected rather than ported.
+No model weights, model-specific corpus claims, license-encumbered
+conversion scripts, or MBufo C++ constraint-engine code were copied.
+Adapted files retain a provenance header and are validated against this
+table by `scripts/check-notices.py`.
 
-## MBufo (`dardeaw/MBufo`) — MIT
+The MCP/tool-defaults adaptation in particular rejected unsafe MBufo
+defaults (default `0.0.0.0` bind, optional auth by default, DNS-rebinding
+protection disabled, arbitrary local path reads from LLM arguments, unpinned
+transitive dependencies) rather than porting them. Upstream source:
+`tools/mbufo-mcp/mbufo_mcp/organs/params.py`, `tools/mbufo-mcp/params.schema.json`,
+`tools/mbufo-mcp/mbufo_mcp/{server.py,errors.py,validate.py,backend.py,media.py}`,
+`organs/_base.py`, `organs/status.py`, `tests/test_params.py`,
+`tests/test_list_changed.py`, and `tools/mbufo-mcp/README.md`.
 
-- **Source:** `MBufo` (a gufo fork), commit
-  `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`
-- **Upstream license:** MIT, Copyright (c) 2026 gufo contributors
-- **Adapted into:**
-  - `crates/strixd-core/src/tool_defaults.rs` — single-source
-    operator per-model tool-defaults schema/validation/resolution
-    pattern adapted from `tools/mbufo-mcp/mbufo_mcp/organs/params.py`
-    and `tools/mbufo-mcp/params.schema.json`, narrowed to capabilities
-    strixd actually serves.
-  - `crates/strixd-gateway/src/mcp.rs` — MCP tool-listing contract
-    (`status` always listed, visibility-change-only notifications,
-    unloaded-capability hints), typed `isError` results with wired
-    status→hint mapping, strict schema argument validation, inline
-    image content blocks and `readOnlyHint` annotations adapted from
-    `tools/mbufo-mcp/mbufo_mcp/{server.py,errors.py,validate.py,backend.py,media.py}`,
-    `organs/_base.py`, `organs/status.py`, and
-    `tests/test_list_changed.py`.
-  - `crates/strixd-gateway/tests/mcp.rs` — offline contract/security
-    test structure adapted from `tests/test_params.py` and
-    `tests/test_list_changed.py`.
-  - `docs/MCP.md` — documented contract/security checklist shape
-    adapted from `tools/mbufo-mcp/README.md` and the audit findings.
+MBufo is itself a fork of Gufo; its own `NOTICE` and
+`THIRD_PARTY_NOTICES.md` list additional upstream works. No C++/HIP/NPU
+kernels, `.xclbin` assets, model weights, or Windows NPU plumbing were copied
+into strixd by the MB-08 adaptation; only the documented contract semantics and
+native Rust reimplementations are included. The full MBufo MIT text is also
+retained in [`licenses/MBufo-MIT.txt`](./licenses/MBufo-MIT.txt).
+
+### MBufo / Gufo MIT License
 
 ```text
 MIT License
