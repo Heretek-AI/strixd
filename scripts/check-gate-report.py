@@ -57,6 +57,12 @@ mapping rationale):
    ``install_ok``, ``load-chat`` row <-> ``smoke_ok``, ``unload``
    row <-> ``unload_ok``) when both are present. Extra top-level
    fields beyond the wrapper contract are ignored.
+3b. Wrapper-shaped verification reports: ``strixd.live-gate.v1``
+   (``scripts/verify-live.py`` and ``scripts/golden-loop.py``),
+   ``strixd.openai-wire.v1`` (``scripts/verify-openai-wire.py``),
+   and ``strixd.conformance.v1`` (``scripts/verify-conformance.py``)
+   carry the same rows/summary/evaluated_at wrapper contract and are
+   accepted without smoke-specific boolean cross-checks.
 
 Rules enforced in both shapes:
 
@@ -98,8 +104,17 @@ import sys
 from collections import Counter
 
 WRAPPER_SCHEMA = "strixd.release-gate-report.v1"
+LIVE_GATE_SCHEMA = "strixd.live-gate.v1"
+WIRE_SCHEMA = "strixd.openai-wire.v1"
+CONFORMANCE_SCHEMA = "strixd.conformance.v1"
 SIBLING_SCHEMA = "strixd.verified-gate.v1"
 HW_SMOKE_SCHEMA = "strixd.hw-smoke.v1"
+WRAPPER_SHAPED_SCHEMAS = (
+    WRAPPER_SCHEMA,
+    LIVE_GATE_SCHEMA,
+    WIRE_SCHEMA,
+    CONFORMANCE_SCHEMA,
+)
 
 # Hw-smoke top-level booleans that must agree with their named rows
 # (schema 3 above): field name -> row name.
@@ -246,13 +261,14 @@ def check_report(
 
     schema = document.get("schema")
     if schema is not None and schema not in (
-        WRAPPER_SCHEMA,
+        *WRAPPER_SHAPED_SCHEMAS,
         SIBLING_SCHEMA,
         HW_SMOKE_SCHEMA,
     ):
         errors.append(
-            f"gate report schema must be {WRAPPER_SCHEMA!r}, {SIBLING_SCHEMA!r}, "
-            f"or {HW_SMOKE_SCHEMA!r}: {schema!r}"
+            f"gate report schema must be one of "
+            f"{', '.join(repr(name) for name in (*WRAPPER_SHAPED_SCHEMAS, SIBLING_SCHEMA, HW_SMOKE_SCHEMA))}: "
+            f"{schema!r}"
         )
 
     # Freshness (evaluated_at is OPTIONAL in the sibling schema; this

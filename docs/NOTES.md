@@ -6572,3 +6572,58 @@ no load path, no supported claim.
   rasterize differently at the baselines' tolerance).
 - S-70 remainder (docs showcase / code-split / Vite 7) stays
   trigger-gated in #86.
+
+## MB-01 (#213) — MBufo verification, conformance & serving-benchmark toolkit
+
+- Added `scripts/strixd_verify/` (stdlib-only) with wrapper entry points
+  `scripts/verify-live.py`, `scripts/verify-openai-wire.py`,
+  `scripts/verify-conformance.py`, `scripts/serving-bench.py`,
+  `scripts/bench-probes.py`, and `scripts/golden-loop.py`; guide in
+  `docs/VERIFICATION.md`. Adapted from MBufo `235c2736` (MIT); attribution and
+  license in `THIRD_PARTY_NOTICES.md`.
+- `scripts/check-gate-report.py` now accepts the wrapper-shaped
+  `strixd.live-gate.v1`, `strixd.openai-wire.v1`, and
+  `strixd.conformance.v1` schemas alongside the existing release-gate report
+  shapes, so live-gate reports can be pinned with `--require <suite>`.
+- MBufo defects handled: MBufo's vision fallback called a missing
+  `LiveClient.get_json` method (now implemented; unknown capability probes an
+  image request instead of assuming text-only); MBufo-only server-log regexes
+  were replaced with a Rust panic marker audit; the nonexistent
+  `strixd diagnose --fingerprint --json` call was dropped in favor of
+  `--fingerprint FILE` with a recorded zero-fingerprint fallback reason; the
+  report schema is `strixd.serving-benchmark.v1` with `openai` default profile
+  and S-37 `/api/v1/benchmarks` body mapping (`--benchmark-out`).
+- Unit tests (`scripts/tests/test_verify_live.py`, `test_verify_openai_wire.py`,
+  `test_verify_conformance.py`, `test_serving_bench.py`, `test_serving_probes.py`,
+  `test_golden_loop.py`, `test_attribution.py`) run without GPU/model via
+  FakeClient and loopback stub servers:
+  `python3 -m unittest discover -s scripts/tests` -> 223 tests OK.
+- Live LXC 156 verification (2026-12-27, installed strixd 0.2.1 at
+  `127.0.0.1:8080`, route `nemochonk-nano-liberated-q1`):
+  - `GET /healthz` -> `{"embedded_ui":true,"service":"strixd","status":"ok"}`;
+    `GET /v1/models` returned three routes
+    (`embeddinggemma-2`, `qwen3-reranker-0.6b`,
+    `nemochonk-nano-liberated-q1`).
+  - Management `GET /api/v1/slots` accepted the UI bearer token (the API key
+    returned `insufficient_scope`); `GET /api/v1/memory` returned HTTP 404 on
+    this running build (source HEAD has the route; handled as degraded
+    evidence in the admin suite).
+  - `verify-live.py --suites discovery,text` -> 8/9 passed;
+    `stop_sequence` failed with upstream libosmos HTTP 400
+    `"stop: stop strings are not built (the model's own end of turn ends it)"`.
+    Tools streaming/round-trip, vision clean 4xx probe, admin slots passed;
+    `tools_noop` and conformance `tool-choice` hit the same upstream
+    `tool_choice: auto only` limitation; simple `cache` prefix_reuse saw
+    cached3/cached4=0 while `tool_loop_cache` passed (cached 3623/7230).
+    `verify-openai-wire.py` selected checks 6/7 passed (same stop limitation);
+    conformance selected suites 7/8 passed (`/v1/responses` upstream 404 -> SKIP
+    on libosmos).
+  - `serving-bench.py` one-round openai-profile run produced a
+    `strixd.serving-benchmark.v1` report and S-37 record body
+    (`prefill_tok_s=710.70`, `decode_tok_s=93.79`, client TTFT 346.38ms after
+    counting `reasoning_content` deltas as useful events, timings source).
+    `bench-probes.py pp-ladder --sizes 32,64` smoke-completed against the live
+    route (unique prompts; engine reported actual `prompt_tokens=92`,
+    `prefill_tps` 406.0/398.8 for targets 32/64).
+  - Fairness/PP-ladder/decode thresholds remain report-only defaults; live
+    LXC 156 calibration with a production model is still pending.
