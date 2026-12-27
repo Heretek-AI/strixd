@@ -3,8 +3,10 @@ import { type ReactNode, useEffect, useState } from "react";
 import {
   type DoctorReport,
   getDoctor,
+  getMemoryStatus,
   getSlotLogs,
   getSlots,
+  type MemoryStatus,
   pinSlot,
   type Slot,
   type SlotBreakerState,
@@ -569,20 +571,32 @@ export function MemoryBudgetPanel({
   isError,
   error,
   onRetry,
+  memory,
 }: Readonly<{
   slots: Slot[];
   isPending: boolean;
   isError: boolean;
   error: unknown;
   onRetry: () => void;
+  memory?: MemoryStatus;
 }>) {
+  const ceiling =
+    memory !== undefined && memory.effective_allocatable_bytes > 0
+      ? memory.effective_allocatable_bytes
+      : null;
+  const liveUsed = memory?.live_used_bytes ?? memory?.estimated_used_bytes ?? null;
+  const free =
+    ceiling !== null && liveUsed !== null
+      ? Math.max(0, ceiling - Math.min(liveUsed, ceiling))
+      : null;
   // Static explainer: rendered in both the pending and loaded
   // states (hidden only on error), so the pending skeleton only
   // has to reserve the data-dependent total line.
   const explainer = (
     <p className="mt-2 text-sm text-faint">
-      The gateway API does not expose the configured Memory Budget ceiling, so a used-versus-total
-      bar is unavailable here — only the estimated total from live Slots is shown.
+      {memory !== undefined && ceiling !== null && liveUsed !== null && free !== null
+        ? `Memory ceiling: ${formatMemoryGiB(ceiling)} effective (${formatMemoryGiB(memory.configured_max_bytes)} configured, ${formatMemoryGiB(memory.configured_reserve_bytes)} reserve) · ${formatMemoryGiB(liveUsed)} live used · ${formatMemoryGiB(free)} free.`
+        : "Memory ceiling unavailable — only the estimated total from live Slots is shown."}
     </p>
   );
   let body: ReactNode;
@@ -618,6 +632,11 @@ export function MemoryBudgetPanel({
     );
   } else {
     const total = totalEstimatedBytes(slots);
+    const barTotal = ceiling ?? total;
+    const extraLive =
+      ceiling !== null && memory?.live_used_bytes != null
+        ? Math.max(0, memory.live_used_bytes - total)
+        : 0;
     body = (
       <>
         <p className="mt-2 text-sm text-fg-3">
@@ -631,15 +650,27 @@ export function MemoryBudgetPanel({
               role="img"
               aria-label={`Estimated memory by Slot: ${slots
                 .map((slot) => `${slot.id} ${formatMemoryGiB(slot.estimated_ram_bytes)}`)
-                .join(", ")}`}
+                .join(", ")}${
+                ceiling !== null && liveUsed !== null && free !== null
+                  ? `; effective ceiling ${formatMemoryGiB(ceiling)}, live used ${formatMemoryGiB(liveUsed)}, free ${formatMemoryGiB(free)}`
+                  : ""
+              }`}
             >
               {slots.map((slot, index) => (
                 <div
                   key={slot.id}
                   className={SEGMENT_CLASSES[index % SEGMENT_CLASSES.length]}
-                  style={{ width: `${(slot.estimated_ram_bytes / total) * 100}%` }}
+                  style={{
+                    width: `${Math.min(100, (slot.estimated_ram_bytes / barTotal) * 100)}%`,
+                  }}
                 />
               ))}
+              {extraLive > 0 ? (
+                <div
+                  className="bg-hover-strong"
+                  style={{ width: `${Math.min(100, (extraLive / barTotal) * 100)}%` }}
+                />
+              ) : null}
             </div>
             <ul className="mt-2 grid gap-1 text-xs text-fg-3">
               {slots.map((slot, index) => (
@@ -674,6 +705,7 @@ export function MemoryBudgetPanel({
 
 export function DashboardView() {
   const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
+  const memoryQuery = useQuery({ queryKey: ["memory"], queryFn: getMemoryStatus });
   const slotsQuery = useQuery({
     queryKey: ["slots"],
     queryFn: getSlots,
@@ -750,6 +782,7 @@ export function DashboardView() {
           isError={slotsQuery.isError}
           error={slotsQuery.error}
           onRetry={() => slotsQuery.refetch()}
+          memory={memoryQuery.data}
         />
       </div>
 

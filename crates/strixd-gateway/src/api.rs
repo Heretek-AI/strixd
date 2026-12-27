@@ -98,6 +98,7 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/slots/{id}/logs", get(slot_logs))
         .route("/api/v1/recipes", get(list_recipes))
         .route("/api/v1/recipes/{id}/fit", get(get_recipe_fit))
+        .route("/api/v1/memory", get(memory_status))
         .route("/api/v1/runners", get(list_runners))
         .route("/api/v1/routes", get(list_routes).post(create_route))
         .route("/api/v1/routes/{alias}", get(get_route))
@@ -2564,6 +2565,16 @@ async fn get_recipe_fit(State(state): State<GatewayState>, Path(id): Path<String
             })),
         }))
         .into_response(),
+        Err(error) => backend_error(&error),
+    }
+}
+
+/// `GET /api/v1/memory` (PB-02): configured/effective memory
+/// ceiling, estimated and live-used bytes. Read-only; classified
+/// `Management` in [`crate::authz::ROUTE_CLASSES`].
+async fn memory_status(State(state): State<GatewayState>) -> Response {
+    match state.backend.memory_status().await {
+        Ok(status) => Json(status).into_response(),
         Err(error) => backend_error(&error),
     }
 }

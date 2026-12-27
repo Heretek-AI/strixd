@@ -1792,3 +1792,21 @@ async fn gate_report_with_store_persists_benchmark_row() {
     assert_eq!(stored["sha256"], "c".repeat(64).as_str());
     handle.abort();
 }
+
+#[tokio::test]
+async fn memory_endpoint_returns_503_for_backend_without_memory_status() {
+    let state = common::loopback_state(
+        Vec::new(),
+        Arc::new(strixd_gateway::UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = common::spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{base}/api/v1/memory"))
+        .send()
+        .await
+        .expect("memory request");
+    assert_eq!(response.status().as_u16(), 503);
+    handle.abort();
+}

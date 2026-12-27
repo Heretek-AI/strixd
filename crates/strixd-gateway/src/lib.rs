@@ -306,6 +306,16 @@ pub trait SlotBackend: Send + Sync {
         })
     }
 
+    /// Memory budget snapshot (PB-02). Default: unavailable
+    /// (mock/unavailable backends).
+    fn memory_status(&self) -> BackendFuture<Result<MemoryStatus, GatewayError>> {
+        Box::pin(async move {
+            Err(GatewayError::Backend(
+                "memory status unavailable".to_string(),
+            ))
+        })
+    }
+
     /// Marks `slot_id` pinned or unpinned. Returns `Ok(false)`
     /// when no live `Slot` has that id. Default: `Ok(false)`.
     fn pin_slot(&self, _slot_id: &str, _pinned: bool) -> BackendFuture<Result<bool, GatewayError>> {
@@ -500,6 +510,23 @@ impl SlotBackend for UnavailableBackend {
 /// The same worker runtime drives the S-05 watchdog tick
 /// (`select!` against the command + wake channels, default 3s),
 /// which now fires during loads as well.
+/// Memory budget snapshot for the gateway API (PB-02/#199): configured
+/// ceiling/reserve, effective live-capped allocatable ceiling, estimated
+/// and live-used bytes, and host pool metadata.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct MemoryStatus {
+    pub configured_max_bytes: u64,
+    pub configured_reserve_bytes: u64,
+    pub configured_allocatable_bytes: u64,
+    pub live_pool_bytes: Option<u64>,
+    pub effective_allocatable_bytes: u64,
+    pub estimated_used_bytes: u64,
+    pub live_used_bytes: Option<u64>,
+    pub live_total_bytes: Option<u64>,
+    pub host_ram_gib: Option<u64>,
+    pub headroom_bytes: u64,
+}
+
 pub struct SchedulerBackend {
     sender: Option<tokio::sync::mpsc::Sender<BackendCommand>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -608,6 +635,9 @@ enum BackendCommand {
     AssessFit {
         recipe_id: String,
         reply: tokio::sync::oneshot::Sender<Result<FitAssessment, GatewayError>>,
+    },
+    MemoryStatus {
+        reply: tokio::sync::oneshot::Sender<MemoryStatus>,
     },
     ListSlots {
         reply: tokio::sync::oneshot::Sender<Vec<Slot>>,
@@ -2384,6 +2414,23 @@ impl SchedulerWorker {
         }
     }
 
+    fn memory_status_snapshot(&mut self) -> MemoryStatus {
+        let budget = self.scheduler.budget();
+        let live = self.scheduler.current_footprint();
+        MemoryStatus {
+            configured_max_bytes: budget.max_bytes,
+            configured_reserve_bytes: budget.reserve_bytes,
+            configured_allocatable_bytes: budget.allocatable_bytes(),
+            live_pool_bytes: self.scheduler.live_pool_bytes(),
+            effective_allocatable_bytes: self.scheduler.allocatable(),
+            estimated_used_bytes: self.scheduler.used_bytes(),
+            live_used_bytes: live.map(|footprint| footprint.used_bytes),
+            live_total_bytes: live.map(|footprint| footprint.total_bytes),
+            host_ram_gib: self.scheduler.host_ram_gib(),
+            headroom_bytes: self.scheduler.headroom_bytes(),
+        }
+    }
+
     /// Replaces the quarantine snapshot and confirms (S-63 boot
     /// wiring).
     fn replace_quarantine(
@@ -2710,6 +2757,9 @@ impl SchedulerWorker {
             }
             BackendCommand::AssessFit { recipe_id, reply } => {
                 let _ = reply.send(self.assess_fit_recipe(&recipe_id));
+            }
+            BackendCommand::MemoryStatus { reply } => {
+                let _ = reply.send(self.memory_status_snapshot());
             }
             BackendCommand::ListSlots { reply } => {
                 let _ = reply.send(self.scheduler.list_slots());
@@ -3787,6 +3837,25 @@ impl SlotBackend for SchedulerBackend {
             response
                 .await
                 .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))?
+        })
+    }
+
+    fn memory_status(&self) -> BackendFuture<Result<MemoryStatus, GatewayError>> {
+        let sender = self.sender.clone();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return Err(GatewayError::Backend(
+                    "scheduler backend is shut down".to_string(),
+                ));
+            };
+            let (reply, response) = tokio::sync::oneshot::channel();
+            sender
+                .send(BackendCommand::MemoryStatus { reply })
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+            response
+                .await
+                .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
         })
     }
 

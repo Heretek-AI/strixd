@@ -759,6 +759,19 @@ impl SlotScheduler {
         self.live_pool_bytes
     }
 
+    /// Configured unified-RAM budget (S-02 ceiling/reserve).
+    #[must_use]
+    pub const fn budget(&self) -> MemoryBudget {
+        self.budget
+    }
+
+    /// Current live footprint snapshot from the injected probe
+    /// (S-32), or `None` when counters are unavailable.
+    #[must_use]
+    pub fn current_footprint(&self) -> Option<LiveFootprint> {
+        self.live_footprint()
+    }
+
     /// Injected host RAM in `GiB` for `min_host_ram_gib`
     /// enforcement, or `None` when unknown (enforcement skipped).
     #[must_use]
@@ -7958,6 +7971,35 @@ mod tests {
                 .plan_load(&recipe("d", 10.0))
                 .expect("probed plan")
         );
+    }
+
+    #[test]
+    fn memory_status_accessors_expose_budget_and_live_footprint() {
+        let probe: LiveProbe = Arc::new(|| {
+            Some(LiveFootprint {
+                used_bytes: 12 * GIB,
+                total_bytes: 96 * GIB,
+            })
+        });
+        let scheduler = SlotScheduler::with_host_memory(
+            MemoryBudget {
+                max_bytes: 100 * GIB,
+                reserve_bytes: 10 * GIB,
+            },
+            fake_factory(),
+            Some(96 * GIB),
+            Some(96),
+        )
+        .with_live_probe(probe);
+        assert_eq!(scheduler.budget().max_bytes, 100 * GIB);
+        assert_eq!(scheduler.budget().reserve_bytes, 10 * GIB);
+        assert_eq!(scheduler.live_pool_bytes(), Some(96 * GIB));
+        assert_eq!(scheduler.allocatable(), 90 * GIB);
+        assert_eq!(scheduler.host_ram_gib(), Some(96));
+        assert_eq!(scheduler.headroom_bytes(), 0);
+        let footprint = scheduler.current_footprint().expect("live footprint");
+        assert_eq!(footprint.used_bytes, 12 * GIB);
+        assert_eq!(footprint.total_bytes, 96 * GIB);
     }
 
     #[test]
