@@ -12,7 +12,8 @@ gateway/core contract modules in this repository were adapted from MBufo
 `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
 
 Gateway admission, stream lifecycle, liveness, and observability modules
-are adapted from MBufo as well (rewritten in Rust).
+are adapted from MBufo as well (rewritten in Rust), along with the
+`docs/AGENT_CLIENTS.md` guidance structure.
 
 | Component | License | Source | Adapted files |
 | --- | --- | --- | --- |

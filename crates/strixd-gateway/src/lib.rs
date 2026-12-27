@@ -93,6 +93,7 @@ mod admission;
 pub mod anthropic;
 pub mod api;
 pub mod authz;
+pub mod connect;
 mod liveness;
 pub mod loop_guard;
 mod metrics;
@@ -102,6 +103,7 @@ pub mod preflight;
 pub mod request_id;
 pub mod responses;
 pub mod sse_bus;
+pub mod startup;
 pub(crate) mod stream;
 mod usage;
 
@@ -124,6 +126,7 @@ pub use origin::{
 pub use request_id::{
     MAX_REQUEST_ID_LEN, RequestId, is_valid_request_id, mint_request_id, resolve_request_id,
 };
+pub use startup::{StartupOutcome, StartupOutcomeStatus};
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -169,6 +172,17 @@ pub enum GatewayError {
     /// No live `Slot` has the requested id (management-API `404`).
     #[error("slot not found: {0}")]
     SlotNotFound(String),
+    /// Refused unload while requests are in flight (`409`,
+    /// `slot_in_use`): the scheduler checks and unloads in one
+    /// worker command so no request can mark the `Slot` in-use in
+    /// between.
+    #[error("slot {slot_id} has {in_use} in-flight request(s); drain before unloading")]
+    SlotInUse {
+        /// Identifier of the busy `Slot`.
+        slot_id: String,
+        /// Live in-flight request count at refusal time.
+        in_use: u32,
+    },
     /// A persisted `Assignment` entry was quarantined at load
     /// (S-63): naming it is a structured refusal (`409`,
     /// `assignment_quarantined`) carrying the quarantine reason
@@ -1417,6 +1431,10 @@ fn clone_gateway_error(error: &GatewayError) -> GatewayError {
             slot_id: slot_id.clone(),
         },
         GatewayError::SlotNotFound(slot_id) => GatewayError::SlotNotFound(slot_id.clone()),
+        GatewayError::SlotInUse { slot_id, in_use } => GatewayError::SlotInUse {
+            slot_id: slot_id.clone(),
+            in_use: *in_use,
+        },
         GatewayError::AssignmentQuarantined { name, reason } => {
             GatewayError::AssignmentQuarantined {
                 name: name.clone(),
@@ -2271,6 +2289,17 @@ impl SchedulerWorker {
         }
     }
 
+    /// Persists fresh Slot rows for restored/rollback starts that had
+    /// no gateway waiter (MB-06 review): refreshes the PID or recreates
+    /// a swept row once the replacement reaches Running.
+    async fn persist_restored_slot_completions(&mut self) {
+        let completions = self.scheduler.take_restored_completions();
+        for slot in completions {
+            let record = slot_record(&slot, now_unix_ms());
+            persist_slot_best_effort(self.store.as_ref(), &record).await;
+        }
+    }
+
     async fn shutdown_all(&mut self) {
         let ids: Vec<String> = self
             .scheduler
@@ -2377,10 +2406,12 @@ impl SchedulerWorker {
                     self.resolve_settled_ensures().await;
                     self.poll_deferred_unloads().await;
                     self.handle(command).await;
+                    self.persist_restored_slot_completions().await;
                 }
                 _ = wake_rx.recv() => {
                     self.resolve_settled_ensures().await;
                     self.poll_deferred_unloads().await;
+                    self.persist_restored_slot_completions().await;
                 }
                 _ = tick.tick() => {
                     self.watchdog_tick().await;
@@ -2394,6 +2425,7 @@ impl SchedulerWorker {
         // get a shutting-down error; starter threads keep their
         // children — the same detach semantics as a Drop-side
         // timeout).
+        self.scheduler.begin_shutdown();
         self.drain_pending_for_shutdown().await;
         self.shutdown_all().await;
         if let Some(ack) = ack {
@@ -2408,6 +2440,7 @@ impl SchedulerWorker {
         // the waiter path (preserving its starter error).
         self.resolve_settled_ensures().await;
         self.poll_deferred_unloads().await;
+        self.persist_restored_slot_completions().await;
         let _recorded_this_tick = self.scheduler.watchdog_tick(now_unix_ms()).await;
         let unacked = self.scheduler.unacked_tombstone_count();
         if unacked > 0 {
@@ -2927,6 +2960,15 @@ impl SchedulerWorker {
         slot_id: String,
         reply: tokio::sync::oneshot::Sender<Result<bool, GatewayError>>,
     ) {
+        // Atomic in-use guard: this worker command is serialized
+        // with `MarkInUse` commands, so checking here (not only in
+        // the HTTP handler before the command round-trip) closes
+        // the race where a request starts between check and unload.
+        let in_use = self.scheduler.in_use_count(&slot_id);
+        if in_use > 0 {
+            let _ = reply.send(Err(GatewayError::SlotInUse { slot_id, in_use }));
+            return;
+        }
         let result = self
             .scheduler
             .unload(&slot_id)
@@ -4546,6 +4588,10 @@ pub struct GatewayState {
     /// (operator pin changes, route creation and its detached
     /// settlement/rollback).
     lineup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-entry startup auto-load outcomes (PB-09/MB-06), shared with
+    /// the detached boot-restore task and surfaced by
+    /// `GET /api/v1/startup-models`.
+    startup_outcomes: Arc<std::sync::Mutex<Vec<StartupOutcome>>>,
 }
 
 impl GatewayState {
@@ -4655,6 +4701,7 @@ impl GatewayState {
             stream_max_output_bytes: DEFAULT_STREAM_MAX_OUTPUT_BYTES,
             model_paths: Arc::new(HashMap::new()),
             lineup_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_outcomes: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -4717,6 +4764,43 @@ impl GatewayState {
             stream_max_output_bytes: self.stream_max_output_bytes,
             model_paths: Arc::clone(&self.model_paths),
             lineup_lock: Arc::clone(&self.lineup_lock),
+            startup_outcomes: Arc::clone(&self.startup_outcomes),
+        }
+    }
+
+    /// Current per-entry startup auto-load outcomes (empty before the
+    /// boot restore task starts).
+    #[must_use]
+    pub fn startup_outcomes(&self) -> Vec<StartupOutcome> {
+        self.startup_outcomes
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Spawns the detached boot restore for the configured
+    /// `startup_models` set: primary first, per-entry failures logged
+    /// and recorded non-fatally. Returns the task handle so tests can
+    /// await it; production boot fires-and-forgets it so listener bind
+    /// is never blocked by heavy model loads.
+    #[must_use]
+    pub fn spawn_startup_models(&self) -> tokio::task::JoinHandle<Vec<StartupOutcome>> {
+        let backend = Arc::clone(&self.backend);
+        let entries = self.config.startup_models.clone();
+        let outcomes = Arc::clone(&self.startup_outcomes);
+        tokio::spawn(async move { startup::load_startup_models(backend, &entries, outcomes).await })
+    }
+
+    /// Spawns the startup restore only when `startup_models` is non-empty;
+    /// `None` for the common empty case (boot leaves no background task).
+    #[must_use]
+    pub fn maybe_spawn_startup_models(
+        &self,
+    ) -> Option<tokio::task::JoinHandle<Vec<StartupOutcome>>> {
+        if self.config.startup_models.is_empty() {
+            None
+        } else {
+            Some(self.spawn_startup_models())
         }
     }
 
@@ -6913,6 +6997,10 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
 pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
     validate_bind_auth(state.bind, &state.api_keys, state.ui_token_hash.as_deref())?;
     let listener = TcpListener::bind(state.bind).await?;
+    // Boot restore starts only after auth validation and the listener
+    // bind both succeeded, so a refused boot (missing credentials or
+    // an occupied port) never launches heavy model loads.
+    let _startup_task = state.maybe_spawn_startup_models();
     let router = build_router_with_state(&state);
     axum::serve(listener, router).await?;
     Ok(())

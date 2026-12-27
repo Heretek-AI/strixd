@@ -23,9 +23,11 @@ attract loops.
 2. **Omit sampling fields you do not specifically need.** Do not pin
    `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
    `frequency_penalty`, or `repeat_penalty` unless you deliberately want to
-   override the recommended preset. The gateway's default request path is
-   byte-exact pass-through; per-model preset injection is opt-in
-   (`STRIXD_SAMPLING_PRESETS=1`).
+   override the recommended preset. On native OpenAI/Anthropic paths the
+   gateway's default request body is byte-exact pass-through; per-model
+   preset injection is opt-in (`STRIXD_SAMPLING_PRESETS=1`). Engines without
+   native Anthropic support translate `/v1/messages` to Chat Completions
+   (see the translation note below).
 3. **Explicit values always win, including zero.** A client that sends
    `presence_penalty: 0` on every request disables the non-thinking
    anti-repetition preset (`presence_penalty: 1.5` for Qwen non-thinking)
@@ -34,20 +36,51 @@ attract loops.
 4. **Keep thinking effort consistent within a conversation.** Changing
    effort mid-conversation changes the rendered prompt prefix and forces a
    full re-prefill; pick the effort per session, not per turn.
-5. **Guard loops at the client too.** Sampling presets and the engine's
-   repeated-history washing reduce loops, but a harness-level repeat guard
-   (block or warn when the same tool call repeats) is the reliable last line
-   of defense.
+5. **Guard loops at the client too.** Opt-in sampling presets and the
+   opt-in repeated-history washing (`STRIXD_LOOP_GUARD=1`) reduce loops, but a
+   harness-level repeat guard (block or warn when the same tool call repeats)
+   is the reliable last line of defense.
 
 ## Endpoint, authentication, and model discovery
 
-- Base URL: `http://<host>:<port>/v1`.
-- Authentication follows the gateway bind policy: loopback binds pass
-  through; non-loopback binds require `Authorization: Bearer <key>` (API key
-  or UI token) and enforce per-key scopes.
+- Base URL: `http://<host>:<port>/v1`; Anthropic base URL is
+  `http://<host>:<port>` (clients append `/v1/messages`).
+- Authentication follows the listener **bind**, not the client address: a
+  loopback bind (`127.0.0.1`/`::1`) passes through; a non-loopback bind
+  refuses to start without an API key/UI token and requires
+  `Authorization: Bearer $STRIXD_API_KEY` on every request, including
+  requests from `127.0.0.1`. The gateway currently reads only the
+  `Authorization: Bearer` header (not `x-api-key`), so Anthropic SDK clients
+  should send that header explicitly (the generated Anthropic SDK snippet
+  includes `default_headers`). Management requests from the WebUI store the
+  bearer token in browser `localStorage` under `strixd-token`. Per-key
+  scopes are enforced when configured.
 - Discover served model ids with `GET /v1/models`; the `id` is the
   Assignment name (aliases remain callable for compatibility but are not
   advertised). Use the exact `id` strings in client configuration.
+
+| Purpose | Path |
+| --- | --- |
+| Liveness | `GET /healthz` (public, no credential) |
+| Auth posture | `GET /api/v1/auth/status` (public; bind/auth state, no secrets) |
+| OpenAI models | `GET /v1/models` |
+| Chat completions | `POST /v1/chat/completions` |
+| Responses | `POST /v1/responses` |
+| Anthropic messages | `POST /v1/messages` |
+| Token count | `POST /v1/messages/count_tokens` (zero side effects) |
+| Embeddings | `POST /v1/embeddings` |
+| Rerank | `POST /v1/rerank` or `POST /v2/rerank` |
+| Connect snippets | `GET /api/v1/connect` (management auth) |
+| Settings status | `GET /api/v1/settings/status` (management auth; ports + secret booleans only) |
+
+`GET /api/v1/connect` reports canonical OpenAI/Anthropic base URLs plus
+per-Route curl, OpenAI SDK, and Anthropic SDK snippets generated from the
+live Route → Assignment → Recipe task/engine. Snippets reference
+`$STRIXD_API_KEY` only and never embed credentials; the endpoint validates
+caller-supplied origins and rejects non-URL/shell-unsafe values. In the
+WebUI `Routes & API` view, the **Connect snippets** section renders these
+per-Route cards and its Copy button falls back to legacy clipboard support
+for insecure origins.
 
 ## Thinking control
 
@@ -77,6 +110,11 @@ them.
 
 Clients that omit reasoning fields get engine defaults; unmapped families
 always pass through untouched.
+
+strixd's Tune `enable_thinking` field is recorded/persisted as a reserved
+toggle and is not emitted to Engine argv in this release; use the wire-level
+reasoning controls above rather than relying on the Tune toggle to flip
+engine thinking.
 
 ## Sampling presets (when opt-in injection is enabled)
 
@@ -111,6 +149,13 @@ are never collapsed; a run reaching the end of history keeps its first and
 last unit. The default gateway path is byte-exact pass-through, so this
 transform never runs unless explicitly enabled. The client's stored history
 is untouched; only the upstream prompt copy is washed.
+
+> **Anthropic route translation:** `/v1/messages` passes through byte-exact
+> only for Engines with native Anthropic support. For Engines that speak only
+> Chat Completions, the gateway translates the request: `tools` and
+> `tool_choice` are mapped/transformed and some content blocks (including
+> thinking blocks) may be dropped. Account for this when using `/v1/messages`
+> with non-native engines.
 
 ## Preflight validation and constrained decoding
 
@@ -177,3 +222,100 @@ as `/v1/messages` (rejecting `stream: true`) and has zero side effects: it
 never loads a Slot, touches LRU, admits a request, or writes a usage row.
 It forwards to an already-loaded native Anthropic engine when available and
 returns `501` when the model/engine cannot count tokens.
+
+### Generic OpenAI-compatible client
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    # Loopback binds do not require auth; any placeholder works if unset.
+    api_key=os.environ.get("STRIXD_API_KEY", "loopback-placeholder"),
+)
+models = [m.id for m in client.models.list()]
+resp = client.chat.completions.create(
+    model=models[0],
+    messages=[{"role": "user", "content": "Hello"}],
+    # Omit sampling fields; add max_tokens only when you need a bound.
+)
+print(resp.choices[0].message.content)
+```
+
+### curl conformance probe
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $STRIXD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"'"$MODEL"'","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Set `MODEL` from `GET /v1/models` or the `routes[].alias` (or
+`assignment_name`) field in `GET /api/v1/connect`.
+
+### Omit-vs-set quick table
+
+| Field | Recommendation |
+| --- | --- |
+| `temperature`, `top_p`, `top_k` | Omit unless you need deterministic/creative control; let the Engine/Tune default apply (or the opt-in preset). For repeatable checks, set explicitly per request. |
+| `presence_penalty`, `frequency_penalty` | Omit unless testing; an explicit `0` overrides Engine defaults and opt-in presets. |
+| `max_tokens` / `max_completion_tokens` | Set a sensible cap for agent turns; this is a client budget, not a sampling preset. |
+| `reasoning_effort`, thinking blocks | Keep constant per conversation; see Thinking control. |
+| `tools` / `tool_choice` | Client-owned; forwarded unchanged on native OpenAI paths and native-Anthropic `/v1/messages`; translated for `/v1/messages` when the Engine lacks native Anthropic support. |
+| `stream` | Supported on completions/messages; no gateway-side sampling mutation by default. |
+
+## Troubleshooting checklist
+
+1. **Model not found / 404** — refresh `GET /v1/models`; the advertised
+   ids are Assignment names (Route aliases also resolve). The route may
+   have been removed or its assignment quarantined; check the Doctor/API
+   error envelope (`error.code`) for the actionable cause.
+2. **401/403 on management calls** — save the bearer token in the WebUI or
+   pass `Authorization: Bearer $STRIXD_API_KEY`; a loopback **bind** needs no
+   key, while a non-loopback bind requires it for every request (even from
+   `127.0.0.1`).
+3. **Repeated tool calls or rambling** — add a client-side repeat guard,
+   consider enabling `STRIXD_LOOP_GUARD=1`, and stop pinning sampling
+   overrides you did not intend; explicit values beat Engine defaults and
+   opt-in presets.
+4. **Sudden long latency after changing thinking settings** — re-prefill
+   cost; keep thinking/effort settings stable within a conversation.
+5. **Settings edit did not take effect** — `GET /api/v1/settings/status`
+   reports `running_port` vs `configured_port` and `restart_required`;
+   config edits are validated and written atomically, then applied on the
+   next `strixd serve` restart.
+6. **Cold load takes minutes** — `GET /api/v1/slots` shows Slot state;
+   `GET /api/v1/events` streams lifecycle events. The gateway refuses
+   unloading an in-use Slot (`409 slot_in_use`) until in-flight requests
+   drain.
+7. **Unexpected request rejection** — with `STRIXD_PREFLIGHT=1`, check the
+   stable error codes (`unsupported_parameter`, `invalid_stop`,
+   `invalid_sampling`, `invalid_reasoning`, `invalid_response_format`,
+   `tool_choice_unsatisfied`); without preflight, requests are passed
+   through (invalid reasoning on a mapped family still fails fast).
+
+## What strixd does NOT claim to do
+
+- Native OpenAI and native-Anthropic request paths are byte-exact
+  pass-through by default: no gateway-injected sampling presets or
+  repeated-history washing unless explicitly enabled
+  (`STRIXD_SAMPLING_PRESETS=1`, `STRIXD_LOOP_GUARD=1`); preflight validation
+  is likewise opt-in (`STRIXD_PREFLIGHT=1`). Engines without native Anthropic
+  support receive a translated Chat Completions request for `/v1/messages`
+  (tool mapping and content-block drops can apply).
+- No automatic thinking-off presence penalty or model-family sampling
+  heuristics outside the documented opt-in presets; those are Engine/Tune
+  concerns by default.
+- No secret values in `/api/v1/settings/status`, `/api/v1/auth/status` or
+  `/api/v1/connect` (booleans and placeholders only).
+
+## Provenance
+
+Adapted from MBufo `docs/AGENT_CLIENTS.md` (`dardeaw/MBufo` commit
+`235c2736e5a3eb2a1a9e14245f09733e7db81d3b`, MIT License,
+Copyright (c) 2026 gufo contributors). The original project's NOTICE and
+`THIRD_PARTY_NOTICES.md` carry its upstream provenance; this adaptation
+rewrites all behavioral guidance for strixd's gateway and adds no MBufo
+engine code or model weights.

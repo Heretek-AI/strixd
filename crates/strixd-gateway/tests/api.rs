@@ -1861,6 +1861,456 @@ async fn memory_endpoint_returns_503_for_backend_without_memory_status() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn connect_endpoint_generates_per_route_snippets_and_ignores_bad_origin() {
+    use strixd_core::{Assignment, FootprintSource, RecipeMemory, RecipeTask, TuneOverrides};
+    let llm = sample_recipe();
+    let mut embed = sample_recipe();
+    embed.id = "recipes/embed".to_string();
+    embed.name = "Embed Recipe".to_string();
+    embed.task = RecipeTask::Embedding;
+    embed.memory = RecipeMemory {
+        estimated_ram_gib: 1.0,
+        min_host_ram_gib: 16,
+        context_assumption: None,
+        kv_mib_per_1k_tokens: None,
+        source: FootprintSource::Measured,
+        measured_on: Some("2026-12-01".to_string()),
+    };
+    let assignments = vec![
+        Assignment {
+            name: "fast-chat".to_string(),
+            recipe_id: llm.id.clone(),
+            tune_ref: None,
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+            max_inflight: None,
+        },
+        Assignment {
+            name: "embed".to_string(),
+            recipe_id: embed.id.clone(),
+            tune_ref: None,
+            execution_mode: None,
+            pinned: false,
+            priority: None,
+            overrides: TuneOverrides::default(),
+            max_inflight: None,
+        },
+    ];
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_recipes(vec![llm, embed])
+            .with_assignments(assignments),
+    );
+    let state = loopback_state(
+        vec![test_route("fast-chat"), test_route("embed")],
+        backend,
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/connect?origin=http%3A%2F%2Fgateway.local%3A8080"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["base_url"], "http://gateway.local:8080");
+    let routes = body["routes"].as_array().expect("routes");
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0]["alias"], "fast-chat");
+    assert_eq!(routes[0]["task"], "llm");
+    assert_eq!(routes[0]["openai_base_url"], "http://gateway.local:8080/v1");
+    let curl = routes[0]["snippets"][0]["text"].as_str().expect("curl");
+    assert!(curl.contains("/v1/chat/completions"), "{curl}");
+    assert!(curl.contains("\"model\":\"fast-chat\""), "{curl}");
+    assert!(!curl.contains("secret"), "no credentials embedded: {curl}");
+    assert_eq!(routes[1]["task"], "embedding");
+    let embed_curl = routes[1]["snippets"][0]["text"].as_str().expect("curl");
+    assert!(embed_curl.contains("/v1/embeddings"), "{embed_curl}");
+
+    // Invalid origin values are never echoed into generated commands.
+    let (status, body) = get_json(
+        &client,
+        &format!("{base}/api/v1/connect?origin=javascript%3Aalert(1)"),
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["base_url"], "http://127.0.0.1:8080");
+    assert!(!body.to_string().contains("javascript:"), "{body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn settings_status_reports_ports_restart_flag_and_secret_booleans_only() {
+    let root = TempRoot::new("settings-status");
+    let config_path = root.path.join("config.toml");
+    std::fs::write(&config_path, "bind_addr = \"127.0.0.1:9090\"\n").expect("write config");
+    let boot_config = StrixdConfig {
+        bind_addr: "127.0.0.1:8080".to_string(),
+        ..StrixdConfig::default()
+    };
+    let keys = api_keys_from_plaintext(&["super-secret-env-key".to_string()]);
+    let state = GatewayState::new(
+        Vec::new(),
+        keys,
+        Some("ui-token-secret".to_string()),
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("state")
+    .with_config(boot_config)
+    .with_config_path(Some(config_path.clone()));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["running_port"], 8080);
+    assert_eq!(body["configured_port"], 9090);
+    assert_eq!(body["restart_required"], true);
+    assert_eq!(body["config_readable"], true);
+    assert_eq!(body["secrets"]["ui_token_set"], true);
+    assert_eq!(body["secrets"]["api_key_set"], true);
+    let text = body.to_string();
+    assert!(!text.contains("ui-token-secret"), "{text}");
+    assert!(!text.contains("super-secret-env-key"), "{text}");
+    assert!(!text.contains("key_hash"), "{text}");
+
+    // Editing the on-disk config back to the running port clears
+    // restart_required without restarting the process.
+    std::fs::write(&config_path, "bind_addr = \"127.0.0.1:8080\"\n").expect("rewrite config");
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["configured_port"], 8080);
+    assert_eq!(body["restart_required"], false);
+
+    // Missing/illegal config path content (jam invalid TOML) reports
+    // unreadable/unknown without leaking file contents or secrets.
+    std::fs::write(&config_path, "bind_addr = [\nnot-valid-toml").expect("write broken");
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["config_readable"], false);
+    assert_eq!(body["configured_port"], Value::Null);
+    assert!(!body.to_string().contains("not-valid-toml"), "{body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn settings_status_without_secrets_reports_false_booleans() {
+    let state = loopback_state(Vec::new(), Arc::new(UnavailableBackend), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/settings/status")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["secrets"]["ui_token_set"], false);
+    assert_eq!(body["secrets"]["api_key_set"], false);
+    assert_eq!(body["running_port"], 8080);
+    assert_eq!(body["configured_port"], 8080);
+    assert_eq!(body["restart_required"], false);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn unload_refuses_in_use_slot_with_409_and_keeps_it_loaded() {
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![sample_slot("busy", false)])
+            .with_in_use(2),
+    );
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .delete(format!("{base}/api/v1/slots/busy"))
+        .send()
+        .await
+        .expect("unload request");
+    assert_eq!(response.status().as_u16(), 409);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "slot_in_use");
+    assert_eq!(body["error"]["details"]["in_use"], 2);
+    let (_, slots) = get_json(&client, &format!("{base}/api/v1/slots")).await;
+    assert_eq!(slots["slots"].as_array().expect("slots").len(), 1);
+    handle.abort();
+
+    // Once drained (in_use == 0) the same unload succeeds.
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![sample_slot("busy", false)])
+            .with_in_use(0),
+    );
+    let state = loopback_state(Vec::new(), backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let response = client
+        .delete(format!("{base}/api/v1/slots/busy"))
+        .send()
+        .await
+        .expect("unload request");
+    assert_eq!(response.status().as_u16(), 200);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_models_restore_loads_primary_first_and_failures_are_non_fatal() {
+    use strixd_core::StartupModel;
+    let backend = Arc::new(MockBackend::with_target(
+        "http://127.0.0.1:1".to_string(),
+        Engine::LlamaCpp,
+    ));
+    let config = StrixdConfig {
+        startup_models: vec![
+            StartupModel {
+                model: "alpha".to_string(),
+                primary: false,
+            },
+            StartupModel {
+                model: "beta".to_string(),
+                primary: true,
+            },
+            StartupModel {
+                model: "gamma".to_string(),
+                primary: false,
+            },
+        ],
+        ..StrixdConfig::default()
+    };
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend.clone(),
+    )
+    .expect("state")
+    .with_config(config);
+    let outcomes = state.spawn_startup_models().await.expect("join");
+    let order: Vec<&str> = outcomes.iter().map(|o| o.model.as_str()).collect();
+    assert_eq!(order, vec!["beta", "alpha", "gamma"]);
+    assert!(outcomes[0].primary);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o.status == strixd_gateway::StartupOutcomeStatus::Loaded)
+    );
+    assert_eq!(backend.ensure_calls(), vec!["beta", "alpha", "gamma"]);
+
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/startup-models")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["models"][0]["model"], "beta");
+    assert_eq!(body["models"][0]["primary"], true);
+    assert_eq!(body["outcomes"][0]["status"], "loaded");
+    handle.abort();
+
+    // Per-entry failure is recorded and boot/gateway stays healthy.
+    let failing = Arc::new(MockBackend::failing("slot adapter unavailable"));
+    let config = StrixdConfig {
+        startup_models: vec![StartupModel {
+            model: "broken".to_string(),
+            primary: true,
+        }],
+        ..StrixdConfig::default()
+    };
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        failing,
+    )
+    .expect("state")
+    .with_config(config);
+    let outcomes = state.spawn_startup_models().await.expect("join");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        outcomes[0].status,
+        strixd_gateway::StartupOutcomeStatus::Failed
+    );
+    assert!(
+        outcomes[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("unavailable"))
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/health")).await;
+    assert_eq!(status, 200, "health body: {body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_models_put_normalizes_and_writes_atomically() {
+    use strixd_core::StartupModel;
+    let root = TempRoot::new("startup-put");
+    let config_path = root.path.join("config.toml");
+    std::fs::write(&config_path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed config");
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("state")
+    .with_config(StrixdConfig::default())
+    .with_config_path(Some(config_path.clone()));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({
+            "models": [
+                { "model": " beta ", "primary": false },
+                { "model": "alpha", "primary": false },
+                { "model": "beta", "primary": false }
+            ]
+        }))
+        .send()
+        .await
+        .expect("put startup models");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(
+        body["models"],
+        json!([
+            { "model": "beta", "primary": true },
+            { "model": "alpha" }
+        ])
+    );
+    assert_eq!(body["requires_restart"], true);
+    let disk = StrixdConfig::load_or_default(&config_path).expect("disk config");
+    assert_eq!(
+        disk.startup_models,
+        vec![
+            StartupModel {
+                model: "beta".to_string(),
+                primary: true,
+            },
+            StartupModel {
+                model: "alpha".to_string(),
+                primary: false,
+            }
+        ]
+    );
+
+    let (status, list) = get_json(&client, &format!("{base}/api/v1/startup-models")).await;
+    assert_eq!(status, 200, "list body: {list}");
+    assert_eq!(list["models"][0]["model"], "beta");
+    assert_eq!(list["models"][0]["primary"], true);
+
+    // A second edit (the normal Add/Remove workflow) uses the persisted
+    // config as its base and must not 409 against the stale boot snapshot.
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({
+            "models": [
+                { "model": "beta", "primary": true },
+                { "model": "alpha", "primary": false },
+                { "model": "gamma", "primary": false }
+            ]
+        }))
+        .send()
+        .await
+        .expect("second put startup models");
+    assert_eq!(response.status().as_u16(), 200);
+    let disk = StrixdConfig::load_or_default(&config_path).expect("disk config after second put");
+    let models: Vec<&str> = disk
+        .startup_models
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .collect();
+    assert_eq!(models, vec!["beta", "alpha", "gamma"]);
+
+    // Invalid name is validated before write: 400 and disk untouched.
+    let before = std::fs::read(&config_path).expect("read before");
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({ "models": [{ "model": "bad name", "primary": false }] }))
+        .send()
+        .await
+        .expect("invalid put");
+    assert_eq!(response.status().as_u16(), 400);
+    let error: Value = response.json().await.expect("error json");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(std::fs::read(&config_path).expect("read after"), before);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_models_put_without_config_path_is_503() {
+    let state = loopback_state(Vec::new(), Arc::new(UnavailableBackend), Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .put(format!("{base}/api/v1/startup-models"))
+        .json(&json!({ "models": [] }))
+        .send()
+        .await
+        .expect("put");
+    assert_eq!(response.status().as_u16(), 503);
+    let body: Value = response.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "config_not_configured");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn local_model_scan_pairs_companions_and_reports_incomplete_split() {
+    let root = TempRoot::new("local-scan");
+    let models = root.path.join("models");
+    std::fs::create_dir_all(models.join("qwen4")).expect("mkdir");
+    std::fs::write(models.join("qwen4/qwen4-00001-of-00002.gguf"), b"12345").expect("shard1");
+    std::fs::write(models.join("qwen4/qwen4-00002-of-00002.gguf"), b"67").expect("shard2");
+    std::fs::write(models.join("qwen4/partial-00001-of-00003.gguf"), b"x").expect("partial");
+    std::fs::write(models.join("qwen4/mmproj-qwen4-BF16.gguf"), b"mm").expect("mmproj");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir: models.clone(),
+            nvme_tier_dir: None,
+        },
+        ..StrixdConfig::default()
+    };
+    let state = GatewayState::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        Arc::new(UnavailableBackend),
+    )
+    .expect("state")
+    .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/models/scan")).await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["scan_roots"][0]["exists"], true);
+    let entries = body["entries"].as_array().expect("entries");
+    let complete = entries
+        .iter()
+        .find(|entry| entry["name"] == "qwen4.gguf")
+        .expect("complete main entry");
+    assert_eq!(complete["actionable"], true);
+    assert_eq!(complete["shard_total"], 2);
+    assert_eq!(complete["shards_present"], 2);
+    let companions = complete["companions"].as_array().expect("companions");
+    assert_eq!(companions.len(), 1);
+    assert_eq!(companions[0]["role"], "mmproj");
+    let partial = entries
+        .iter()
+        .find(|entry| entry["name"] == "partial.gguf")
+        .expect("incomplete entry");
+    assert_eq!(partial["actionable"], false);
+    assert_eq!(
+        partial["reason"],
+        "incomplete split GGUF: 1 of 3 shards present"
+    );
+    assert!(!body.to_string().contains("Runtime Only"));
+    handle.abort();
+}
+
 /// Minimal backend exposing only fit/memory fixtures for MB-08 API tests.
 struct StatusBackend {
     fit: strixd_runtime::FitAssessment,
@@ -1940,6 +2390,8 @@ fn status_backend() -> Arc<StatusBackend> {
             free_bytes: None,
             allocatable_bytes: 250 * GIB,
             context_advisory: None,
+            memory_source: strixd_core::FootprintSource::default(),
+            measured_on: None,
             context_assumption: None,
             kv_mib_per_1k_tokens: 8,
             demand_bytes: Some(75 * GIB),

@@ -12,12 +12,14 @@ pub mod cache_contracts;
 pub mod config_store;
 pub mod host_guard;
 pub mod lineup;
+pub mod local_scan;
 pub mod pooling;
 pub mod reasoning;
 pub mod redaction;
 pub mod sampling;
 pub mod validation;
 
+pub use local_scan::{LocalScan, ScanEntry, ScanRoot, scan_roots};
 pub use redaction::{MASK, redact_config, redact_log_line, redact_text_tree, redact_value};
 
 /// Schema identifier stamped on every `runners.json` manifest.
@@ -464,6 +466,78 @@ fn default_tier_store() -> TierStore {
     }
 }
 
+/// One entry of the persistent startup auto-load set (`startup_models`,
+/// PB-09/MB-06): a `Route` alias or `Assignment` name loaded at boot.
+/// Exactly one entry is `primary` after [`normalize_startup_models`];
+/// the primary loads first, then the remaining entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupModel {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub primary: bool,
+}
+
+impl StartupModel {
+    fn validate(&self) -> Result<(), CoreError> {
+        if self.model.is_empty()
+            || self.model.trim() != self.model
+            || self.model.chars().count() > 128
+            || self
+                .model
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(validation(
+                "startup_models[].model must be a non-empty name without whitespace, at most \
+                 128 characters"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes a startup auto-load list (PB-09/MB-06): trims entries, drops
+/// empty/duplicate model names preserving first-seen order, and guarantees
+/// exactly one primary when the list is non-empty. The first entry marked
+/// `primary` wins; with no explicit primary the first surviving entry
+/// becomes primary. Empty input stays empty.
+#[must_use]
+pub fn normalize_startup_models(models: &[StartupModel]) -> Vec<StartupModel> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut normalized: Vec<StartupModel> = Vec::new();
+    for entry in models {
+        let model = entry.model.trim();
+        if model.is_empty() || !seen.insert(model.to_string()) {
+            continue;
+        }
+        normalized.push(StartupModel {
+            model: model.to_string(),
+            primary: false,
+        });
+    }
+    let explicit_primary = models
+        .iter()
+        .filter(|entry| entry.primary)
+        .map(|entry| entry.model.trim())
+        .find(|name| !name.is_empty() && seen.contains(*name))
+        .map(str::to_string);
+    match explicit_primary {
+        Some(primary) => {
+            for entry in &mut normalized {
+                entry.primary = entry.model == primary;
+            }
+        }
+        None => {
+            if let Some(first) = normalized.first_mut() {
+                first.primary = true;
+            }
+        }
+    }
+    normalized
+}
+
 /// Declarative daemon configuration (`~/.config/strixd/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -514,6 +588,11 @@ pub struct StrixdConfig {
     /// one streamed response's lifetime. `0` (default) = off.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stream_total_timeout_secs: u64,
+    /// Startup auto-load set (PB-09/MB-06): Route aliases or
+    /// Assignment names loaded at boot, primary first, with
+    /// per-entry failures logged/surfaced non-fatally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_models: Vec<StartupModel>,
 }
 
 fn default_stream_idle_timeout_secs() -> u64 {
@@ -544,6 +623,7 @@ impl Default for StrixdConfig {
             idle_ttl_secs: 0,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             stream_total_timeout_secs: 0,
+            startup_models: Vec::new(),
         }
     }
 }
@@ -784,6 +864,25 @@ impl StrixdConfig {
                     "tier_store.nvme_tier_dir must differ from tier_store.model_dir".to_string(),
                 ));
             }
+        }
+        let mut seen_models = std::collections::BTreeSet::new();
+        let mut primaries = 0_usize;
+        for entry in &self.startup_models {
+            entry.validate()?;
+            if !seen_models.insert(entry.model.as_str()) {
+                return Err(validation(format!(
+                    "startup_models contains duplicate model {:?}",
+                    entry.model
+                )));
+            }
+            if entry.primary {
+                primaries += 1;
+            }
+        }
+        if primaries > 1 {
+            return Err(validation(
+                "startup_models may mark at most one entry primary".to_string(),
+            ));
         }
         Ok(())
     }
@@ -5494,6 +5593,84 @@ vision = true
             "error names the v2 path: {err}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_models_normalize_primary_and_dedupe() {
+        let entries = |raw: &[(&str, bool)]| -> Vec<StartupModel> {
+            raw.iter()
+                .map(|(model, primary)| StartupModel {
+                    model: (*model).to_string(),
+                    primary: *primary,
+                })
+                .collect()
+        };
+        assert_eq!(normalize_startup_models(&[]), Vec::new());
+        assert_eq!(
+            normalize_startup_models(&entries(&[(" b ", false), ("a", false), ("b", false)])),
+            entries(&[("b", true), ("a", false)])
+        );
+        assert_eq!(
+            normalize_startup_models(&entries(&[("a", false), (" b ", true), ("c", true),])),
+            entries(&[("a", false), ("b", true), ("c", false)])
+        );
+        assert_eq!(
+            normalize_startup_models(&entries(&[("", true), ("only", false)])),
+            entries(&[("only", true)])
+        );
+    }
+
+    #[test]
+    fn config_validates_startup_models_shape() {
+        let mut config = StrixdConfig {
+            startup_models: vec![
+                StartupModel {
+                    model: "fast-chat".to_string(),
+                    primary: true,
+                },
+                StartupModel {
+                    model: "embed".to_string(),
+                    primary: false,
+                },
+            ],
+            ..StrixdConfig::default()
+        };
+        config.validate().expect("valid startup models");
+        let parsed =
+            StrixdConfig::from_toml("[[startup_models]]\nmodel = \"fast-chat\"\nprimary = true\n")
+                .expect("toml startup models parse");
+        assert_eq!(parsed.startup_models.len(), 1);
+        assert!(parsed.startup_models[0].primary);
+
+        config.startup_models.push(StartupModel {
+            model: "fast-chat".to_string(),
+            primary: false,
+        });
+        let err = config.validate().expect_err("duplicate rejected");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        let mut two_primary = StrixdConfig {
+            startup_models: vec![
+                StartupModel {
+                    model: "a".to_string(),
+                    primary: true,
+                },
+                StartupModel {
+                    model: "b".to_string(),
+                    primary: true,
+                },
+            ],
+            ..StrixdConfig::default()
+        };
+        let err = two_primary.validate().expect_err("two primaries rejected");
+        assert!(err.to_string().contains("at most one"), "{err}");
+
+        two_primary.startup_models = vec![StartupModel {
+            model: "has space".to_string(),
+            primary: false,
+        }];
+        let err = two_primary.validate().expect_err("bad name rejected");
+        assert!(err.to_string().contains("startup_models"), "{err}");
     }
 
     #[test]

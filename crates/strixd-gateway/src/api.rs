@@ -99,6 +99,13 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/recipes", get(list_recipes))
         .route("/api/v1/recipes/{id}/fit", get(get_recipe_fit))
         .route("/api/v1/memory", get(memory_status))
+        .route("/api/v1/connect", get(connect_info))
+        .route("/api/v1/settings/status", get(settings_status))
+        .route(
+            "/api/v1/startup-models",
+            get(list_startup_models).put(update_startup_models),
+        )
+        .route("/api/v1/models/scan", get(scan_local_models))
         .route("/api/v1/runners", get(list_runners))
         .route("/api/v1/routes", get(list_routes).post(create_route))
         .route("/api/v1/routes/{alias}", get(get_route))
@@ -350,9 +357,24 @@ fn not_found(message: &str) -> Response {
     )
 }
 
+fn slot_in_use_response(id: &str, in_use: u32) -> Response {
+    let body = json!({
+        "error": {
+            "message": format!("slot {id} has {in_use} in-flight request(s); drain before unloading"),
+            "type": "invalid_request_error",
+            "code": "slot_in_use",
+            "details": { "in_use": in_use },
+        }
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 fn backend_error(error: &GatewayError) -> Response {
     if let GatewayError::SlotNotFound(slot_id) = error {
         return not_found(&format!("slot {slot_id} not found"));
+    }
+    if let GatewayError::SlotInUse { slot_id, in_use } = error {
+        return slot_in_use_response(slot_id, *in_use);
     }
     if let GatewayError::AssignmentQuarantined { name, reason } = error {
         // S-63: naming a quarantined persisted Assignment is a
@@ -1847,6 +1869,15 @@ async fn unload_slot(
 }
 
 async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
+    // In-use drain guard (PB-09/MB-06): never tear down a Slot with
+    // in-flight requests. Refuse with 409 `slot_in_use` and the live
+    // count; the operator retries once the drain completes (or the
+    // request count is unknown/degraded -> backend decides).
+    if let Some(in_use) = state.backend.in_use_count(&id).await
+        && in_use > 0
+    {
+        return slot_in_use_response(&id, in_use);
+    }
     match state.backend.unload_slot(&id).await {
         Ok(true) => {
             state.liveness.clear_slot(&id);
@@ -2582,6 +2613,8 @@ async fn get_recipe_fit(
                 "free_bytes": assessment.free_bytes,
                 "allocatable_bytes": assessment.allocatable_bytes,
                 "demand_bytes": assessment.demand_bytes,
+                "memory_source": assessment.memory_source.as_str(),
+                "measured_on": assessment.measured_on,
                 "context_assumption": assessment.context_assumption,
                 "kv_mib_per_1k_tokens": assessment.kv_mib_per_1k_tokens,
                 // S-36 advisory (additive): context-envelope verdict
@@ -2622,6 +2655,221 @@ async fn memory_status(State(state): State<GatewayState>) -> Response {
     match state.backend.memory_status().await {
         Ok(status) => Json(status).into_response(),
         Err(error) => backend_error(&error),
+    }
+}
+
+/// Query parameters for `GET /api/v1/connect`: an optional externally
+/// reachable base URL (e.g. the browser's `window.location.origin`
+/// behind a reverse proxy). Invalid values are ignored in favour of
+/// the bind-derived loopback default.
+#[derive(Debug, Deserialize)]
+struct ConnectQuery {
+    origin: Option<String>,
+}
+
+/// `GET /api/v1/connect` (PB-10, MB-06): canonical endpoint discovery
+/// and per-model OpenAI/Anthropic/curl snippets derived from the live
+/// `Route`/`Assignment`/`Recipe` catalog. Read-only and classified
+/// `Management`; secrets never appear (snippets use `$STRIXD_API_KEY`).
+async fn connect_info(
+    State(state): State<GatewayState>,
+    Query(query): Query<ConnectQuery>,
+) -> Response {
+    let assignments = state.backend.list_assignments().await.unwrap_or_default();
+    let recipes = state.backend.recipes().await;
+    let routes = state.routes_snapshot();
+    let response = crate::connect::build_connect(
+        state.bind,
+        query.origin.as_deref(),
+        &routes,
+        &assignments,
+        &recipes,
+    );
+    Json(response).into_response()
+}
+
+/// `GET /api/v1/settings/status` (PB-05/PB-06, MB-06): the operator
+/// settings status contract without ever returning secret material.
+///
+/// Reports the live `running_port` versus the on-disk
+/// `configured_port`, whether restarting is required for the disk
+/// configuration to take effect (`restart_required`), and boolean
+/// secret-presence state (never hashes, tokens, or cleartext auth
+/// headers). The on-disk config is re-read on each call so an edit
+/// made outside the API is visible as `restart_required`.
+async fn settings_status(State(state): State<GatewayState>) -> Response {
+    let running_bind = state.bind;
+    let running_port = running_bind.port();
+    let boot_config = state.config.clone();
+    let (disk_config, config_readable) = match &state.config_path {
+        Some(path) => match ConfigStore::new(path).load() {
+            Ok(config) => (Some(config), true),
+            Err(_) => (None, false),
+        },
+        None => (None, false),
+    };
+    let disk_unreadable = state.config_path.is_some() && disk_config.is_none();
+    let configured_bind_addr = if disk_unreadable {
+        None
+    } else {
+        Some(
+            disk_config
+                .as_ref()
+                .unwrap_or(&boot_config)
+                .bind_addr
+                .clone(),
+        )
+    };
+    let configured_port = configured_bind_addr
+        .as_deref()
+        .and_then(configured_bound_port);
+    let disk_differs = disk_config
+        .as_ref()
+        .is_some_and(|config| config != &boot_config);
+    let port_differs = configured_port.is_some_and(|port| port != running_port);
+    let restart_required = disk_differs || port_differs || disk_unreadable;
+    let store_key_set = match &state.store {
+        Some(store) => store
+            .list_api_keys()
+            .await
+            .is_ok_and(|records| records.iter().any(|record| !record.disabled)),
+        None => false,
+    };
+    let bind_loopback = is_loopback_bind(&running_bind);
+    Json(json!({
+        "config_path": state.config_path.as_ref().map(|path| path.display().to_string()),
+        "config_readable": config_readable,
+        "running_port": running_port,
+        "configured_port": configured_port,
+        "restart_required": restart_required,
+        "secrets": {
+            "ui_token_set": state.ui_token_hash.is_some(),
+            "api_key_set": !state.api_keys.is_empty() || store_key_set,
+        },
+        "auth": {
+            "bind_loopback": bind_loopback,
+            "auth_required": !bind_loopback,
+        },
+    }))
+    .into_response()
+}
+
+/// Best-effort port parse from a `bind_addr` string; `None` when the
+/// value is invalid or has no explicit port (an invalid configured
+/// bind will refuse to load at next boot).
+fn configured_bound_port(bind_addr: &str) -> Option<u16> {
+    bind_addr
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|addr| addr.port())
+}
+
+/// `GET /api/v1/models/scan` (PB-08/MB-06): bounded scan of the configured
+/// Tier Store roots for local GGUF files, with split-shard grouping,
+/// companion pairing (`mmproj`/draft) and honest incomplete-shard notes.
+/// Read-only; only configured Tier Store roots are scanned (no arbitrary
+/// path query, no symlink following).
+async fn scan_local_models(State(state): State<GatewayState>) -> Response {
+    let mut roots = vec![state.effective_tier_store.model_dir.clone()];
+    if let Some(nvme) = &state.effective_tier_store.nvme_tier_dir {
+        roots.push(nvme.clone());
+    }
+    let scan = strixd_core::scan_roots(&roots);
+    Json(serde_json::to_value(scan).unwrap_or(Value::Null)).into_response()
+}
+
+/// `GET /api/v1/startup-models` (PB-09/MB-06): the normalized persistent
+/// startup auto-load set plus the last boot restore outcomes (primary
+/// first; per-entry failures are non-fatal and reported here).
+async fn list_startup_models(State(state): State<GatewayState>) -> Response {
+    // Prefer the on-disk config when readable so a just-written
+    // startup_models list is visible before the restart it requires;
+    // fall back to the boot config when no path is configured/readable.
+    let disk_config = state
+        .config_path
+        .as_ref()
+        .and_then(|path| ConfigStore::new(path).load().ok());
+    let source = disk_config.as_ref().unwrap_or(&state.config);
+    let models = crate::startup::ordered_startup_models(&source.startup_models);
+    Json(json!({
+        "models": models,
+        "outcomes": state.startup_outcomes(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartupModelsRequest {
+    models: Vec<strixd_core::StartupModel>,
+}
+
+/// `PUT /api/v1/startup-models` (PB-09/MB-06): replaces the persistent
+/// startup auto-load set. Normalizes primary/dedup first, validates
+/// through the single S-28 changeset seam, then writes atomically via
+/// [`ConfigStore`] (restart required; runtime `state.config` unchanged).
+async fn update_startup_models(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    body: Bytes,
+) -> Response {
+    let target = state.config_path.as_ref().map_or_else(
+        || "startup_models".to_string(),
+        |path| path.display().to_string(),
+    );
+    let before = serde_json::to_value(&state.config.startup_models).ok();
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "startup_models.update",
+        target,
+        before,
+        |_| {},
+        async move { update_startup_models_inner(&state, &body) },
+    )
+    .await
+}
+
+fn update_startup_models_inner(state: &GatewayState, body: &Bytes) -> Response {
+    let request: StartupModelsRequest = match parse_json_body(body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let Some(path) = state.config_path.clone() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config file path not configured",
+            "server_error",
+            "config_not_configured",
+        );
+    };
+    let normalized = strixd_core::normalize_startup_models(&request.models);
+    let ordered = crate::startup::ordered_startup_models(&normalized);
+    let store = ConfigStore::new(&path);
+    // Edit base is the current persisted config, not the boot snapshot:
+    // after a successful write the boot snapshot is stale and would make
+    // the next add/remove conflict (409). `write_if_unchanged` still
+    // performs the atomic compare-under-lock against this base.
+    let current = match store.load() {
+        Ok(config) => config,
+        Err(error) => return config_write_error_response(&error),
+    };
+    let startup_patch = json!({ "startup_models": normalized });
+    let changeset = match compute_changeset(&current, &startup_patch) {
+        Ok(changeset) => changeset,
+        Err(error) => return settings_invalid_response(&error),
+    };
+    let requires_restart = changeset.requires_restart();
+    match store.write_if_unchanged(&current, changeset.merged()) {
+        Ok(applied) => Json(json!({
+            "models": ordered,
+            "config": serde_json::to_value(&applied).unwrap_or(Value::Null),
+            "changeset": serde_json::to_value(&changeset).unwrap_or(Value::Null),
+            "requires_restart": requires_restart,
+        }))
+        .into_response(),
+        Err(error) => config_write_error_response(&error),
     }
 }
 

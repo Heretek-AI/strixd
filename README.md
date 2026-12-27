@@ -2,6 +2,15 @@
 
 Linux-native Rust AI inference control plane, OpenAI/Anthropic `/v1/*` gateway, and embedded TypeScript WebUI for AMD Strix Halo (`gfx1151`).
 
+## Client guidance
+
+AI coding agents and operator clients should read
+[`docs/AGENT_CLIENTS.md`](docs/AGENT_CLIENTS.md) for endpoint/model
+discovery, omit-sampling and explicit-zero precedence, thinking-setting
+consistency, client-side loop guards, copyable OpenAI/Anthropic/curl
+examples, and troubleshooting. Per-Route snippets are also generated live
+by `GET /api/v1/connect` and shown in the WebUI `Routes & API` view.
+
 ## Companion Repositories
 
 - [`Heretek-AI/strixd-runners`](https://github.com/Heretek-AI/strixd-runners) — Nightly ROCm (`TheRock gfx1151`) `.deb`, `.rpm`, and GHCR OCI **Runner** builds and `runners.json` registry.
