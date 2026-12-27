@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { Page, Request, Route } from "@playwright/test";
 import type {
   ApiKeyRecord,
+  AuthStatus,
   BenchmarkRecord,
   ChatMessageRecord,
   ChatRecord,
@@ -255,6 +256,7 @@ const defaultTelemetry: TelemetrySnapshot = {
 
 export interface MockApiOverrides {
   doctor?: DoctorReport;
+  authStatus?: AuthStatus | ((request: Request) => AuthStatus);
   slots?: Slot[];
   tombstones?: SlotsEnvelope["tombstones"];
   recipes?: Recipe[];
@@ -957,7 +959,26 @@ export async function installMockApi(
     return true;
   };
 
+  const defaultAuthStatus: AuthStatus = {
+    bind_loopback: true,
+    auth_required: false,
+    presented_tier: "loopback",
+  };
+  const handleAuthStatus: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/auth/status" && ctx.method === "GET") {
+      const override = overrides.authStatus;
+      const body =
+        typeof override === "function"
+          ? override(ctx.route.request())
+          : (override ?? defaultAuthStatus);
+      await fulfillJson(ctx.route, body);
+      return true;
+    }
+    return false;
+  };
+
   const handlers: MockRouteHandler[] = [
+    handleAuthStatus,
     handleTelemetry,
     handleUsage,
     handleTunes,

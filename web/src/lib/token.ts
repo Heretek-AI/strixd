@@ -1,15 +1,23 @@
-// Token storage (localStorage bearer token) and the chars/4
-// token-count estimate. Pure moves from api.ts (S-51);
-// behaviour-identical.
+// Token storage (bearer token in localStorage or sessionStorage) and
+// the chars/4 token-count estimate. Pure moves from api.ts (S-51);
+// behaviour-identical for the default localStorage path.
 
 const TOKEN_KEY = "strixd-token";
 
-export function storedToken(): string | null {
+function storageValue(storage: Storage): string | null {
   try {
-    return localStorage.getItem(TOKEN_KEY);
+    return storage.getItem(TOKEN_KEY);
   } catch {
     return null;
   }
+}
+
+export function storedToken(): string | null {
+  const session = typeof sessionStorage === "undefined" ? null : storageValue(sessionStorage);
+  if (session !== null) {
+    return session;
+  }
+  return typeof localStorage === "undefined" ? null : storageValue(localStorage);
 }
 
 export function hasStoredToken(): boolean {
@@ -28,13 +36,20 @@ export function isValidToken(token: string): boolean {
   return trimmed.length > 0 && trimmed.length <= 4096 && TOKEN_PATTERN.test(trimmed);
 }
 
-export function saveToken(token: string): boolean {
+export function saveToken(token: string, options: { sessionOnly?: boolean } = {}): boolean {
   const trimmed = token.trim();
   if (!isValidToken(trimmed)) {
     return false;
   }
+  const sessionOnly = options.sessionOnly === true;
   try {
-    localStorage.setItem(TOKEN_KEY, trimmed);
+    if (sessionOnly) {
+      sessionStorage.setItem(TOKEN_KEY, trimmed);
+      localStorage.removeItem(TOKEN_KEY);
+    } else {
+      localStorage.setItem(TOKEN_KEY, trimmed);
+      sessionStorage.removeItem(TOKEN_KEY);
+    }
     return true;
   } catch {
     return false;
@@ -45,7 +60,12 @@ export function clearToken(): void {
   try {
     localStorage.removeItem(TOKEN_KEY);
   } catch {
-    return;
+    // ignore storage failures
+  }
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // ignore storage failures
   }
 }
 
