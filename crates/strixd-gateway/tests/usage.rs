@@ -98,6 +98,58 @@ async fn nonstream_ok_records_upstream_tokens() {
 }
 
 #[tokio::test]
+async fn companion_endpoints_record_their_own_labels() {
+    let mock = spawn_mock(FnResponder::new(|_, _| {
+        (
+            200_u16,
+            "application/json",
+            br#"{"data":[{"embedding":[0.1,0.2]}],"results":[{"index":0,"relevance_score":0.9}]}"#
+                .to_vec(),
+        )
+    }))
+    .await;
+    let backend = MockBackend::new(&mock, Engine::Gufo);
+    let store = Store::connect_memory().await.expect("memory store");
+    let usage_store = store.clone();
+    let state = loopback_store_state(store, vec![test_route("test-model")], backend);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    for (path, body) in [
+        (
+            "/v1/embeddings",
+            r#"{"model":"test-model","input":"hello"}"#,
+        ),
+        (
+            "/v1/rerank",
+            r#"{"model":"test-model","query":"q","documents":["a"]}"#,
+        ),
+        (
+            "/v2/rerank",
+            r#"{"model":"test-model","query":"q","documents":["a"]}"#,
+        ),
+    ] {
+        let response = client
+            .post(format!("{base}{path}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("companion request");
+        assert_eq!(response.status().as_u16(), 200, "{path}");
+        let _ = response.text().await.expect("companion response body");
+    }
+
+    let rows = poll_usage_rows(&usage_store, 3).await;
+    assert_eq!(rows.len(), 3, "one usage row per companion dispatch");
+    let mut endpoints: Vec<&str> = rows.iter().map(|row| row.endpoint.as_str()).collect();
+    endpoints.sort_unstable();
+    assert_eq!(endpoints, vec!["embeddings", "rerank", "rerank"]);
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
 async fn nonstream_without_usage_records_unknown_never_zero() {
     let mock = spawn_mock(FnResponder::new(|_, _| {
         (

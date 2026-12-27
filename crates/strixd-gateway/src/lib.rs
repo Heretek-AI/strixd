@@ -5254,6 +5254,8 @@ async fn proxy_with_model(
     }
     let endpoint = match path {
         "/v1/responses" => usage::ENDPOINT_RESPONSES,
+        "/v1/embeddings" => usage::ENDPOINT_EMBEDDINGS,
+        "/v1/rerank" | "/v2/rerank" => usage::ENDPOINT_RERANK,
         _ => usage::ENDPOINT_CHAT_COMPLETIONS,
     };
     let usage_ctx = usage::UsageContext::resolve(state, &target, &model, endpoint, stream).await;
