@@ -103,7 +103,7 @@
       "description": "Expected unified-RAM footprint of a `Recipe`.",
       "properties": {
         "context_assumption": {
-          "description": "Optional context length in tokens the `estimated_ram_gib`\nfootprint was budgeted at (KV headroom included). Advisory\nonly: never clamps `context_length`.",
+          "description": "Optional context length in tokens the `estimated_ram_gib`\nfootprint was budgeted at (KV headroom included). Advisory\nonly: never clamps `context_length`; used to derive base\nweights for context-envelope fit assessment.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -114,6 +114,15 @@
         "estimated_ram_gib": {
           "format": "double",
           "type": "number"
+        },
+        "kv_mib_per_1k_tokens": {
+          "description": "Optional per-recipe KV-cache cost in MiB per 1K context\ntokens (architecture/quantization-specific estimate). Absent\nfalls back to [`KV_MIB_PER_1K_TOKENS`].",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "measured_on": {
           "description": "ISO calendar date (`YYYY-MM-DD`) the footprint was measured\nat. Required when `source` is `measured`; validated whenever\npresent. A valid date alongside a non-`measured` source is\nallowed (mirroring the sibling validator).",

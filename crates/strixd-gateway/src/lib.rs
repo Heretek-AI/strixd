@@ -81,8 +81,8 @@ use strixd_core::{
     SlotBreakerState, SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
 use strixd_runtime::{
-    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LiveFootprint, PendingUnloadEvent,
-    PendingUnloadSchedule, RuntimeError, SlotScheduler,
+    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LaunchComponents, LiveFootprint,
+    PendingUnloadEvent, PendingUnloadSchedule, RuntimeError, SlotScheduler,
 };
 use strixd_store::{AssignmentRecord, SlotRecord, Store, TuneRecord};
 use thiserror::Error;
@@ -683,6 +683,12 @@ enum BackendCommand {
         expected: Route,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    /// Installs resolved recipe component paths (boot catalog
+    /// wiring) and confirms once applied.
+    SetComponentPaths {
+        paths: HashMap<String, LaunchComponents>,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
 }
 
 impl SchedulerBackend {
@@ -1183,6 +1189,27 @@ impl SchedulerBackend {
                 outcome,
                 reply,
             })
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
+        response
+            .await
+            .map_err(|_| GatewayError::Backend("scheduler worker dropped reply".to_string()))
+    }
+
+    /// Installs resolved `Recipe` component paths keyed by recipe id
+    /// (boot catalog wiring) and confirms once the worker applied it.
+    pub async fn set_component_paths(
+        &self,
+        paths: HashMap<String, LaunchComponents>,
+    ) -> Result<(), GatewayError> {
+        let Some(sender) = self.sender.clone() else {
+            return Err(GatewayError::Backend(
+                "scheduler backend is shut down".to_string(),
+            ));
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        sender
+            .send(BackendCommand::SetComponentPaths { paths, reply })
             .await
             .map_err(|_| GatewayError::Backend("scheduler worker closed".to_string()))?;
         response
@@ -2810,6 +2837,10 @@ impl SchedulerWorker {
                     _ => false,
                 };
                 let _ = reply.send(removed);
+            }
+            BackendCommand::SetComponentPaths { paths, reply } => {
+                self.scheduler.set_component_paths(paths);
+                let _ = reply.send(());
             }
         }
     }
@@ -6770,6 +6801,7 @@ mod tests {
                 estimated_ram_gib: 1.0,
                 min_host_ram_gib: 16,
                 context_assumption: None,
+                kv_mib_per_1k_tokens: None,
                 source: strixd_core::FootprintSource::Estimated,
                 measured_on: None,
             },
@@ -6796,6 +6828,8 @@ mod tests {
             launch: strixd_core::TuneLaunch::default(),
             vision: false,
             speculation: false,
+            speculation_mode: None,
+            kv_cache_quant: None,
             enable_thinking: false,
         }
     }
