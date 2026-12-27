@@ -1,0 +1,28 @@
+{
+  "schema": "strixd.golden-parity.v1",
+  "generator": {
+    "name": "example-tool-call-fixture",
+    "revision": "0000000000000000000000000000000000000000"
+  },
+  "cases": [
+    {
+      "id": "weather/valid-json",
+      "input": {"city": "Taipei", "unit": "C"},
+      "reference": "valid",
+      "candidate": "valid"
+    },
+    {
+      "id": "weather/missing-unit",
+      "input": {"city": "Taipei"},
+      "reference": "invalid",
+      "candidate": "valid"
+    }
+  ],
+  "reviewed_reasons": {
+    "weather/missing-unit": {
+      "owner": "strixd-maintainers",
+      "rationale": "Candidate accepts an optional unit default; tracked as an intentional divergence.",
+      "expires": "2027-06-30"
+    }
+  }
+}

@@ -6572,3 +6572,52 @@ no load path, no supported claim.
   rasterize differently at the baselines' tolerance).
 - S-70 remainder (docs showcase / code-split / Vite 7) stays
   trigger-gated in #86.
+
+## MB-10 — CI/docs/benchmark/process refinements (issue #220)
+
+- Inventory first: existing `scripts/` already own release policy/tag
+  grammar (`release-policy.py`), release manifest, local rehearsal
+  (`release-check.sh`), gate-report checking, hardware smoke, bench
+  planner/regression (`bench-suite.py`), cross-repo drift
+  (`check-drift.py`), and 9 fleet skills. New guards therefore target
+  only missing contracts rather than duplicating those checks.
+- Added stdlib scripts + `scripts/tests/` fixtures/tests, with MIT
+  attribution in `THIRD_PARTY_NOTICES.md` and file headers:
+  - `scripts/bench-report.py` + `docs/benchmarks/bench.json` +
+    `docs/BENCHMARKS.md`: artifact-backed Markdown table renderer with
+    `render --check` drift gate, TODO/N/A semantics, and deterministic
+    output. No measured numbers are committed; rows stay `TODO`.
+  - `scripts/prof.py` + `scripts/isa_mix.py`: stage-rollup/idle-gap
+    trace profiler (`strixd.trace-profile.v1` JSON, pass splitting) and
+    AMDGPU ISA instruction-mix classifier, adapted from MBufo
+    `tools/prof/` (stage map verified at MBufo `prof.py:44`).
+  - `scripts/ratchet-audit.py` + `scripts/ratchet-policy.json`:
+    read-only caps with expiring exemptions for oversized Rust modules,
+    unique `STRIXD_*` env names, and non-test process spawn sites;
+    documented in `docs/REFACTOR-LAYERING.md`.
+  - `scripts/check-docs.py`, `scripts/check-notices.py`,
+    `scripts/check-pr-title.py`: offline docs link/anchor/JSON/required
+    docs+skills guard, third-party notice/cargo-deny-policy guard, and
+    Conventional Commit PR-title classifier (release tags remain owned
+    by `release-policy.py`). Dependency licenses/advisories/bans/sources
+    remain owned by `cargo deny check` (`deny.toml`), not duplicated.
+  - `scripts/golden-parity.py` + example fixture and
+    `docs/GOLDEN-FIXTURES.md`: reviewed-reason differential parity
+    validator (owner/rationale/optional expiry, stale reasons fail).
+  - `scripts/tool-ladder.py`: portable context-length tool-call ladder
+    scaffold with importable runner and local HTTP/fake tests; no live
+    model claims in unit tests.
+  - `scripts/test-impact.py` + `scripts/tests/impact.json`: advisory
+    path->behavior->suite planner with `pr`/`full` tiers as the #91
+    delta. Issue #91 is trigger-gated (PR median > 8 min or > 2000
+    tests), so no new CI workflow job is wired yet; documented in
+    `docs/TESTING.md`/`docs/STATUS.md`.
+- Living docs/skills: `docs/STATUS.md`, `docs/TESTING.md`,
+  `docs/REFACTOR-LAYERING.md`, `docs/BENCHMARKS.md`,
+  `docs/benchmarks/README.md`, `docs/PROFILING.md`,
+  `docs/GOLDEN-FIXTURES.md`, plus missing
+  `.agents/skills/{benchmark-and-profile,verify-live}/SKILL.md`.
+- CI (`ci.yml` release-policy job) runs `scripts/tests`, docs/notices/
+  ratchet/benchmark drift guards, and PR-title validation via
+  `PR_TITLE` env binding. Unit tests include synthetic parser fixtures
+  and local HTTP fakes; no live route/GPU trace was executed or claimed.
