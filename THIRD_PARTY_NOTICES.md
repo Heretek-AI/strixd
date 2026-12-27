@@ -22,7 +22,21 @@ organs, validator, errors, and contract tests.
 | --- | --- | --- | --- |
 | MBufo (Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/check-docs.py`, `scripts/check-pr-title.py`, `scripts/check-notices.py`, `scripts/bench-report.py`, `scripts/prof.py`, `scripts/isa_mix.py`, `scripts/ratchet-audit.py`, `scripts/golden-parity.py`, `scripts/tool-ladder.py`, `scripts/test-impact.py`, `docs/BENCHMARKS.md`, `docs/TESTING.md`, `docs/GOLDEN-FIXTURES.md`, `docs/REFACTOR-LAYERING.md`, `docs/PROFILING.md`, `docs/RUNTIME_ROBUSTNESS.md`, `crates/strixd-core/src/reasoning.rs`, `crates/strixd-core/src/sampling.rs`, `crates/strixd-core/src/validation.rs`, `crates/strixd-core/src/pooling.rs`, `crates/strixd-gateway/src/preflight.rs`, `crates/strixd-gateway/src/loop_guard.rs`, `crates/strixd-gateway/src/responses.rs`, `crates/strixd-gateway/src/anthropic.rs`, `crates/strixd-gateway/src/lib.rs`, `crates/strixd-gateway/src/admission.rs`, `crates/strixd-gateway/src/stream.rs`, `crates/strixd-gateway/src/liveness.rs`, `crates/strixd-gateway/src/observability.rs`, `docs/AGENT_CLIENTS.md`, `docs/NOTES.md` |
 | MBufo (Gufo fork) — MCP tool-surface contract & tool defaults | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-core/src/tool_defaults.rs`, `crates/strixd-gateway/src/mcp.rs`, `crates/strixd-gateway/src/mcp/tools.rs`, `crates/strixd-gateway/tests/mcp.rs`, `docs/MCP.md` |
+| MBufo (Gufo fork) — verification, conformance & serving-benchmark toolkit | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/bench-probes.py`, `scripts/golden-loop.py`, `scripts/serving-bench.py`, `scripts/verify-conformance.py`, `scripts/verify-live.py`, `scripts/verify-openai-wire.py`, `scripts/strixd_verify/__init__.py`, `scripts/strixd_verify/cli_common.py`, `scripts/strixd_verify/client.py`, `scripts/strixd_verify/conformance.py`, `scripts/strixd_verify/conformance_cli.py`, `scripts/strixd_verify/golden_loop.py`, `scripts/strixd_verify/live_cli.py`, `scripts/strixd_verify/live_gate.py`, `scripts/strixd_verify/probes.py`, `scripts/strixd_verify/report.py`, `scripts/strixd_verify/serving_bench.py`, `scripts/strixd_verify/text.py`, `scripts/strixd_verify/wire.py`, `scripts/strixd_verify/wire_cli.py`, `scripts/tests/test_attribution.py`, `scripts/tests/test_golden_loop.py`, `scripts/tests/test_serving_bench.py`, `scripts/tests/test_serving_probes.py`, `scripts/tests/test_verify_conformance.py`, `scripts/tests/test_verify_live.py`, `scripts/tests/test_verify_openai_wire.py` |
 | MBufo (Gufo fork) — Strix Halo host guard, session accounting, cache contracts, speculation & NPU docs | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-sysfs/src/guard.rs`, `crates/strixd-core/src/host_guard.rs`, `crates/strixd-core/src/accounting.rs`, `crates/strixd-core/src/cache_contracts.rs`, `docs/strix-halo-memory-guard.md`, `docs/cache-contracts.md`, `docs/lossless-speculation.md`, `docs/npu-heterogeneous-playbook.md` |
+
+The verification toolkit under `scripts/strixd_verify/` adapts MBufo's
+`tools/mbufo/verify/client.py`, `tools/mbufo/verify/checks.py`,
+`tools/ci/verify_inkling_agent.py`, `tools/mbufo/verify/loop.py`,
+`tools/mbufo/serving_bench.py`, `tools/bench/serving_bench.py`,
+`tools/bench/v2fast_bench.py`, the `tests/functional/` suite/baseline
+comparison patterns, and corresponding MBufo verify/serving-bench tests.
+Changes include bearer-token auth, URL validation, strixd `/healthz` and
+management endpoints, a fixed `get_json` helper, wrapper report schemas
+(`strixd.live-gate.v1`, `strixd.openai-wire.v1`, `strixd.conformance.v1`,
+`strixd.serving-benchmark.v1`), and `--fingerprint FILE` instead of a
+nonexistent diagnose command. No model weights, binaries, or third-party
+conversion scripts are copied.
 
 No model weights, model-specific corpus claims, license-encumbered
 conversion scripts, or MBufo C++ constraint-engine code were copied.

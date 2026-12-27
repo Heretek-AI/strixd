@@ -1,0 +1,1961 @@
+#!/usr/bin/env python3
+# Adapted from MBufo (dardeaw/MBufo, MIT License, Copyright (c) 2026 gufo
+# contributors) at commit 235c2736e5a3eb2a1a9e14245f09733e7db81d3b:
+# tools/mbufo/serving_bench.py. Changes for strixd: report schema
+# strixd.serving-benchmark.v1, openai default endpoint profile (mbufo kept
+# for MBufo-lineage extended usage), dropped the nonexistent
+# `strixd diagnose --fingerprint --json` subprocess in favor of an optional
+# --fingerprint file with recorded fallback reason, S-37 BenchmarkRecord
+# body emission/posting, and client-id prefixes. See THIRD_PARTY_NOTICES.md.
+
+"""Canonical OpenAI-compatible serving benchmark for Strix Halo.
+
+The harness keeps stage throughput, service latency, and aggregate concurrency
+throughput separate. Reports omit endpoint hosts, prompts, generated text,
+local paths, raw token IDs, and timestamps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import statistics
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from .client import LiveClient, ServerError, validate_base_url
+from .report import atomic_write_json
+from .safe_paths import resolve_existing_path
+
+
+BENCHMARK_SCHEMA = "strixd.serving-benchmark.v1"
+ENDPOINT_PROFILES = ("openai", "mbufo")
+
+DEFAULT_PROMPT = (
+    "Explain how a bounded continuous-serving scheduler can preserve "
+    "single-request latency while allowing several independent requests to "
+    "make fair progress. Discuss prefill, decode, queueing, and cancellation "
+    "in concrete technical terms. Continue until the output limit is reached."
+)
+
+def _authorization_headers() -> dict[str, str]:
+    key = os.environ.get("OPENAI_API_KEY", "")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+@dataclass(frozen=True)
+class PromptCase:
+    identifier: str
+    category: str
+    text: str
+
+
+@dataclass(frozen=True)
+class RequestObservation:
+    concurrency: int
+    repetition: int
+    request_index: int
+    prompt_tokens: int
+    cached_prompt_tokens: int
+    completion_tokens: int
+    prefill_tokens: int
+    wall_ms: float
+    client_ttft_ms: float | None
+    client_event_inter_token_ms: float | None
+    # Server-side fields are None when the endpoint supplies no metrics
+    # (endpoint profile "openai" without llama-server timings).
+    queue_ms: float | None
+    prefill_ms: float | None
+    decode_ms: float | None
+    server_ttft_ms: float | None
+    server_inter_token_ms: float | None
+    server_max_inter_token_ms: float | None
+    requested_logical_concurrency: int | None
+    physical_execution_width: int | None
+    execution_plan: str | None
+    metrics_source: str
+    cache_hit: bool
+    draft_tokens: int
+    draft_accepted_tokens: int
+    draft_acceptance: float | None
+    case_id: str | None
+    category: str | None
+    completion_sha256: str
+    prefill_tokens_per_second: float | None
+    decode_tokens_per_second: float | None
+    whole_request_tokens_per_second: float | None
+    started_at: float
+    finished_at: float
+
+    def public(self) -> dict[str, Any]:
+        result = asdict(self)
+        result.pop("started_at")
+        result.pop("finished_at")
+        return result
+
+
+@dataclass(frozen=True)
+class RoundObservation:
+    concurrency: int
+    repetition: int
+    span_ms: float
+    prefill_tokens_per_second: float
+    output_tokens_per_second: float
+    total_tokens_per_second: float
+    samples: tuple[RequestObservation, ...]
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "repetition": self.repetition,
+            "sampleCount": len(self.samples),
+            "span_ms": self.span_ms,
+            "prefill_tokens_per_second": self.prefill_tokens_per_second,
+            "output_tokens_per_second": self.output_tokens_per_second,
+            "total_tokens_per_second": self.total_tokens_per_second,
+        }
+
+
+def percentile(values: Iterable[float], quantile: float) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        raise ValueError("percentile requires at least one value")
+    if not 0.0 <= quantile <= 1.0:
+        raise ValueError("quantile must be between zero and one")
+    position = (len(ordered) - 1) * quantile
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def distribution(values: Iterable[float | None]) -> dict[str, float | None]:
+    finite = sorted(
+        value
+        for value in values
+        if value is not None and math.isfinite(value)
+    )
+    if not finite:
+        return {
+            "median": None,
+            "p95": None,
+            "p99": None,
+            "minimum": None,
+            "maximum": None,
+        }
+    return {
+        "median": percentile(finite, 0.50),
+        "p95": percentile(finite, 0.95),
+        "p99": percentile(finite, 0.99),
+        "minimum": finite[0],
+        "maximum": finite[-1],
+    }
+
+
+def parse_concurrency_levels(value: str) -> list[int]:
+    levels: list[int] = []
+    for part in value.split(","):
+        stripped = part.strip()
+        if not stripped:
+            continue
+        try:
+            level = int(stripped)
+        except ValueError as exception:
+            raise argparse.ArgumentTypeError(
+                f"invalid concurrency level: {stripped}"
+            ) from exception
+        if level <= 0:
+            raise argparse.ArgumentTypeError(
+                "concurrency levels must be positive"
+            )
+        if level not in levels:
+            levels.append(level)
+    if not levels:
+        raise argparse.ArgumentTypeError(
+            "at least one concurrency level is required"
+        )
+    return levels
+
+
+def load_prompt_suite(
+    path: Path,
+    *,
+    quick: bool = False,
+    limit: int | None = None,
+    selected: set[str] | None = None,
+    categories: set[str] | None = None,
+    excluded_categories: set[str] | None = None,
+) -> list[PromptCase]:
+    resolved = resolve_existing_path(path)
+    document = json.loads(resolved.read_text(encoding="utf-8"))
+    prompts = document.get("prompts") if isinstance(document, dict) else None
+    if not isinstance(prompts, list) or not prompts:
+        raise ValueError("suite must contain a non-empty prompts array")
+
+    result: list[PromptCase] = []
+    seen: set[str] = set()
+    seen_categories: set[str] = set()
+    for entry in prompts:
+        if not isinstance(entry, dict):
+            raise ValueError("suite prompt entries must be objects")
+        identifier = entry.get("id")
+        category = entry.get("category")
+        text = entry.get("text")
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or not isinstance(category, str)
+            or not category
+            or not isinstance(text, str)
+            or not text
+        ):
+            raise ValueError("suite prompts require non-empty id/category/text")
+        if identifier in seen:
+            raise ValueError(f"suite contains duplicate case id: {identifier}")
+        seen.add(identifier)
+        seen_categories.add(category)
+        if selected is not None and identifier not in selected:
+            continue
+        if categories is not None and category not in categories:
+            continue
+        if excluded_categories is not None and category in excluded_categories:
+            continue
+        if quick and not bool(entry.get("quick")):
+            continue
+        result.append(PromptCase(identifier, category, text))
+
+    if selected is not None:
+        missing = selected - seen
+        if missing:
+            raise ValueError(
+                f"unknown suite case(s): {', '.join(sorted(missing))}"
+            )
+    for requested in (categories, excluded_categories):
+        if requested is not None:
+            missing = requested - seen_categories
+            if missing:
+                raise ValueError(
+                    "unknown suite category(s): "
+                    + ", ".join(sorted(missing))
+                )
+    if not result:
+        raise ValueError("suite selection produced no prompts")
+    return result if limit is None else result[:limit]
+
+
+def _rate(tokens: int, milliseconds: float) -> float | None:
+    if tokens <= 0 or milliseconds <= 0.0:
+        return None
+    return tokens * 1000.0 / milliseconds
+
+
+def _required_number(mapping: dict[str, Any], name: str) -> float:
+    value = mapping.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RuntimeError(f"terminal usage is missing numeric mbufo.{name}")
+    value = float(value)
+    if not math.isfinite(value) or value < 0.0:
+        raise RuntimeError(f"terminal usage has invalid mbufo.{name}")
+    return value
+
+
+def _required_integer(mapping: dict[str, Any], name: str) -> int:
+    value = _required_number(mapping, name)
+    if not value.is_integer():
+        raise RuntimeError(f"terminal usage has non-integral mbufo.{name}")
+    return int(value)
+
+
+def _optional_number(mapping: dict[str, Any], name: str) -> float | None:
+    value = mapping.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value < 0.0:
+        raise RuntimeError(f"timings has invalid {name}")
+    return value
+
+
+def _optional_integer(
+    mapping: dict[str, Any], name: str, default: int
+) -> int:
+    value = _optional_number(mapping, name)
+    if value is None:
+        return default
+    if not value.is_integer():
+        raise RuntimeError(f"timings has non-integral {name}")
+    return int(value)
+
+
+def _sse_data(response: Any) -> Iterable[str]:
+    data_lines: list[str] = []
+    for raw_line in response:
+        line = raw_line.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if data_lines:
+                yield "\n".join(data_lines)
+                data_lines.clear()
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    if data_lines:
+        yield "\n".join(data_lines)
+
+
+def _http_error(exception: urllib.error.HTTPError) -> RuntimeError:
+    body = exception.read(4096).decode("utf-8", errors="replace")
+    return RuntimeError(
+        f"serving request failed with HTTP {exception.code}: {body}"
+    )
+
+
+def benchmark_sampling(temperature: float, endpoint_profile: str) -> dict[str, Any]:
+    """Keep measured workloads independent of a server's conversational preset."""
+    config = {"temperature": temperature, "top_p": 1.0,
+              "frequency_penalty": 0.0, "presence_penalty": 0.0}
+    if endpoint_profile == "mbufo":
+        config.update(top_k=0, min_p=0.0, min_keep=0,
+                      repeat_penalty=1.0, repeat_last_n=64)
+    return config
+
+
+def run_request(
+    *,
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    timeout_seconds: float,
+    client_id: str,
+    concurrency: int,
+    repetition: int,
+    request_index: int,
+    case_id: str | None = None,
+    category: str | None = None,
+    start_gate: threading.Barrier | None = None,
+    clock: Callable[[], float] = time.perf_counter,
+    endpoint_profile: str = "openai",
+    cache_prompt: bool | None = None,
+    messages: list[dict[str, str]] | None = None,
+    extra_body: dict[str, Any] | None = None,
+) -> RequestObservation:
+    if endpoint_profile not in ENDPOINT_PROFILES:
+        raise ValueError("endpoint profile must be openai or mbufo")
+    payload: dict[str, Any] = {
+        "model": model,
+        # `messages` overrides the single-turn prompt for cached-prefix workloads.
+        "messages": messages or [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        **benchmark_sampling(temperature, endpoint_profile),
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if cache_prompt is not None:
+        # Both MBufo and llama-server honor this request-level cache policy.
+        payload["cache_prompt"] = cache_prompt
+    if extra_body:
+        payload.update(extra_body)
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/chat/completions",
+        data=body,
+        headers={
+            **_authorization_headers(),
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "X-Client-ID": client_id,
+        },
+        method="POST",
+    )
+
+    if start_gate is not None:
+        start_gate.wait()
+    started_at = clock()
+    usage: dict[str, Any] | None = None
+    timings: dict[str, Any] | None = None
+    useful_event_times: list[float] = []
+    completion_parts: list[str] = []
+    saw_done = False
+    try:
+        with urllib.request.urlopen(
+            request, timeout=timeout_seconds
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(
+                    f"serving request returned HTTP {response.status}"
+                )
+            for event in _sse_data(response):
+                if event == "[DONE]":
+                    saw_done = True
+                    break
+                try:
+                    chunk = json.loads(event)
+                except json.JSONDecodeError as exception:
+                    raise RuntimeError(
+                        "serving response contained invalid SSE JSON"
+                    ) from exception
+                if "error" in chunk:
+                    raise RuntimeError(
+                        "serving stream failed: "
+                        + json.dumps(chunk["error"], sort_keys=True)
+                    )
+                choices = chunk.get("choices")
+                if isinstance(choices, list) and choices:
+                    delta = choices[0].get("delta", {})
+                    if isinstance(delta, dict):
+                        content = delta.get("content")
+                        reasoning = delta.get("reasoning_content")
+                        tool_calls = delta.get("tool_calls")
+                        if isinstance(content, str) and content:
+                            completion_parts.append(content)
+                        if isinstance(reasoning, str) and reasoning:
+                            completion_parts.append(reasoning)
+                        if content or reasoning or tool_calls:
+                            useful_event_times.append(clock())
+                candidate_usage = chunk.get("usage")
+                if isinstance(candidate_usage, dict):
+                    usage = candidate_usage
+                # llama-server attaches `timings` to its final chunk.
+                candidate_timings = chunk.get("timings")
+                if isinstance(candidate_timings, dict):
+                    timings = candidate_timings
+    except urllib.error.HTTPError as exception:
+        raise _http_error(exception) from exception
+    except urllib.error.URLError as exception:
+        raise RuntimeError(
+            f"cannot reach the serving endpoint: {exception.reason}"
+        ) from exception
+    finished_at = clock()
+
+    if not saw_done:
+        raise RuntimeError("serving stream ended without [DONE]")
+    if usage is None:
+        if endpoint_profile == "mbufo":
+            raise RuntimeError(
+                "serving stream omitted terminal usage; rebuild the server "
+                "with the canonical benchmark metrics extension"
+            )
+        raise RuntimeError(
+            "serving stream omitted terminal usage; the endpoint must honour "
+            "stream_options.include_usage"
+        )
+
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    details = usage.get("prompt_tokens_details")
+    if details is None:
+        details = {}
+    metrics = usage.get("mbufo")
+    if endpoint_profile == "openai" and not isinstance(metrics, dict):
+        metrics = None
+    if (
+        isinstance(prompt_tokens, bool)
+        or not isinstance(prompt_tokens, int)
+        or prompt_tokens < 0
+        or isinstance(completion_tokens, bool)
+        or not isinstance(completion_tokens, int)
+        or completion_tokens < 0
+        or not isinstance(details, dict)
+        or (metrics is None and endpoint_profile == "mbufo")
+        or (metrics is not None and not isinstance(metrics, dict))
+    ):
+        raise RuntimeError("terminal usage has an incompatible schema")
+    cached_prompt_tokens = details.get("cached_tokens", 0)
+    if cached_prompt_tokens is None:
+        cached_prompt_tokens = 0
+    if (
+        isinstance(cached_prompt_tokens, bool)
+        or not isinstance(cached_prompt_tokens, int)
+        or cached_prompt_tokens < 0
+        or cached_prompt_tokens > prompt_tokens
+    ):
+        raise RuntimeError("terminal usage has invalid cached token count")
+    draft_tokens = usage.get("draft_tokens", 0)
+    draft_accepted_tokens = usage.get("draft_tokens_accepted", 0)
+    if (
+        isinstance(draft_tokens, bool)
+        or not isinstance(draft_tokens, int)
+        or draft_tokens < 0
+        or isinstance(draft_accepted_tokens, bool)
+        or not isinstance(draft_accepted_tokens, int)
+        or draft_accepted_tokens < 0
+        or draft_accepted_tokens > draft_tokens
+    ):
+        raise RuntimeError("terminal usage has invalid draft token counts")
+
+    queue_ms: float | None = None
+    prefill_ms: float | None = None
+    decode_ms: float | None = None
+    server_ttft_ms: float | None = None
+    server_inter_token_ms: float | None = None
+    server_max_inter_token_ms: float | None = None
+    requested_logical_concurrency: int | None = None
+    physical_execution_width: int | None = None
+    execution_plan: str | None = None
+    cache_hit = cached_prompt_tokens > 0
+    if metrics is not None:
+        metrics_source = "mbufo"
+        prefill_tokens = _required_integer(metrics, "prefill_tokens")
+        queue_ms = _required_number(metrics, "queue_ms")
+        prefill_ms = _required_number(metrics, "prefill_ms")
+        decode_ms = _required_number(metrics, "decode_ms")
+        server_ttft_ms = _required_number(metrics, "ttft_ms")
+        server_inter_token_ms = _required_number(
+            metrics, "mean_inter_token_ms"
+        )
+        server_max_inter_token_ms = _required_number(
+            metrics, "max_inter_token_ms"
+        )
+        requested_logical_concurrency = _required_integer(
+            metrics, "requested_logical_concurrency"
+        )
+        physical_execution_width = _required_integer(
+            metrics, "physical_execution_width"
+        )
+        execution_plan = metrics.get("execution_plan")
+        if not isinstance(execution_plan, str) or not execution_plan:
+            raise RuntimeError(
+                "terminal usage is missing string mbufo.execution_plan"
+            )
+        cache_hit = bool(metrics.get("cache_hit", cache_hit))
+    elif timings is not None:
+        # llama-server `timings`: prompt_n counts prompt tokens actually
+        # evaluated, cache_n the tokens reused from its prompt cache.
+        metrics_source = "llama_timings"
+        prefill_tokens = _optional_integer(timings, "prompt_n", prompt_tokens)
+        llama_cached = _optional_integer(timings, "cache_n", 0)
+        if llama_cached > cached_prompt_tokens:
+            cached_prompt_tokens = min(llama_cached, prompt_tokens)
+        cache_hit = cache_hit or llama_cached > 0
+        prefill_ms = _optional_number(timings, "prompt_ms")
+        decode_ms = _optional_number(timings, "predicted_ms")
+        predicted_n = _optional_integer(timings, "predicted_n", 0)
+        if decode_ms is not None and predicted_n > 1:
+            server_inter_token_ms = decode_ms / (predicted_n - 1)
+        if draft_tokens == 0:
+            draft_tokens = _optional_integer(timings, "draft_n", 0)
+            draft_accepted_tokens = _optional_integer(
+                timings, "draft_n_accepted", 0
+            )
+            if draft_accepted_tokens > draft_tokens:
+                raise RuntimeError("timings has invalid draft token counts")
+    else:
+        metrics_source = "none"
+        prefill_tokens = prompt_tokens - cached_prompt_tokens
+
+    wall_ms = (finished_at - started_at) * 1000.0
+    client_ttft_ms = (
+        (useful_event_times[0] - started_at) * 1000.0
+        if useful_event_times
+        else None
+    )
+    client_event_inter_token_ms = None
+    if len(useful_event_times) > 1:
+        intervals = [
+            (current - previous) * 1000.0
+            for previous, current in zip(
+                useful_event_times, useful_event_times[1:]
+            )
+        ]
+        client_event_inter_token_ms = statistics.fmean(intervals)
+    useful_tokens = prefill_tokens + completion_tokens
+
+    return RequestObservation(
+        concurrency=concurrency,
+        repetition=repetition,
+        request_index=request_index,
+        prompt_tokens=prompt_tokens,
+        cached_prompt_tokens=cached_prompt_tokens,
+        completion_tokens=completion_tokens,
+        prefill_tokens=prefill_tokens,
+        wall_ms=wall_ms,
+        client_ttft_ms=client_ttft_ms,
+        client_event_inter_token_ms=client_event_inter_token_ms,
+        queue_ms=queue_ms,
+        prefill_ms=prefill_ms,
+        decode_ms=decode_ms,
+        server_ttft_ms=server_ttft_ms,
+        server_inter_token_ms=server_inter_token_ms,
+        server_max_inter_token_ms=server_max_inter_token_ms,
+        requested_logical_concurrency=requested_logical_concurrency,
+        physical_execution_width=physical_execution_width,
+        execution_plan=execution_plan,
+        metrics_source=metrics_source,
+        cache_hit=cache_hit,
+        draft_tokens=draft_tokens,
+        draft_accepted_tokens=draft_accepted_tokens,
+        draft_acceptance=(
+            draft_accepted_tokens / draft_tokens if draft_tokens else None
+        ),
+        case_id=case_id,
+        category=category,
+        completion_sha256=hashlib.sha256(
+            "".join(completion_parts).encode("utf-8")
+        ).hexdigest(),
+        prefill_tokens_per_second=(
+            None if prefill_ms is None else _rate(prefill_tokens, prefill_ms)
+        ),
+        decode_tokens_per_second=(
+            None if decode_ms is None else _rate(completion_tokens, decode_ms)
+        ),
+        whole_request_tokens_per_second=_rate(useful_tokens, wall_ms),
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+
+
+def _round_from_samples(
+    concurrency: int,
+    repetition: int,
+    samples: tuple[RequestObservation, ...],
+) -> RoundObservation:
+    started_at = min(sample.started_at for sample in samples)
+    finished_at = max(sample.finished_at for sample in samples)
+    span_ms = (finished_at - started_at) * 1000.0
+    prefill_tokens = sum(sample.prefill_tokens for sample in samples)
+    completion_tokens = sum(sample.completion_tokens for sample in samples)
+    return RoundObservation(
+        concurrency=concurrency,
+        repetition=repetition,
+        span_ms=span_ms,
+        prefill_tokens_per_second=prefill_tokens * 1000.0 / span_ms,
+        output_tokens_per_second=completion_tokens * 1000.0 / span_ms,
+        total_tokens_per_second=(
+            (prefill_tokens + completion_tokens) * 1000.0 / span_ms
+        ),
+        samples=samples,
+    )
+
+
+def _run_round(
+    *,
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    timeout_seconds: float,
+    concurrency: int,
+    repetition: int,
+    run_nonce: str,
+    endpoint_profile: str = "openai",
+    cache_prompt: bool | None = None,
+) -> RoundObservation:
+    start_gate = threading.Barrier(concurrency + 1)
+
+    def execute(index: int) -> RequestObservation:
+        unique_prompt = (
+            f"Benchmark nonce {run_nonce}-{concurrency}-{repetition}-{index}. "
+            + prompt
+        )
+        return run_request(
+            base_url=base_url,
+            model=model,
+            prompt=unique_prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_seconds=timeout_seconds,
+            client_id=f"strixd-bench-c{concurrency}-r{repetition}-i{index}",
+            concurrency=concurrency,
+            repetition=repetition,
+            request_index=index,
+            start_gate=start_gate,
+            endpoint_profile=endpoint_profile,
+            cache_prompt=cache_prompt,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=concurrency
+    ) as executor:
+        futures = [executor.submit(execute, index) for index in range(concurrency)]
+        start_gate.wait()
+        samples = tuple(future.result() for future in futures)
+    return _round_from_samples(concurrency, repetition, samples)
+
+
+def _run_corpus_round(
+    *,
+    base_url: str,
+    model: str,
+    cases: list[PromptCase],
+    max_tokens: int,
+    temperature: float,
+    timeout_seconds: float,
+    concurrency: int,
+    repetition: int,
+    group_index: int,
+    endpoint_profile: str = "openai",
+    cache_prompt: bool | None = None,
+    pin_slots: bool = False,
+) -> RoundObservation:
+    if len(cases) != concurrency:
+        raise ValueError("corpus round must contain exactly C prompt cases")
+    start_gate = threading.Barrier(concurrency + 1)
+
+    def execute(index: int) -> RequestObservation:
+        case = cases[index]
+        return run_request(
+            base_url=base_url,
+            model=model,
+            prompt=case.text,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_seconds=timeout_seconds,
+            client_id=(
+                f"strixd-corpus-c{concurrency}-r{repetition}-"
+                f"g{group_index}-i{index}"
+            ),
+            concurrency=concurrency,
+            repetition=repetition,
+            request_index=index,
+            case_id=case.identifier,
+            category=case.category,
+            start_gate=start_gate,
+            endpoint_profile=endpoint_profile,
+            cache_prompt=cache_prompt,
+            extra_body={"id_slot": index} if pin_slots else None,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=concurrency
+    ) as executor:
+        futures = [executor.submit(execute, index) for index in range(concurrency)]
+        start_gate.wait()
+        samples = tuple(future.result() for future in futures)
+    return _round_from_samples(concurrency, repetition, samples)
+
+
+def _speculative_summary(
+    samples: list[RequestObservation],
+) -> dict[str, Any]:
+    drafted = sum(sample.draft_tokens for sample in samples)
+    accepted = sum(sample.draft_accepted_tokens for sample in samples)
+    completion_tokens = sum(sample.completion_tokens for sample in samples)
+    return {
+        "draftedTokens": drafted,
+        "acceptedTokens": accepted,
+        "acceptance": accepted / drafted if drafted else None,
+        "draftedPerOutputToken": (
+            drafted / completion_tokens if completion_tokens else None
+        ),
+        "acceptedPerOutputToken": (
+            accepted / completion_tokens if completion_tokens else None
+        ),
+        "requestAcceptance": distribution(
+            sample.draft_acceptance for sample in samples
+        ),
+        "requestsWithDrafts": sum(sample.draft_tokens > 0 for sample in samples),
+        "cacheHits": sum(sample.cache_hit for sample in samples),
+    }
+
+
+def _grouped_speculative_summary(
+    samples: list[RequestObservation],
+    attribute: str,
+) -> dict[str, Any]:
+    grouped: dict[str, list[RequestObservation]] = {}
+    for sample in samples:
+        value = getattr(sample, attribute)
+        if value is not None:
+            grouped.setdefault(value, []).append(sample)
+    return {
+        key: {
+            **_speculative_summary(group),
+            "decode_tokens_per_second": distribution(
+                sample.decode_tokens_per_second for sample in group
+            ),
+            "completionHashes": sorted(
+                {sample.completion_sha256 for sample in group}
+            ),
+            "completionHashCounts": dict(
+                sorted(
+                    collections.Counter(
+                        sample.completion_sha256 for sample in group
+                    ).items()
+                )
+            ),
+        }
+        for key, group in sorted(grouped.items())
+    }
+
+
+def _warn_capacity(
+    warnings: list[str], concurrency: int, summary: dict[str, Any]
+) -> None:
+    reported = summary["logicalConcurrency"]
+    if not reported:
+        return
+    observed_capacity = max(reported)
+    if observed_capacity < concurrency:
+        warnings.append(
+            f"C={concurrency} exceeded the server's reported logical "
+            f"capacity {observed_capacity}; queueing is included"
+        )
+
+
+def reference_hashes_from_report(report: dict[str, Any]) -> dict[str, str]:
+    """Extract per-case C=1 completion hashes from a corpus artifact."""
+    results = report.get("results") if isinstance(report, dict) else None
+    baseline = results.get("c1") if isinstance(results, dict) else None
+    cases = baseline.get("cases") if isinstance(baseline, dict) else None
+    if not isinstance(cases, dict):
+        raise ValueError("reference report has no C=1 corpus case summaries")
+    references = {
+        case_id: summary["completionHashes"][0]
+        for case_id, summary in cases.items()
+        if isinstance(summary, dict)
+        and len(summary.get("completionHashes", [])) == 1
+    }
+    if not references:
+        raise ValueError("reference report has no stable C=1 completions")
+    return references
+
+
+def load_reference_report(path: Path) -> dict[str, Any]:
+    resolved = resolve_existing_path(path)
+    report = json.loads(resolved.read_text(encoding="utf-8"))
+    workload = report.get("workload", {}) if isinstance(report, dict) else {}
+    return {
+        "source": "report",
+        "workloadId": workload.get("id"),
+        "suiteSha256": workload.get("suiteSha256"),
+        "modelId": report.get("model", {}).get("id"),
+        "hashes": reference_hashes_from_report(report),
+    }
+
+
+def _annotate_corpus_exactness(
+    results: dict[str, Any],
+    references: dict[str, str] | None = None,
+) -> str:
+    """Compare every sample against per-case reference hashes.
+
+    References default to this run's own C=1 completions. Returns the
+    reference source used ("self-c1", "report", or "none").
+    """
+    source = "report"
+    if references is None:
+        source = "self-c1"
+        baseline = results.get("c1")
+        baseline_cases = (
+            baseline.get("cases") if isinstance(baseline, dict) else None
+        )
+        if not isinstance(baseline_cases, dict):
+            return "none"
+        references = {
+            case_id: summary["completionHashes"][0]
+            for case_id, summary in baseline_cases.items()
+            if isinstance(summary, dict)
+            and len(summary.get("completionHashes", [])) == 1
+        }
+    for result in results.values():
+        if not isinstance(result, dict):
+            continue
+        cases = result.get("cases")
+        matched_cases = 0
+        if isinstance(cases, dict):
+            for case_id, summary in cases.items():
+                reference = references.get(case_id)
+                hashes = summary.get("completionHashes", [])
+                matches = (
+                    reference is not None
+                    and bool(hashes)
+                    and all(value == reference for value in hashes)
+                )
+                summary["matchesReference"] = matches
+                summary["matchesC1"] = matches
+                matched_cases += matches
+        compared = 0
+        exact = 0
+        samples = result.get("samples", [])
+        sample_matches: list[bool | None] = []
+        for sample in samples:
+            reference = references.get(sample.get("case_id"))
+            if reference is None:
+                sample_matches.append(None)
+                continue
+            compared += 1
+            matched = sample.get("completion_sha256") == reference
+            exact += matched
+            sample_matches.append(matched)
+        # Samples are stored round by round; a round whose requests all
+        # matched the reference contributes to the matched-subset rate.
+        matched_rounds = 0
+        matched_span_ms = 0.0
+        matched_output_tokens = 0
+        offset = 0
+        for round_ in result.get("rounds", []):
+            count = round_.get("sampleCount", 0)
+            window = sample_matches[offset : offset + count]
+            round_samples = samples[offset : offset + count]
+            offset += count
+            if count and all(window):
+                matched_rounds += 1
+                matched_span_ms += round_["span_ms"]
+                matched_output_tokens += sum(
+                    sample["completion_tokens"] for sample in round_samples
+                )
+        result["completionExactness"] = {
+            "comparedRequests": compared,
+            "exactRequests": exact,
+            "exactRate": exact / compared if compared else None,
+            "comparedCases": len(cases) if isinstance(cases, dict) else 0,
+            "matchedCases": matched_cases,
+            "matchedRounds": matched_rounds,
+            "matchedRoundOutputTokensPerSecond": (
+                matched_output_tokens * 1000.0 / matched_span_ms
+                if matched_span_ms > 0.0
+                else None
+            ),
+        }
+    return source
+
+
+def _summarize_rounds(
+    rounds: list[RoundObservation],
+) -> dict[str, Any]:
+    samples = [sample for round_ in rounds for sample in round_.samples]
+    span_ms = sum(round_.span_ms for round_ in rounds)
+    prefill_tokens = sum(sample.prefill_tokens for sample in samples)
+    output_tokens = sum(sample.completion_tokens for sample in samples)
+    aggregate = {}
+    for metric, tokens in (
+        ("prefill_tokens_per_second", prefill_tokens),
+        ("output_tokens_per_second", output_tokens),
+        ("total_tokens_per_second", prefill_tokens + output_tokens),
+    ):
+        aggregate[metric] = distribution(
+            getattr(round_, metric) for round_ in rounds
+        )
+        # A median of per-group rates gives fast and slow prompt groups equal
+        # weight. Overall throughput accounts for all delivered tokens and time.
+        aggregate[metric]["overall"] = (
+            tokens * 1000.0 / span_ms if span_ms > 0.0 else None
+        )
+    result = {
+        "requestCount": len(samples),
+        "roundCount": len(rounds),
+        "measuredSpanMs": span_ms,
+        "stage": {
+            "prefill_tokens_per_second": distribution(
+                sample.prefill_tokens_per_second for sample in samples
+            ),
+            "decode_tokens_per_second": distribution(
+                sample.decode_tokens_per_second for sample in samples
+            ),
+            "whole_request_tokens_per_second": distribution(
+                sample.whole_request_tokens_per_second for sample in samples
+            ),
+        },
+        "latency": {
+            "request_ms": distribution(sample.wall_ms for sample in samples),
+            "client_ttft_ms": distribution(
+                sample.client_ttft_ms for sample in samples
+            ),
+            "server_ttft_ms": distribution(
+                sample.server_ttft_ms for sample in samples
+            ),
+            "server_inter_token_ms": distribution(
+                sample.server_inter_token_ms for sample in samples
+            ),
+            "server_max_inter_token_ms": distribution(
+                sample.server_max_inter_token_ms for sample in samples
+            ),
+            "client_event_inter_token_ms": distribution(
+                sample.client_event_inter_token_ms for sample in samples
+            ),
+            "queue_ms": distribution(sample.queue_ms for sample in samples),
+        },
+        "aggregate": aggregate,
+        "executionPlans": sorted(
+            {
+                sample.execution_plan
+                for sample in samples
+                if sample.execution_plan is not None
+            }
+        ),
+        "logicalConcurrency": sorted(
+            {
+                sample.requested_logical_concurrency
+                for sample in samples
+                if sample.requested_logical_concurrency is not None
+            }
+        ),
+        "physicalExecutionWidths": sorted(
+            {
+                sample.physical_execution_width
+                for sample in samples
+                if sample.physical_execution_width is not None
+            }
+        ),
+        "metricsSources": sorted(
+            {sample.metrics_source for sample in samples}
+        ),
+        "rounds": [round_.public() for round_ in rounds],
+        "samples": [sample.public() for sample in samples],
+    }
+    result["speculative"] = _speculative_summary(samples)
+    if any(sample.category is not None for sample in samples):
+        result["categories"] = _grouped_speculative_summary(
+            samples, "category"
+        )
+        result["cases"] = _grouped_speculative_summary(samples, "case_id")
+    return result
+
+
+def run_benchmark(
+    *,
+    base_url: str,
+    model: str,
+    prompt: str,
+    workload_id: str,
+    max_tokens: int,
+    temperature: float,
+    concurrency_levels: list[int],
+    warmup_rounds: int,
+    repetitions: int,
+    timeout_seconds: float,
+    fingerprint: dict[str, Any],
+    source_revision: str,
+    source_dirty: bool,
+    prompt_repeat: int = 1,
+    endpoint_profile: str = "openai",
+    cache_prompt: bool | None = None,
+    notes: list[str] | None = None,
+) -> dict[str, Any]:
+    if not model:
+        raise ValueError("model must not be empty")
+    if not prompt:
+        raise ValueError("prompt must not be empty")
+    if max_tokens <= 0 or repetitions <= 0 or warmup_rounds < 0:
+        raise ValueError("token and repetition counts are invalid")
+    if not 0.0 <= temperature <= 2.0:
+        raise ValueError("temperature must be between zero and two")
+    if endpoint_profile not in ENDPOINT_PROFILES:
+        raise ValueError("endpoint profile must be openai or mbufo")
+
+    run_nonce = uuid.uuid4().hex
+    results: dict[str, Any] = {}
+    warnings: list[str] = []
+    for concurrency in concurrency_levels:
+        for warmup in range(warmup_rounds):
+            _run_round(
+                base_url=base_url,
+                model=model,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+                concurrency=concurrency,
+                repetition=-(warmup + 1),
+                run_nonce=run_nonce,
+                endpoint_profile=endpoint_profile,
+                cache_prompt=cache_prompt,
+            )
+        rounds = [
+            _run_round(
+                base_url=base_url,
+                model=model,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+                concurrency=concurrency,
+                repetition=repetition,
+                run_nonce=run_nonce,
+                endpoint_profile=endpoint_profile,
+                cache_prompt=cache_prompt,
+            )
+            for repetition in range(repetitions)
+        ]
+        summary = _summarize_rounds(rounds)
+        results[f"c{concurrency}"] = summary
+        _warn_capacity(warnings, concurrency, summary)
+
+    if not _valid_fingerprint_shape(fingerprint):
+        raise ValueError("machine fingerprint has an incompatible schema")
+    fingerprint_id = fingerprint["fingerprintId"]
+    canonical = fingerprint["canonical"]
+
+    return {
+        "schemaVersion": "1.0.0",
+        "artifactType": "servingBenchmark",
+        "benchmarkSchema": BENCHMARK_SCHEMA,
+        "fingerprintId": fingerprint_id,
+        "fingerprintSource": fingerprint.get("source", "unknown"),
+        "canonical": canonical,
+        "source": {
+            "revision": source_revision,
+            "dirty": source_dirty,
+            "buildMode": "unspecified",
+        },
+        "model": {"id": model},
+        "workload": {
+            "id": workload_id,
+            "kind": "chat-stream",
+            "transport": "openai-chat-completions-sse",
+            "maxOutputTokens": max_tokens,
+            "temperature": temperature,
+            "sampler": f"temperature={temperature}",
+            "promptRepeat": prompt_repeat,
+            "warmupRounds": warmup_rounds,
+            "repetitions": repetitions,
+            "reps": repetitions,
+            "concurrency": concurrency_levels,
+            "depth": 1,
+            "endpointProfile": endpoint_profile,
+            "cachePrompt": cache_prompt,
+        },
+        "notes": list(notes or []),
+        "metricDefinitions": {
+            "prefill_tokens_per_second": (
+                "actual server prefill tokens divided by server prefill time"
+            ),
+            "decode_tokens_per_second": (
+                "completion tokens divided by server decode time"
+            ),
+            "aggregate_output_tokens_per_second": (
+                "overall: completion tokens divided by the sum of measured "
+                "round spans (end-to-end, includes prefill and queueing)"
+            ),
+            "server_inter_token_ms": (
+                "mean scheduler-observed interval between generated tokens"
+            ),
+            "whole_request_tokens_per_second": (
+                "actual prefill plus completion tokens divided by "
+                "client-observed request wall time"
+            ),
+            "aggregate_total_tokens_per_second": (
+                "overall: actual prefill plus completion tokens divided by "
+                "the sum of measured round spans; other statistics describe "
+                "individual rounds"
+            ),
+            "draft_acceptance": (
+                "accepted support-model tokens divided by drafted "
+                "support-model tokens"
+            ),
+        },
+        "results": results,
+        "warnings": warnings,
+    }
+
+
+def run_corpus_benchmark(
+    *,
+    base_url: str,
+    model: str,
+    cases: list[PromptCase],
+    workload_id: str,
+    max_tokens: int,
+    temperature: float,
+    concurrency_levels: list[int],
+    warmup_rounds: int,
+    repetitions: int,
+    timeout_seconds: float,
+    fingerprint: dict[str, Any],
+    source_revision: str,
+    source_dirty: bool,
+    suite_bytes: bytes,
+    corpus_layout: str = "distinct",
+    endpoint_profile: str = "openai",
+    cache_prompt: bool | None = None,
+    reference: dict[str, Any] | None = None,
+    notes: list[str] | None = None,
+    prefill_first: bool = False,
+    pin_slots: bool = False,
+    preparation_tokens: int = 1,
+) -> dict[str, Any]:
+    if not model:
+        raise ValueError("model must not be empty")
+    if not cases:
+        raise ValueError("corpus must not be empty")
+    if max_tokens <= 0 or repetitions <= 0 or warmup_rounds < 0:
+        raise ValueError("token and repetition counts are invalid")
+    if not 0.0 <= temperature <= 2.0:
+        raise ValueError("temperature must be between zero and two")
+    if corpus_layout not in {"distinct", "homogeneous"}:
+        raise ValueError("corpus layout must be distinct or homogeneous")
+    if endpoint_profile not in ENDPOINT_PROFILES:
+        raise ValueError("endpoint profile must be openai or mbufo")
+    if prefill_first and cache_prompt is not True:
+        raise ValueError("prepared decoding requires cache_prompt=true")
+    if preparation_tokens not in (0, 1):
+        raise ValueError("prompt preparation supports zero or one output token")
+
+    results: dict[str, Any] = {}
+    warnings: list[str] = []
+    for concurrency in concurrency_levels:
+        if corpus_layout == "homogeneous":
+            groups = [[case] * concurrency for case in cases]
+            padded_count = len(cases) * concurrency
+        else:
+            padded_count = (
+                (len(cases) + concurrency - 1) // concurrency
+            ) * concurrency
+            scheduled = [
+                cases[index % len(cases)] for index in range(padded_count)
+            ]
+            groups = [
+                scheduled[index : index + concurrency]
+                for index in range(0, padded_count, concurrency)
+            ]
+        for warmup in range(0 if prefill_first else warmup_rounds):
+            _run_corpus_round(
+                base_url=base_url,
+                model=model,
+                cases=groups[0],
+                max_tokens=min(max_tokens, 16),
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+                concurrency=concurrency,
+                repetition=-(warmup + 1),
+                group_index=0,
+                endpoint_profile=endpoint_profile,
+                cache_prompt=cache_prompt,
+                pin_slots=pin_slots,
+            )
+
+        rounds: list[RoundObservation] = []
+        preparations: list[dict[str, Any]] = []
+        for repetition in range(repetitions):
+            for group_index, group in enumerate(groups):
+                if prefill_first:
+                    # Finish every prompt before releasing the measured cohort.
+                    # Antirez accepts zero-token prefill; one generated token
+                    # would advance its state beyond the reusable frontier.
+                    # MBufo/llama.cpp retain a prompt checkpoint after one token.
+                    prepared = _run_corpus_round(
+                        base_url=base_url, model=model, cases=group,
+                        max_tokens=preparation_tokens, temperature=temperature,
+                        timeout_seconds=timeout_seconds, concurrency=concurrency,
+                        repetition=-(repetition + 1), group_index=group_index,
+                        endpoint_profile=endpoint_profile, cache_prompt=True,
+                        pin_slots=pin_slots,
+                    )
+                    if any(sample.completion_tokens != preparation_tokens for sample in prepared.samples):
+                        raise RuntimeError("prompt preparation did not complete")
+                    preparations.append({
+                        "repetition": repetition, "group": group_index,
+                        "samples": [{
+                            key: getattr(sample, key)
+                            for key in ("request_index", "prompt_tokens", "cached_prompt_tokens",
+                                        "prefill_tokens", "completion_tokens", "completion_sha256",
+                                        "prefill_ms", "wall_ms")
+                        } for sample in prepared.samples],
+                    })
+                rounds.append(
+                    _run_corpus_round(
+                        base_url=base_url,
+                        model=model,
+                        cases=group,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        timeout_seconds=timeout_seconds,
+                        concurrency=concurrency,
+                        repetition=repetition,
+                        group_index=group_index,
+                        endpoint_profile=endpoint_profile,
+                        cache_prompt=cache_prompt,
+                        pin_slots=pin_slots,
+                    )
+                )
+                if prefill_first:
+                    for sample in rounds[-1].samples:
+                        # llama.cpp's recurrent checkpoints end four tokens
+                        # before the prompt frontier (server-context.cpp,
+                        # checkpoint_offsets). Reject longer prompt replays.
+                        if sample.cached_prompt_tokens < sample.prompt_tokens - 4 or sample.prefill_tokens > 4:
+                            raise RuntimeError(
+                                f"C={concurrency}: prepared session was not reused "
+                                f"(cached={sample.cached_prompt_tokens}, "
+                                f"prefill={sample.prefill_tokens}, prompt={sample.prompt_tokens})")
+                        if sample.completion_tokens != max_tokens:
+                            raise RuntimeError(f"C={concurrency}: incomplete prepared decode")
+        summary = _summarize_rounds(rounds)
+        if preparations:
+            summary["preparations"] = preparations
+        summary["corpusPromptCount"] = len(cases)
+        summary["scheduledPromptCount"] = padded_count
+        results[f"c{concurrency}"] = summary
+
+        _warn_capacity(warnings, concurrency, summary)
+        cache_hits = summary["speculative"]["cacheHits"]
+        if cache_hits and cache_prompt is False:
+            raise RuntimeError(
+                f"C={concurrency}: server ignored cache_prompt=false "
+                f"({cache_hits} cache hits); refusing an incomparable benchmark"
+            )
+        if cache_hits and not prefill_first:
+            warnings.append(
+                f"C={concurrency} observed {cache_hits} prompt-cache hits; "
+                "use a fresh server for acceptance qualification"
+            )
+    exactness_reference = _annotate_corpus_exactness(
+        results, None if reference is None else reference["hashes"]
+    )
+
+    if not _valid_fingerprint_shape(fingerprint):
+        raise ValueError("machine fingerprint has an incompatible schema")
+    fingerprint_id = fingerprint["fingerprintId"]
+    canonical = fingerprint["canonical"]
+
+    return {
+        "schemaVersion": "1.0.0",
+        "artifactType": "servingBenchmark",
+        "benchmarkSchema": BENCHMARK_SCHEMA,
+        "fingerprintId": fingerprint_id,
+        "fingerprintSource": fingerprint.get("source", "unknown"),
+        "canonical": canonical,
+        "source": {
+            "revision": source_revision,
+            "dirty": source_dirty,
+            "buildMode": "unspecified",
+        },
+        "model": {"id": model},
+        "workload": {
+            "id": workload_id,
+            "mode": "corpus",
+            "transport": "openai-chat-completions-sse",
+            "suiteSha256": hashlib.sha256(suite_bytes).hexdigest(),
+            "promptCount": len(cases),
+            "caseIds": [case.identifier for case in cases],
+            "categories": sorted({case.category for case in cases}),
+            "corpusLayout": corpus_layout,
+            "paddingPolicy": (
+                "repeat-each-case"
+                if corpus_layout == "homogeneous"
+                else "cycle-from-start"
+            ),
+            "warmupPolicy": "prepare-every-session" if prefill_first else "first-cohort",
+            "warmupMaxOutputTokens": preparation_tokens if prefill_first else min(max_tokens, 16),
+            "maxOutputTokens": max_tokens,
+            "temperature": temperature,
+            "warmupRounds": warmup_rounds,
+            "repetitions": repetitions,
+            "concurrency": concurrency_levels,
+            "reps": repetitions,
+            "depth": 1,
+            "sampler": f"temperature={temperature}",
+            "endpointProfile": endpoint_profile,
+            "cachePrompt": cache_prompt,
+            "prefillFirst": prefill_first,
+            "pinnedReferenceSlots": pin_slots,
+        },
+        "notes": list(notes or []),
+        "reference": (
+            {"source": exactness_reference}
+            if reference is None
+            else {
+                key: value for key, value in reference.items() if key != "hashes"
+            }
+        ),
+        "metricDefinitions": {
+            "prefill_tokens_per_second": (
+                "actual server prefill tokens divided by server prefill time"
+            ),
+            "decode_tokens_per_second": (
+                "completion tokens divided by server decode time"
+            ),
+            "aggregate_output_tokens_per_second": (
+                "overall: completion tokens divided by the sum of measured "
+                "round spans (end-to-end, includes prefill and queueing)"
+            ),
+            "matchedRoundOutputTokensPerSecond": (
+                "aggregate output tokens per second over rounds whose "
+                "completions all matched the reference hashes"
+            ),
+            "draft_acceptance": (
+                "accepted support-model tokens divided by drafted "
+                "support-model tokens"
+            ),
+            "aggregate_total_tokens_per_second": (
+                "overall: actual prefill plus completion tokens divided by "
+                "the sum of measured round spans; other statistics describe "
+                "individual rounds"
+            ),
+            "completion_sha256": (
+                "SHA-256 of generated text for cross-concurrency exactness "
+                "checks; generated text itself is omitted"
+            ),
+        },
+        "results": results,
+        "warnings": warnings,
+    }
+
+
+def discover_model(base_url: str, timeout_seconds: float) -> str:
+    base_url = validate_base_url(base_url)
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/models",
+        headers={**_authorization_headers(), "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=timeout_seconds
+        ) as response:
+            body = json.load(response)
+    except urllib.error.HTTPError as exception:
+        raise _http_error(exception) from exception
+    except urllib.error.URLError as exception:
+        raise RuntimeError(
+            f"cannot discover the served model: {exception.reason}"
+        ) from exception
+    models = body.get("data") if isinstance(body, dict) else None
+    identifiers = [
+        item.get("id")
+        for item in models or []
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and item.get("capability") in (None, "text")
+    ]
+    if len(identifiers) != 1:
+        raise RuntimeError(
+            "model discovery requires exactly one served text model; "
+            "pass --model explicitly"
+        )
+    return identifiers[0]
+
+
+def unavailable_fingerprint(reason: str) -> dict[str, Any]:
+    """Fallback fingerprint artifact shape with a recorded reason.
+
+    Pinned strixd has no `diagnose --fingerprint --json` command (verified
+    against 028c6b6); fingerprint input is therefore file-based only.
+    """
+    return {
+        "fingerprintId": "0" * 64,
+        "canonical": {"unavailable": reason[:200]},
+        "source": "unavailable",
+    }
+
+
+def _valid_fingerprint_shape(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    fingerprint_id = value.get("fingerprintId")
+    canonical = value.get("canonical")
+    return (
+        isinstance(fingerprint_id, str)
+        and len(fingerprint_id) == 64
+        and all(character in "0123456789abcdefABCDEF" for character in fingerprint_id)
+        and isinstance(canonical, dict)
+    )
+
+
+def load_fingerprint(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return unavailable_fingerprint(
+            "no --fingerprint file supplied (strixd has no diagnose --fingerprint command)"
+        )
+    try:
+        loaded = json.loads(resolve_existing_path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        # OSError messages embed the supplied local path; keep the
+        # privacy-safe report free of filesystem paths.
+        return unavailable_fingerprint(
+            f"{type(exc).__name__}: --fingerprint file could not be read"
+        )
+    except Exception as exc:  # fingerprint is artifact metadata, not the measurement
+        return unavailable_fingerprint(f"{type(exc).__name__}: invalid JSON")
+    if not isinstance(loaded, dict):
+        return unavailable_fingerprint("fingerprint file is not a JSON object")
+    if not _valid_fingerprint_shape(loaded):
+        return unavailable_fingerprint(
+            "fingerprint file must contain a 64-hex fingerprintId and canonical object"
+        )
+    loaded.setdefault("source", "file")
+    return loaded
+
+
+def source_identity(root: Path) -> tuple[str, bool]:
+    try:
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return revision, bool(status.strip())
+    except Exception:  # not a git checkout (e.g. copied harness): record unknown
+        return "unknown", False
+
+
+def atomic_json(path: Path, value: dict[str, Any]) -> None:
+    atomic_write_json(path, value)
+
+
+def _median(summary: dict[str, float | None]) -> str:
+    value = summary["median"]
+    return "-" if value is None else f"{value:.2f}"
+
+
+def print_human(report: dict[str, Any]) -> None:
+    print(
+        "C  requests  request p50/p95 ms  TTFT p50/p95 ms  "
+        "ITL p50/p95 ms  prefill tok/s  decode tg  whole tok/s  "
+        "aggregate tok/s  output tok/s  draft accepted  matched"
+    )
+    for key, result in report["results"].items():
+        concurrency = key[1:]
+        latency = result["latency"]
+        stage = result["stage"]
+        aggregate = result["aggregate"]
+        aggregate_rate = aggregate["total_tokens_per_second"]["overall"]
+        output_rate = aggregate["output_tokens_per_second"]["overall"]
+        speculative = result["speculative"]
+        exactness = result.get("completionExactness")
+        matched = "-"
+        if isinstance(exactness, dict):
+            matched = (
+                f"{exactness['exactRequests']}/{exactness['comparedRequests']}"
+            )
+            matched_rate = exactness.get("matchedRoundOutputTokensPerSecond")
+            if matched_rate is not None:
+                matched += f" @{matched_rate:.2f}"
+        request_p95 = latency["request_ms"]["p95"]
+        ttft_p95 = latency["client_ttft_ms"]["p95"]
+        itl_p95 = latency["server_inter_token_ms"]["p95"]
+        print(
+            f"{concurrency:>1}  {result['requestCount']:>8}  "
+            f"{_median(latency['request_ms']):>7}/"
+            f"{'-' if request_p95 is None else f'{request_p95:.2f}'}  "
+            f"{_median(latency['client_ttft_ms']):>7}/"
+            f"{'-' if ttft_p95 is None else f'{ttft_p95:.2f}'}  "
+            f"{_median(latency['server_inter_token_ms']):>7}/"
+            f"{'-' if itl_p95 is None else f'{itl_p95:.2f}'}  "
+            f"{_median(stage['prefill_tokens_per_second']):>13}  "
+            f"{_median(stage['decode_tokens_per_second']):>9}  "
+            f"{_median(stage['whole_request_tokens_per_second']):>11}  "
+            f"{'-' if aggregate_rate is None else f'{aggregate_rate:.2f}':>15}  "
+            f"{'-' if output_rate is None else f'{output_rate:.2f}':>12}  "
+            f"{speculative['acceptedTokens']:>5}/"
+            f"{speculative['draftedTokens']:<8}  "
+            f"{matched}"
+        )
+        categories = result.get("categories")
+        if isinstance(categories, dict):
+            for category, summary in categories.items():
+                acceptance = summary["acceptance"]
+                rendered = "-" if acceptance is None else f"{acceptance * 100:.1f}%"
+                print(
+                    f"   {category}: {rendered} "
+                    f"({summary['acceptedTokens']}/"
+                    f"{summary['draftedTokens']}), "
+                    f"draft/output="
+                    f"{summary['draftedPerOutputToken']:.2f}, "
+                    f"decode p50={_median(summary['decode_tokens_per_second'])}"
+                )
+    reference = report.get("reference")
+    if isinstance(reference, dict):
+        print(f"reference: {reference.get('source')}")
+    for note in report.get("notes", []):
+        print(f"note: {note}")
+    for warning in report["warnings"]:
+        print(f"warning: {warning}")
+
+
+def _median_sample_value(samples: list[dict[str, Any]], key: str) -> float | None:
+    values = [
+        float(sample[key])
+        for sample in samples
+        if isinstance(sample.get(key), (int, float))
+        and not isinstance(sample.get(key), bool)
+        and math.isfinite(float(sample[key]))
+    ]
+    return statistics.median(values) if values else None
+
+
+def benchmark_record_bodies(
+    report: dict[str, Any],
+    *,
+    engine: str,
+    recipe_id: str | None = None,
+    route: str | None = None,
+    engine_digest: str | None = None,
+    lane: str | None = None,
+    concurrency: int | None = None,
+    outcome: str = "ok",
+) -> list[dict[str, Any]]:
+    """Map serving-benchmark results to S-37 `/api/v1/benchmarks` bodies.
+
+    One body is produced per concurrency level so the workload identity
+    (`kind`, `prompt_tokens`, `depth`, `sampler`, `concurrency`, `reps`)
+    matches strixd's `bench-suite.py` planner/regression guard.
+    """
+    if outcome not in ("ok", "failed", "oom", "hang", "skipped-contended", "unknown"):
+        raise ValueError(f"invalid benchmark outcome: {outcome!r}")
+    bodies: list[dict[str, Any]] = []
+    for key in sorted(report.get("results", {}), key=lambda k: int(k[1:])):
+        result = report["results"][key]
+        level = int(key[1:])
+        if concurrency is not None and level != concurrency:
+            continue
+        latency = result.get("latency", {})
+        stage = result.get("stage", {})
+        aggregate = result.get("aggregate", {})
+        samples = result.get("samples", [])
+        prompt_tokens = _median_sample_value(samples, "prompt_tokens")
+        gen_tokens = _median_sample_value(samples, "completion_tokens")
+        ttft_ms = (latency.get("client_ttft_ms") or {}).get("median")
+        if ttft_ms is None:
+            ttft_ms = (latency.get("server_ttft_ms") or {}).get("median")
+        prefill_tok_s = (stage.get("prefill_tokens_per_second") or {}).get("median")
+        decode_tok_s = (stage.get("decode_tokens_per_second") or {}).get("median")
+        workload = {
+            "kind": "chat-stream",
+            "prompt_tokens": int(round(prompt_tokens)) if prompt_tokens is not None else 0,
+            "gen_tokens": gen_tokens if gen_tokens is not None else 0.0,
+            "depth": 1,
+            "sampler": report.get("workload", {}).get(
+                "sampler", f"temperature={report.get('workload', {}).get('temperature')}"
+            ),
+            "concurrency": level,
+            "reps": int(report.get("workload", {}).get("reps", result.get("roundCount", 1))),
+            "workload_id": report.get("workload", {}).get("id"),
+            "max_tokens": report.get("workload", {}).get("maxOutputTokens"),
+            "endpoint_profile": report.get("workload", {}).get("endpointProfile"),
+            "median_ttft_ms": ttft_ms,
+            "median_prefill_tok_s": prefill_tok_s,
+            "median_decode_tok_s": decode_tok_s,
+            "aggregate_output_tok_s": (aggregate.get("output_tokens_per_second") or {}).get("overall"),
+            "metrics_sources": result.get("metricsSources", []),
+        }
+        host = {
+            "fingerprint_id": report.get("fingerprintId"),
+            "fingerprint_source": report.get("fingerprintSource", "unknown"),
+            "fingerprint": report.get("canonical", {}),
+        }
+        body = {
+            "engine": engine or "unknown",
+            "recipe_id": recipe_id,
+            "route": route or report.get("model", {}).get("id"),
+            "ttft_ms": ttft_ms,
+            "prefill_tok_s": prefill_tok_s,
+            "decode_tok_s": decode_tok_s,
+            "notes": (
+                f"strixd serving-bench schema={report.get('benchmarkSchema')} "
+                f"profile={report.get('workload', {}).get('endpointProfile')} "
+                f"concurrency={level}"
+            ),
+            "report_json": json.dumps(report, sort_keys=True, separators=(",", ":")),
+            "outcome": outcome,
+            "heuristic": False,
+            "workload": workload,
+            "host": host,
+            "engine_digest": engine_digest,
+            "lane": lane,
+        }
+        bodies.append(body)
+    if not bodies:
+        raise ValueError(
+            "no serving-benchmark concurrency level matched the requested record selection"
+        )
+    return bodies
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="strixd-serving-bench",
+        description=(
+            "Report separate prefill, decode, whole-request, and concurrent "
+            "serving metrics."
+        ),
+    )
+    parser.add_argument(
+        "--base-url",
+        default="http://127.0.0.1:8080",
+        help="Server base URL (never written to the artifact)",
+    )
+    parser.add_argument("--model", help="Served OpenAI model ID")
+    prompt = parser.add_mutually_exclusive_group()
+    prompt.add_argument("--prompt", help="Benchmark prompt text")
+    prompt.add_argument("--prompt-file", type=Path, help="Benchmark prompt file")
+    prompt.add_argument(
+        "--suite",
+        type=Path,
+        help="Speculative corpus JSON; runs categorized synchronized requests",
+    )
+    parser.add_argument(
+        "--prompt-repeat",
+        type=int,
+        help="Repeat the canonical/custom prompt N times (default: 8)",
+    )
+    parser.add_argument(
+        "--case",
+        action="append",
+        default=[],
+        help="Select a corpus case by id (repeatable)",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Select only corpus cases marked quick",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        help="Limit the number of selected corpus cases",
+    )
+    parser.add_argument(
+        "--category",
+        action="append",
+        default=[],
+        help="Select corpus cases by category (repeatable)",
+    )
+    parser.add_argument(
+        "--exclude-category",
+        action="append",
+        default=[],
+        help="Drop corpus cases by category (repeatable)",
+    )
+    parser.add_argument(
+        "--corpus-layout",
+        choices=("distinct", "homogeneous"),
+        default="distinct",
+        help=(
+            "Pair different corpus cases or run C copies of each case "
+            "(default: distinct)"
+        ),
+    )
+    parser.add_argument(
+        "--workload-id",
+        default="canonical-serving-v1",
+        help="Public workload identity stored in the artifact",
+    )
+    parser.add_argument(
+        "--endpoint-profile",
+        choices=ENDPOINT_PROFILES,
+        default="openai",
+        help=(
+            "openai: accept plain OpenAI usage and parse llama-server timings "
+            "when present (default); mbufo: require mbufo usage metrics"
+        ),
+    )
+    parser.add_argument(
+        "--no-cache-prompt",
+        action="store_true",
+        help="Disable prompt reuse for every request",
+    )
+    parser.add_argument(
+        "--reference-report",
+        type=Path,
+        help=(
+            "Corpus artifact whose C=1 completion hashes serve as the "
+            "exactness reference (default: this run's own C=1)"
+        ),
+    )
+    parser.add_argument(
+        "--note",
+        action="append",
+        default=[],
+        help="Free-text note stored in the artifact (server flags, version)",
+    )
+    parser.add_argument("--max-tokens", type=int, default=128)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--concurrency",
+        type=parse_concurrency_levels,
+        default=parse_concurrency_levels("1,2,4"),
+    )
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument(
+        "--fingerprint",
+        type=Path,
+        help=(
+            "Optional JSON fingerprint artifact "
+            "({fingerprintId: 64-hex, canonical: {...}}); absent/invalid uses "
+            "a zero fallback with the reason recorded"
+        ),
+    )
+    parser.add_argument(
+        "--benchmark-out",
+        type=Path,
+        help="Write S-37 /api/v1/benchmarks record bodies (one per concurrency level)",
+    )
+    parser.add_argument(
+        "--post-benchmark",
+        action="store_true",
+        help="POST the S-37 benchmark record bodies to --api-url/api/v1/benchmarks",
+    )
+    parser.add_argument(
+        "--api-url",
+        default=None,
+        help="Management API base URL for --post-benchmark (default: --base-url)",
+    )
+    parser.add_argument(
+        "--token-env",
+        default=None,
+        help="Env var with bearer token (sets chat auth + management auth; never printed)",
+    )
+    parser.add_argument("--engine", default="unknown", help="S-37 engine label for records")
+    parser.add_argument("--recipe-id", default=None)
+    parser.add_argument("--route", default=None)
+    parser.add_argument("--engine-digest", default=None)
+    parser.add_argument("--lane", default=None)
+    parser.add_argument(
+        "--benchmark-concurrency",
+        type=int,
+        default=None,
+        help="Only emit the S-37 record for this concurrency level (default: all)",
+    )
+    parser.add_argument("--output", type=Path, help="Write the JSON artifact")
+    parser.add_argument("--json", action="store_true", help="Print JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    prompt_repeat = args.prompt_repeat if args.prompt_repeat is not None else 8
+    if prompt_repeat <= 0:
+        raise SystemExit("--prompt-repeat must be positive")
+    if args.limit is not None and args.limit <= 0:
+        raise SystemExit("--limit must be positive")
+    if args.suite is None and (
+        args.case
+        or args.quick
+        or args.limit is not None
+        or args.category
+        or args.exclude_category
+        or args.reference_report is not None
+    ):
+        raise SystemExit(
+            "--case/--quick/--limit/--category/--exclude-category/"
+            "--reference-report require --suite"
+        )
+    cache_prompt = False if args.no_cache_prompt else None
+    if args.suite is not None and args.prompt_repeat not in (None, 1):
+        raise SystemExit("--prompt-repeat is not used with --suite")
+    prompt = args.prompt or DEFAULT_PROMPT
+    if args.prompt_file is not None:
+        prompt = resolve_existing_path(args.prompt_file).read_text(encoding="utf-8")
+    prompt = "\n\n".join(prompt for _ in range(prompt_repeat))
+
+    if args.token_env:
+        token = os.environ.get(args.token_env)
+        if not token:
+            raise SystemExit(f"--token-env {args.token_env!r} is not set or empty")
+        os.environ["OPENAI_API_KEY"] = token
+    root = Path(__file__).resolve().parents[2]
+    base_url = validate_base_url(args.base_url)
+    model = args.model or discover_model(base_url, args.timeout)
+    fingerprint = load_fingerprint(args.fingerprint)
+    revision, dirty = source_identity(root)
+    if args.suite is None:
+        report = run_benchmark(
+            base_url=base_url,
+            model=model,
+            prompt=prompt,
+            workload_id=args.workload_id,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            concurrency_levels=args.concurrency,
+            warmup_rounds=args.warmup,
+            repetitions=args.repetitions,
+            timeout_seconds=args.timeout,
+            fingerprint=fingerprint,
+            source_revision=revision,
+            source_dirty=dirty,
+            prompt_repeat=prompt_repeat,
+            endpoint_profile=args.endpoint_profile,
+            cache_prompt=cache_prompt,
+            notes=args.note,
+        )
+    else:
+        suite_path = resolve_existing_path(args.suite)
+        suite_bytes = suite_path.read_bytes()
+        cases = load_prompt_suite(
+            suite_path,
+            quick=args.quick,
+            limit=args.limit,
+            selected=set(args.case) if args.case else None,
+            categories=set(args.category) if args.category else None,
+            excluded_categories=(
+                set(args.exclude_category) if args.exclude_category else None
+            ),
+        )
+        reference = None
+        if args.reference_report is not None:
+            reference = load_reference_report(args.reference_report)
+        report = run_corpus_benchmark(
+            base_url=base_url,
+            model=model,
+            cases=cases,
+            workload_id=args.workload_id,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            concurrency_levels=args.concurrency,
+            warmup_rounds=args.warmup,
+            repetitions=args.repetitions,
+            timeout_seconds=args.timeout,
+            fingerprint=fingerprint,
+            source_revision=revision,
+            source_dirty=dirty,
+            suite_bytes=suite_bytes,
+            corpus_layout=args.corpus_layout,
+            endpoint_profile=args.endpoint_profile,
+            cache_prompt=cache_prompt,
+            reference=reference,
+            notes=args.note,
+        )
+    records = benchmark_record_bodies(
+        report,
+        engine=args.engine,
+        recipe_id=args.recipe_id,
+        route=args.route,
+        engine_digest=args.engine_digest,
+        lane=args.lane,
+        concurrency=args.benchmark_concurrency,
+    )
+    if args.benchmark_out is not None:
+        atomic_json(args.benchmark_out, records)
+    if args.post_benchmark:
+        api_url = validate_base_url(args.api_url or args.base_url)
+        token_value = os.environ.get("OPENAI_API_KEY", "")
+        client = LiveClient(api_url, timeout=args.timeout, token=token_value or None)
+        for body in records:
+            try:
+                created = client.request_json(
+                    "POST", "/api/v1/benchmarks", body, timeout=args.timeout
+                )
+            except ServerError as exception:
+                raise RuntimeError(str(exception)) from exception
+            print(f"posted benchmark {created.get('id', '?')} (c={body.get('workload', {}).get('concurrency')})")
+    if args.output is not None:
+        atomic_json(args.output, report)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print_human(report)
+        if args.output is not None:
+            print(f"artifact: {args.output}")
+        if args.benchmark_out is not None:
+            print(f"benchmark records: {args.benchmark_out} ({len(records)})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
