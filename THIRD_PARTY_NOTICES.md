@@ -1,24 +1,27 @@
 # Third-Party Notices
 
-## MBufo (MIT)
+strixd's own source code is not covered by this file. This file records
+third-party code and documentation adapted from other MIT-licensed
+projects, with the original copyright and license text retained below.
 
-Portions of strixd's gateway admission queue, stream lifecycle,
-observability surfaces, and liveness policy are adapted from
-[MBufo](https://github.com/dardeaw/MBufo) at committed source
+## MBufo (Gufo fork)
+
+Several maintainability scripts, tests, and documentation structures in
+this repository were adapted from MBufo (a fork of Gufo) at pinned commit
 `235c2736e5a3eb2a1a9e14245f09733e7db81d3b`.
+
+Gateway admission, stream lifecycle, liveness, and observability modules
+are adapted from MBufo as well (rewritten in Rust).
 
 | Component | License | Source | Adapted files |
 | --- | --- | --- | --- |
-| MBufo (Gufo fork) | MIT | [MBufo](https://github.com/dardeaw/MBufo) commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `crates/strixd-gateway/src/admission.rs`, `crates/strixd-gateway/src/stream.rs`, `crates/strixd-gateway/src/liveness.rs`, `crates/strixd-gateway/src/observability.rs`, `docs/RUNTIME_ROBUSTNESS.md` |
+| MBufo (Gufo fork) | MIT | https://github.com/dardeaw/MBufo commit `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` | `scripts/check-docs.py`, `scripts/check-pr-title.py`, `scripts/check-notices.py`, `scripts/bench-report.py`, `scripts/prof.py`, `scripts/isa_mix.py`, `scripts/ratchet-audit.py`, `scripts/golden-parity.py`, `scripts/tool-ladder.py`, `scripts/test-impact.py`, `docs/BENCHMARKS.md`, `docs/TESTING.md`, `docs/GOLDEN-FIXTURES.md`, `docs/REFACTOR-LAYERING.md`, `docs/PROFILING.md`, `crates/strixd-gateway/src/admission.rs`, `crates/strixd-gateway/src/stream.rs`, `crates/strixd-gateway/src/liveness.rs`, `crates/strixd-gateway/src/observability.rs`, `docs/RUNTIME_ROBUSTNESS.md` |
 
-AUDIT/ADAPTED FILES (ideas/code structure, rewritten in Rust):
+No model weights, model-specific corpus claims, or license-encumbered
+conversion scripts were copied. Adapted files retain a provenance header
+and are validated against this table by `scripts/check-notices.py`.
 
-- `crates/strixd-gateway/src/admission.rs`
-- `crates/strixd-gateway/src/stream.rs`
-- `crates/strixd-gateway/src/liveness.rs`
-- `crates/strixd-gateway/src/observability.rs`
-
-MBufo is distributed under the MIT License:
+### MBufo / Gufo MIT License
 
 ```text
 MIT License
