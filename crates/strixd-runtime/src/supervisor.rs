@@ -14,6 +14,8 @@
 //! supervisors keyed by slot id belongs to the scheduler milestone.
 
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -271,14 +273,7 @@ impl SlotSupervisor {
         slot.pid = None;
         self.slot = Some(slot);
 
-        let mut command = Command::new(&launch.command.program);
-        command
-            .args(&launch.command.args)
-            .envs(launch.command.env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
+        let mut command = build_spawn_command(&launch);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -849,6 +844,52 @@ fn warn_termination_failed(signal: &str) {
 /// Terminates a container by name via the runtime CLI
 /// (`podman|docker stop|kill`), bounded. Signalling only the
 /// `run` client does NOT stop the container.
+/// Prepends the packaged runner bin directory to the inherited
+/// `PATH`, preserving the inherited bytes verbatim (including
+/// non-UTF-8 directories) through OS-string operations.
+fn merged_runner_path(runner_bin_dir: &Path, inherited: Option<&OsStr>) -> OsString {
+    let mut merged = OsString::from(runner_bin_dir.as_os_str());
+    if let Some(inherited) = inherited.filter(|value| !value.is_empty()) {
+        merged.push(":");
+        merged.push(inherited);
+    }
+    merged
+}
+
+/// Builds the child `Command`, resolving packaged native runner binaries under
+/// `/opt/strixd/runners/<engine>/bin` and prepending that directory to `PATH`.
+fn build_spawn_command(launch: &SlotLaunch) -> Command {
+    let runner_bin_dir = std::path::PathBuf::from("/opt/strixd/runners")
+        .join(launch.slot.engine.as_str())
+        .join("bin");
+    let resolved_program = if launch.command.mode == strixd_core::ExecutionMode::Native
+        && !launch.command.program.contains('/')
+        && runner_bin_dir.join(&launch.command.program).is_file()
+    {
+        runner_bin_dir
+            .join(&launch.command.program)
+            .display()
+            .to_string()
+    } else {
+        launch.command.program.clone()
+    };
+    let mut command = Command::new(&resolved_program);
+    if launch.command.mode == strixd_core::ExecutionMode::Native && runner_bin_dir.is_dir() {
+        command.env(
+            "PATH",
+            merged_runner_path(&runner_bin_dir, std::env::var_os("PATH").as_deref()),
+        );
+    }
+    command
+        .args(&launch.command.args)
+        .envs(launch.command.env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    command
+}
+
 async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
     let verb = if signal == "-KILL" { "kill" } else { "stop" };
     let run = Command::new(runtime)
@@ -1381,5 +1422,26 @@ mod tests {
             "http://[::1]:8080"
         );
         assert_eq!(upstream_origin("http://127.0.0.1:1"), "http://127.0.0.1:1");
+    }
+
+    #[test]
+    fn merged_runner_path_prepends_runner_bin_and_preserves_inherited_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let runner_bin = Path::new("/opt/strixd/runners/gufo/bin");
+        assert_eq!(
+            merged_runner_path(runner_bin, None),
+            OsString::from("/opt/strixd/runners/gufo/bin")
+        );
+        assert_eq!(
+            merged_runner_path(runner_bin, Some(OsStr::new(""))),
+            OsString::from("/opt/strixd/runners/gufo/bin")
+        );
+        let inherited = OsStr::from_bytes(b"/usr/bin:/opt/\xffbin");
+        let merged = merged_runner_path(runner_bin, Some(inherited));
+        assert_eq!(
+            merged.as_os_str().as_bytes(),
+            b"/opt/strixd/runners/gufo/bin:/usr/bin:/opt/\xffbin"
+        );
     }
 }

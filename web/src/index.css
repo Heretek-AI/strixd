@@ -1,84 +1,180 @@
 @import "tailwindcss";
 
-/* S-47 (issue #66) semantic design tokens. Every value is the
-   exact hex of the Tailwind palette entry it replaces, so the
-   token sweep is visually identical by construction. Raw
-   palette classes/hex outside ui/ + this file are gated by
-   scripts/tests/test_web_tokens.py. */
-@theme {
-  --color-bg: #09090b;
-  --color-surface: #18181b;
-  --color-raised: #27272a;
-  --color-hover: #3f3f46;
-  --color-hover-strong: #52525b;
-  --color-line: #27272a;
-  --color-line-strong: #3f3f46;
-  --color-fg: #f4f4f5;
-  --color-fg-2: #e4e4e7;
-  --color-fg-3: #d4d4d8;
-  --color-mute: #a1a1aa;
-  --color-faint: #71717a;
-  --color-inverse: #f4f4f5;
-  --color-inverse-fg: #18181b;
-  --color-info: #38bdf8;
-  --color-info-strong: #7dd3fc;
-  --color-info-fill: #0ea5e9;
-  --color-info-subtle: #082f49;
-  --color-ok: #a7f3d0;
-  --color-ok-fill: #10b981;
-  --color-ok-subtle: #064e3b;
-  --color-warn: #fcd34d;
-  --color-warn-fg: #fde68a;
-  --color-warn-fill: #f59e0b;
-  --color-warn-subtle: #451a03;
-  --color-warn-line: #78350f;
-  --color-err: #fca5a5;
-  --color-err-2: #fecaca;
-  --color-err-3: #fee2e2;
-  --color-err-fill: #ef4444;
-  --color-err-deep: #7f1d1d;
-  --color-err-hover: #991b1b;
-  --color-err-subtle: #450a0a;
-  --color-err-line: #7f1d1d;
-
-  /* S-69: lead both stacks with Liberation (installed on every
-     Ubuntu runner via playwright install-deps and on developer
-     boxes), so Linux fontconfig never substitutes an arbitrary
-     default (e.g. a CJK font in minimal containers) and text
-     rendering is identical across environments. Windows/macOS
-     machines without Liberation still fall through to system-ui. */
-  --font-sans:
-    "Liberation Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
-  --font-mono: "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-
-  --radius-sm: 0.25rem;
-  --radius-md: 0.375rem;
-  --radius-lg: 0.5rem;
+/* Self-hosted variable fonts (OFL 1.1) so the embedded WebUI makes no
+   off-origin requests: Cinzel (display), IBM Plex Sans (body), JetBrains Mono. */
+@font-face {
+  font-family: "Cinzel";
+  font-style: normal;
+  font-weight: 500 800;
+  font-display: swap;
+  src: url("/fonts/cinzel-46932d16.woff2") format("woff2");
 }
 
-/* S-23 (issue #48) web safety/a11y pack. The app is dark-only (no
-   light-theme toggle exists), so `color-scheme: dark` keeps native
-   scrollbars and form controls matched to the zinc-900 surfaces. */
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-sans-868a235a.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono-0a7197f9.woff2") format("woff2");
+}
+
+/* Heretek-AI "Blood & Steel" (The Void) design tokens, styled after
+   https://heretek-ai.github.io/ProxmoxVE/.
+   Palette from the Heretek sigil: void black, rusted iron, verdigris copper,
+   warp violet, brass, and blood red as the single primary action colour.
+   Corners stay sharp (3px) and rules stay hairline; nothing glows or pulses.
+   All semantic token names required by scripts/tests/test_web_tokens.py
+   are preserved. */
+@theme {
+  /* Void & forged iron surfaces */
+  --color-bg: hsl(20 10% 4%);
+  --color-surface: hsl(20 9% 6.5%);
+  --color-raised: hsl(20 8% 8.5%);
+  --color-hover: hsl(20 7% 12%);
+  --color-hover-strong: hsl(20 7% 16%);
+
+  /* Hairline iron rules */
+  --color-line: hsl(18 10% 17%);
+  --color-line-strong: hsl(18 10% 25%);
+
+  /* Parchment-bone ink */
+  --color-fg: hsl(36 24% 86%);
+  --color-fg-2: hsl(36 20% 78%);
+  --color-fg-3: hsl(34 14% 68%);
+  --color-mute: hsl(30 8% 56%);
+  --color-faint: hsl(26 6% 44%);
+
+  /* Primary action: Heretek blood red */
+  --color-inverse: hsl(356 76% 46%);
+  --color-inverse-fg: hsl(36 30% 96%);
+  --color-blood: hsl(356 76% 54%);
+  --color-rust: hsl(20 62% 52%);
+  --color-verdigris: hsl(172 38% 50%);
+  --color-warp: hsl(276 45% 66%);
+  --color-brass: hsl(40 55% 58%);
+
+  /* Semantic status tokens mapped to Heretek sigil signals */
+  --color-info: hsl(356 76% 62%);
+  --color-info-strong: hsl(356 80% 72%);
+  --color-info-fill: hsl(356 76% 52%);
+  --color-info-subtle: hsl(356 42% 11%);
+
+  --color-ok: hsl(172 46% 68%);
+  --color-ok-fill: hsl(172 38% 50%);
+  --color-ok-subtle: hsl(172 34% 10%);
+
+  --color-warn: hsl(40 65% 68%);
+  --color-warn-fg: hsl(40 70% 78%);
+  --color-warn-fill: hsl(40 55% 58%);
+  --color-warn-subtle: hsl(36 36% 10%);
+  --color-warn-line: hsl(36 45% 24%);
+
+  --color-err: hsl(356 82% 72%);
+  --color-err-2: hsl(356 85% 80%);
+  --color-err-3: hsl(36 30% 96%);
+  --color-err-fill: hsl(356 76% 54%);
+  --color-err-deep: hsl(356 68% 32%);
+  --color-err-hover: hsl(356 72% 40%);
+  --color-err-subtle: hsl(356 48% 10%);
+  --color-err-line: hsl(356 58% 28%);
+
+  /* Typography: Cinzel display, IBM Plex Sans body, JetBrains Mono readouts.
+     Liberation fallbacks preserve deterministic headless CI rendering (S-69). */
+  --font-display: "Cinzel", Georgia, "Times New Roman", serif;
+  --font-sans:
+    "IBM Plex Sans", "Liberation Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+
+  /* Sharp cogitator geometry */
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --radius-lg: 3px;
+}
+
 :root {
   color-scheme: dark;
-  /* sky-400: the accent already used for links/progress in the UI
-     (Tailwind v4 exposes it as --color-sky-400; hex is the same
-     color as a fallback if the token is absent). */
-  --focus-ring: var(--color-sky-400, #38bdf8);
+  --focus-ring: var(--color-blood);
 }
 
-/* Visible keyboard focus on every interactive element. This only
-   ADDS an outline for :focus-visible; no outline is removed
-   anywhere, so mouse focus styling is unchanged. */
+body {
+  font-feature-settings:
+    "liga" 1,
+    "calt" 1;
+}
+
+::selection {
+  background-color: hsl(356 76% 52% / 0.85);
+  color: hsl(36 30% 96%);
+}
+
 :focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
-/* The `!important`s below are intentional: they must override
-   Tailwind's per-utility animation/transition shorthands
-   wherever they are applied — the Hal0 base.css pattern. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--color-bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-line);
+  border: 2px solid var(--color-bg);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-mute);
+}
+
+/* Small uppercase mono label used for metadata keys and section markers. */
+.label-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-mute);
+}
+
+/* Dataslate panel: a hairline box with four crisp 9px corner ticks,
+   matching the Heretek-AI/ProxmoxVE cogitator readout aesthetic. */
+.slate {
+  position: relative;
+  border: 1px solid var(--color-line);
+  background-color: var(--color-surface);
+}
+
+.slate::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  background:
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) top left / 9px 1px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) top left / 1px 9px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) top right / 9px 1px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) top right / 1px 9px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) bottom left / 9px 1px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) bottom left / 1px 9px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) bottom right / 9px 1px no-repeat,
+    linear-gradient(hsl(36 24% 86% / 0.48), hsl(36 24% 86% / 0.48)) bottom right / 1px 9px no-repeat;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

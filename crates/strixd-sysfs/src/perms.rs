@@ -299,6 +299,32 @@ fn absent_entry(
     }
 }
 
+/// Returns true when a `state_dir` symlink targets the systemd
+/// `DynamicUser=yes` `StateDirectory` so the audit follows it:
+/// `<root>/var/lib/strixd -> private/strixd` (relative exact) or
+/// the absolute `<root>/var/lib/private/strixd` path. Unrelated
+/// prefixes, incremental traversal, and other symlinks stay
+/// non-fixable drift (never chowned/chmodded through by `--fix`).
+fn is_systemd_state_dir_target(root: &Path, link_path: &Path, target: &Path) -> bool {
+    let expected = root.join("var/lib/private/strixd");
+    if target.is_absolute() {
+        return target == expected;
+    }
+    let mut components = target.components();
+    let exact_relative = matches!(
+        (components.next(), components.next(), components.next()),
+        (
+            Some(std::path::Component::Normal(first)),
+            Some(std::path::Component::Normal(second)),
+            None
+        ) if first == "private" && second == "strixd"
+    );
+    exact_relative
+        && link_path
+            .parent()
+            .is_some_and(|parent| parent.join(target) == expected)
+}
+
 fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) -> PermAuditEntry {
     let path = root.join(entry.path);
     let wanted = identity.ids_for(entry.owner, entry.group);
@@ -316,6 +342,22 @@ fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) 
                 Some(format!("cannot stat: {error}")),
             );
         }
+    };
+    // Systemd DynamicUser=yes + StateDirectory=strixd materializes
+    // /var/lib/strixd as a symlink to private/strixd (or /var/lib/private/strixd).
+    // Follow only that well-known systemd state_dir symlink; arbitrary symlinks
+    // remain non-fixable drift.
+    let metadata = if entry.id == "state_dir"
+        && metadata.file_type().is_symlink()
+        && fs::read_link(&path)
+            .is_ok_and(|target| is_systemd_state_dir_target(root, &path, &target))
+    {
+        match fs::metadata(&path) {
+            Ok(target_meta) => target_meta,
+            Err(_) => metadata,
+        }
+    } else {
+        metadata
     };
     let mode = metadata.mode() & 0o7777;
     let owner = metadata.uid();
@@ -833,5 +875,106 @@ mod tests {
         );
         assert_eq!(parse_effective_uid("Uid:\tgarbage\n"), None);
         assert_eq!(parse_effective_uid(""), None);
+    }
+
+    #[test]
+    fn audit_allows_systemd_dynamic_user_state_dir_symlink() {
+        let root = temp_root("systemd-dynamic-state");
+        let private_dir = root.join("var/lib/private/strixd");
+        fs::create_dir_all(&private_dir).expect("create private state dir");
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::os::unix::fs::symlink("private/strixd", root.join("var/lib/strixd"))
+            .expect("create systemd DynamicUser symlink");
+        let audit = audit_permissions(&root, &service_identity());
+        let state_dir = audit
+            .entries
+            .iter()
+            .find(|entry| entry.entry.id == "state_dir")
+            .expect("state_dir row");
+        assert!(
+            !state_dir
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("found symlink")),
+            "systemd state_dir symlink should be followed: {:?}",
+            state_dir.problem
+        );
+    }
+
+    #[test]
+    fn audit_allows_absolute_systemd_state_dir_symlink() {
+        let root = temp_root("systemd-dynamic-state-abs");
+        let private_dir = root.join("var/lib/private/strixd");
+        fs::create_dir_all(&private_dir).expect("create private state dir");
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::os::unix::fs::symlink(&private_dir, root.join("var/lib/strixd"))
+            .expect("create absolute systemd symlink");
+        let audit = audit_permissions(&root, &service_identity());
+        let state_dir = audit
+            .entries
+            .iter()
+            .find(|entry| entry.entry.id == "state_dir")
+            .expect("state_dir row");
+        assert!(
+            !state_dir
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("found symlink")),
+            "absolute systemd state_dir symlink should be followed: {:?}",
+            state_dir.problem
+        );
+    }
+
+    #[test]
+    fn audit_rejects_unrelated_and_traversal_state_dir_symlinks() {
+        // Unrelated absolute suffix that previously passed the broad
+        // ends_with check.
+        let root = temp_root("systemd-dynamic-unrelated");
+        let private_dir = root.join("var/lib/private/strixd");
+        fs::create_dir_all(&private_dir).expect("create private state dir");
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o750)).expect("chmod");
+        let unrelated = root.join("unrelated/private/strixd");
+        fs::create_dir_all(&unrelated).expect("create unrelated dir");
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::os::unix::fs::symlink(&unrelated, root.join("var/lib/strixd"))
+            .expect("create unrelated symlink");
+        let audit = audit_permissions(&root, &service_identity());
+        let state_dir = audit
+            .entries
+            .iter()
+            .find(|entry| entry.entry.id == "state_dir")
+            .expect("state_dir row");
+        assert!(
+            state_dir
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("found symlink")),
+            "unrelated target must stay non-fixable drift: {:?}",
+            state_dir.problem
+        );
+        assert!(!state_dir.fixable, "unrelated target must not be fixable");
+
+        // Traversal target must be rejected as well.
+        let root = temp_root("systemd-dynamic-traversal");
+        let private_dir = root.join("var/lib/private/strixd");
+        fs::create_dir_all(&private_dir).expect("create private state dir");
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o750)).expect("chmod");
+        std::os::unix::fs::symlink("../private/strixd", root.join("var/lib/strixd"))
+            .expect("create traversal symlink");
+        let audit = audit_permissions(&root, &service_identity());
+        let state_dir = audit
+            .entries
+            .iter()
+            .find(|entry| entry.entry.id == "state_dir")
+            .expect("state_dir row");
+        assert!(
+            state_dir
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("found symlink")),
+            "traversal target must stay non-fixable drift: {:?}",
+            state_dir.problem
+        );
+        assert!(!state_dir.fixable, "traversal target must not be fixable");
     }
 }

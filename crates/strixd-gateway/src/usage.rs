@@ -24,11 +24,14 @@ use strixd_store::UsageRecord;
 use crate::{GatewayState, slot_id_for_assignment};
 
 /// Closed `endpoint` labels stored in the ledger (migration 0008
-/// CHECK). Native-`Anthropic` passthrough shares the `messages`
-/// label with the translated path.
+/// CHECK, extended by migration 0010 for companion endpoints).
+/// Native-`Anthropic` passthrough shares the `messages` label with
+/// the translated path.
 pub(crate) const ENDPOINT_CHAT_COMPLETIONS: &str = "chat-completions";
 pub(crate) const ENDPOINT_MESSAGES: &str = "messages";
 pub(crate) const ENDPOINT_RESPONSES: &str = "responses";
+pub(crate) const ENDPOINT_EMBEDDINGS: &str = "embeddings";
+pub(crate) const ENDPOINT_RERANK: &str = "rerank";
 
 pub(crate) const TOKENS_UPSTREAM: &str = "upstream";
 pub(crate) const TOKENS_UNKNOWN: &str = "unknown";

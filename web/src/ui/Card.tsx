@@ -1,10 +1,13 @@
 import type { HTMLAttributes } from "react";
 
-/// Shared panel primitive (S-47): the rounded bordered surface
-/// container the views repeated inline.
+/// Shared panel primitive (S-47): Heretek dataslate panel with hairline
+/// iron borders and four sharp corner ticks.
 export function Card({ className, children, ...rest }: HTMLAttributes<HTMLDivElement>) {
   return (
-    <div className={`rounded-lg border border-line bg-surface p-4 ${className ?? ""}`} {...rest}>
+    <div
+      className={`slate rounded-sm border border-line bg-surface p-4 ${className ?? ""}`}
+      {...rest}
+    >
       {children}
     </div>
   );

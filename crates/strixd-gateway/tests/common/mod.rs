@@ -679,6 +679,7 @@ pub fn fake_recipe() -> Recipe {
         id: "recipes/test".to_string(),
         name: "Test Recipe".to_string(),
         engine: Engine::LlamaCpp,
+        task: strixd_core::RecipeTask::Llm,
         revision: None,
         sha256: None,
         memory: RecipeMemory {

@@ -35,6 +35,9 @@ not codegen — the TS interfaces remain hand-owned).
 | GET | `/v1/models` | — |
 | POST | `/v1/chat/completions` | `streamChatCompletion` |
 | POST | `/v1/responses` | — |
+| POST | `/v1/embeddings` | — |
+| POST | `/v1/rerank` | — |
+| POST | `/v2/rerank` | — |
 | POST | `/v1/messages` | — |
 | GET | `/api/v1/health` | — |
 | GET | `/api/v1/auth/status` | — |

@@ -1443,6 +1443,37 @@ fn recipe_schema_const(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema
     schemars::json_schema!({ "const": RECIPE_SCHEMA })
 }
 
+/// Inference modality / serving task for a `Recipe`.
+///
+/// Defaults to `Llm` when omitted in `strixd.recipe.v2` so all
+/// existing text/chat recipes remain backward compatible.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum RecipeTask {
+    #[default]
+    Llm,
+    Embedding,
+    Rerank,
+}
+
+impl RecipeTask {
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Llm)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+        }
+    }
+}
+
 /// Declarative model definition binding weights to an `Engine`
 /// (`strixd.recipe.v2`, S-26 slim break).
 ///
@@ -1461,6 +1492,8 @@ pub struct Recipe {
     #[schemars(length(min = 1))]
     pub name: String,
     pub engine: Engine,
+    #[serde(default, skip_serializing_if = "RecipeTask::is_default")]
+    pub task: RecipeTask,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    9
+    10
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -2582,9 +2582,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0009 (tune store, W2-07/ADR-0007) is the latest
-        // embedded migration.
-        assert_eq!(schema_version(), 9);
+        // Migration 0010 (usage_events companion endpoints) is the
+        // latest embedded migration.
+        assert_eq!(schema_version(), 10);
     }
 
     fn sample_tune(id: &str, stamp: &str, edited: bool) -> TuneRecord {

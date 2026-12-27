@@ -138,6 +138,15 @@
         "min_host_ram_gib"
       ],
       "type": "object"
+    },
+    "RecipeTask": {
+      "description": "Inference modality / serving task for a `Recipe`.\n\nDefaults to `Llm` when omitted in `strixd.recipe.v2` so all\nexisting text/chat recipes remain backward compatible.",
+      "enum": [
+        "llm",
+        "embedding",
+        "rerank"
+      ],
+      "type": "string"
     }
   },
   "$id": "strixd.recipe.v2",
@@ -196,6 +205,9 @@
         "string",
         "null"
       ]
+    },
+    "task": {
+      "$ref": "#/$defs/RecipeTask"
     },
     "vision": {
       "anyOf": [

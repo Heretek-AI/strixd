@@ -272,7 +272,7 @@ function TelemetryPanel({
     );
   }
   return (
-    <section aria-label="Telemetry" className="rounded-lg border border-line bg-surface p-4">
+    <section aria-label="Telemetry" className="slate rounded-sm border border-line bg-surface p-4">
       <h3 className="font-medium">Telemetry</h3>
       {content}
     </section>
@@ -627,7 +627,7 @@ export function MemoryBudgetPanel({
         {total > 0 ? (
           <>
             <div
-              className="mt-3 flex h-3 overflow-hidden rounded-full"
+              className="mt-3 flex h-3 overflow-hidden rounded-sm border border-line"
               role="img"
               aria-label={`Estimated memory by Slot: ${slots
                 .map((slot) => `${slot.id} ${formatMemoryGiB(slot.estimated_ram_bytes)}`)
@@ -662,7 +662,10 @@ export function MemoryBudgetPanel({
     );
   }
   return (
-    <section aria-label="Memory Budget" className="rounded-lg border border-line bg-surface p-4">
+    <section
+      aria-label="Memory Budget"
+      className="slate rounded-sm border border-line bg-surface p-4"
+    >
       <h3 className="font-medium">Memory Budget</h3>
       {body}
     </section>
@@ -686,7 +689,9 @@ export function DashboardView() {
 
   return (
     <section aria-label="Dashboard">
-      <h2 className="text-xl font-semibold">Dashboard</h2>
+      <h2 className="font-display text-2xl font-bold tracking-[0.06em] text-fg uppercase">
+        Dashboard
+      </h2>
 
       {/* Shared bounded region for pending/error/loaded: fixed
           height (98px at phone width, 78px at md+) covering the

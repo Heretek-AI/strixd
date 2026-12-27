@@ -33,6 +33,7 @@ fn sample_recipe_with_secrets() -> Recipe {
         id: "recipes/leaky".to_string(),
         name: "Leaky Recipe".to_string(),
         engine: Engine::LlamaCpp,
+        task: strixd_core::RecipeTask::Llm,
         revision: None,
         sha256: None,
         memory: RecipeMemory {

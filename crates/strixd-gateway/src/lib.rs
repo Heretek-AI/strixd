@@ -68,7 +68,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use rust_embed::Embed;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strixd_core::budget::{
@@ -4956,18 +4956,37 @@ fn admission_shed_response(slot_id: &str) -> Response {
     response
 }
 
+/// Ceiling for proxied inference request bodies (CWE-502 bounded parse).
+const MAX_PROXY_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+fn invalid_request_body(error: &dyn std::fmt::Display) -> Response {
+    openai_error(
+        StatusCode::BAD_REQUEST,
+        &format!("invalid request body: {error}"),
+        "invalid_request_error",
+        "invalid_request",
+    )
+}
+
 /// Extracts `model`/`stream` from a raw JSON request body WITHOUT
 /// re-serializing it: the bytes forwarded upstream are the client's
 /// exact bytes (key order, number precision, duplicates intact).
+///
+/// The parse is explicitly bounded before deserializing untrusted
+/// request bytes: the body must fit `MAX_PROXY_BODY_BYTES` and is
+/// read through `serde_json::Deserializer` (default recursion limit,
+/// trailing-data check), mirroring `serde_json::from_slice` semantics.
 fn completion_meta(raw: &axum::body::Bytes) -> Result<(String, bool), Response> {
-    let value: Value = serde_json::from_slice(raw).map_err(|error| {
-        openai_error(
-            StatusCode::BAD_REQUEST,
-            &format!("invalid request body: {error}"),
-            "invalid_request_error",
-            "invalid_request",
-        )
-    })?;
+    if raw.len() > MAX_PROXY_BODY_BYTES {
+        return Err(invalid_request_body(&"request body exceeds 2 MiB limit"));
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(raw);
+    let value = Value::deserialize(&mut deserializer)
+        .and_then(|value| {
+            deserializer.end()?;
+            Ok(value)
+        })
+        .map_err(|error| invalid_request_body(&error))?;
     let model = value.get("model").and_then(Value::as_str).ok_or_else(|| {
         openai_error(
             StatusCode::BAD_REQUEST,
@@ -5021,6 +5040,30 @@ async fn proxy_responses(
     body: axum::body::Bytes,
 ) -> Response {
     proxy_with_model(&state, &headers, body, "/v1/responses").await
+}
+
+async fn proxy_embeddings(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v1/embeddings").await
+}
+
+async fn proxy_rerank(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v1/rerank").await
+}
+
+async fn proxy_rerank_v2(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    proxy_with_model(&state, &headers, body, "/v2/rerank").await
 }
 
 /// Request-scoped eviction protection: marks the target Slot in-use
@@ -5211,6 +5254,8 @@ async fn proxy_with_model(
     }
     let endpoint = match path {
         "/v1/responses" => usage::ENDPOINT_RESPONSES,
+        "/v1/embeddings" => usage::ENDPOINT_EMBEDDINGS,
+        "/v1/rerank" | "/v2/rerank" => usage::ENDPOINT_RERANK,
         _ => usage::ENDPOINT_CHAT_COMPLETIONS,
     };
     let usage_ctx = usage::UsageContext::resolve(state, &target, &model, endpoint, stream).await;
@@ -5959,10 +6004,13 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(proxy_completion))
         .route("/v1/responses", post(proxy_responses))
+        .route("/v1/embeddings", post(proxy_embeddings))
+        .route("/v1/rerank", post(proxy_rerank))
+        .route("/v2/rerank", post(proxy_rerank_v2))
         .route("/v1/messages", post(anthropic::handle_messages))
         // Explicit request-body ceiling for proxy endpoints (axum's
         // implicit default is 2 MiB; state it instead of inheriting).
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_PROXY_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());
     // The auth-status surface is public (outside the auth
@@ -6628,6 +6676,7 @@ mod tests {
             id: "recipes/test".to_string(),
             name: "Test Recipe".to_string(),
             engine: Engine::LlamaCpp,
+            task: strixd_core::RecipeTask::Llm,
             revision: None,
             sha256: None,
             memory: strixd_core::RecipeMemory {
