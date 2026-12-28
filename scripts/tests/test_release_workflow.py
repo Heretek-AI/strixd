@@ -25,6 +25,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+LIVE_VERIFY = REPO_ROOT / ".github" / "workflows" / "live-verify.yml"
+ACTIONLINT_CONFIG = REPO_ROOT / ".github" / "actionlint.yaml"
 RELEASE_CHECK = REPO_ROOT / "scripts" / "release-check.sh"
 
 
@@ -518,6 +520,145 @@ class HistoricalPairTests(unittest.TestCase):
             }
             self.assertEqual(self._run_block(tmp_path, checksum, env).returncode, 0)
             self.assertEqual(self._run_block(tmp_path, auth, env).returncode, 0)
+
+
+MODALITY_TASKS = (
+    "modality-llm",
+    "modality-embedding",
+    "modality-rerank",
+    "modality-tts",
+    "modality-asr",
+    "modality-image",
+    "modality-decision",
+    "connect-modalities",
+)
+
+
+class ModalityAndLiveGateWiringTests(unittest.TestCase):
+    def test_release_input_declares_gate_report_run_id(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("      gate_report_run_id:\n", workflow)
+        self.assertIn("required: false", workflow)
+        self.assertIn('type: string', workflow)
+
+    def test_build_runs_modality_gate_on_checked_out_tag(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build = _build_section(workflow)
+        checkout_ref = build.index("ref: ${{ inputs.tag }}")
+        modality_gate = build.index("python3 scripts/check-modality-surface.py")
+        cargo_build = build.index("cargo build --release")
+        self.assertLess(checkout_ref, modality_gate)
+        self.assertLess(modality_gate, cargo_build)
+
+    def test_publish_requires_successful_live_verification_report(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        publish = _publish_section(workflow)
+        # Tag pushes can never publish; dispatch-only publication gate.
+        self.assertIn("github.event_name == 'workflow_dispatch'", publish)
+        self.assertIn("!inputs.dry_run", publish)
+        gate = publish.index("Require live verification gate report (fail-closed)")
+        create = publish.index("Create GitHub Release")
+        self.assertLess(gate, create)
+        # Gate step fails closed on missing id, validates the run's
+        # workflow path + success conclusion, downloads the artifact,
+        # binds tag+commit, and runs the named-row freshness checker.
+        gate_section = publish[gate : publish.index("- name: Download release assets")]
+        for needle in (
+            "GATE_REPORT_RUN_ID: ${{ inputs.gate_report_run_id }}",
+            "gate_report_run_id is required to publish",
+            ".github/workflows/live-verify.yml",
+            'run.get("conclusion") != "success"',
+            "gh run download",
+            "live-verify-gate-report",
+            "report.get(\"tag\")",
+            "report.get(\"commit\")",
+            "python3 scripts/check-gate-report.py",
+            "--require install",
+            "--require doctor",
+            "--require load-chat",
+            "--require unload",
+            "--require discovery",
+            "--require chat",
+            "--require stream",
+            "--require embeddings",
+            "--require rerank",
+            "--require chat_plain",
+            "--require chat_stream",
+        ):
+            self.assertIn(needle, gate_section)
+        for task in MODALITY_TASKS:
+            self.assertIn(f"--require {task}", gate_section)
+        self.assertIn("actions: read", publish)
+
+    def test_dry_run_still_works_without_gate_report(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        policy = _policy_section(workflow)
+        self.assertNotIn("gate_report_run_id", policy)
+        self.assertIn("if: ${{ inputs.dry_run }}", workflow)
+        publish = _publish_section(workflow)
+        self.assertIn(
+            "if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run",
+            publish,
+        )
+
+
+class LiveVerifyWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.text = LIVE_VERIFY.read_text(encoding="utf-8")
+
+    def test_workflow_dispatch_serialized_on_self_hosted_strix_halo(self):
+        self.assertIn("workflow_dispatch:", self.text)
+        self.assertIn("group: live-verify", self.text)
+        self.assertIn("cancel-in-progress: false", self.text)
+        self.assertIn("runs-on: [self-hosted, stx-halo, rocm, gfx1151]", self.text)
+        actionlint = ACTIONLINT_CONFIG.read_text(encoding="utf-8")
+        for label in ("stx-halo", "rocm", "gfx1151"):
+            self.assertIn(f"- {label}", actionlint)
+
+    def test_gpu_lock_isolated_loopback_state_and_teardown(self):
+        text = self.text
+        self.assertIn("flock -w 3600 /tmp/strixd-gpu.lock", text)
+        self.assertIn("free -h", text)
+        self.assertIn("trap cleanup EXIT", text)
+        self.assertIn("kill \"$server_pid\"", text)
+        self.assertIn("RUNNER_TEMP", text)
+        self.assertIn("XDG_CONFIG_HOME", text)
+        self.assertIn("XDG_DATA_HOME", text)
+        self.assertIn("127.0.0.1", text)
+        self.assertIn("range(18100, 19000)", text)
+        self.assertIn("strixd serve --bind", text)
+
+    def test_invokes_verification_toolkit_and_modality_gate(self):
+        for needle in (
+            "python3 scripts/check-modality-surface.py",
+            "scripts/hw-smoke.py",
+            "scripts/verify-conformance.py",
+            "scripts/verify-openai-wire.py",
+            "scripts/modality-probes.py",
+            "scripts/check-gate-report.py",
+            "actions/upload-artifact@",
+            "name: live-verify-gate-report",
+            'if: always()',
+        ):
+            self.assertIn(needle, self.text)
+        for task in MODALITY_TASKS:
+            self.assertIn(f"--require {task}", self.text)
+
+    def test_inputs_are_bound_via_env_not_inline_shell_interpolation(self):
+        for line in self.text.splitlines():
+            if "${{ inputs." not in line:
+                continue
+            stripped = line.strip()
+            self.assertRegex(
+                stripped,
+                r"^([A-Z_]+: \${{ inputs\.[a-z_]+ }}(?: ||)$|ref: \${{ inputs\.tag }}$)",
+                line,
+            )
+
+    def test_aggregate_report_is_tag_and_commit_bound(self):
+        self.assertIn('"tag": os.environ.get("VERIFY_TAG", "")', self.text)
+        self.assertIn('"commit": os.environ.get("VERIFY_COMMIT", "")', self.text)
+        self.assertIn("VERIFY_COMMIT=$(git rev-parse HEAD)", self.text)
 
 
 if __name__ == "__main__":

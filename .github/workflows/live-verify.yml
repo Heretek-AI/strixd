@@ -1,0 +1,263 @@
+name: Live verification
+
+# Dispatched live/hardware verification gate for releases (#273).
+# Runs the shipped verification toolkit on the self-hosted Strix Halo
+# runner against a freshly built binary from the requested tag, on an
+# ephemeral loopback port with isolated state under RUNNER_TEMP and a
+# teardown trap. The aggregated artifact (live-verify-gate-report) is
+# required by release.yml publish (gate_report_run_id); failure or a
+# missing/skipped required row blocks publication.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag/ref to check out, build, and verify"
+        required: true
+        type: string
+      model:
+        description: "Route alias to exercise (optional: defaults to the single /v1/models entry)"
+        required: false
+        type: string
+      config_file:
+        description: "Optional runner-local config.toml copied into isolated state (with catalog_path)"
+        required: false
+        type: string
+      seed_db:
+        description: "Optional runner-local disposable strixd.db seed copied into isolated state (never production data)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize live hardware verification so one GPU/flock owner runs at a time.
+  group: live-verify
+  cancel-in-progress: false
+
+jobs:
+  live-verify:
+    name: Live hardware verification (Strix Halo)
+    # Labels are declared in .github/actionlint.yaml (self-hosted Strix Halo runner).
+    runs-on: [self-hosted, stx-halo, rocm, gfx1151]
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Record verification commit
+        run: echo "VERIFY_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Modality surface gate (static, fail-closed)
+        run: python3 scripts/check-modality-surface.py
+
+      - name: Install Rust toolchain
+        run: rustup update stable
+
+      - name: Build strixd binary from the verified tag
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p strixd-cli
+          ./target/release/strixd --help >/dev/null
+
+      - name: Run live/hardware verification under GPU lock
+        env:
+          VERIFY_TAG: ${{ inputs.tag }}
+          VERIFY_MODEL: ${{ inputs.model }}
+          VERIFY_CONFIG_SOURCE: ${{ inputs.config_file }}
+          VERIFY_SEED_DB: ${{ inputs.seed_db }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/live-verify"
+          rm -rf "$work"
+          mkdir -p "$work/home" "$work/config/strixd" "$work/data/strixd" \
+            "$work/cache" "$work/state" "$work/reports"
+          export HOME="$work/home"
+          export XDG_CONFIG_HOME="$work/config"
+          export XDG_DATA_HOME="$work/data"
+          export XDG_CACHE_HOME="$work/cache"
+          export XDG_STATE_HOME="$work/state"
+          if [ -n "${VERIFY_CONFIG_SOURCE:-}" ]; then
+            test -f "$VERIFY_CONFIG_SOURCE"
+            cp "$VERIFY_CONFIG_SOURCE" "$work/config/strixd/config.toml"
+          fi
+          if [ -n "${VERIFY_SEED_DB:-}" ]; then
+            test -f "$VERIFY_SEED_DB"
+            cp "$VERIFY_SEED_DB" "$work/data/strixd/strixd.db"
+          fi
+          export PATH="$PWD/target/release:$PATH"
+          port="$(python3 - <<'PY'
+          import socket
+
+          for candidate in range(18100, 19000):
+              sock = socket.socket()
+              try:
+                  sock.bind(("127.0.0.1", candidate))
+              except OSError:
+                  continue
+              finally:
+                  sock.close()
+              print(candidate)
+              break
+          else:
+              raise SystemExit("no free loopback port in 18100-18999")
+          PY
+          )"
+          export VERIFY_PORT="$port"
+          export VERIFY_URL="http://127.0.0.1:${port}"
+          export VERIFY_WORK="$work"
+          echo "VERIFY_WORK=$work" >> "$GITHUB_ENV"
+          echo "VERIFY_URL=$VERIFY_URL" >> "$GITHUB_ENV"
+          cat > "$work/run.sh" <<'SH'
+          set -euo pipefail
+          free -h
+          ./target/release/strixd serve --bind "127.0.0.1:${VERIFY_PORT}" \
+            > "$VERIFY_WORK/strixd.log" 2>&1 &
+          server_pid=$!
+          cleanup() {
+            kill "$server_pid" 2>/dev/null || true
+            wait "$server_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "${VERIFY_URL}/healthz" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              cat "$VERIFY_WORK/strixd.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "1" ]; then
+            cat "$VERIFY_WORK/strixd.log" >&2
+            exit 1
+          fi
+          model_args=()
+          if [ -n "${VERIFY_MODEL:-}" ]; then
+            model_args=(--model "$VERIFY_MODEL")
+          fi
+          smoke_args=(--api "$VERIFY_URL" --report "$VERIFY_WORK/reports/hw-smoke.json")
+          if [ -n "${VERIFY_MODEL:-}" ]; then
+            smoke_args+=(--slot "$VERIFY_MODEL")
+          fi
+          python3 scripts/hw-smoke.py "${smoke_args[@]}"
+          python3 scripts/verify-conformance.py \
+            --url "$VERIFY_URL" --out "$VERIFY_WORK/reports/conformance.json" \
+            "${model_args[@]}"
+          python3 scripts/verify-openai-wire.py \
+            --url "$VERIFY_URL" --out "$VERIFY_WORK/reports/openai-wire.json" \
+            "${model_args[@]}"
+          python3 scripts/modality-probes.py \
+            --url "$VERIFY_URL" --out "$VERIFY_WORK/reports/modality-probes.json"
+          SH
+          export LIVE_VERIFY_SCRIPT="$work/run.sh"
+          flock -w 3600 /tmp/strixd-gpu.lock -c 'free -h; bash "$LIVE_VERIFY_SCRIPT"'
+
+      - name: Aggregate live verification gate report (fail-closed)
+        env:
+          VERIFY_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          work="${VERIFY_WORK:-$RUNNER_TEMP/live-verify}"
+          python3 - "$work" <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          reports_dir = work / "reports"
+          expected = {
+              "hw-smoke": reports_dir / "hw-smoke.json",
+              "conformance": reports_dir / "conformance.json",
+              "openai-wire": reports_dir / "openai-wire.json",
+              "modality-probes": reports_dir / "modality-probes.json",
+          }
+          rows = []
+          errors = []
+          for label, path in expected.items():
+              if not path.is_file():
+                  errors.append(f"missing live report {label}: {path}")
+                  continue
+              try:
+                  document = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError) as exc:
+                  errors.append(f"invalid live report {label}: {exc}")
+                  continue
+              report_rows = document.get("rows") if isinstance(document, dict) else None
+              if not isinstance(report_rows, list) or not report_rows:
+                  errors.append(f"live report {label} has no rows")
+                  continue
+              rows.extend(report_rows)
+          if errors:
+              for error in errors:
+                  print(f"ERROR: {error}", file=sys.stderr)
+              sys.exit(1)
+          counts = {"pass": 0, "fail": 0, "skip": 0, "deferred": 0, "running": 0}
+          for row in rows:
+              status = str(row.get("status", "")).lower()
+              if status in counts:
+                  counts[status] += 1
+          report = {
+              "schema": "strixd.release-gate-report.v1",
+              "evaluated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "tag": os.environ.get("VERIFY_TAG", ""),
+              "commit": os.environ.get("VERIFY_COMMIT", ""),
+              "passed": counts["fail"] == 0 and counts["running"] == 0,
+              "summary": {"total": len(rows), **counts},
+              "rows": rows,
+              "required": [
+                  "install",
+                  "doctor",
+                  "load-chat",
+                  "unload",
+                  "discovery",
+                  "chat",
+                  "stream",
+                  "embeddings",
+                  "rerank",
+                  "chat_plain",
+                  "chat_stream",
+                  "modality-llm",
+                  "modality-embedding",
+                  "modality-rerank",
+                  "modality-tts",
+                  "modality-asr",
+                  "modality-image",
+                  "modality-decision",
+                  "connect-modalities",
+              ],
+          }
+          target = work / "gate-report.json"
+          target.write_text(
+              json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          print(f"wrote {target} rows={len(rows)} pass={counts['pass']} fail={counts['fail']}")
+          PY
+          python3 scripts/check-gate-report.py "$work/gate-report.json" \
+            --require install --require doctor --require load-chat --require unload \
+            --require discovery --require chat --require stream \
+            --require embeddings --require rerank \
+            --require chat_plain --require chat_stream \
+            --require modality-llm --require modality-embedding \
+            --require modality-rerank --require modality-tts \
+            --require modality-asr --require modality-image \
+            --require modality-decision --require connect-modalities
+
+      - name: Upload live verification gate report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: live-verify-gate-report
+          path: ${{ runner.temp }}/live-verify/gate-report.json
+          if-no-files-found: warn
+          retention-days: 14

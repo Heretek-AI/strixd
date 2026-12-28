@@ -79,6 +79,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # Blocking fail-closed modality gate (#273): seven first-class
+      # modalities must be exposed by the shipped gateway/core surface
+      # (routes, RecipeTask, /api/v1/connect fields, authz table).
+      - name: Modality surface gate (seven first-class modalities)
+        run: python3 scripts/check-modality-surface.py
+
       # Stdlib-only python3 (preinstalled on ubuntu-24.04) runs the
       # S-15 policy + gate-report checker suites and the MB-10
       # docs/benchmark/ratchet guard suites; no setup action.

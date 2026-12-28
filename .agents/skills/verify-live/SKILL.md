@@ -25,6 +25,7 @@ Read [docs/TESTING.md](../../../docs/TESTING.md) and
    python3 scripts/ratchet-audit.py --check
    python3 scripts/bench-report.py render --check
    python3 scripts/check-drift.py --all --ci
+   python3 scripts/check-modality-surface.py
    ```
 2. **Collect machine-readable gate evidence when a route/host is live.**
    - `scripts/hw-smoke.py` emits `strixd.hw-smoke.v1`; check it with
