@@ -95,6 +95,10 @@ describe("authEvents signals", () => {
     const telemetry = streamTelemetry(new AbortController().signal, () => {});
     const embedding = runEmbedding({ model: "m", input: "hi" });
     saveToken("new-token");
+    // Collect rejections before resolving the shared deferred fetch so
+    // no request is ever transiently unhandled, independent of the
+    // runtime's microtask ordering.
+    const settled = Promise.allSettled([doctor, chat, telemetry, embedding]);
     deferred.resolveAll(() =>
       jsonResponse(
         { error: { message: "token required", type: "auth", code: "unauthorized" } },
@@ -102,10 +106,17 @@ describe("authEvents signals", () => {
       ),
     );
     try {
-      await expect(doctor).rejects.toThrow("token required");
-      await expect(chat).rejects.toThrow("token required");
-      await expect(telemetry).rejects.toThrow("Telemetry request failed (401)");
-      await expect(embedding).rejects.toThrow("token required");
+      const messages = (await settled).map((result) =>
+        result.status === "rejected"
+          ? result.reason instanceof Error
+            ? result.reason.message
+            : String(result.reason)
+          : "<fulfilled>",
+      );
+      expect(messages[0]).toContain("token required");
+      expect(messages[1]).toContain("token required");
+      expect(messages[2]).toContain("Telemetry request failed (401)");
+      expect(messages[3]).toContain("token required");
       expect(unauthorized).toBe(0);
     } finally {
       unsubscribe();

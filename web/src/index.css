@@ -165,7 +165,6 @@ input[type="checkbox"]:checked {
 @media (forced-colors: active) {
   input[type="checkbox"] {
     appearance: auto;
-    -webkit-appearance: auto;
     background: none;
   }
 }

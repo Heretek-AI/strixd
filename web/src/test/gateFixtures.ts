@@ -35,18 +35,24 @@ export function benchmarkGateFetch(
   onGateReport: (body: Record<string, unknown>) => Response,
   runners: ReturnType<typeof smokeRunnersManifest> = gateRunnersResponse,
 ): typeof fetch {
-  return (async (input: unknown, init?: RequestInit) => {
-    const url = String(input);
-    if (url.includes("/api/v1/benchmarks/gate-report")) {
-      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return onGateReport(body);
+  return ((input: unknown, init?: RequestInit): Promise<Response> => {
+    try {
+      const url = String(input);
+      if (url.includes("/api/v1/benchmarks/gate-report")) {
+        const rawBody = init?.body;
+        const body =
+          typeof rawBody === "string" ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+        return Promise.resolve(onGateReport(body));
+      }
+      if (url.includes("/api/v1/routes")) {
+        return Promise.resolve(jsonResponse(gateRoutesResponse));
+      }
+      if (url.includes("/api/v1/runners")) {
+        return Promise.resolve(jsonResponse(runners));
+      }
+      return Promise.resolve(jsonResponse([]));
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
-    if (url.includes("/api/v1/routes")) {
-      return jsonResponse(gateRoutesResponse);
-    }
-    if (url.includes("/api/v1/runners")) {
-      return jsonResponse(runners);
-    }
-    return jsonResponse([]);
   }) as unknown as typeof fetch;
 }

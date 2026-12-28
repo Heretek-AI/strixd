@@ -23,31 +23,23 @@ export function withClient(element: ReactElement) {
   return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
 }
 
-export function fieldByLabel(
-  container: HTMLElement,
-  label: string,
-): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
+type FormControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+
+export function fieldByLabel(container: HTMLElement, label: string): FormControl {
   const aria = container.querySelector(`[aria-label="${label}"]`);
   if (aria !== null) {
-    return aria as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+    return aria as FormControl;
   }
   const labels = [...container.querySelectorAll("label")];
   const wrap = labels.find((candidate) => candidate.textContent?.includes(label));
-  const control = wrap?.querySelector("input, textarea, select") as
-    | HTMLInputElement
-    | HTMLTextAreaElement
-    | HTMLSelectElement
-    | undefined;
+  const control = wrap?.querySelector("input, textarea, select") as FormControl | undefined;
   if (control === undefined) {
     throw new Error(`field not found: ${label}`);
   }
   return control;
 }
 
-export function setControlValue(
-  control: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-  value: string,
-): void {
+export function setControlValue(control: FormControl, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), "value")?.set;
   act(() => {
     setter?.call(control, value);
@@ -56,10 +48,12 @@ export function setControlValue(
   });
 }
 
-export async function submitFormElement(form: HTMLFormElement): Promise<void> {
-  await act(async () => {
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  });
+export function submitFormElement(form: HTMLFormElement): Promise<void> {
+  return Promise.resolve(
+    act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    }),
+  ).then(() => undefined);
 }
 
 export function expectCleanAuthenticateGate(container: HTMLElement): void {
