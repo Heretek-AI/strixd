@@ -2351,11 +2351,14 @@ fn run_verify_channel_command(
 /// account is resolvable, and `--apply` never runs tee/modprobe ahead
 /// of a doomed usermod.
 async fn run_setup(apply: bool) -> Result<()> {
-    let effective_uid = std::fs::read_to_string("/proc/self/status")
+    let effective_uid = tokio::fs::read_to_string("/proc/self/status")
+        .await
         .ok()
         .and_then(|status| strixd_sysfs::parse_effective_uid(&status));
     let sudo_user = std::env::var("SUDO_USER").ok();
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let passwd = tokio::fs::read_to_string("/etc/passwd")
+        .await
+        .unwrap_or_default();
     let user = resolve_setup_username(apply, effective_uid, sudo_user.as_deref(), &passwd)?
         .unwrap_or_default();
     let plan = strixd_sysfs::setup_plan(&user);

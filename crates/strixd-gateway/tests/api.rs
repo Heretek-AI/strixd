@@ -2603,7 +2603,10 @@ async fn model_scan_and_download_dest_paths_are_absolute() {
     };
     let state = store_state(vec![], Arc::new(UnavailableBackend))
         .await
-        .with_config(config);
+        .with_config(config)
+        .with_downloader(Downloader::with_allow_loopback_for_tests(
+            reqwest::Client::new(),
+        ));
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
 
@@ -2621,7 +2624,7 @@ async fn model_scan_and_download_dest_paths_are_absolute() {
     let response = client
         .post(format!("{base}/api/v1/downloads"))
         .json(&json!({
-            "source": "file:///etc/passwd",
+            "source": "http://127.0.0.1:1/model.gguf",
             "dest_path": "cwd-probe.bin"
         }))
         .send()
