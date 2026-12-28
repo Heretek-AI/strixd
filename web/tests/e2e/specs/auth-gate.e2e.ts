@@ -7,14 +7,28 @@ import { test as baseTest, expect } from "../fixtures/test";
 // shared mock API because installMockApi must be called once with the
 // auth-status override (see fixtures/test.ts README note).
 const VALID_TOKEN = "strixd-valid-token";
+const INFERENCE_KEY = "strixd-inference-key";
 
 function authFromRequest(request: Request) {
   const { authorization = "" } = request.headers();
-  const valid = authorization === `Bearer ${VALID_TOKEN}`;
+  if (authorization === `Bearer ${VALID_TOKEN}`) {
+    return {
+      bind_loopback: false,
+      auth_required: true,
+      presented_tier: "ui_token",
+    };
+  }
+  if (authorization === `Bearer ${INFERENCE_KEY}`) {
+    return {
+      bind_loopback: false,
+      auth_required: true,
+      presented_tier: "api_key",
+    };
+  }
   return {
     bind_loopback: false,
     auth_required: true,
-    presented_tier: valid ? "ui_token" : "unauthenticated",
+    presented_tier: "unauthenticated",
   };
 }
 
@@ -25,12 +39,22 @@ const test = baseTest.extend({
   },
 });
 
-test("unauthenticated Tailnet load shows one auth gate, then Dashboard after sign-in", async ({
+test("unauthenticated Tailnet load shows one clean auth gate, then Dashboard after sign-in", async ({
   page,
 }) => {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    requests.push(new URL(request.url()).pathname);
+  });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Authenticate", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toHaveCount(0);
+  // #254: a first load with no stored token must not claim the token
+  // was rejected/expired, and must not fire an unauthenticated doctor
+  // 401 before the gate.
+  await expect(page.getByText(/rejected or expired/)).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(requests).not.toContain("/api/v1/doctor");
 
   await page.getByLabel("Bearer token").fill(VALID_TOKEN);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -38,6 +62,71 @@ test("unauthenticated Tailnet load shows one auth gate, then Dashboard after sig
   await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Change token" })).toContainText("Signed in");
   expect(await page.evaluate(() => localStorage.getItem("strixd-token"))).toBe(`v1:${VALID_TOKEN}`);
+  expect(requests).toContain("/api/v1/doctor");
+});
+
+test("an inference-scoped API key is rejected with scope guidance before unlocking", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Authenticate", exact: true })).toBeVisible();
+  await page.getByLabel("Bearer token").fill(INFERENCE_KEY);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+  await expect(page.getByRole("alert")).toContainText("inference-scoped API key");
+  await expect(page.getByRole("heading", { name: "Authenticate", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem("strixd-token"))).toBeNull();
+
+  await page.getByLabel("Bearer token").fill(VALID_TOKEN);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+});
+
+test("Change token is a native modal dialog with focus trap and Escape dismissal", async ({
+  page,
+}) => {
+  await page.addInitScript((token) => {
+    localStorage.setItem("strixd-token", token);
+  }, VALID_TOKEN);
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+
+  const trigger = page.getByRole("button", { name: "Change token" });
+  await trigger.click();
+  const dialog = page.locator("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Change token", exact: true })).toBeVisible();
+  expect(await dialog.evaluate((element) => element.matches(":modal"))).toBe(true);
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "")).toBe(
+    "Bearer token",
+  );
+
+  // Tab never reaches the obscured shell controls behind the modal.
+  for (let index = 0; index < 6; index += 1) {
+    await page.keyboard.press("Tab");
+    const state = await page.evaluate(() => {
+      const active = document.activeElement;
+      return {
+        tag: active?.tagName ?? "NONE",
+        inDialog: active !== null && document.querySelector("dialog")?.contains(active) === true,
+        inShell:
+          active !== null &&
+          (document.querySelector("main")?.contains(active) === true ||
+            document.querySelector("header")?.contains(active) === true),
+      };
+    });
+    expect(state.inShell, JSON.stringify(state)).toBe(false);
+    expect(state.inDialog || state.tag === "BODY", JSON.stringify(state)).toBe(true);
+  }
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Change token", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "")).toBe(
+    "Change token",
+  );
 });
 
 test("invalid token shows inline error and keeps the gate open without storing it", async ({
@@ -97,4 +186,16 @@ test("a live 401 opens the single gate instead of per-query errors, and retry re
   expect(guard.offOriginRequests).toEqual([]);
   expect(mockApi.unmocked).toEqual([]);
   expect(guard.consoleErrors.every((message) => message.includes("401"))).toBe(true);
+});
+
+baseTest("loopback Change-token copy is honest that tokens are not verified", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Change token" }).click();
+  const dialog = page.locator("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("does not verify tokens");
+  await expect(dialog).not.toContainText("checked against the gateway before it is kept");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
 });

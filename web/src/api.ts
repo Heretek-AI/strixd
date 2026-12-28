@@ -1033,6 +1033,9 @@ export async function streamTelemetry(
     signal,
   });
   if (!response.ok) {
+    if (response.status === 401) {
+      notifyUnauthorized();
+    }
     throw new Error(`Telemetry request failed (${response.status})`);
   }
   if (response.body === null) {
@@ -1145,6 +1148,9 @@ function postChatCompletion(
 }
 
 async function responseError(response: Response): Promise<ApiError> {
+  if (response.status === 401) {
+    notifyUnauthorized();
+  }
   let body: unknown = null;
   try {
     body = await response.json();

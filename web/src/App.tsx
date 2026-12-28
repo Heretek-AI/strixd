@@ -87,10 +87,25 @@ function statusDotClass(report: DoctorReport | undefined, isError: boolean): str
   return "bg-ok-fill";
 }
 
+/// A management-UI session admits the WebUI only when auth is not
+/// required (loopback) or the presented credential is the UI token
+/// or an admin-scoped API key. Inference-scoped API keys (`api_key`)
+/// authenticate `/v1/*` but get 403 on every management route, so
+/// they must stay behind the gate with scope guidance instead of
+/// unlocking an all-403 shell (#254).
+export function authAdmitsManagement(status: AuthStatus | undefined): boolean {
+  if (status === undefined) {
+    return false;
+  }
+  if (!status.auth_required) {
+    return true;
+  }
+  return status.presented_tier === "ui_token" || status.presented_tier === "api_key_admin";
+}
+
 export function App() {
   const [route, navigate] = useRoute();
   const queryClient = useQueryClient();
-  const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
   const authQuery = useQuery({ queryKey: ["authStatus"], queryFn: getAuthStatus, retry: false });
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authExpired, setAuthExpired] = useState(false);
@@ -101,12 +116,19 @@ export function App() {
   useEffect(() => subscribeUnauthorized(() => setAuthExpired(true)), []);
 
   const auth = authQuery.data;
-  const authRejected =
-    authExpired || (auth?.auth_required === true && auth.presented_tier === "unauthenticated");
+  const authRejected = authExpired || (auth !== undefined && !authAdmitsManagement(auth));
+  // #254: doctor (and therefore every view query) must not fire
+  // before the access posture is known or while the gate is up;
+  // otherwise a brand-new LAN load logs a 401 and falsely sets the
+  // expired-token state.
+  const doctorQuery = useQuery({
+    queryKey: ["doctor"],
+    queryFn: getDoctor,
+    enabled: auth !== undefined && authAdmitsManagement(auth) && !authExpired,
+  });
   const recheckAuth = () => {
     setAuthExpired(false);
-    void authQuery.refetch();
-    void queryClient.invalidateQueries();
+    void authQuery.refetch().then(() => queryClient.invalidateQueries());
   };
 
   // Unknown view / extra segments parse to a dashboard fallback:

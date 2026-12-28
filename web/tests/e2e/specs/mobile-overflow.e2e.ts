@@ -23,9 +23,7 @@ mockTest({ routes: [] })(
   "routes fallback connect snippets stay inside the 390px viewport",
   async ({ page }) => {
     await page.goto("/#/routes");
-    await expect(
-      page.getByRole("heading", { name: "Routes & API", exact: true }),
-    ).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Routes & API", exact: true })).toBeVisible();
     await expect(page.getByText("OpenAI snippet")).toBeVisible();
     await expect(page.getByText("Anthropic snippet")).toBeVisible();
 

@@ -1,8 +1,11 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { type AuthStatus, getAuthStatus } from "../api";
 import { clearToken, hasStoredToken, isValidToken, saveToken, storedToken } from "../lib/token";
 
 type GateVariant = "screen" | "modal";
+
+const SCOPE_GUIDANCE =
+  "This credential is an inference-scoped API key. The WebUI requires the UI token or an admin-scoped API key.";
 
 function restoreToken(variant: GateVariant, previousToken: string | null): void {
   if (variant === "modal" && previousToken !== null) {
@@ -19,15 +22,29 @@ function verifyError(error_: unknown): string {
   return "Could not verify the token with the gateway.";
 }
 
+function tierRejection(tier: string): string {
+  if (tier === "api_key") {
+    return SCOPE_GUIDANCE;
+  }
+  if (tier === "unauthenticated") {
+    return "Token rejected by the gateway. Check the token and try again.";
+  }
+  return "This credential cannot access the management WebUI. Use the UI token or an admin-scoped API key.";
+}
+
 async function verifyStoredToken(
   variant: GateVariant,
   previousToken: string | null,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
     const next = await getAuthStatus();
-    if (next.auth_required && next.presented_tier === "unauthenticated") {
-      restoreToken(variant, previousToken);
-      return { ok: false, error: "Token rejected by the gateway. Check the token and try again." };
+    if (next.auth_required) {
+      const admitted =
+        next.presented_tier === "ui_token" || next.presented_tier === "api_key_admin";
+      if (!admitted) {
+        restoreToken(variant, previousToken);
+        return { ok: false, error: tierRejection(next.presented_tier) };
+      }
     }
     return { ok: true };
   } catch (error_) {
@@ -36,12 +53,31 @@ async function verifyStoredToken(
   }
 }
 
+function storedScopeAlert(status: AuthStatus | undefined): string | null {
+  if (status?.auth_required !== true) {
+    return null;
+  }
+  if (
+    status.presented_tier === "ui_token" ||
+    status.presented_tier === "api_key_admin" ||
+    status.presented_tier === "unauthenticated"
+  ) {
+    return null;
+  }
+  return status.presented_tier === "api_key"
+    ? "The stored credential is an inference-scoped API key. The WebUI requires the UI token or an admin-scoped API key."
+    : "The stored credential cannot access the management WebUI. Use the UI token or an admin-scoped API key.";
+}
+
 function gateDetail(variant: GateVariant, loopback: boolean): string {
   if (variant === "modal") {
+    if (loopback) {
+      return "Replace the bearer token stored in this browser. This gateway is bound to loopback, so it does not verify tokens; the value is stored locally and sent when you connect to a gateway that requires auth.";
+    }
     return "Replace the bearer token stored in this browser. The new token is checked against the gateway before it is kept.";
   }
   if (loopback) {
-    return "This gateway is on loopback, but a token is still stored or was rejected. Enter a valid bearer token to continue.";
+    return "This gateway is bound to loopback, so it does not require or verify a bearer token. Enter a token only if you need one for this browser; it is kept locally.";
   }
   return "This gateway requires a bearer token. Enter it once; it is kept in this browser and sent as Authorization: Bearer on gateway requests.";
 }
@@ -49,7 +85,9 @@ function gateDetail(variant: GateVariant, loopback: boolean): string {
 /// First-class browser auth gate (PB-01, #199): one screen/modal for
 /// the gateway bearer token instead of per-query "Token required"
 /// error boxes. Also used as an overlay when a live request returns
-/// 401 after the stored token stops working.
+/// 401 after the stored token stops working. The modal uses native
+/// `<dialog>.showModal()` (#254) for focus confinement, Escape
+/// dismissal, and an inert background.
 export function AuthGate({
   status,
   expired = false,
@@ -69,6 +107,35 @@ export function AuthGate({
   const [remember, setRemember] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (variant !== "modal") {
+      return;
+    }
+    const dialog = dialogRef.current;
+    if (dialog === null) {
+      return;
+    }
+    openerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!dialog.open) {
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    }
+    inputRef.current?.focus();
+    return () => {
+      if (dialog.open) {
+        dialog.close();
+      }
+      openerRef.current?.focus();
+    };
+  }, [variant]);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -104,6 +171,7 @@ export function AuthGate({
   const loopback = status?.bind_loopback === true;
   const title = variant === "modal" ? "Change token" : "Authenticate";
   const detail = gateDetail(variant, loopback);
+  const scopeAlert = error === null ? storedScopeAlert(status) : null;
 
   const fields = (
     <>
@@ -119,20 +187,29 @@ export function AuthGate({
           Your token was rejected or expired. Sign in again to continue.
         </p>
       ) : null}
+      {scopeAlert !== null ? (
+        <p
+          role="alert"
+          className="mt-3 rounded-sm border border-warn-line bg-warn-subtle px-3 py-2 text-sm text-warn-fg"
+        >
+          {scopeAlert}
+        </p>
+      ) : null}
       <p className="mt-2 text-sm text-mute">{detail}</p>
       <label className="mt-4 block text-xs">
         <span className="label-mono text-fg-3">Bearer token</span>
         <input
+          ref={inputRef}
           type="password"
           value={tokenInput}
-          onChange={(event) => setTokenInput(event.target.value)}
+          onInput={(event) => setTokenInput(event.currentTarget.value)}
           placeholder="Paste bearer token"
           autoComplete="off"
           aria-label="Bearer token"
-          className="mt-1.5 w-full rounded-sm border border-line-strong bg-bg px-3 py-2 font-mono text-sm text-fg focus:border-blood focus:outline-none"
+          className="mt-1.5 min-h-11 w-full rounded-sm border border-line-strong bg-bg px-3 py-2 font-mono text-sm text-fg focus:border-blood focus:outline-none"
         />
       </label>
-      <label className="mt-3 flex items-center gap-2 text-sm text-fg-3">
+      <label className="mt-3 flex min-h-11 items-center gap-2 text-sm text-fg-3">
         <input
           type="checkbox"
           checked={remember}
@@ -153,15 +230,16 @@ export function AuthGate({
         <button
           type="submit"
           disabled={busy}
-          className="rounded-sm border border-blood bg-inverse px-3 py-1.5 font-mono text-xs font-medium tracking-[0.12em] text-inverse-fg uppercase transition-colors hover:bg-err-hover disabled:opacity-50"
+          className="min-h-11 rounded-sm border border-blood bg-inverse px-3 py-1.5 font-mono text-xs font-medium tracking-[0.12em] text-inverse-fg uppercase transition-colors hover:bg-err-hover disabled:opacity-50"
         >
           {busy ? "Checking…" : "Sign in"}
         </button>
         {variant === "modal" && onClose !== undefined ? (
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="rounded-sm border border-line bg-raised px-3 py-1.5 font-mono text-xs tracking-[0.12em] text-fg-2 uppercase transition-colors hover:bg-hover"
+            className="min-h-11 rounded-sm border border-line bg-raised px-3 py-1.5 font-mono text-xs tracking-[0.12em] text-fg-2 uppercase transition-colors hover:bg-hover disabled:opacity-50"
           >
             Cancel
           </button>
@@ -170,7 +248,7 @@ export function AuthGate({
           <button
             type="button"
             onClick={onSignOut}
-            className="ml-auto rounded-sm border border-line px-3 py-1.5 font-mono text-xs tracking-[0.08em] text-mute uppercase transition-colors hover:border-line-strong hover:text-fg"
+            className="ml-auto min-h-11 rounded-sm border border-line px-3 py-1.5 font-mono text-xs tracking-[0.08em] text-mute uppercase transition-colors hover:border-line-strong hover:text-fg"
           >
             Sign out
           </button>
@@ -184,15 +262,22 @@ export function AuthGate({
 
   if (variant === "modal") {
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/80 p-4 backdrop-blur-xs">
-        <dialog
-          open
-          aria-labelledby="auth-gate-title"
-          className="slate m-0 w-full max-w-md rounded-sm border border-line bg-surface p-5 text-fg"
-        >
-          <form onSubmit={onSubmit}>{fields}</form>
-        </dialog>
-      </div>
+      <dialog
+        ref={dialogRef}
+        aria-modal="true"
+        aria-labelledby="auth-gate-title"
+        className="slate m-0 w-[calc(100vw-2rem)] max-w-md rounded-sm border border-line bg-surface p-5 text-fg backdrop:bg-black/60"
+        onCancel={(event) => {
+          if (busy) {
+            event.preventDefault();
+            return;
+          }
+          event.preventDefault();
+          onClose?.();
+        }}
+      >
+        <form onSubmit={onSubmit}>{fields}</form>
+      </dialog>
     );
   }
 
