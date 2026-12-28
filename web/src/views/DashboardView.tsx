@@ -560,8 +560,8 @@ function SlotCardSkeleton() {
         </div>
       </dl>
       <div className="mt-3 flex flex-wrap gap-2">
-        <SkeletonBlock className="h-8 w-14 rounded-md" />
-        <SkeletonBlock className="h-8 w-20 rounded-md" />
+        <SkeletonBlock className="h-11 w-14 rounded-md" />
+        <SkeletonBlock className="h-11 w-20 rounded-md" />
       </div>
     </article>
   );
