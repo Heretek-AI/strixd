@@ -453,6 +453,10 @@ export function ModelsView() {
                   <dd className="text-fg-2">{recipe.engine}</dd>
                 </div>
                 <div>
+                  <dt className="text-faint">Task</dt>
+                  <dd className="text-fg-2">{recipe.task ?? "llm"}</dd>
+                </div>
+                <div>
                   <dt className="text-faint">Memory</dt>
                   <dd className="text-fg-2">
                     {formatBytes(recipe.memory.estimated_ram_gib * 1024 ** 3)}

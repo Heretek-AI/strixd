@@ -106,6 +106,7 @@ const defaultRecipes: Recipe[] = [
     id: "recipe-smoke",
     name: "Smoke Recipe",
     engine: "llama.cpp",
+    task: "llm",
     memory: { estimated_ram_gib: 8, min_host_ram_gib: 16 },
     artifacts: [{ kind: "weights", tier: "model_dir", source: "smoke-weights.gguf" }],
   },
@@ -467,6 +468,79 @@ export async function installMockApi(
       body: completionSseBody(overrides.completionText ?? SMOKE_REPLY),
     });
   });
+
+  // 7-modality endpoint stubs for the Endpoint Playground. Each
+  // answers a POST with canned data; non-POST requests fall through
+  // to the `/v1` fallback above so the guard still notices them.
+  const mockV1Post = async (
+    pattern: string,
+    respond: (body: Record<string, unknown> | null) => {
+      contentType?: string;
+      body: unknown;
+    },
+  ): Promise<void> => {
+    await page.route(pattern, async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.fallback();
+        return;
+      }
+      const payload = respond(bodyJson(route.request()));
+      await route.fulfill({
+        status: 200,
+        contentType: payload.contentType ?? "application/json",
+        body: typeof payload.body === "string" ? payload.body : JSON.stringify(payload.body),
+      });
+    });
+  };
+  const smokePngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  await mockV1Post("**/v1/embeddings", (body) => ({
+    body: {
+      object: "list",
+      model: strField(body, "model") ?? SMOKE_ROUTE_ALIAS,
+      data: [{ object: "embedding", index: 0, embedding: [0.1, 0.2, 0.3, 0.4] }],
+      usage: { prompt_tokens: 2, total_tokens: 2 },
+    },
+  }));
+  await mockV1Post("**/v1/rerank", (body) => {
+    const documents = Array.isArray(body?.documents)
+      ? body.documents.filter((item): item is string => typeof item === "string")
+      : [];
+    return {
+      body: {
+        results: documents.map((document, index) => ({
+          index,
+          relevance_score: Math.max(0.1, 0.9 - index * 0.2),
+          document,
+        })),
+      },
+    };
+  });
+  await mockV1Post("**/v1/audio/speech", () => ({
+    contentType: "audio/mpeg",
+    body: "smoke-audio",
+  }));
+  await mockV1Post("**/v1/audio/transcriptions", () => ({
+    body: { text: "Smoke transcription." },
+  }));
+  await mockV1Post("**/v1/audio/translations", () => ({
+    body: { text: "Smoke translation." },
+  }));
+  await mockV1Post("**/v1/systemone", () => ({
+    body: { answer: "smoke decision", confidence: 0.9 },
+  }));
+  await mockV1Post("**/v1/classify", (body) => {
+    const labels = Array.isArray(body?.labels)
+      ? body.labels.filter((item): item is string => typeof item === "string")
+      : [];
+    return { body: { label: labels[0] ?? "smoke", scores: [] } };
+  });
+  await mockV1Post("**/v1/images/generations", () => ({
+    body: { data: [{ b64_json: smokePngBase64 }] },
+  }));
+  await mockV1Post("**/v1/images/edits", () => ({
+    body: { data: [{ b64_json: smokePngBase64 }] },
+  }));
 
   // Per-resource handlers, tried in order; each returns true when it
   // fulfilled the request. Split by resource so no single handler
@@ -1009,6 +1083,13 @@ export async function installMockApi(
     messages: "/v1/messages",
     embeddings: "/v1/embeddings",
     rerank: "/v1/rerank",
+    audio_speech: "/v1/audio/speech",
+    audio_transcriptions: "/v1/audio/transcriptions",
+    audio_translations: "/v1/audio/translations",
+    images_generations: "/v1/images/generations",
+    images_edits: "/v1/images/edits",
+    systemone: "/v1/systemone",
+    classify: "/v1/classify",
   };
   const handleSettingsStatus: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/settings/status" && ctx.method === "GET") {

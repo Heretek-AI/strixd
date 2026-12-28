@@ -19,7 +19,7 @@
 import { notifyUnauthorized } from "./lib/authEvents";
 import { type CompletionMessage, completionContentFromJson } from "./lib/chatStream";
 import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
-import { SseDeltaParser } from "./lib/sse";
+import { isRecord, SseDeltaParser } from "./lib/sse";
 import { storedToken } from "./lib/token";
 
 export type ChannelName = "nightly" | "verified";
@@ -114,13 +114,20 @@ interface ConnectSnippet {
   text: string;
 }
 
-interface ConnectEndpoints {
+export interface ConnectEndpoints {
   models: string;
   chat_completions: string;
   responses: string;
   messages: string;
   embeddings: string;
   rerank: string;
+  audio_speech?: string;
+  audio_transcriptions?: string;
+  audio_translations?: string;
+  images_generations?: string;
+  images_edits?: string;
+  systemone?: string;
+  classify?: string;
 }
 
 export interface ConnectRoute {
@@ -364,11 +371,15 @@ interface RecipeMemory {
   measured_on?: string;
 }
 
+type RecipeTask = "llm" | "embedding" | "rerank" | "tts" | "asr" | "image" | "decision";
+
 export interface Recipe {
   schema: string;
   id: string;
   name: string;
   engine: string;
+  // The gateway skips the default `llm` task on the wire.
+  task?: RecipeTask;
   revision?: string;
   sha256?: string;
   memory: RecipeMemory;
@@ -1383,4 +1394,403 @@ export async function streamChatCompletion(
     return readJsonCompletion(response, onDelta);
   }
   return readStreamedCompletion(response, payload, options);
+}
+
+// --- 7-modality endpoint playground client ---
+//
+// Every helper posts to a literal same-origin `/v1/...` gateway
+// path with the stored bearer token (when present). JSON helpers
+// carry an error envelope through `apiErrorFromEnvelope`; multipart
+// helpers omit Content-Type so the browser sets the boundary.
+
+function inferenceHeaders(includeJsonContentType: boolean): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers["Content-Type"] = "application/json";
+  }
+  const token = storedToken();
+  if (token !== null && token.trim().length > 0) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  return headers;
+}
+
+async function inferenceRequest(path: string, init: RequestInit): Promise<Response> {
+  assertSameOriginPath(path);
+  try {
+    return await fetch(path, init);
+  } catch (error: unknown) {
+    throw networkApiError(error);
+  }
+}
+
+async function ensureInferenceOk(response: Response): Promise<void> {
+  if (response.ok) {
+    return;
+  }
+  if (response.status === 401) {
+    notifyUnauthorized();
+  }
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    // Keep the status-based message when the body is not JSON.
+  }
+  throw apiErrorFromEnvelope(response.status, body);
+}
+
+async function readInferenceJson(response: Response): Promise<unknown> {
+  try {
+    return (await response.json()) as unknown;
+  } catch {
+    throw new Error("Gateway returned a response that is not valid JSON.");
+  }
+}
+
+async function postInferenceJson(path: string, payload: unknown): Promise<unknown> {
+  const response = await inferenceRequest(path, {
+    method: "POST",
+    headers: inferenceHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  await ensureInferenceOk(response);
+  return readInferenceJson(response);
+}
+
+async function postInferenceForm(path: string, form: FormData): Promise<unknown> {
+  const response = await inferenceRequest(path, {
+    method: "POST",
+    headers: inferenceHeaders(false),
+    body: form,
+  });
+  await ensureInferenceOk(response);
+  return readInferenceJson(response);
+}
+
+interface ChatCompletionPlaygroundInput {
+  model: string;
+  prompt: string;
+  system?: string;
+  maxTokens?: number;
+}
+
+export interface ChatCompletionPlaygroundResult {
+  content: string;
+  usage: Record<string, unknown> | null;
+  raw: unknown;
+}
+
+export async function runChatCompletion(
+  input: ChatCompletionPlaygroundInput,
+): Promise<ChatCompletionPlaygroundResult> {
+  const messages: CompletionMessage[] = [];
+  if (input.system !== undefined && input.system.trim().length > 0) {
+    messages.push({ role: "system", content: input.system });
+  }
+  messages.push({ role: "user", content: input.prompt });
+  const body: Record<string, unknown> = {
+    model: input.model,
+    messages,
+    stream: false,
+  };
+  if (input.maxTokens !== undefined && input.maxTokens > 0) {
+    body.max_tokens = Math.trunc(input.maxTokens);
+  }
+  const raw = await postInferenceJson("/v1/chat/completions", body);
+  return {
+    content: completionContentFromJson(raw),
+    usage: isRecord(raw) && isRecord(raw.usage) ? raw.usage : null,
+    raw,
+  };
+}
+
+interface EmbeddingPlaygroundInput {
+  model: string;
+  input: string;
+}
+
+export interface EmbeddingPlaygroundResult {
+  vectors: number[][];
+  raw: unknown;
+}
+
+export async function runEmbedding(
+  input: EmbeddingPlaygroundInput,
+): Promise<EmbeddingPlaygroundResult> {
+  const raw = await postInferenceJson("/v1/embeddings", {
+    model: input.model,
+    input: input.input,
+  });
+  const vectors: number[][] = [];
+  if (isRecord(raw) && Array.isArray(raw.data)) {
+    for (const item of raw.data) {
+      if (isRecord(item) && Array.isArray(item.embedding)) {
+        vectors.push(item.embedding.filter((value): value is number => typeof value === "number"));
+      }
+    }
+  }
+  return { vectors, raw };
+}
+
+interface RerankPlaygroundInput {
+  model: string;
+  query: string;
+  documents: string[];
+}
+
+interface RerankPlaygroundResultItem {
+  index: number;
+  score: number | null;
+  document: string | null;
+}
+
+export interface RerankPlaygroundResult {
+  results: RerankPlaygroundResultItem[];
+  raw: unknown;
+}
+
+function rerankDocumentText(
+  rawItem: Record<string, unknown>,
+  index: number,
+  documents: string[],
+): string | null {
+  if (typeof rawItem.document === "string") {
+    return rawItem.document;
+  }
+  if (isRecord(rawItem.document) && typeof rawItem.document.text === "string") {
+    return rawItem.document.text;
+  }
+  return documents[index] ?? null;
+}
+
+function rerankIndex(
+  rawItem: Record<string, unknown>,
+  documents: string[],
+  fallback: number,
+): number {
+  if (typeof rawItem.index === "number") {
+    return rawItem.index;
+  }
+  if (typeof rawItem.text === "string") {
+    return documents.indexOf(rawItem.text);
+  }
+  return fallback;
+}
+
+function rerankScore(rawItem: Record<string, unknown>): number | null {
+  if (typeof rawItem.relevance_score === "number") {
+    return rawItem.relevance_score;
+  }
+  return typeof rawItem.score === "number" ? rawItem.score : null;
+}
+
+export async function runRerank(input: RerankPlaygroundInput): Promise<RerankPlaygroundResult> {
+  const raw = await postInferenceJson("/v1/rerank", {
+    model: input.model,
+    query: input.query,
+    documents: input.documents,
+  });
+  const results: RerankPlaygroundResultItem[] = [];
+  if (isRecord(raw) && Array.isArray(raw.results)) {
+    for (const item of raw.results) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const index = rerankIndex(item, input.documents, results.length);
+      results.push({
+        index,
+        score: rerankScore(item),
+        document: rerankDocumentText(item, index, input.documents),
+      });
+    }
+  }
+  return { results, raw };
+}
+
+interface SpeechPlaygroundInput {
+  model: string;
+  input: string;
+  voice: string;
+  responseFormat: string;
+}
+
+export interface SpeechPlaygroundResult {
+  blob: Blob;
+  contentType: string;
+  bytes: number;
+}
+
+export async function synthesizeSpeech(
+  input: SpeechPlaygroundInput,
+): Promise<SpeechPlaygroundResult> {
+  const response = await inferenceRequest("/v1/audio/speech", {
+    method: "POST",
+    headers: inferenceHeaders(true),
+    body: JSON.stringify({
+      model: input.model,
+      input: input.input,
+      voice: input.voice,
+      response_format: input.responseFormat,
+    }),
+  });
+  await ensureInferenceOk(response);
+  const blob = await response.blob();
+  return {
+    blob,
+    contentType: response.headers.get("content-type") ?? blob.type,
+    bytes: blob.size,
+  };
+}
+
+interface AudioTranscriptionInput {
+  model: string;
+  file: File;
+  language?: string;
+}
+
+interface AudioTranslationInput {
+  model: string;
+  file: File;
+}
+
+export interface TranscriptionPlaygroundResult {
+  text: string;
+  raw: unknown;
+}
+
+function audioFormData(model: string, file: File, language?: string): FormData {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  form.append("model", model);
+  if (language !== undefined && language.trim().length > 0) {
+    form.append("language", language.trim());
+  }
+  return form;
+}
+
+function transcriptionText(raw: unknown): string {
+  return isRecord(raw) && typeof raw.text === "string" ? raw.text : "";
+}
+
+export async function transcribeAudio(
+  input: AudioTranscriptionInput,
+): Promise<TranscriptionPlaygroundResult> {
+  const raw = await postInferenceForm(
+    "/v1/audio/transcriptions",
+    audioFormData(input.model, input.file, input.language),
+  );
+  return { text: transcriptionText(raw), raw };
+}
+
+export async function translateAudio(
+  input: AudioTranslationInput,
+): Promise<TranscriptionPlaygroundResult> {
+  const raw = await postInferenceForm(
+    "/v1/audio/translations",
+    audioFormData(input.model, input.file),
+  );
+  return { text: transcriptionText(raw), raw };
+}
+
+interface SystemOnePlaygroundInput {
+  model: string;
+  input: string;
+  schema?: unknown;
+}
+
+interface ClassifyPlaygroundInput {
+  model: string;
+  input: string;
+  labels: string[];
+}
+
+export interface DecisionPlaygroundResult {
+  raw: unknown;
+}
+
+export async function runSystemOne(
+  input: SystemOnePlaygroundInput,
+): Promise<DecisionPlaygroundResult> {
+  const body: Record<string, unknown> = {
+    model: input.model,
+    input: input.input,
+  };
+  if (input.schema !== undefined) {
+    body.output_schema = input.schema;
+  }
+  return { raw: await postInferenceJson("/v1/systemone", body) };
+}
+
+export async function runClassify(
+  input: ClassifyPlaygroundInput,
+): Promise<DecisionPlaygroundResult> {
+  return {
+    raw: await postInferenceJson("/v1/classify", {
+      model: input.model,
+      input: input.input,
+      labels: input.labels,
+    }),
+  };
+}
+
+export interface ImagePlaygroundItem {
+  url: string | null;
+  b64Json: string | null;
+}
+
+export interface ImagePlaygroundResult {
+  images: ImagePlaygroundItem[];
+  raw: unknown;
+}
+
+interface GenerateImagePlaygroundInput {
+  model: string;
+  prompt: string;
+  size: string;
+}
+
+interface EditImagePlaygroundInput {
+  model: string;
+  prompt: string;
+  size: string;
+  image: File;
+}
+
+function parseImageItems(raw: unknown): ImagePlaygroundItem[] {
+  if (!isRecord(raw) || !Array.isArray(raw.data)) {
+    return [];
+  }
+  const images: ImagePlaygroundItem[] = [];
+  for (const item of raw.data) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    images.push({
+      url: typeof item.url === "string" ? item.url : null,
+      b64Json: typeof item.b64_json === "string" ? item.b64_json : null,
+    });
+  }
+  return images;
+}
+
+export async function generateImages(
+  input: GenerateImagePlaygroundInput,
+): Promise<ImagePlaygroundResult> {
+  const raw = await postInferenceJson("/v1/images/generations", {
+    model: input.model,
+    prompt: input.prompt,
+    size: input.size,
+  });
+  return { images: parseImageItems(raw), raw };
+}
+
+export async function editImage(input: EditImagePlaygroundInput): Promise<ImagePlaygroundResult> {
+  const form = new FormData();
+  form.append("image", input.image, input.image.name);
+  form.append("model", input.model);
+  form.append("prompt", input.prompt);
+  form.append("size", input.size);
+  const raw = await postInferenceForm("/v1/images/edits", form);
+  return { images: parseImageItems(raw), raw };
 }

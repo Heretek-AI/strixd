@@ -8,6 +8,7 @@
 const NAV_COPY = {
   dashboard: "Dashboard",
   models: "Models & Recipes",
+  playground: "Playground",
   runners: "Runners",
   routes: "Routes & API",
   tunes: "Tunes",

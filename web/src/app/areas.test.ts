@@ -16,6 +16,7 @@ describe("AREAS registry", () => {
     expect(AREAS.map((area) => area.label)).toEqual([
       "Dashboard",
       "Models & Recipes",
+      "Playground",
       "Runners",
       "Routes & API",
       "Tunes",

@@ -86,6 +86,7 @@
     "id": "",
     "name": "",
     "engine": "",
+    "task": "",
     "revision": "",
     "sha256": "",
     "memory": {

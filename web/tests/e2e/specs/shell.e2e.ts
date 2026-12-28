@@ -6,6 +6,7 @@ import { expectNoSidewaysScroll } from "../helpers/viewports";
 const NAV_LABELS = [
   "Dashboard",
   "Models & Recipes",
+  "Playground",
   "Runners",
   "Routes & API",
   "Logs",
@@ -49,6 +50,12 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
   await openNavView(page, "Models & Recipes");
   await expect(page.getByRole("heading", { name: "Models & Recipes", exact: true })).toBeVisible();
   await expect(page.getByText("Smoke Recipe")).toBeVisible();
+
+  await openNavView(page, "Playground");
+  await expect(
+    page.getByRole("heading", { name: "Endpoint Playground", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Model or Route alias")).toHaveValue("smoke-route");
 
   await openNavView(page, "Runners");
   await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeVisible();

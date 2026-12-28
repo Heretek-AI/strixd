@@ -22,6 +22,7 @@ import { useCallback, useEffect, useState } from "react";
 export const VIEW_NAMES = [
   "dashboard",
   "models",
+  "playground",
   "runners",
   "routes",
   "tunes",

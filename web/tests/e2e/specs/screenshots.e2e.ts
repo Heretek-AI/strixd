@@ -3,7 +3,7 @@ import { expect, test } from "../fixtures/test";
 
 /// S-69 (issue #85): per-view visual baselines.
 ///
-/// 8 views × 2 viewports = 16 committed PNGs under
+/// 10 views × 2 viewports = 20 committed PNGs under
 /// `screenshots.e2e.ts-snapshots/`. Every view is captured in its
 /// settled loaded state against the canonical route-mock data
 /// (fixed timestamps, static telemetry stream) with animations
@@ -65,6 +65,17 @@ const VIEWS: readonly ViewShot[] = [
       await expect(page.getByText("Smoke Recipe")).toBeVisible();
       // Independent downloads query settled (canonical empty state).
       await expect(page.getByText("No downloads yet.")).toBeVisible();
+    },
+  },
+  {
+    name: "playground",
+    hash: "/#/playground",
+    ready: async (page) => {
+      await expect(
+        page.getByRole("heading", { name: "Endpoint Playground", exact: true }),
+      ).toBeVisible();
+      await expect(page.getByLabel("Model or Route alias")).toHaveValue("smoke-route");
+      await expect(page.getByRole("button", { name: "LLM", exact: true })).toBeVisible();
     },
   },
   {
