@@ -42,6 +42,13 @@ not codegen — the TS interfaces remain hand-owned).
 | POST | `/v1/embeddings` | — |
 | POST | `/v1/rerank` | — |
 | POST | `/v2/rerank` | — |
+| POST | `/v1/audio/speech` | — |
+| POST | `/v1/audio/transcriptions` | — |
+| POST | `/v1/audio/translations` | — |
+| POST | `/v1/images/generations` | — |
+| POST | `/v1/images/edits` | — |
+| POST | `/v1/systemone` | — |
+| POST | `/v1/classify` | — |
 | POST | `/v1/messages` | — |
 | POST | `/v1/messages/count_tokens` | — |
 | GET | `/api/v1/health` | — |
@@ -91,6 +98,23 @@ not codegen — the TS interfaces remain hand-owned).
 | GET, POST | `/mcp/admin` | — |
 
 MB-08 additive endpoints: `GET /api/v1/recipes/{id}/fit?sessions=N` adds `session_fit` (`fit_sessions` shared-KV-cap accounting); `GET /api/v1/memory` adds `outstanding_promised_bytes` and `host_guard` (promised-vs-mapped bytes and host memory guard status). Both are optional additive fields; existing consumers are unchanged.
+
+7-modality additive endpoints (#252): the seven routes above are `Inference`
+class and proxy to the same upstream path. `GET /api/v1/connect`'s
+`endpoints` object is extended with stable snake_case fields (matching the
+existing path-segment convention) for all seven modalities:
+`audio_speech` (`/v1/audio/speech`), `audio_transcriptions`
+(`/v1/audio/transcriptions`), `audio_translations` (`/v1/audio/translations`),
+`images_generations` (`/v1/images/generations`), `images_edits`
+(`/v1/images/edits`), `systemone` (`/v1/systemone`), and `classify`
+(`/v1/classify`), alongside the original `models`, `chat_completions`,
+`responses`, `messages`, `embeddings`, and `rerank` fields. Decision routes
+validate requests/responses per [docs/DECISION_CONTRACT.md](../docs/DECISION_CONTRACT.md)
+and return structured `400`/`502` errors with codes `invalid_request`,
+`invalid_response_format`, `unsupported_parameter`, or
+`invalid_decision_response`. Multipart ASR/image-edit routes accept
+`multipart/form-data` and forward the original bytes; the gateway's 32 MiB
+body ceiling returns structured JSON `413` with code `request_too_large`.
 
 Routes marked `—` exist on the gateway with no web client fn
 yet (keys/config/audit/events landed server-side first); add

@@ -55,11 +55,14 @@ checklist. The contract and schema shape are adapted from MBufo
 
 - Every tool has a `route_method`/`route_pattern` projection checked
   against `ROUTE_CLASSES` by a drift test; adding a tool without a
-  real route fails the test. Organ tools exist only for capabilities
-  strixd currently serves (`embedding`, `rerank`); future modalities
-  from #198 land with their real gateway routes rather than fabricated
-  endpoints. Chat models are state-only in `strixd_status` and are
-  not exposed as tools.
+  real route fails the test. Organ tools exist for `embedding` and
+  `rerank`; `strixd_status` reports readiness for all seven capabilities
+  (`llm`, `embedding`, `rerank`, `tts`, `asr`, `decision`, `image`), with
+  TTS/ASR/Decision/Image marked not exposed as MCP tools and pointing at
+  their direct HTTP routes (`/v1/audio/speech`,
+  `/v1/audio/transcriptions`, `/v1/systemone`, `/v1/images/generations`).
+  Chat models are state-only in `strixd_status` and are not exposed as
+  tools.
 - `tools/list` depends only on policy visibility, never on loaded
   models, slot state or backend health. Inference tools stay listed
   while their model is unloaded; calling one returns an actionable
@@ -137,11 +140,14 @@ Single source of truth: `crates/strixd-core/src/tool_defaults.rs`
   tool arguments is rejected before any backend call with
   `invalid_args` and a hint pointing to
   `PUT /api/v1/tool-defaults`.
-- Capabilities listed are only those that exist today (`llm` is an
-  honest empty table because chat is state-only; `embedding` and
-  `rerank` have real routes). Unknown capability/model ids are
-  rejected on write; stale entries for removed model ids are ignored
-  gracefully at resolution.
+- Capabilities listed are all seven routes strixd serves: `llm`,
+  `embedding`, `rerank`, `tts`, `asr`, `decision`, and `image`
+  (`embedding` and `rerank` expose operator-tunable parameters for their
+  MCP organ tools; `llm`, `tts`, `asr`, `decision`, and `image` are
+  present with honest empty tables because chat is state-only and the
+  other modalities have no MCP organ tool yet). Unknown capability/model
+  ids are rejected on write; stale entries for removed model ids are
+  ignored gracefully at resolution.
 - `mcp.tool_defaults` is an immediate settings leaf; other `[mcp]`
   switches remain restart-required.
 

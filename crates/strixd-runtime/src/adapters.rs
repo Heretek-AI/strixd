@@ -885,9 +885,10 @@ fn build_project_maya_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>
     ])
 }
 
-/// `gufo`: `gufo serve --host --port <llm|embedding|rerank> --model <path> [--context <ctx>]`.
+/// `gufo`: `gufo serve --host --port <llm|embedding|rerank|tts|asr|decision|image> --model <path> [--context <ctx>]`.
 ///
-/// Companion modalities (`embedding`, `rerank`) do not accept `--context`.
+/// Non-LLM modalities (`embedding`, `rerank`, `tts`, `asr`, `decision`,
+/// `image`) do not accept `--context`.
 fn build_gufo_args(req: &LaunchRequest, ctx: &str) -> Result<Vec<String>, RuntimeError> {
     let mut args = vec![
         "serve".to_string(),
@@ -1900,10 +1901,16 @@ mod tests {
 
     #[test]
     fn gufo_companion_tasks_omit_context() {
-        for (task, subcmd) in [
-            (RecipeTask::Embedding, "embedding"),
-            (RecipeTask::Rerank, "rerank"),
+        for (wire, subcmd) in [
+            ("embedding", "embedding"),
+            ("rerank", "rerank"),
+            ("tts", "tts"),
+            ("asr", "asr"),
+            ("decision", "decision"),
+            ("image", "image"),
         ] {
+            let task: RecipeTask = serde_json::from_str(&format!("\"{wire}\""))
+                .expect("modality task must deserialize");
             let mut req = request(Engine::Gufo, ExecutionMode::Native);
             req.recipe.task = task;
             let cmd = gufo_adapter().build_command(&req).expect("build command");

@@ -13,7 +13,7 @@ crate, CI gate, or guard baseline changes.
 | SQLite WAL persistence and migrations | `crates/strixd-store` | Implemented; schema floor checked by `scripts/release-check.sh` |
 | AMD sysfs telemetry, doctor, setup | `crates/strixd-sysfs` | Implemented; injectable sysfs fixtures in crate tests |
 | Tier Store, downloads, adapters, scheduler | `crates/strixd-runtime` | Implemented; supervisor owns engine process spawns |
-| OpenAI/Anthropic `/v1/*` gateway and API | `crates/strixd-gateway` | Implemented; loopback-only default, bearer auth on non-loopback binds |
+| OpenAI/Anthropic `/v1/*` gateway and API | `crates/strixd-gateway` | Implemented; 7-modality endpoints (`chat`, `responses`, `messages`, `embeddings`, `rerank`, `audio/speech`, `audio/transcriptions`, `audio/translations`, `images/generations`, `images/edits`, `systemone`, `classify`), loopback-only default, bearer auth on non-loopback binds, `strixd.decision.v1` contract |
 | CLI (`serve`, `doctor`, `setup`, `models`, `runners`, `slots`, `routes`, `bench`) | `crates/strixd-cli` | Implemented |
 | Embedded React/TypeScript WebUI | `web/` | Implemented; Bun/Biome/Vitest/Playwright/fallow gates in CI |
 | Packaging and release | `packaging/`, `.github/workflows/release.yml`, `scripts/release-*.py` | Implemented; tag policy/gate report/signed release flow |
@@ -57,6 +57,9 @@ policy sections and adapted-code notices remain present.
 
 - [TESTING.md](TESTING.md) documents the change-to-check matrix and
   golden fixture/parity policy.
+- [DECISION_CONTRACT.md](DECISION_CONTRACT.md) documents the
+  `strixd.decision.v1` request/response contract for `/v1/systemone` and
+  `/v1/classify`.
 - [BENCHMARKS.md](BENCHMARKS.md) and [PROFILING.md](PROFILING.md)
   document retained measurement workflow.
 - Remaining MB-10 items after this slice (live gate/benchmark suites,

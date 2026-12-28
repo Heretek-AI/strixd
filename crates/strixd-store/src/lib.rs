@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    10
+    11
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -267,7 +267,10 @@ pub struct UsageRecord {
     pub recipe_id: Option<String>,
     pub engine: String,
     pub slot_id: Option<String>,
-    /// `chat-completions` | `messages` | `responses`.
+    /// Closed gateway endpoint label (`chat-completions`, `messages`,
+    /// `responses`, `embeddings`, `rerank`, `audio-speech`,
+    /// `audio-transcriptions`, `audio-translations`,
+    /// `images-generations`, `images-edits`, `systemone`, `classify`).
     pub endpoint: String,
     pub stream: bool,
     /// `ok` | `error` | `cancelled`.
@@ -2582,9 +2585,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0010 (usage_events companion endpoints) is the
+        // Migration 0011 (usage_events 7-modality endpoints) is the
         // latest embedded migration.
-        assert_eq!(schema_version(), 10);
+        assert_eq!(schema_version(), 11);
     }
 
     fn sample_tune(id: &str, stamp: &str, edited: bool) -> TuneRecord {
@@ -3655,6 +3658,38 @@ mod tests {
                 .await
                 .expect("list by route"),
             vec![first]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_events_accept_widened_modality_endpoint_labels() {
+        let store = Store::connect_memory().await.expect("memory store");
+        for (index, endpoint) in [
+            "audio-speech",
+            "audio-transcriptions",
+            "audio-translations",
+            "images-generations",
+            "images-edits",
+            "systemone",
+            "classify",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = i64::try_from(index).expect("test index fits i64");
+            let mut row = sample_usage(1_700_000_000_000 + offset, "modality");
+            row.endpoint = endpoint.to_string();
+            let persisted = store
+                .insert_usage_event(&row)
+                .await
+                .unwrap_or_else(|error| panic!("{endpoint} must be accepted: {error}"));
+            assert_eq!(persisted.endpoint, endpoint);
+        }
+        let mut bogus = sample_usage(1_700_000_100_000, "bogus");
+        bogus.endpoint = "not-an-endpoint".to_string();
+        assert!(
+            store.insert_usage_event(&bogus).await.is_err(),
+            "unknown endpoint labels stay rejected by the CHECK constraint"
         );
     }
 

@@ -1,0 +1,242 @@
+{
+  "$defs": {
+    "ClassifyRequest": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/DecisionRequest"
+        },
+        {
+          "required": [
+            "labels"
+          ]
+        }
+      ],
+      "description": "Request body for POST /v1/classify. labels is required and non-empty."
+    },
+    "ClassifyResponse": {
+      "description": "Default response shape when no output_schema or response_format.json_schema is declared. Either a label/score pair, a scores map, or a flat label-to-score map. Labels must be members of the request labels.",
+      "oneOf": [
+        {
+          "additionalProperties": true,
+          "properties": {
+            "label": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "score": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "properties": {
+            "scores": {
+              "additionalProperties": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "minProperties": 1,
+              "type": "object"
+            }
+          },
+          "required": [
+            "scores"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "minProperties": 1,
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionMessage": {
+      "additionalProperties": true,
+      "properties": {
+        "content": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "developer",
+            "tool"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ],
+      "type": "object"
+    },
+    "DecisionRequest": {
+      "additionalProperties": true,
+      "description": "Common strixd.decision.v1 request contract shared by POST /v1/systemone and POST /v1/classify. Endpoint/model-specific fields are forwarded unchanged.",
+      "properties": {
+        "input": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/DecisionMessage"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "description": "Non-empty string, non-empty array of non-empty strings, or non-empty array of role/content messages."
+        },
+        "labels": {
+          "description": "Non-empty unique labels (required for /v1/classify, optional for /v1/systemone).",
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "model": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "output_schema": {
+          "description": "Optional JSON Schema object constraining the upstream JSON object response. Supported keywords: type, properties, required, additionalProperties, items, enum, const, anyOf, allOf, minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, minItems, maxItems, minLength, maxLength, minProperties, maxProperties, uniqueItems, nullable, description, title, default, examples, example.",
+          "type": "object"
+        },
+        "response_format": {
+          "description": "Optional OpenAI-compatible response_format: {type: json_object} or {type: json_schema, json_schema: {name, schema}}.",
+          "type": "object"
+        },
+        "stream": {
+          "description": "Decision endpoints return one JSON decision; stream=true is rejected.",
+          "enum": [
+            false
+          ],
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "input"
+      ],
+      "type": "object"
+    },
+    "SystemOneRequest": {
+      "$ref": "#/$defs/DecisionRequest",
+      "description": "Request body for POST /v1/systemone."
+    },
+    "SystemOneResponse": {
+      "anyOf": [
+        {
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "required": [
+            "answer"
+          ]
+        },
+        {
+          "required": [
+            "choice"
+          ]
+        },
+        {
+          "required": [
+            "label"
+          ]
+        },
+        {
+          "required": [
+            "score"
+          ]
+        },
+        {
+          "required": [
+            "scores"
+          ]
+        },
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "output"
+          ]
+        },
+        {
+          "required": [
+            "text"
+          ]
+        }
+      ],
+      "additionalProperties": true,
+      "description": "Default response shape when no output_schema or response_format.json_schema is declared. Must be a JSON object carrying one of the documented decision result fields.",
+      "properties": {
+        "answer": {},
+        "choice": {},
+        "decision": {},
+        "label": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "output": {},
+        "result": {},
+        "score": {
+          "type": "number"
+        },
+        "scores": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "minProperties": 1,
+          "type": "object"
+        },
+        "text": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "strixd.decision.v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Documented Decision modality contract for POST /v1/systemone and POST /v1/classify. The gateway validates requests and upstream success responses fail-closed; upstream 4xx/5xx errors pass through verbatim.",
+  "title": "strixd.decision.v1 Decision contract"
+}

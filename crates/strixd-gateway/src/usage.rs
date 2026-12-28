@@ -24,14 +24,44 @@ use strixd_store::UsageRecord;
 use crate::{GatewayState, slot_id_for_assignment};
 
 /// Closed `endpoint` labels stored in the ledger (migration 0008
-/// CHECK, extended by migration 0010 for companion endpoints).
-/// Native-`Anthropic` passthrough shares the `messages` label with
-/// the translated path.
-pub(crate) const ENDPOINT_CHAT_COMPLETIONS: &str = "chat-completions";
-pub(crate) const ENDPOINT_MESSAGES: &str = "messages";
-pub(crate) const ENDPOINT_RESPONSES: &str = "responses";
-pub(crate) const ENDPOINT_EMBEDDINGS: &str = "embeddings";
-pub(crate) const ENDPOINT_RERANK: &str = "rerank";
+/// CHECK, extended by migrations 0010 and 0011 for companion and
+/// 7-modality endpoints). Native-`Anthropic` passthrough shares the
+/// `messages` label with the translated path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    ChatCompletions,
+    Messages,
+    Responses,
+    Embeddings,
+    Rerank,
+    AudioSpeech,
+    AudioTranscriptions,
+    AudioTranslations,
+    ImageGenerations,
+    ImageEdits,
+    SystemOne,
+    Classify,
+}
+
+impl Endpoint {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat-completions",
+            Self::Messages => "messages",
+            Self::Responses => "responses",
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            Self::AudioSpeech => "audio-speech",
+            Self::AudioTranscriptions => "audio-transcriptions",
+            Self::AudioTranslations => "audio-translations",
+            Self::ImageGenerations => "images-generations",
+            Self::ImageEdits => "images-edits",
+            Self::SystemOne => "systemone",
+            Self::Classify => "classify",
+        }
+    }
+}
 
 pub(crate) const TOKENS_UPSTREAM: &str = "upstream";
 pub(crate) const TOKENS_UNKNOWN: &str = "unknown";
@@ -41,7 +71,7 @@ pub(crate) const TOKENS_UNKNOWN: &str = "unknown";
 /// (a Route rewrite mid-request cannot re-attribute the row).
 #[derive(Debug, Clone)]
 pub(crate) struct UsageContext {
-    pub endpoint: &'static str,
+    pub endpoint: Endpoint,
     pub stream: bool,
     /// Client-facing model string from the request body (alias or
     /// Assignment name, as sent).
@@ -75,7 +105,7 @@ impl UsageContext {
         state: &GatewayState,
         target: &crate::UpstreamTarget,
         model: &str,
-        endpoint: &'static str,
+        endpoint: Endpoint,
         stream: bool,
     ) -> Self {
         let routes = state.routes_snapshot();
@@ -531,7 +561,7 @@ fn build_usage_row(ctx: &UsageContext, finish: &UsageFinish) -> UsageRecord {
         recipe_id,
         engine: ctx.engine.clone(),
         slot_id,
-        endpoint: ctx.endpoint.to_string(),
+        endpoint: ctx.endpoint.as_str().to_string(),
         stream: ctx.stream,
         outcome: finish.outcome.label().to_string(),
         http_status: finish.http_status,
@@ -590,7 +620,7 @@ pub(crate) async fn record_usage(state: &GatewayState, ctx: &UsageContext, finis
         Err(error) => {
             tracing::warn!(
                 error = %error,
-                endpoint = ctx.endpoint,
+                endpoint = ctx.endpoint.as_str(),
                 model = %strixd_core::redaction::redact_log_line(&ctx.model),
                 "failed to persist usage row (continuing without persistence)"
             );

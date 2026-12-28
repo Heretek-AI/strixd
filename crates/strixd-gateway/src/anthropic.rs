@@ -233,7 +233,7 @@ pub(crate) async fn handle_messages(
         &state,
         &target,
         &model,
-        crate::usage::ENDPOINT_MESSAGES,
+        crate::usage::Endpoint::Messages,
         stream,
     )
     .await;

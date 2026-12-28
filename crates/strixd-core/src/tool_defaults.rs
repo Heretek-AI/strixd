@@ -12,13 +12,12 @@
 //! `tools/mbufo-mcp/params.schema.json`, narrowed to capabilities
 //! strixd actually serves. See `THIRD_PARTY_NOTICES.md`.
 //!
-//! Only capabilities that strixd actually serves today are listed:
-//! `embedding` (`/v1/embeddings`) and `rerank` (`/v1/rerank`,
-//! `/v2/rerank`). `llm` is present with an honest empty table:
-//! chat models are state-only in the MCP status surface and are
-//! never exposed as agent tools. Future modality capabilities land
-//! with their real gateway routes under #198 rather than fabricated
-//! endpoints.
+//! Every capability whose gateway route strixd serves is listed:
+//! `llm`, `embedding`, `rerank`, `tts`, `asr`, `decision`, and `image`
+//! (matching `RecipeTask`). `embedding` and `rerank` own the current
+//! MCP organ tools and their operator-tunable parameters; the other
+//! capabilities keep honest empty tables because their request
+//! options are engine/request-owned and they have no MCP organ tool.
 
 // Adapted from MBufo (dardeaw/MBufo commit 235c2736e5a3eb2a1a9e14245f09733e7db81d3b, MIT).
 use std::collections::{BTreeMap, HashSet};
@@ -40,11 +39,30 @@ pub enum ToolCapability {
     Embedding,
     /// Rerank models (`POST /v1/rerank`, `POST /v2/rerank`).
     Rerank,
+    /// Speech synthesis models (`POST /v1/audio/speech`).
+    Tts,
+    /// Speech recognition models (`POST /v1/audio/transcriptions`,
+    /// `POST /v1/audio/translations`).
+    Asr,
+    /// Decision / classification models (`POST /v1/systemone`,
+    /// `POST /v1/classify`).
+    Decision,
+    /// Image generation/editing models (`POST /v1/images/generations`,
+    /// `POST /v1/images/edits`).
+    Image,
 }
 
 impl ToolCapability {
     /// Every capability in canonical schema order.
-    pub const ALL: [Self; 3] = [Self::Llm, Self::Embedding, Self::Rerank];
+    pub const ALL: [Self; 7] = [
+        Self::Llm,
+        Self::Embedding,
+        Self::Rerank,
+        Self::Tts,
+        Self::Asr,
+        Self::Decision,
+        Self::Image,
+    ];
 
     /// Wire/schema name.
     #[must_use]
@@ -53,6 +71,10 @@ impl ToolCapability {
             Self::Llm => "llm",
             Self::Embedding => "embedding",
             Self::Rerank => "rerank",
+            Self::Tts => "tts",
+            Self::Asr => "asr",
+            Self::Decision => "decision",
+            Self::Image => "image",
         }
     }
 
@@ -63,6 +85,10 @@ impl ToolCapability {
             "llm" => Some(Self::Llm),
             "embedding" => Some(Self::Embedding),
             "rerank" => Some(Self::Rerank),
+            "tts" => Some(Self::Tts),
+            "asr" => Some(Self::Asr),
+            "decision" => Some(Self::Decision),
+            "image" => Some(Self::Image),
             _ => None,
         }
     }
@@ -200,6 +226,23 @@ const RERANK_PARAMS: &[ParamDef] = &[
 /// exposed as MCP tools, so there are no LLM tool tuning defaults.
 const LLM_PARAMS: &[ParamDef] = &[];
 
+/// Honest empty table for TTS: requests carry their own synthesis
+/// options and no MCP organ tool exposes operator defaults yet.
+const TTS_PARAMS: &[ParamDef] = &[];
+
+/// Honest empty table for ASR: requests carry their own transcription
+/// options and no MCP organ tool exposes operator defaults yet.
+const ASR_PARAMS: &[ParamDef] = &[];
+
+/// Honest empty table for Decision: requests carry their own decision
+/// contract options and no MCP organ tool exposes operator defaults yet.
+const DECISION_PARAMS: &[ParamDef] = &[];
+
+/// Honest empty table for Image generation: requests carry their own
+/// generation/edit options and no MCP organ tool exposes operator
+/// defaults yet.
+const IMAGE_PARAMS: &[ParamDef] = &[];
+
 /// Parameter definitions for `capability`.
 #[must_use]
 pub fn params_for(capability: ToolCapability) -> &'static [ParamDef] {
@@ -207,6 +250,10 @@ pub fn params_for(capability: ToolCapability) -> &'static [ParamDef] {
         ToolCapability::Llm => LLM_PARAMS,
         ToolCapability::Embedding => EMBEDDING_PARAMS,
         ToolCapability::Rerank => RERANK_PARAMS,
+        ToolCapability::Tts => TTS_PARAMS,
+        ToolCapability::Asr => ASR_PARAMS,
+        ToolCapability::Decision => DECISION_PARAMS,
+        ToolCapability::Image => IMAGE_PARAMS,
     }
 }
 
@@ -503,16 +550,31 @@ mod tests {
     }
 
     #[test]
-    fn schema_export_lists_only_real_capabilities() {
+    fn schema_export_lists_all_seven_capabilities() {
         let schema = tool_defaults_schema();
         assert_eq!(schema["schema"], TOOL_DEFAULTS_SCHEMA);
         assert_eq!(schema["operator_only"], true);
         let caps = schema["capabilities"].as_object().expect("caps");
         assert_eq!(
             caps.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["embedding", "llm", "rerank"]
+            vec![
+                "asr",
+                "decision",
+                "embedding",
+                "image",
+                "llm",
+                "rerank",
+                "tts"
+            ]
         );
         assert_eq!(caps["llm"].as_array().expect("llm").len(), 0);
+        for empty in ["asr", "decision", "image", "tts"] {
+            assert_eq!(
+                caps[empty].as_array().expect(empty).len(),
+                0,
+                "{empty} has an honest empty parameter table"
+            );
+        }
         let embedding = caps["embedding"].as_array().expect("embedding");
         let encoding = embedding
             .iter()
@@ -529,6 +591,29 @@ mod tests {
         assert_eq!(dimensions["min"], 1);
         assert_eq!(dimensions["max"], 65_536);
         assert!(dimensions["default"].is_null());
+    }
+
+    #[test]
+    fn capability_wire_names_round_trip_all_seven_modalities() {
+        let expected = [
+            (ToolCapability::Llm, "llm"),
+            (ToolCapability::Embedding, "embedding"),
+            (ToolCapability::Rerank, "rerank"),
+            (ToolCapability::Tts, "tts"),
+            (ToolCapability::Asr, "asr"),
+            (ToolCapability::Decision, "decision"),
+            (ToolCapability::Image, "image"),
+        ];
+        assert_eq!(ToolCapability::ALL, expected.map(|(cap, _)| cap));
+        for (capability, wire) in expected {
+            assert_eq!(capability.as_str(), wire);
+            assert_eq!(ToolCapability::parse(wire), Some(capability));
+            let serialized = serde_json::to_string(&capability).expect("serialize");
+            assert_eq!(serialized, format!("\"{wire}\""));
+            let parsed: ToolCapability = serde_json::from_str(&serialized).expect("deserialize");
+            assert_eq!(parsed, capability);
+        }
+        assert_eq!(ToolCapability::parse("image_generation"), None);
     }
 
     #[test]

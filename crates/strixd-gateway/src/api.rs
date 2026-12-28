@@ -1059,14 +1059,20 @@ struct ToolDefaultsRequest {
     params: Value,
 }
 
+fn capability_choices() -> String {
+    strixd_core::ToolCapability::ALL
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn parse_tool_defaults_request(
     request: ToolDefaultsRequest,
 ) -> Result<strixd_core::ToolDefaultsEntry, Response> {
     let Some(capability) = strixd_core::ToolCapability::parse(&request.capability) else {
-        return Err(bad_request_field(
-            "capability",
-            "capability must be one of llm, embedding, rerank",
-        ));
+        let message = format!("capability must be one of {}", capability_choices());
+        return Err(bad_request_field("capability", &message));
     };
     if request.model_id.is_empty()
         || request.model_id.len() > 128
@@ -1235,10 +1241,8 @@ async fn reset_tool_defaults(
 
 fn reset_tool_defaults_inner(state: &GatewayState, query: &ResetToolDefaultsQuery) -> Response {
     let Some(capability) = strixd_core::ToolCapability::parse(&query.capability) else {
-        return bad_request_field(
-            "capability",
-            "capability must be one of llm, embedding, rerank",
-        );
+        let message = format!("capability must be one of {}", capability_choices());
+        return bad_request_field("capability", &message);
     };
     let pseudo = strixd_core::ToolDefaultsEntry {
         capability,

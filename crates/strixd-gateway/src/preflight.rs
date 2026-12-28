@@ -94,6 +94,8 @@ pub enum ErrorCode {
     AssignmentQuarantined,
     /// Constrained decoding/`tool_choice` unsatisfied (`502`).
     ToolChoiceUnsatisfied,
+    /// Upstream Decision response violated `strixd.decision.v1` (`502`).
+    InvalidDecisionResponse,
     /// Device context lost (`503`, non-retryable).
     DeviceLost,
     /// Endpoint unsupported by engine (`501`).
@@ -126,6 +128,7 @@ impl ErrorCode {
             Self::SlotCrashLooping => "slot_crash_looping",
             Self::AssignmentQuarantined => "assignment_quarantined",
             Self::ToolChoiceUnsatisfied => "tool_choice_unsatisfied",
+            Self::InvalidDecisionResponse => "invalid_decision_response",
             Self::DeviceLost => "device_lost",
             Self::NotImplemented => "not_implemented",
             Self::StreamError => "stream_error",
@@ -153,7 +156,9 @@ impl ErrorCode {
             | Self::SlotNotReady
             | Self::SlotCrashLooping
             | Self::DeviceLost => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ToolChoiceUnsatisfied | Self::StreamError => StatusCode::BAD_GATEWAY,
+            Self::ToolChoiceUnsatisfied | Self::InvalidDecisionResponse | Self::StreamError => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -751,6 +756,121 @@ pub fn validate_rerank_request(body: &Value) -> Result<(), PreflightFailure> {
     Ok(())
 }
 
+/// Validates `/v1/audio/speech` JSON shape in strict preflight mode.
+pub fn validate_tts_request(body: &Value) -> Result<(), PreflightFailure> {
+    check_object(body)?;
+    check_model(body, true)?;
+    let Some(input) = body.get("input") else {
+        return Err(PreflightFailure::new(
+            ErrorCode::InvalidRequest,
+            Some("input"),
+            "'input' is required",
+        ));
+    };
+    match input {
+        Value::String(text) if !text.is_empty() && text.len() <= 16_384 => {}
+        Value::String(_) => {
+            return Err(PreflightFailure::new(
+                ErrorCode::InvalidRequest,
+                Some("input"),
+                "'input' must be a non-empty string of at most 16384 UTF-8 bytes",
+            ));
+        }
+        _ => {
+            return Err(PreflightFailure::new(
+                ErrorCode::InvalidRequest,
+                Some("input"),
+                "'input' must be a string",
+            ));
+        }
+    }
+    if let Some(voice) = body.get("voice")
+        && !voice.is_null()
+        && voice.as_str().is_none_or(|value| value.trim().is_empty())
+    {
+        return Err(PreflightFailure::new(
+            ErrorCode::InvalidRequest,
+            Some("voice"),
+            "'voice' must be a non-empty string",
+        ));
+    }
+    if let Some(format) = body.get("response_format")
+        && !format.is_null()
+        && !matches!(
+            format.as_str(),
+            Some("mp3" | "opus" | "aac" | "flac" | "wav" | "pcm")
+        )
+    {
+        return Err(PreflightFailure::new(
+            ErrorCode::InvalidRequest,
+            Some("response_format"),
+            "'response_format' must be one of mp3, opus, aac, flac, wav, pcm",
+        ));
+    }
+    if let Some(speed) = body.get("speed")
+        && !speed.is_null()
+        && !speed
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && (0.25..=4.0).contains(&value))
+    {
+        return Err(PreflightFailure::new(
+            ErrorCode::InvalidRequest,
+            Some("speed"),
+            "'speed' must be a finite number in [0.25, 4.0]",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `/v1/images/generations` (and JSON `/v1/images/edits`)
+/// shape in strict preflight mode.
+pub fn validate_image_generation_request(body: &Value) -> Result<(), PreflightFailure> {
+    check_object(body)?;
+    check_model(body, true)?;
+    let Some(prompt) = body.get("prompt") else {
+        return Err(PreflightFailure::new(
+            ErrorCode::InvalidRequest,
+            Some("prompt"),
+            "'prompt' is required",
+        ));
+    };
+    match prompt {
+        Value::String(text) if !text.trim().is_empty() => {}
+        _ => {
+            return Err(PreflightFailure::new(
+                ErrorCode::InvalidRequest,
+                Some("prompt"),
+                "'prompt' must be a non-empty string",
+            ));
+        }
+    }
+    if let Some(n) = body.get("n")
+        && !n.is_null()
+    {
+        let valid = n.as_f64().is_some_and(|value| {
+            value.is_finite() && value.fract() == 0.0 && (1.0..=10.0).contains(&value)
+        });
+        if !valid {
+            return Err(PreflightFailure::new(
+                ErrorCode::InvalidRequest,
+                Some("n"),
+                "'n' must be an integer in [1, 10]",
+            ));
+        }
+    }
+    if let Some(format) = body.get("response_format")
+        && !format.is_null()
+        && !matches!(format.as_str(), Some("url" | "b64_json"))
+    {
+        return Err(PreflightFailure::new(
+            ErrorCode::InvalidRequest,
+            Some("response_format"),
+            "'response_format' must be one of url, b64_json",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a processor should resolve reasoning for a mapped family
 /// even when strict preflight is off (the `Unknown` capability never
 /// fails or changes behavior).
@@ -861,6 +981,14 @@ mod tests {
         assert_eq!(
             ErrorCode::NotImplemented.status(),
             StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            ErrorCode::InvalidDecisionResponse.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            ErrorCode::InvalidDecisionResponse.as_str(),
+            "invalid_decision_response"
         );
     }
 

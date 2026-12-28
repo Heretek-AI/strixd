@@ -1791,6 +1791,8 @@ fn recipe_schema_const(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema
 
 /// Inference modality / serving task for a `Recipe`.
 ///
+/// The canonical wire names cover all seven required modalities:
+/// `llm`, `embedding`, `rerank`, `tts`, `asr`, `decision`, and `image`.
 /// Defaults to `Llm` when omitted in `strixd.recipe.v2` so all
 /// existing text/chat recipes remain backward compatible.
 #[derive(
@@ -1802,9 +1804,24 @@ pub enum RecipeTask {
     Llm,
     Embedding,
     Rerank,
+    Tts,
+    Asr,
+    Decision,
+    Image,
 }
 
 impl RecipeTask {
+    /// Every modality task in canonical schema order.
+    pub const ALL: [Self; 7] = [
+        Self::Llm,
+        Self::Embedding,
+        Self::Rerank,
+        Self::Tts,
+        Self::Asr,
+        Self::Decision,
+        Self::Image,
+    ];
+
     #[must_use]
     pub const fn is_default(&self) -> bool {
         matches!(self, Self::Llm)
@@ -1816,6 +1833,10 @@ impl RecipeTask {
             Self::Llm => "llm",
             Self::Embedding => "embedding",
             Self::Rerank => "rerank",
+            Self::Tts => "tts",
+            Self::Asr => "asr",
+            Self::Decision => "decision",
+            Self::Image => "image",
         }
     }
 }
@@ -3479,6 +3500,50 @@ vision = true
         let mut changed = tune.clone();
         changed.kv_cache_quant = Some(KvCacheQuant::Q4);
         assert!(tune.requires_restart_from(&changed));
+    }
+
+    #[test]
+    fn recipe_task_wire_names_cover_all_seven_modalities() {
+        let expected = [
+            (RecipeTask::Llm, "llm"),
+            (RecipeTask::Embedding, "embedding"),
+            (RecipeTask::Rerank, "rerank"),
+            (RecipeTask::Tts, "tts"),
+            (RecipeTask::Asr, "asr"),
+            (RecipeTask::Decision, "decision"),
+            (RecipeTask::Image, "image"),
+        ];
+        assert_eq!(RecipeTask::ALL, expected.map(|(task, _)| task));
+        for (task, wire) in expected {
+            assert_eq!(task.as_str(), wire);
+            let serialized = serde_json::to_string(&task).expect("task serializes");
+            assert_eq!(serialized, format!("\"{wire}\""));
+            let parsed: RecipeTask = serde_json::from_str(&serialized).expect("task parses");
+            assert_eq!(parsed, task);
+            let schema = recipe_json_schema();
+            assert!(
+                schema["$defs"]["RecipeTask"]["enum"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|v| v == wire)),
+                "generated schema must list task {wire}"
+            );
+        }
+        assert!(RecipeTask::Llm.is_default());
+        assert!(
+            expected
+                .iter()
+                .all(|(task, _)| *task == RecipeTask::Llm || !task.is_default())
+        );
+        for (task, wire) in expected {
+            let raw = LIBOSMOS_RECIPE_TOML.replace(
+                "engine = \"libosmos\"",
+                &format!("engine = \"gufo\"\ntask = \"{wire}\""),
+            );
+            let recipe = Recipe::from_toml(&raw).unwrap_or_else(|error| {
+                panic!("recipe task {wire} must validate: {error}");
+            });
+            assert_eq!(recipe.task, task);
+        }
     }
 
     #[test]

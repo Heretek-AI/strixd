@@ -70,17 +70,69 @@ attract loops.
 | Token count | `POST /v1/messages/count_tokens` (zero side effects) |
 | Embeddings | `POST /v1/embeddings` |
 | Rerank | `POST /v1/rerank` or `POST /v2/rerank` |
+| TTS | `POST /v1/audio/speech` (JSON: `model`, `input`, `voice`, optional `response_format`) |
+| ASR transcription | `POST /v1/audio/transcriptions` (multipart passthrough, `model` field required) |
+| ASR translation | `POST /v1/audio/translations` (multipart passthrough, `model` field required) |
+| Image generation | `POST /v1/images/generations` (JSON `model`, `prompt`, ...) |
+| Image edits | `POST /v1/images/edits` (multipart passthrough; JSON also accepted when the engine supports it) |
+| Decision (systemone) | `POST /v1/systemone` (`strixd.decision.v1`, see [DECISION_CONTRACT.md](./DECISION_CONTRACT.md)) |
+| Decision (classify) | `POST /v1/classify` (`strixd.decision.v1`, required `labels`) |
 | Connect snippets | `GET /api/v1/connect` (management auth) |
 | Settings status | `GET /api/v1/settings/status` (management auth; ports + secret booleans only) |
 
 `GET /api/v1/connect` reports canonical OpenAI/Anthropic base URLs plus
 per-Route curl, OpenAI SDK, and Anthropic SDK snippets generated from the
-live Route → Assignment → Recipe task/engine. Snippets reference
-`$STRIXD_API_KEY` only and never embed credentials; the endpoint validates
-caller-supplied origins and rejects non-URL/shell-unsafe values. In the
-WebUI `Routes & API` view, the **Connect snippets** section renders these
-per-Route cards and its Copy button falls back to legacy clipboard support
-for insecure origins.
+live Route → Assignment → Recipe task/engine. Its `endpoints` object lists
+all modality paths with stable snake_case fields: `models`,
+`chat_completions`, `responses`, `messages`, `embeddings`, `rerank`,
+`audio_speech`, `audio_transcriptions`, `audio_translations`,
+`images_generations`, `images_edits`, `systemone`, and `classify`.
+Snippets reference `$STRIXD_API_KEY` only and never embed credentials; the
+endpoint validates caller-supplied origins and rejects non-URL/shell-unsafe
+values. In the WebUI `Routes & API` view, the **Connect snippets** section
+renders these per-Route cards and its Copy button falls back to legacy
+clipboard support for insecure origins.
+
+## Modalities (TTS, ASR, Image, Decision)
+
+All seven modalities are first-class `Inference` routes. TTS and image
+generation take JSON; ASR transcription/translation and image edits are
+multipart/form-data passthroughs whose original bytes, `Content-Type`, and
+`Accept` are forwarded untouched after the gateway extracts and validates
+the `model` form field (bounded parser; binary payloads are never decoded or
+logged; 32 MiB body ceiling returns structured JSON `413
+request_too_large`). The `RecipeTask` and `ToolCapability` wire names are
+`llm`, `embedding`, `rerank`, `tts`, `asr`, `decision`, and `image`.
+
+Decision requests are always validated against the documented
+`strixd.decision.v1` contract (not only under `STRIXD_PREFLIGHT=1`), and a
+successful upstream response is validated fail-closed (`502
+invalid_decision_response` on violation). Upstream `4xx`/`5xx` errors stay
+verbatim. See [DECISION_CONTRACT.md](./DECISION_CONTRACT.md) for the
+request/response schema, labels rules, documented output-schema subset and
+curl examples.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/audio/speech \
+  -H "Authorization: Bearer $STRIXD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"tts-model","input":"Hello","voice":"alloy","response_format":"wav"}' \
+  --output speech.wav
+
+curl -sS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -H "Authorization: Bearer $STRIXD_API_KEY" \
+  -F 'model=asr-model' -F 'file=@speech.wav'
+
+curl -sS http://127.0.0.1:8080/v1/images/generations \
+  -H "Authorization: Bearer $STRIXD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"image-model","prompt":"a cat"}'
+
+curl -sS http://127.0.0.1:8080/v1/systemone \
+  -H "Authorization: Bearer $STRIXD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"decision-model","input":"Is this safe?","labels":["safe","unsafe"]}'
+```
 
 ## Thinking control
 
@@ -171,8 +223,15 @@ is untouched; only the upstream prompt copy is washed.
 - `response_format` / Responses `text.format` envelope and bounded
   JSON-schema keyword/depth/size checks (`invalid_response_format`),
 - reasoning parsing + capability resolution (`invalid_reasoning`),
+- TTS JSON shape (`model`, non-empty `input`, optional `voice`,
+  `response_format` enum, `speed` range) and image-generation JSON shape
+  (`model`, non-empty `prompt`, `n`, `response_format`),
 - stable error codes/statuses (`unsupported_parameter`, `invalid_stop`,
-  `invalid_sampling`, `tool_choice_unsatisfied`, `device_lost`, etc.).
+  `invalid_sampling`, `tool_choice_unsatisfied`, `invalid_decision_response`,
+  `device_lost`, etc.).
+
+Decision request/response validation (`strixd.decision.v1`) is always on
+for `/v1/systemone` and `/v1/classify`, independent of `STRIXD_PREFLIGHT`.
 
 Constrained decoding itself remains engine-owned: grammar/JSON-schema
 compilation is advertised/validated as a capability-gated contract, never
@@ -295,6 +354,9 @@ Set `MODEL` from `GET /v1/models` or the `routes[].alias` (or
    `invalid_sampling`, `invalid_reasoning`, `invalid_response_format`,
    `tool_choice_unsatisfied`); without preflight, requests are passed
    through (invalid reasoning on a mapped family still fails fast).
+   Decision routes always enforce `strixd.decision.v1` (`400` request
+   contract errors; `502 invalid_decision_response` for invalid upstream
+   success responses).
 
 ## What strixd does NOT claim to do
 
