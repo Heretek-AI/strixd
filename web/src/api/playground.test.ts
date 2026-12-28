@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   editImage,
   generateImages,
@@ -13,25 +13,9 @@ import {
 } from "../api";
 import { subscribeUnauthorized } from "../lib/authEvents";
 import { isApiError } from "../lib/errors";
-import { clearToken, saveToken } from "../lib/token";
-
-function memoryStorage(): Storage {
-  const values = new Map<string, string>();
-  return {
-    get length() {
-      return values.size;
-    },
-    clear: () => values.clear(),
-    getItem: (key) => values.get(key) ?? null,
-    key: (index) => [...values.keys()][index] ?? null,
-    removeItem: (key) => {
-      values.delete(key);
-    },
-    setItem: (key, value) => {
-      values.set(key, String(value));
-    },
-  };
-}
+import { saveToken } from "../lib/token";
+import { jsonResponse } from "../test/fixtures";
+import { isolateTestStorageAndFetch } from "../test/helpers";
 
 interface CapturedRequest {
   url: string;
@@ -56,26 +40,7 @@ function captureFetch(respond: (request: CapturedRequest) => Response): Captured
   return requests;
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-const originalFetch = globalThis.fetch;
-
-beforeEach(() => {
-  const globalStore = globalThis as unknown as Record<string, unknown>;
-  globalStore.localStorage = memoryStorage();
-  globalStore.sessionStorage = memoryStorage();
-  clearToken();
-});
-
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-  clearToken();
-});
+isolateTestStorageAndFetch();
 
 describe("playground inference client", () => {
   test("LLM posts chat messages with bearer token and reads content/usage", async () => {

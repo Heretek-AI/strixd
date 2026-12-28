@@ -16,6 +16,7 @@ import {
   unloadSlot,
 } from "../api";
 import { slotLogsHref, viewHref } from "../app/links";
+import { subscribeTokenChange } from "../lib/authEvents";
 import { errorMessage } from "../lib/errors";
 import {
   doctorSeverity,
@@ -40,12 +41,20 @@ export function formatMemoryGiB(bytes: number): string {
 function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | null } {
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // #254: re-authentication changes the stored bearer token without
+  // reloading the shell; restart the telemetry stream with the new
+  // credential instead of leaving the old 403 error stuck forever.
+  const [tokenRevision, setTokenRevision] = useState(0);
+  useEffect(() => subscribeTokenChange(() => setTokenRevision((current) => current + 1)), []);
 
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
+    const revision = tokenRevision;
+    setError(null);
+    setSnapshot(null);
     streamTelemetry(controller.signal, (next) => {
-      if (!cancelled) {
+      if (!cancelled && revision === tokenRevision) {
         setSnapshot(next);
         setError(null);
       }
@@ -55,12 +64,12 @@ function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | n
         // without this, a close before the first sample leaves the
         // waiting skeleton up forever. Generic message — the close
         // may equally happen after samples (readings then go stale).
-        if (!cancelled) {
+        if (!cancelled && revision === tokenRevision) {
           setError("Telemetry stream closed.");
         }
       })
       .catch((error_: unknown) => {
-        if (!cancelled) {
+        if (!cancelled && revision === tokenRevision) {
           // Keep the last-good snapshot (if any) and surface the
           // failure so the panel does not spin in "waiting" forever.
           setError(errorMessage(error_));
@@ -70,7 +79,7 @@ function useTelemetry(): { snapshot: TelemetrySnapshot | null; error: string | n
       cancelled = true;
       controller.abort();
     };
-  }, []);
+  }, [tokenRevision]);
 
   return { snapshot, error };
 }
@@ -551,8 +560,8 @@ function SlotCardSkeleton() {
         </div>
       </dl>
       <div className="mt-3 flex flex-wrap gap-2">
-        <SkeletonBlock className="h-8 w-14 rounded-md" />
-        <SkeletonBlock className="h-8 w-20 rounded-md" />
+        <SkeletonBlock className="h-11 w-14 rounded-md" />
+        <SkeletonBlock className="h-11 w-20 rounded-md" />
       </div>
     </article>
   );

@@ -1,6 +1,7 @@
 // Token storage (bearer token in localStorage or sessionStorage) and
 // the chars/4 token-count estimate. Pure moves from api.ts (S-51);
 // behaviour-identical for the default localStorage path.
+import { notifyTokenChanged } from "./authEvents";
 
 const TOKEN_KEY = "strixd-token";
 
@@ -72,6 +73,7 @@ export function saveToken(token: string, options: { sessionOnly?: boolean } = {}
       localStorage.setItem(TOKEN_KEY, stored);
       sessionStorage.removeItem(TOKEN_KEY);
     }
+    notifyTokenChanged();
     return true;
   } catch {
     return false;
@@ -89,6 +91,7 @@ export function clearToken(): void {
   } catch {
     // ignore storage failures
   }
+  notifyTokenChanged();
 }
 
 /// Token estimate via the documented heuristic: character count

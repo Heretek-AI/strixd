@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { closeModalDialog, showModalDialog } from "../lib/dialog";
 import { Button } from "./Button";
 
 /// Focus-trapped confirmation modal (S-53, issue #72): native
@@ -37,21 +38,12 @@ export function ConfirmDialog({
     if (dialog === null) {
       return;
     }
-    if (open && !dialog.open) {
-      if (typeof dialog.showModal === "function") {
-        dialog.showModal();
-      } else {
-        dialog.setAttribute("open", "");
-      }
+    if (open) {
+      showModalDialog(dialog);
+    } else {
+      closeModalDialog(dialog);
     }
-    if (!open && dialog.open) {
-      dialog.close();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
+    return () => closeModalDialog(dialog);
   }, [open]);
 
   return (

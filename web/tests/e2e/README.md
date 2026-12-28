@@ -81,7 +81,11 @@ from claiming each other's files.
 - `**/v1/chat/completions` — a single-chunk `text/event-stream`
   body of OpenAI-shaped `choices[].delta.content` frames plus
   `[DONE]`, matching `SseDeltaParser`.
-- `**/favicon.ico` — 204, so a favicon probe cannot trip the guard.
+- `**/favicon.svg` — 200 `image/svg+xml` with the real shipped
+  `web/public/favicon.svg` (linked from `index.html`), not a fake
+  204; `**/api/v1/events` answers the S-41 `event: epoch` +
+  keep-alive SSE frame; and the gate-report handler validates and
+  echoes posted S-38 evidence instead of returning a canned pass.
 
 **Telemetry needs no in-page stub.** Production telemetry is an
 authenticated `fetch` stream (`streamTelemetry` in `src/api.ts`),

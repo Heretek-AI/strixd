@@ -23,6 +23,8 @@ import {
 } from "./lib/format";
 import { SseDeltaParser } from "./lib/sse";
 import { estimateTokens, isValidToken } from "./lib/token";
+import { doctorCheck } from "./test/fixtures";
+import { validGateReportPayload } from "./test/gateFixtures";
 import { formatMemoryGiB } from "./views/DashboardView";
 
 describe("unpackRecipes (S-60 kits envelope)", () => {
@@ -116,17 +118,11 @@ describe("doctorSeverity and failingChecks", () => {
     status: "pass" | "warn" | "fail",
     detail: string,
   ): DoctorReport["checks"][number] {
-    return {
-      name,
-      id: name,
+    return doctorCheck(name, name, detail, {
       status,
       severity: status === "pass" ? "ok" : status,
-      confidence: "high",
-      detail,
       evidence: [detail],
-      next_steps: [],
-      fixable: false,
-    };
+    });
   }
 
   test("pass-only report is ok", () => {
@@ -302,34 +298,89 @@ describe("summarizeBenchmark", () => {
 });
 
 describe("validateGateReportPayload", () => {
-  const valid = {
-    runner_id: "gufo-rocm-gfx1151",
-    version: "1.2.3",
-    sha256: "a".repeat(64),
-    url: "https://example.com/gufo.deb",
-    result: "pass",
-  };
+  const valid = validGateReportPayload;
 
-  test("accepts a canonical payload", () => {
+  test("accepts a canonical payload with S-38 pass evidence", () => {
     expect(validateGateReportPayload(valid)).toEqual([]);
     expect(validateGateReportPayload({ ...valid, url: undefined })).toEqual([]);
     expect(validateGateReportPayload({ ...valid, result: "fail" })).toEqual([]);
+    const failOnly = {
+      runner_id: valid.runner_id,
+      version: valid.version,
+      sha256: valid.sha256,
+      url: valid.url,
+      result: "fail",
+    };
+    expect(validateGateReportPayload(failOnly)).toEqual([]);
+  });
+
+  test("rejects pass payloads missing or inconsistent S-38 evidence", () => {
+    const base = {
+      runner_id: valid.runner_id,
+      version: valid.version,
+      sha256: valid.sha256,
+      url: valid.url,
+      result: "pass",
+    };
+    const messages = validateGateReportPayload(base).join("\n");
+    expect(messages).toContain("Outcome is required");
+    expect(messages).toContain("runner_image_digest is required");
+    expect(messages).toContain("Lane is required");
+    expect(messages).toContain("Device is required");
+    expect(messages).toContain("Workload object is required");
+    expect(messages).toContain("Correctness block is required");
+
+    expect(validateGateReportPayload({ ...valid, outcome: "failed" }).join("\n")).toContain(
+      'require outcome "ok"',
+    );
+    expect(
+      validateGateReportPayload({ ...valid, runner_image_digest: "b".repeat(64) }).join("\n"),
+    ).toContain("must equal sha256");
+    expect(validateGateReportPayload({ ...valid, lane: "   " }).length).toBeGreaterThan(0);
+    expect(validateGateReportPayload({ ...valid, device: "" }).length).toBeGreaterThan(0);
+    expect(validateGateReportPayload({ ...valid, workload: [] }).length).toBeGreaterThan(0);
+    expect(
+      validateGateReportPayload({
+        ...valid,
+        correctness: { prompt: "2+2?", passed: false, budget_tokens: 64 },
+      }).join("\n"),
+    ).toContain("passed must be true");
+    expect(
+      validateGateReportPayload({
+        ...valid,
+        correctness: { prompt: "", passed: true, budget_tokens: 0 },
+      }).join("\n"),
+    ).toContain("prompt must be non-empty");
+    expect(
+      validateGateReportPayload({
+        ...valid,
+        correctness: { prompt: "2+2?", passed: true, budget_tokens: 0 },
+      }).join("\n"),
+    ).toContain("budget_tokens must be a positive integer");
   });
 
   test("rejects uppercase or short sha256 digests", () => {
-    expect(validateGateReportPayload({ ...valid, sha256: "A".repeat(64) }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, sha256: "abc" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, sha256: "g".repeat(64) }).length).toBe(1);
+    const failPayload = {
+      runner_id: valid.runner_id,
+      version: valid.version,
+      url: valid.url,
+      result: "fail",
+    };
+    expect(validateGateReportPayload({ ...failPayload, sha256: "A".repeat(64) })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...failPayload, sha256: "abc" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...failPayload, sha256: "g".repeat(64) })).toHaveLength(1);
   });
 
   test("rejects bad urls, results, and whitespace ids", () => {
-    expect(validateGateReportPayload({ ...valid, url: "http://example.com/x.deb" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, url: "https:///x.deb" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, url: "https://exa mple.com/x" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, result: "passed" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, runner_id: "has space" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, runner_id: "" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, version: "1 2" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, url: "http://example.com/x.deb" })).toHaveLength(
+      1,
+    );
+    expect(validateGateReportPayload({ ...valid, url: "https:///x.deb" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, url: "https://exa mple.com/x" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, result: "passed" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, runner_id: "has space" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, runner_id: "" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, version: "1 2" })).toHaveLength(1);
   });
 });
 

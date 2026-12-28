@@ -19,7 +19,7 @@ test("benchmark delete: Dismiss commits the deferred DELETE", async ({ page, moc
     .click();
 
   await expect(section.locator("tbody tr")).toHaveCount(0);
-  await expect(page.getByText(/Deleted benchmark llama\.cpp run/)).toBeVisible();
+  await expect(page.getByText(/Deleted benchmark llama-cpp run/)).toBeVisible();
   expect(mockApi.deletedBenchmarkIds).toEqual([]);
 
   await page.getByRole("button", { name: /Dismiss notification/ }).click();

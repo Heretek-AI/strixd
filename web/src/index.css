@@ -44,18 +44,21 @@
   /* Hairline iron rules */
   --color-line: hsl(18 10% 17%);
   --color-line-strong: hsl(18 10% 25%);
+  /* Custom controls must keep >=3:1 non-text contrast on void,
+     surface, and raised panels (WCAG 2.2 1.4.11). */
+  --color-control-border: hsl(30 8% 44%);
 
   /* Parchment-bone ink */
   --color-fg: hsl(36 24% 86%);
   --color-fg-2: hsl(36 20% 78%);
   --color-fg-3: hsl(34 14% 68%);
   --color-mute: hsl(30 8% 56%);
-  --color-faint: hsl(26 6% 44%);
+  --color-faint: hsl(30 8% 54%);
 
   /* Primary action: Heretek blood red */
   --color-inverse: hsl(356 76% 46%);
   --color-inverse-fg: hsl(36 30% 96%);
-  --color-blood: hsl(356 76% 54%);
+  --color-blood: hsl(356 76% 62%);
   --color-rust: hsl(20 62% 52%);
   --color-verdigris: hsl(172 38% 50%);
   --color-warp: hsl(276 45% 66%);
@@ -111,6 +114,59 @@ body {
   font-feature-settings:
     "liga" 1,
     "calt" 1;
+}
+
+/* #256 accessibility: WCAG AA touch targets. Buttons, links, inputs,
+   selects and textareas are at least 44px in their hit dimension; the
+   native checkbox keeps a 16px iron square centred inside a 44px hit
+   area so phone taps stay reliable without inflating the visual box. */
+button,
+a,
+select,
+textarea,
+input:not([type="checkbox"]):not([type="radio"]) {
+  min-height: 44px;
+}
+
+button,
+a {
+  min-width: 44px;
+}
+
+a {
+  display: inline-flex;
+  align-items: center;
+}
+
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  background:
+    linear-gradient(var(--color-bg), var(--color-bg)) center / 14px 14px no-repeat,
+    linear-gradient(var(--color-control-border), var(--color-control-border)) center / 16px 16px
+    no-repeat;
+}
+
+input[type="checkbox"]:checked {
+  background: linear-gradient(var(--color-blood), var(--color-blood)) center / 16px 16px no-repeat;
+}
+
+/* Forced-colors mode strips background gradients, which are the only
+   unchecked/checked indicators above. Restore native appearance so
+   the OS draws the checkbox state while keeping the 44px target. */
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    appearance: auto;
+    background: none;
+  }
 }
 
 ::selection {

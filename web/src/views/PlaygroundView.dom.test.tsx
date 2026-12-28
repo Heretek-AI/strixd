@@ -1,27 +1,16 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { describe, expect, test } from "bun:test";
 import { act } from "react";
-import { clearToken, saveToken } from "../lib/token";
+import { saveToken } from "../lib/token";
+import { jsonResponse } from "../test/fixtures";
+import {
+  fieldByLabel,
+  isolateTestStorageAndFetch,
+  setControlValue as setFieldValue,
+  stubObjectUrl,
+  withClient,
+} from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
 import { PlaygroundView } from "./PlaygroundView";
-
-function memoryStorage(): Storage {
-  const values = new Map<string, string>();
-  return {
-    get length() {
-      return values.size;
-    },
-    clear: () => values.clear(),
-    getItem: (key) => values.get(key) ?? null,
-    key: (index) => [...values.keys()][index] ?? null,
-    removeItem: (key) => {
-      values.delete(key);
-    },
-    setItem: (key, value) => {
-      values.set(key, String(value));
-    },
-  };
-}
 
 const connectEndpoints = {
   models: "/v1/models",
@@ -47,7 +36,7 @@ const connectPayload = {
       alias: "smoke-route",
       assignment_name: "smoke-route",
       recipe_id: "recipe-smoke",
-      engine: "llama.cpp",
+      engine: "llama-cpp",
       task: "llm",
       openai_base_url: "http://localhost/v1",
       anthropic_base_url: "http://localhost",
@@ -65,13 +54,6 @@ interface CapturedRequest {
 }
 
 type Responder = (request: CapturedRequest) => Response | Promise<Response>;
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
 
 function installFetch(respond: Responder): CapturedRequest[] {
   const requests: CapturedRequest[] = [];
@@ -94,13 +76,6 @@ function installFetch(respond: Responder): CapturedRequest[] {
   return requests;
 }
 
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
-
 function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
   const found = [...container.querySelectorAll("button")].find(
     (button) => button.textContent?.trim() === text,
@@ -115,37 +90,6 @@ function clickButton(container: HTMLElement, text: string): void {
   click(buttonByText(container, text));
 }
 
-function fieldByLabel(
-  container: HTMLElement,
-  labelText: string,
-): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
-  const label = [...container.querySelectorAll("label")].find((candidate) =>
-    candidate.textContent?.includes(labelText),
-  );
-  const control = label?.querySelector("input, textarea, select") as
-    | HTMLInputElement
-    | HTMLTextAreaElement
-    | HTMLSelectElement
-    | null
-    | undefined;
-  if (control === null || control === undefined) {
-    throw new Error(`field not found for label: ${labelText}`);
-  }
-  return control;
-}
-
-function setFieldValue(
-  control: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-  value: string,
-): void {
-  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), "value")?.set;
-  act(() => {
-    setter?.call(control, value);
-    control.dispatchEvent(new Event("input", { bubbles: true }));
-    control.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-}
-
 function selectFile(control: HTMLInputElement, file: File): void {
   Object.defineProperty(control, "files", { value: [file], configurable: true });
   act(() => {
@@ -154,19 +98,7 @@ function selectFile(control: HTMLInputElement, file: File): void {
 }
 
 describe("PlaygroundView", () => {
-  const originalFetch = globalThis.fetch;
-
-  beforeEach(() => {
-    const globalStore = globalThis as unknown as Record<string, unknown>;
-    globalStore.localStorage = memoryStorage();
-    globalStore.sessionStorage = memoryStorage();
-    clearToken();
-  });
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    clearToken();
-  });
+  isolateTestStorageAndFetch();
 
   test("LLM sends chat completion request and renders content, usage, and raw response", async () => {
     const requests = installFetch(() =>
@@ -269,14 +201,7 @@ describe("PlaygroundView", () => {
           headers: { "content-type": "audio/wav" },
         }),
     );
-    const urlApi = globalThis.URL as unknown as {
-      createObjectURL: (blob: Blob) => string;
-      revokeObjectURL: (url: string) => void;
-    };
-    const originalCreate = urlApi.createObjectURL;
-    const originalRevoke = urlApi.revokeObjectURL;
-    urlApi.createObjectURL = () => "blob:speech-preview";
-    urlApi.revokeObjectURL = () => {};
+    const restoreUrl = stubObjectUrl("blob:speech-preview");
     const view = mount(withClient(<PlaygroundView />));
     try {
       await settle();
@@ -300,8 +225,7 @@ describe("PlaygroundView", () => {
       expect(audio?.getAttribute("src")).toBe("blob:speech-preview");
     } finally {
       view.unmount();
-      urlApi.createObjectURL = originalCreate;
-      urlApi.revokeObjectURL = originalRevoke;
+      restoreUrl();
     }
   });
 

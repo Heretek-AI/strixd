@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { withClient } from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
 import { RoutesView } from "./RoutesView";
 
@@ -47,13 +47,6 @@ const baseConnect = {
     },
   ],
 };
-
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
 
 describe("RoutesView dynamic connect snippets (MB-06)", () => {
   const originalFetch = globalThis.fetch;
@@ -156,6 +149,17 @@ describe("RoutesView dynamic connect snippets (MB-06)", () => {
       const text = view.container.textContent ?? "";
       expect(text).toContain("OpenAI snippet");
       expect(text).toContain("Anthropic snippet");
+      // #253: the snippet grid and `<pre>` must allow shrinking so
+      // the 390px layout scrolls inside the card, not the document.
+      const snippets = view.container.querySelector('[aria-label="Connect snippets"]');
+      const pre = snippets?.querySelector("pre");
+      expect(pre?.className).toContain("min-w-0");
+      expect(pre?.className).toContain("overflow-x-auto");
+      const cards = snippets?.querySelectorAll(".grid > div") ?? [];
+      expect(cards.length).toBeGreaterThan(0);
+      for (const card of cards) {
+        expect(card.className).toContain("min-w-0");
+      }
     } finally {
       view.unmount();
     }

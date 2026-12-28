@@ -5868,9 +5868,11 @@ async fn get_usage(State(state): State<GatewayState>, Query(query): Query<UsageQ
 }
 
 /// SPA fallback for unmatched routes: embedded assets under
-/// `/assets/` serve their file (missing assets are a JSON `404`,
-/// never the index), `/api/*` and `/v1/*` unknowns are a JSON
-/// `404`, and every other `GET` serves `index.html`.
+/// `/assets/` and self-hosted fonts under `/fonts/` serve their
+/// file (missing assets are a JSON `404`, never the index),
+/// `/favicon.ico`/`/favicon.svg` are asset probes (missing is a
+/// JSON `404`, never the index), `/api/*` and `/v1/*` unknowns are
+/// a JSON `404`, and every other `GET` serves `index.html`.
 pub(crate) async fn spa_fallback(method: Method, uri: Uri) -> Response {
     let path = uri.path();
     if path == "/api" || path.starts_with("/api/") || path == "/v1" || path.starts_with("/v1/") {
@@ -5880,7 +5882,15 @@ pub(crate) async fn spa_fallback(method: Method, uri: Uri) -> Response {
         return not_found(&format!("no such route: {path}"));
     }
     if let Some(asset_path) = path.strip_prefix("/assets/") {
-        return serve_asset(asset_path);
+        return serve_asset(&format!("assets/{asset_path}"));
+    }
+    if let Some(font_path) = path.strip_prefix("/fonts/") {
+        return serve_asset(&format!("fonts/{font_path}"));
+    }
+    // #250: favicon probes are assets too; they must never return
+    // the HTML index with a `text/html` content type.
+    if path == "/favicon.ico" || path == "/favicon.svg" {
+        return serve_asset(&path[1..]);
     }
     serve_index()
 }
@@ -5915,15 +5925,14 @@ fn serve_index() -> Response {
     }
 }
 
-fn serve_asset(asset_path: &str) -> Response {
-    let key = format!("assets/{asset_path}");
-    match WebAssets::get(&key) {
+fn serve_asset(key: &str) -> Response {
+    match WebAssets::get(key) {
         Some(file) => {
             let mut builder = Response::builder().status(StatusCode::OK);
             if let Some(headers) = builder.headers_mut() {
                 headers.insert(
                     header::CONTENT_TYPE,
-                    HeaderValue::from_static(mime_type_for(asset_path)),
+                    HeaderValue::from_static(mime_type_for(key)),
                 );
             }
             builder

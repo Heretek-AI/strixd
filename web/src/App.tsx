@@ -5,6 +5,7 @@ import { AREAS, NavList, PhoneBar } from "./app/areas";
 import { useRoute } from "./app/route";
 import { subscribeUnauthorized } from "./lib/authEvents";
 import { doctorSeverity } from "./lib/format";
+import { shellHardware } from "./lib/hardware";
 import { AuthGate } from "./ui/AuthGate";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { ToastViewport } from "./ui/Toasts";
@@ -86,10 +87,25 @@ function statusDotClass(report: DoctorReport | undefined, isError: boolean): str
   return "bg-ok-fill";
 }
 
+/// A management-UI session admits the WebUI only when auth is not
+/// required (loopback) or the presented credential is the UI token
+/// or an admin-scoped API key. Inference-scoped API keys (`api_key`)
+/// authenticate `/v1/*` but get 403 on every management route, so
+/// they must stay behind the gate with scope guidance instead of
+/// unlocking an all-403 shell (#254).
+function authAdmitsManagement(status: AuthStatus | undefined): boolean {
+  if (status === undefined) {
+    return false;
+  }
+  if (!status.auth_required) {
+    return true;
+  }
+  return status.presented_tier === "ui_token" || status.presented_tier === "api_key_admin";
+}
+
 export function App() {
   const [route, navigate] = useRoute();
   const queryClient = useQueryClient();
-  const doctorQuery = useQuery({ queryKey: ["doctor"], queryFn: getDoctor });
   const authQuery = useQuery({ queryKey: ["authStatus"], queryFn: getAuthStatus, retry: false });
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authExpired, setAuthExpired] = useState(false);
@@ -100,12 +116,19 @@ export function App() {
   useEffect(() => subscribeUnauthorized(() => setAuthExpired(true)), []);
 
   const auth = authQuery.data;
-  const authRejected =
-    authExpired || (auth?.auth_required === true && auth.presented_tier === "unauthenticated");
+  const authRejected = authExpired || (auth !== undefined && !authAdmitsManagement(auth));
+  // #254: doctor (and therefore every view query) must not fire
+  // before the access posture is known or while the gate is up;
+  // otherwise a brand-new LAN load logs a 401 and falsely sets the
+  // expired-token state.
+  const doctorQuery = useQuery({
+    queryKey: ["doctor"],
+    queryFn: getDoctor,
+    enabled: auth !== undefined && authAdmitsManagement(auth) && !authExpired,
+  });
   const recheckAuth = () => {
     setAuthExpired(false);
-    void authQuery.refetch();
-    void queryClient.invalidateQueries();
+    void authQuery.refetch().then(() => queryClient.invalidateQueries());
   };
 
   // Unknown view / extra segments parse to a dashboard fallback:
@@ -120,6 +143,7 @@ export function App() {
   const activeArea = AREAS.find((area) => area.name === route.view);
   // Every registry View takes no props.
   const ActiveView = activeArea?.View as unknown as ComponentType | undefined;
+  const hardware = shellHardware(doctorQuery.data);
 
   // Do not mount authenticated views before the access posture is
   // known (or while the gate is required): that is what produced a
@@ -155,12 +179,12 @@ export function App() {
                 strixd
               </p>
             </div>
-            <p className="label-mono mt-1.5">Heretek-AI · Strix Halo</p>
+            <p className="label-mono mt-1.5">Heretek-AI · Operator Console</p>
           </div>
           <NavList label="Primary" currentView={route.view} className="mt-5 flex flex-col gap-1" />
           <div className="mt-auto border-t border-line pt-4">
-            <p className="font-mono text-[10px] tracking-[0.1em] text-mute uppercase whitespace-nowrap">
-              gfx1151 · RDNA 3.5 · XDNA 2
+            <p className="font-mono text-[10px] leading-snug tracking-[0.1em] text-mute uppercase">
+              {hardware.footerLabel}
             </p>
           </div>
         </aside>
@@ -175,7 +199,20 @@ export function App() {
                 <span>strixd</span>
               </p>
               <p className="label-mono hidden md:block">
-                AMD Strix Halo <span className="text-fg-2">gfx1151</span> · Inference Control Plane
+                {hardware.card !== null ? (
+                  <>
+                    AMD {hardware.card}
+                    {hardware.gfx !== null && hardware.gfx !== hardware.card ? (
+                      <>
+                        {" "}
+                        <span className="text-fg-2">{hardware.gfx}</span>
+                      </>
+                    ) : null}
+                  </>
+                ) : (
+                  "Hardware unknown"
+                )}{" "}
+                · Inference Control Plane
               </p>
               <div className="flex items-center gap-2">
                 <p className="flex items-center gap-2 rounded-sm border border-line bg-surface px-2.5 py-1 font-mono text-xs text-fg-2">

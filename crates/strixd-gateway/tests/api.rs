@@ -1762,6 +1762,85 @@ async fn spa_fallback_matrix() {
 }
 
 #[tokio::test]
+async fn spa_fallback_serves_embedded_fonts_with_woff2_mime_never_index() {
+    // #250: the Blood & Steel @font-face URLs live under `/fonts/`.
+    // When the embedded dist contains them they must be served as
+    // `font/woff2` with their exact bytes; missing font/favicon
+    // paths are a JSON 404, never the SPA index.
+    let state = loopback_state(
+        vec![test_route("test-model")],
+        Arc::new(UnavailableBackend),
+        Vec::new(),
+    );
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist/fonts");
+    for file_name in [
+        "cinzel-46932d16.woff2",
+        "ibm-plex-sans-868a235a.woff2",
+        "jetbrains-mono-0a7197f9.woff2",
+    ] {
+        let expected = std::fs::read(fonts_dir.join(file_name)).ok();
+        let response = client
+            .get(format!("{base}/fonts/{file_name}"))
+            .send()
+            .await
+            .expect("font request");
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = response.bytes().await.expect("font bytes");
+        if let Some(expected) = expected {
+            assert_eq!(status, 200, "font {file_name}");
+            assert_eq!(content_type, "font/woff2", "font {file_name}");
+            assert_eq!(bytes.as_ref(), expected.as_slice(), "font {file_name}");
+        } else {
+            // CI's rust job embeds only `web/dist/.gitkeep`: the
+            // contract is still a JSON 404, never index.html/503.
+            assert_eq!(status, 404, "missing font {file_name}");
+            assert!(
+                content_type.contains("application/json"),
+                "missing font {file_name} content-type: {content_type}"
+            );
+            let body: Value = serde_json::from_slice(&bytes).expect("font error json");
+            assert_eq!(body["error"]["code"], "not_found", "{file_name}: {body}");
+        }
+    }
+
+    for path in ["/fonts/missing.woff2", "/favicon.ico"] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .expect("asset probe");
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = response.bytes().await.expect("probe bytes");
+        assert!(
+            !content_type.contains("text/html"),
+            "{path} must not fall back to index.html (status {status}, content-type {content_type})"
+        );
+        if status == 404 {
+            let body: Value = serde_json::from_slice(&bytes).expect("404 json");
+            assert_eq!(body["error"]["code"], "not_found", "{path}: {body}");
+        } else {
+            assert_eq!(status, 200, "{path}");
+            assert!(!bytes.is_empty(), "{path}");
+        }
+    }
+    handle.abort();
+}
+
+#[tokio::test]
 async fn api_auth_non_loopback_requires_bearer_loopback_open() {
     let keys = api_keys_from_plaintext(&["secret".to_string()]);
     let state = GatewayState::new(

@@ -6,9 +6,12 @@ routers (`crates/strixd-gateway/src/api.rs` management router +
 `crates/strixd-gateway/src/lib.rs` inference routes): every
 router path must appear exactly once below, and every row's
 client function must exist in `web/src/api.ts`. Response key
-shapes live in `web/src/api/shapes.json` (keys-only, generated
-from the TS interfaces that mirror the Rust serde structs;
-not codegen — the TS interfaces remain hand-owned).
+shapes live in `web/src/api/shapes.json` (keys-only, mirroring
+the TS interfaces and the Rust serde structs; not codegen — the
+TS interfaces remain hand-owned). Representative live-shaped
+bodies live in `web/src/api/real-bodies.json`; the suite diffs
+every nested path of those fixtures against `shapes.json`, so
+nested leaf drift (not only top-level key drift) fails the test.
 
 ## Envelopes
 

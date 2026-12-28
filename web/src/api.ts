@@ -16,7 +16,8 @@
 // - Downloads rows: `download_json` in crates/strixd-gateway/src/api.rs.
 // - Error envelope `{error:{message,type,code}}`: `api_error` in api.rs.
 
-import { notifyUnauthorized } from "./lib/authEvents";
+import { notifyUnauthorizedIfCurrent, tokenChangeRevision } from "./lib/authEvents";
+import type { GateEvidenceFields } from "./lib/benchmark";
 import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
 import { isRecord, SseDeltaParser } from "./lib/sse";
 import { storedToken } from "./lib/token";
@@ -91,6 +92,8 @@ export interface RecipeFit {
   allocatable_bytes: number;
   memory_source?: "measured" | "vendor" | "estimated";
   measured_on?: string | null;
+  context_assumption?: number | null;
+  kv_mib_per_1k_tokens?: number | null;
   context_advisory: { reason: string; over_envelope: boolean } | null;
   /// MB-08: demand-mapped KV bytes derived from context_assumption (null without).
   demand_bytes?: number | null;
@@ -327,15 +330,20 @@ export interface UsageBucket {
 // the document the resolver currently serves (the operator
 // edit when one applies); `default` is the shipped catalog
 // document (`null` only for a persisted orphan row).
+type SpeculationMode = "off" | "auto" | "dspark" | "dflash2" | "mtp";
+type KvCacheQuant = "f16" | "q8" | "k8v4" | "k4v8" | "q4";
+
 export interface TuneDocument {
   schema: string;
   id: string;
   name: string;
   engine?: string | null;
   context_length: number;
-  launch: { extra_args: string[]; sentinel: boolean };
+  launch: { extra_args: string[]; sentinel: boolean; runner_configuration?: string };
   vision: boolean;
   speculation: boolean;
+  speculation_mode?: SpeculationMode;
+  kv_cache_quant?: KvCacheQuant;
   enable_thinking: boolean;
 }
 
@@ -369,8 +377,16 @@ interface RecipeMemory {
   estimated_ram_gib: number;
   min_host_ram_gib: number;
   context_assumption?: number;
+  kv_mib_per_1k_tokens?: number;
   source?: "measured" | "vendor" | "estimated";
   measured_on?: string;
+}
+
+interface RecipeComponent {
+  tier?: string;
+  source: string;
+  revision?: string;
+  sha256?: string;
 }
 
 type RecipeTask = "llm" | "embedding" | "rerank" | "tts" | "asr" | "image" | "decision";
@@ -386,12 +402,16 @@ export interface Recipe {
   sha256?: string;
   memory: RecipeMemory;
   artifacts: RecipeArtifact[];
+  overlays?: RecipeComponent[];
+  drafter?: RecipeComponent;
+  vision?: RecipeComponent;
 }
 
 interface Route {
   alias: string;
   assignment_name: string;
   recipe_id?: string;
+  recipe_ids?: string[];
   legacy_recipe_ids_json?: string;
 }
 
@@ -412,12 +432,38 @@ interface RunnerChannels {
   verified: RunnerRelease | null;
 }
 
+interface RunnerPromptCacheCapabilities {
+  modes: string[];
+  identity_scoped: boolean;
+  capabilities: {
+    continuation: boolean;
+    persistent_encoding: boolean;
+    shared_restore: boolean;
+  };
+  components?: {
+    id: number;
+    layout_version: number;
+    kind: "append_rows" | "private_state";
+    row_bytes: number;
+    rows_per_chunk: number;
+    state_bytes: number;
+  }[];
+}
+
+interface RunnerSupports {
+  draft_kinds: string[];
+  min_build?: number;
+  accel?: string;
+  prompt_cache?: RunnerPromptCacheCapabilities;
+}
+
 export interface RunnerEntry {
   id: string;
   engine: string;
   upstream_repo: string;
   configuration: string;
   recipe_dir: string;
+  supports?: RunnerSupports;
   channels: RunnerChannels;
 }
 
@@ -451,6 +497,8 @@ export interface DownloadRecord {
 // in `crates/strixd-gateway/src/api.rs` (`benchmark_json`); nullable
 // store columns are `null` on the wire.
 
+type BenchmarkOutcome = "ok" | "failed" | "oom" | "hang" | "skipped-contended" | "unknown";
+
 export interface BenchmarkRecord {
   id: string;
   recipe_id: string | null;
@@ -464,6 +512,16 @@ export interface BenchmarkRecord {
   created_at: number;
   notes: string | null;
   report_json: string | null;
+  outcome: BenchmarkOutcome;
+  heuristic: boolean;
+  workload_json: string | null;
+  host_json: string | null;
+  engine_digest: string | null;
+  engine_build: string | null;
+  lane: string | null;
+  device: string | null;
+  argv_hash: string | null;
+  cell_key: string | null;
 }
 
 /// Store-backed API key row (`key_json` in api.rs, list shape:
@@ -480,7 +538,7 @@ export interface ApiKeyRecord {
 /// Canonical `strixd.verified-gate.v1` document returned by
 /// `POST /api/v1/benchmarks/gate-report` (mirrors the sibling
 /// `strixd-runners` validator contract).
-export interface GateReport {
+export interface GateReport extends GateEvidenceFields {
   schema: string;
   runner_id: string;
   result: "pass" | "fail";
@@ -505,7 +563,7 @@ interface CreateBenchmarkInput {
   report_json?: unknown;
 }
 
-interface GateReportRequest {
+interface GateReportRequest extends GateEvidenceFields {
   runner_id: string;
   version: string;
   sha256: string;
@@ -608,15 +666,26 @@ function assertTrustedOrigin(url: URL): void {
   }
 }
 
-async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit): Promise<T> {
+interface RequestAuthOptions {
+  token?: string;
+  notifyUnauthorized?: boolean;
+}
+
+async function request<T>(
+  kind: ApiKind,
+  segments: string[],
+  init?: RequestInit,
+  auth?: RequestAuthOptions,
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-  const token = storedToken();
+  const token = auth?.token ?? storedToken();
   if (token !== null && token.trim().length > 0) {
     headers.Authorization = `Bearer ${token.trim()}`;
   }
+  const credentialRevision = tokenChangeRevision();
   const options: RequestInit = { ...init, headers };
   // Per-kind literal dispatch against the allowlisted origin:
   // every branch builds `new URL(<literal>[+encoded segment],
@@ -778,8 +847,8 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
     throw networkApiError(error);
   });
   if (!response.ok) {
-    if (response.status === 401) {
-      notifyUnauthorized();
+    if (response.status === 401 && auth?.notifyUnauthorized !== false) {
+      notifyUnauthorizedIfCurrent(credentialRevision);
     }
     let body: unknown = null;
     try {
@@ -794,6 +863,13 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
 
 export function getAuthStatus(): Promise<AuthStatus> {
   return request<AuthStatus>("authStatus", []);
+}
+
+/// Verifies a candidate credential without storing it as the active
+/// token. The auth-status endpoint is public; a 401 on this request
+/// must not expire an already-admitted session.
+export function getAuthStatusWithToken(token: string, signal?: AbortSignal): Promise<AuthStatus> {
+  return request<AuthStatus>("authStatus", [], { signal }, { token, notifyUnauthorized: false });
 }
 
 export function getDoctor(): Promise<DoctorReport> {
@@ -1028,11 +1104,16 @@ export async function streamTelemetry(
   onSnapshot: (snapshot: TelemetrySnapshot) => void,
 ): Promise<void> {
   assertSameOriginPath("/api/v1/telemetry/stream");
+  const headers = completionOrAuthHeaders();
+  const credentialRevision = tokenChangeRevision();
   const response = await fetch("/api/v1/telemetry/stream", {
-    headers: completionOrAuthHeaders(),
+    headers,
     signal,
   });
   if (!response.ok) {
+    if (response.status === 401) {
+      notifyUnauthorizedIfCurrent(credentialRevision);
+    }
     throw new Error(`Telemetry request failed (${response.status})`);
   }
   if (response.body === null) {
@@ -1131,20 +1212,30 @@ function completionHeaders(): Record<string, string> {
   return headers;
 }
 
+interface CredentialedResponse {
+  response: Response;
+  revision: number;
+}
+
 function postChatCompletion(
   body: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<Response> {
+): Promise<CredentialedResponse> {
   assertSameOriginPath("/v1/chat/completions");
+  const headers = completionHeaders();
+  const revision = tokenChangeRevision();
   return fetch("/v1/chat/completions", {
     method: "POST",
-    headers: completionHeaders(),
+    headers,
     body: JSON.stringify(body),
     signal,
-  });
+  }).then((response) => ({ response, revision }));
 }
 
-async function responseError(response: Response): Promise<ApiError> {
+async function responseError(response: Response, revision: number): Promise<ApiError> {
+  if (response.status === 401) {
+    notifyUnauthorizedIfCurrent(revision);
+  }
   let body: unknown = null;
   try {
     body = await response.json();
@@ -1207,10 +1298,10 @@ async function readStreamedCompletion(
     // request so an Engine that cannot stream still answers.
     options.onFallback?.();
     const fallback = await postChatCompletion({ ...payload, stream: false }, signal);
-    if (!fallback.ok) {
-      throw await responseError(fallback);
+    if (!fallback.response.ok) {
+      throw await responseError(fallback.response, fallback.revision);
     }
-    return readJsonCompletion(fallback, onDelta);
+    return readJsonCompletion(fallback.response, onDelta);
   }
   append(parser.push(decoder.decode()));
   append(parser.flush());
@@ -1239,9 +1330,9 @@ export async function streamChatCompletion(
   options: StreamChatOptions,
 ): Promise<string> {
   const { signal, onDelta } = options;
-  const response = await postChatCompletion({ ...payload, stream: true }, signal);
+  const { response, revision } = await postChatCompletion({ ...payload, stream: true }, signal);
   if (!response.ok) {
-    throw await responseError(response);
+    throw await responseError(response, revision);
   }
   const contentType = response.headers.get("content-type") ?? "";
   if (response.body === null || contentType.includes("application/json")) {
@@ -1269,21 +1360,23 @@ function inferenceHeaders(includeJsonContentType: boolean): Record<string, strin
   return headers;
 }
 
-async function inferenceRequest(path: string, init: RequestInit): Promise<Response> {
+async function inferenceRequest(path: string, init: RequestInit): Promise<CredentialedResponse> {
   assertSameOriginPath(path);
+  const revision = tokenChangeRevision();
   try {
-    return await fetch(path, init);
+    return { response: await fetch(path, init), revision };
   } catch (error: unknown) {
     throw networkApiError(error);
   }
 }
 
-async function ensureInferenceOk(response: Response): Promise<void> {
+async function ensureInferenceOk(result: CredentialedResponse): Promise<void> {
+  const { response, revision } = result;
   if (response.ok) {
     return;
   }
   if (response.status === 401) {
-    notifyUnauthorized();
+    notifyUnauthorizedIfCurrent(revision);
   }
   let body: unknown = null;
   try {
@@ -1303,23 +1396,23 @@ async function readInferenceJson(response: Response): Promise<unknown> {
 }
 
 async function postInferenceJson(path: string, payload: unknown): Promise<unknown> {
-  const response = await inferenceRequest(path, {
+  const result = await inferenceRequest(path, {
     method: "POST",
     headers: inferenceHeaders(true),
     body: JSON.stringify(payload),
   });
-  await ensureInferenceOk(response);
-  return readInferenceJson(response);
+  await ensureInferenceOk(result);
+  return readInferenceJson(result.response);
 }
 
 async function postInferenceForm(path: string, form: FormData): Promise<unknown> {
-  const response = await inferenceRequest(path, {
+  const result = await inferenceRequest(path, {
     method: "POST",
     headers: inferenceHeaders(false),
     body: form,
   });
-  await ensureInferenceOk(response);
-  return readInferenceJson(response);
+  await ensureInferenceOk(result);
+  return readInferenceJson(result.response);
 }
 
 interface ChatCompletionPlaygroundInput {
@@ -1478,7 +1571,7 @@ export interface SpeechPlaygroundResult {
 export async function synthesizeSpeech(
   input: SpeechPlaygroundInput,
 ): Promise<SpeechPlaygroundResult> {
-  const response = await inferenceRequest("/v1/audio/speech", {
+  const result = await inferenceRequest("/v1/audio/speech", {
     method: "POST",
     headers: inferenceHeaders(true),
     body: JSON.stringify({
@@ -1488,11 +1581,11 @@ export async function synthesizeSpeech(
       response_format: input.responseFormat,
     }),
   });
-  await ensureInferenceOk(response);
-  const blob = await response.blob();
+  await ensureInferenceOk(result);
+  const blob = await result.response.blob();
   return {
     blob,
-    contentType: response.headers.get("content-type") ?? blob.type,
+    contentType: result.response.headers.get("content-type") ?? blob.type,
     bytes: blob.size,
   };
 }

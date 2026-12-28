@@ -1,9 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
 import { authHeaderWord, doctorHeaderWord } from "../App";
 import type { DoctorReport, Slot, SlotTombstone } from "../api";
+import { saveToken } from "../lib/token";
+import { doctorCheck, doctorReport, emptyUsageRollup, jsonResponse } from "../test/fixtures";
+import { isolateTestStorageAndFetch, withClient } from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
-import { DeadSlotsPanel, DoctorBanner, MemoryBudgetPanel, SlotCard } from "./DashboardView";
+import {
+  DashboardView,
+  DeadSlotsPanel,
+  DoctorBanner,
+  MemoryBudgetPanel,
+  SlotCard,
+} from "./DashboardView";
 
 function check(name: string, status: "pass" | "warn" | "fail") {
   return {
@@ -72,13 +81,6 @@ const SLOT: Slot = {
   estimated_ram_bytes: 1_000_000,
   last_used_at_unix_ms: 0,
 };
-
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
 
 describe("SlotCard pin mutation", () => {
   const originalFetch = globalThis.fetch;
@@ -362,6 +364,79 @@ describe("DeadSlotsPanel (S-77)", () => {
     try {
       await settle();
       expect(view.container.textContent).toBe("");
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
+describe("Dashboard telemetry re-auth (#254)", () => {
+  isolateTestStorageAndFetch();
+
+  test("a token change restarts the telemetry stream with the new bearer", async () => {
+    saveToken("inference-key");
+    const telemetryAuthHeaders: string[] = [];
+    const fixtures: Record<string, unknown> = {
+      "/api/v1/doctor": doctorReport("card0", [
+        doctorCheck("AMD card", "amd_gpu_card", "found AMD card card0 (vendor 0x1002, gfx1151)"),
+      ]),
+      "/api/v1/memory": {
+        configured_max_bytes: 1000,
+        configured_reserve_bytes: 100,
+        configured_allocatable_bytes: 900,
+        live_pool_bytes: 1000,
+        effective_allocatable_bytes: 900,
+        estimated_used_bytes: 0,
+        live_used_bytes: 0,
+        live_total_bytes: 1000,
+        host_ram_gib: 96,
+        headroom_bytes: 0,
+      },
+      "/api/v1/slots": { slots: [], tombstones: [] },
+      "/api/v1/usage": emptyUsageRollup,
+    };
+    const telemetryFrame = {
+      gpu_busy_percent: 12,
+      vram_used_bytes: 1024,
+      gtt_used_bytes: 512,
+      edge_temp_millicelsius: 55_000,
+      vram_total_bytes: 2048,
+      gtt_total_bytes: 2048,
+      junction_temp_millicelsius: 65_000,
+      sclk_mhz: 2900,
+    };
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/v1/telemetry/stream")) {
+        telemetryAuthHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
+        if (telemetryAuthHeaders.length === 1) {
+          return jsonResponse(
+            { error: { message: "forbidden", type: "auth", code: "forbidden" } },
+            403,
+          );
+        }
+        return new Response(`data: ${JSON.stringify(telemetryFrame)}\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      const fixtureKey = Object.keys(fixtures).find((path) => url.includes(path));
+      return jsonResponse(fixtureKey === undefined ? [] : fixtures[fixtureKey]);
+    }) as unknown as typeof fetch;
+
+    const view = mount(withClient(<DashboardView />));
+    try {
+      await settle();
+      expect(view.container.textContent).toContain(
+        "Telemetry unavailable: Telemetry request failed (403)",
+      );
+      act(() => {
+        saveToken("ui-token");
+      });
+      await settle();
+      expect(telemetryAuthHeaders).toEqual(["Bearer inference-key", "Bearer ui-token"]);
+      expect(view.container.textContent).toContain("12%");
+      expect(view.container.textContent).not.toContain("Telemetry unavailable");
     } finally {
       view.unmount();
     }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { UsageRollup } from "../api";
+import { emptyUsageRollup } from "../test/fixtures";
+import { withClient } from "../test/helpers";
 import { mount, settle } from "../test/mount";
 import { UsagePanel } from "./UsagePanel";
 
@@ -57,13 +58,6 @@ function stubUsageFetch(body: UsageRollup) {
   return urls;
 }
 
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
-
 describe("UsagePanel", () => {
   const originalFetch = globalThis.fetch;
   afterEach(() => {
@@ -93,22 +87,7 @@ describe("UsagePanel", () => {
   });
 
   test("empty ledger renders the honest empty state, no chart", async () => {
-    stubUsageFetch(
-      rollupBody({
-        sample_count: 0,
-        ok_count: 0,
-        error_count: 0,
-        cancelled_count: 0,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0,
-        upstream_count: 0,
-        unknown_count: 0,
-        avg_ttft_ms: null,
-        avg_duration_ms: null,
-        buckets: [],
-      }),
-    );
+    stubUsageFetch(emptyUsageRollup);
     const view = mount(withClient(<UsagePanel />));
     try {
       await settle();

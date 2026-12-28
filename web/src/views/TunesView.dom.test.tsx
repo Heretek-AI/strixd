@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TuneSnapshot } from "../api";
+import { fieldByLabel as inputByLabel, withClient } from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
 import { TunesView } from "./TunesView";
 
@@ -42,13 +42,6 @@ function stubFetch(handler: (url: string, method: string) => unknown) {
   return calls;
 }
 
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
-
 function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
   const found = [...container.querySelectorAll("button")].find((b) =>
     b.textContent?.includes(text),
@@ -57,20 +50,6 @@ function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
     throw new Error(`button not found: ${text}`);
   }
   return found;
-}
-
-function inputByLabel(container: HTMLElement, label: string): HTMLInputElement {
-  const labels = [...container.querySelectorAll("label")];
-  const wrap = labels.find((l) => l.textContent?.includes(label));
-  const input = wrap?.querySelector("input, textarea, select") as
-    | HTMLInputElement
-    | HTMLTextAreaElement
-    | HTMLSelectElement
-    | undefined;
-  if (input === undefined) {
-    throw new Error(`input not found for label: ${label}`);
-  }
-  return input as HTMLInputElement;
 }
 
 describe("TunesView", () => {

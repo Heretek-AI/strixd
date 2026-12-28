@@ -1,23 +1,11 @@
 import type { Slot } from "../../../src/api";
-import { installMockApi, type MockApiHandle, type MockApiOverrides } from "../fixtures/mockApi";
-import { expect, test } from "../fixtures/test";
-
-/// Per-spec mock overrides through the fixture override path
-/// (fixtures/test.ts): the auto-guard asserts THIS handle's
-/// unmocked list, unlike a second installMockApi call in a test.
-function mockTest(overrides: MockApiOverrides) {
-  return test.extend<{ mockApi: MockApiHandle }>({
-    mockApi: async ({ page }, use) => {
-      const handle = await installMockApi(page, overrides);
-      await use(handle);
-    },
-  });
-}
+import { expect } from "../fixtures/test";
+import { mockTest } from "../helpers/mockTest";
 
 const LIVE_SLOT: Slot = {
   id: "slot-live-1",
   recipe_id: "recipe-smoke",
-  engine: "llama.cpp",
+  engine: "llama-cpp",
   state: "running",
   pinned: false,
   estimated_ram_bytes: 8 * 1024 ** 3,
@@ -37,7 +25,7 @@ const LIVE_SLOT: Slot = {
 const FAILED_SLOT: Slot = {
   id: "slot-failed-1",
   recipe_id: "recipe-smoke",
-  engine: "llama.cpp",
+  engine: "llama-cpp",
   state: "failed",
   pinned: true,
   estimated_ram_bytes: 4 * 1024 ** 3,

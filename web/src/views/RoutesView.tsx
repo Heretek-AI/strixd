@@ -54,7 +54,7 @@ function RouteConnectCard({
   onCopy: (text: string, key: string) => void;
 }) {
   return (
-    <article className="rounded-lg border border-line bg-surface p-4">
+    <article className="min-w-0 rounded-lg border border-line bg-surface p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h4 className="font-medium text-fg">{route.alias}</h4>
         <span className="text-xs text-faint">
@@ -79,7 +79,7 @@ function RouteConnectCard({
         {route.snippets.map((snippet) => {
           const key = `${route.alias}:${snippet.id}`;
           return (
-            <div key={snippet.id} className="rounded-md border border-line bg-bg p-3">
+            <div key={snippet.id} className="min-w-0 rounded-md border border-line bg-bg p-3">
               <div className="flex items-center justify-between gap-2">
                 <h5 className="text-sm font-medium text-fg-2">{snippet.label}</h5>
                 <button
@@ -90,7 +90,9 @@ function RouteConnectCard({
                   {copiedKey === key ? "Copied" : "Copy"}
                 </button>
               </div>
-              <pre className="mt-2 overflow-x-auto font-mono text-xs text-fg-3">{snippet.text}</pre>
+              <pre className="mt-2 max-w-full min-w-0 overflow-x-auto font-mono text-xs text-fg-3">
+                {snippet.text}
+              </pre>
             </div>
           );
         })}
@@ -405,7 +407,7 @@ export function RoutesView() {
       <ApiKeysPanel />
       <SettingsStatusPanel />
 
-      <section className="mt-8" aria-label="Connect snippets">
+      <section className="mt-8 min-w-0" aria-label="Connect snippets">
         <h3 className="font-medium">Connect snippets</h3>
         <p className="mt-1 text-sm text-mute">
           Copyable OpenAI, Anthropic and curl examples generated per Route from the live catalog.
@@ -421,7 +423,7 @@ export function RoutesView() {
           </p>
         ) : null}
         {hasConnectRoutes ? (
-          <div className="mt-3 grid gap-4 lg:grid-cols-2">
+          <div className="mt-3 grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
             {connectRoutes.map((route) => (
               <RouteConnectCard
                 key={route.alias}
@@ -432,9 +434,12 @@ export function RoutesView() {
             ))}
           </div>
         ) : (
-          <div className="mt-3 grid gap-4 lg:grid-cols-2">
+          <div className="mt-3 grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
             {fallbackSnippets(origin).map((snippet) => (
-              <div key={snippet.id} className="rounded-lg border border-line bg-surface p-4">
+              <div
+                key={snippet.id}
+                className="min-w-0 rounded-lg border border-line bg-surface p-4"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <h4 className="font-medium">{snippet.label} snippet</h4>
                   <button
@@ -445,7 +450,7 @@ export function RoutesView() {
                     {copiedLabel === snippet.id ? "Copied" : "Copy"}
                   </button>
                 </div>
-                <pre className="mt-3 overflow-x-auto rounded-md bg-bg p-3 font-mono text-xs text-fg-3">
+                <pre className="mt-3 max-w-full min-w-0 overflow-x-auto rounded-md bg-bg p-3 font-mono text-xs text-fg-3">
                   {snippet.text}
                 </pre>
               </div>

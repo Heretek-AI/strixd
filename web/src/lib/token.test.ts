@@ -1,29 +1,9 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { installMemoryStorage } from "../test/fixtures";
 import { clearToken, hasStoredToken, isValidToken, saveToken, storedToken } from "./token";
 
-function memoryStorage(): Storage {
-  const values = new Map<string, string>();
-  return {
-    get length() {
-      return values.size;
-    },
-    clear: () => values.clear(),
-    getItem: (key) => values.get(key) ?? null,
-    key: (index) => [...values.keys()][index] ?? null,
-    removeItem: (key) => {
-      values.delete(key);
-    },
-    setItem: (key, value) => {
-      values.set(key, String(value));
-    },
-  };
-}
-
 beforeEach(() => {
-  const globalStore = globalThis as unknown as Record<string, unknown>;
-  globalStore.localStorage = memoryStorage();
-  globalStore.sessionStorage = memoryStorage();
-  clearToken();
+  installMemoryStorage();
 });
 
 describe("token storage (PB-01)", () => {
