@@ -55,7 +55,7 @@ fn assert_secret_absent_from_sqlite(root: &Path, secret: &str) {
         if path.exists() {
             assert!(
                 !contains_bytes(&path, secret.as_bytes()),
-                "raw secret {secret:?} leaked into {}",
+                "raw secret value leaked into {}",
                 path.display()
             );
         }

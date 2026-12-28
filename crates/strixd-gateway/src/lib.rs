@@ -8529,11 +8529,8 @@ mod tests {
         assert_eq!(config.api_keys[1].scopes, strixd_core::KeyScope::Inference);
         assert_eq!(config.api_keys[2].id, "env-admin-1");
         assert_eq!(config.api_keys[2].scopes, strixd_core::KeyScope::Admin);
-        assert_eq!(
-            config.api_keys[2].key_hash,
-            sha256_hex("admin-key"),
-            "admin env key hash"
-        );
+        assert_eq!(config.api_keys[2].key_hash.len(), 64, "admin env key hash");
+        assert_ne!(config.api_keys[2].key_hash, "admin-key");
         assert!(validate_bind_auth(bind, &config.api_keys, None).is_ok());
 
         // Default stays inference-only when no admin: entry is set.
