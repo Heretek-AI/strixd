@@ -979,24 +979,226 @@ fn print_doctor_human(report: &DoctorReport) {
     print!("{}", format_doctor_human(report));
 }
 
-fn print_setup_plan(plan: &SetupPlan) {
+/// Shell-quotes one argv element for display (same POSIX single-quote
+/// rule as the doctor fix-step renderer): bare only for shell-safe
+/// characters, single-quoted with embedded quotes escaped otherwise.
+fn shell_quote_arg(arg: &str) -> String {
+    let bare = !arg.is_empty()
+        && arg.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'=' | b'+' | b'%' | b'@'
+                )
+        });
+    if bare {
+        arg.to_owned()
+    } else if arg.is_empty() {
+        "''".to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn render_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| shell_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_setup_plan(plan: &SetupPlan) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     for (index, command) in plan.commands.iter().enumerate() {
-        println!("{}. {}", index + 1, command.description);
-        println!("   $ {}", command.argv.join(" "));
+        let _ = writeln!(out, "{}. {}", index + 1, command.description);
+        let _ = writeln!(out, "   $ {}", render_argv(&command.argv));
         if let Some(stdin) = &command.stdin {
             for line in stdin.lines() {
-                println!("   | {line}");
+                let _ = writeln!(out, "   | {line}");
             }
+        }
+    }
+    out
+}
+
+fn print_setup_plan(plan: &SetupPlan) {
+    print!("{}", format_setup_plan(plan));
+}
+
+/// Absolute trusted setup binaries resolved without consulting `PATH`
+/// (issue #269). Tests inject alternate absolute paths through the
+/// same allowlist mapping.
+#[derive(Debug, Clone)]
+struct SetupPrograms {
+    tee: PathBuf,
+    modprobe: PathBuf,
+    usermod: PathBuf,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+impl SetupPrograms {
+    fn resolve_candidates(name: &str, candidates: &[&str]) -> Result<PathBuf> {
+        for candidate in candidates {
+            let path = Path::new(candidate);
+            if path.is_absolute() && is_executable_file(path) {
+                return Ok(path.to_path_buf());
+            }
+        }
+        bail!(
+            "required setup binary {name} not found at trusted absolute paths ({})",
+            candidates.join(", ")
+        );
+    }
+
+    fn system() -> Result<Self> {
+        Ok(Self {
+            tee: Self::resolve_candidates("tee", &[strixd_sysfs::SETUP_TEE_PROGRAM, "/bin/tee"])?,
+            modprobe: Self::resolve_candidates(
+                "modprobe",
+                &[
+                    strixd_sysfs::SETUP_MODPROBE_PROGRAM,
+                    "/sbin/modprobe",
+                    "/usr/bin/modprobe",
+                    "/bin/modprobe",
+                ],
+            )?,
+            usermod: Self::resolve_candidates(
+                "usermod",
+                &[
+                    strixd_sysfs::SETUP_USERMOD_PROGRAM,
+                    "/sbin/usermod",
+                    "/usr/bin/usermod",
+                    "/bin/usermod",
+                ],
+            )?,
+        })
+    }
+
+    fn for_program(&self, program: &str) -> Result<&Path> {
+        match program {
+            "tee" | "/usr/bin/tee" | "/bin/tee" => Ok(&self.tee),
+            "modprobe" | "/usr/sbin/modprobe" | "/sbin/modprobe" | "/usr/bin/modprobe"
+            | "/bin/modprobe" => Ok(&self.modprobe),
+            "usermod" | "/usr/sbin/usermod" | "/sbin/usermod" | "/usr/bin/usermod"
+            | "/bin/usermod" => Ok(&self.usermod),
+            other => bail!("untrusted setup program (not an absolute trusted binary): {other}"),
         }
     }
 }
 
-async fn run_setup_command(command: &SetupCommand) -> Result<()> {
+fn valid_setup_login(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    name.len() <= 32
+        && (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn passwd_uid_for_name(passwd: &str, name: &str) -> Option<u32> {
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let entry_name = fields.next()?;
+        if entry_name != name {
+            continue;
+        }
+        let _password = fields.next()?;
+        return fields.next()?.parse::<u32>().ok();
+    }
+    None
+}
+
+fn passwd_name_for_uid(passwd: &str, uid: u32) -> Option<String> {
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        let Some(entry_uid) = fields.next().and_then(|raw| raw.parse::<u32>().ok()) else {
+            continue;
+        };
+        if entry_uid == uid && valid_setup_login(name) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves the setup target account without trusting `$USER`: only
+/// the real effective uid and (when root) a validated `SUDO_USER`
+/// passwd entry are used. `--apply` requires effective uid 0 and a
+/// non-root target account; dry-run returns `None` for the `<user>`
+/// placeholder when no safe account is resolvable.
+fn resolve_setup_username(
+    apply: bool,
+    effective_uid: Option<u32>,
+    sudo_user: Option<&str>,
+    passwd: &str,
+) -> Result<Option<String>> {
+    if apply && effective_uid != Some(0) {
+        match effective_uid {
+            Some(uid) => {
+                bail!("setup --apply requires root (effective uid {uid}); nothing was changed")
+            }
+            None => bail!(
+                "setup --apply requires root (could not determine effective uid); nothing was changed"
+            ),
+        }
+    }
+    match effective_uid {
+        Some(0) => {
+            if let Some(raw) = sudo_user.map(str::trim).filter(|value| !value.is_empty()) {
+                if !valid_setup_login(raw) {
+                    bail!("invalid SUDO_USER username; refusing to choose a setup target account");
+                }
+                let Some(uid) = passwd_uid_for_name(passwd, raw) else {
+                    bail!("SUDO_USER account {raw} not found in /etc/passwd");
+                };
+                if uid == 0 || raw == "root" {
+                    bail!(
+                        "refusing to target root account for setup; run via sudo as the operator account"
+                    );
+                }
+                return Ok(Some(raw.to_string()));
+            }
+            if apply {
+                bail!(
+                    "setup --apply cannot determine a non-root target account (SUDO_USER is unset); run via sudo as the operator account"
+                );
+            }
+            Ok(None)
+        }
+        Some(uid) => Ok(passwd_name_for_uid(passwd, uid).filter(|name| name != "root")),
+        None => Ok(None),
+    }
+}
+
+async fn run_setup_command_with(command: &SetupCommand, programs: &SetupPrograms) -> Result<()> {
     let Some((program, args)) = command.argv.split_first() else {
         bail!("setup command has empty argv");
     };
-    println!("Running: {}", command.argv.join(" "));
-    let mut process = TokioCommand::new(program)
+    let executable = programs.for_program(program)?;
+    let rendered = render_argv(&command.argv);
+    println!("Running: {rendered}");
+    let mut process = TokioCommand::new(executable)
         .args(args)
         .stdin(if command.stdin.is_some() {
             Stdio::piped()
@@ -1009,27 +1211,26 @@ async fn run_setup_command(command: &SetupCommand) -> Result<()> {
     }
     let status = process.wait().await?;
     if status.success() {
-        println!("ok: {}", command.argv.join(" "));
+        println!("ok: {rendered}");
         Ok(())
     } else {
-        bail!("command failed with {status}: {}", command.argv.join(" "));
+        bail!("command failed with {status}: {rendered}")
     }
 }
 
-async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
-    let mut first_failure: Option<anyhow::Error> = None;
+async fn execute_setup_plan_with(plan: &SetupPlan, programs: &SetupPrograms) -> Result<()> {
     for command in &plan.commands {
-        if let Err(error) = run_setup_command(command).await {
-            eprintln!("failed: {}: {error}", command.argv.join(" "));
-            if first_failure.is_none() {
-                first_failure = Some(error);
-            }
+        if let Err(error) = run_setup_command_with(command, programs).await {
+            eprintln!("failed: {}: {error}", render_argv(&command.argv));
+            return Err(error);
         }
     }
-    match first_failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    Ok(())
+}
+
+async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
+    let programs = SetupPrograms::system()?;
+    execute_setup_plan_with(plan, &programs).await
 }
 
 /// Derives the scheduler maps from a loaded catalog: recipes by
@@ -2144,14 +2345,19 @@ fn run_verify_channel_command(
 }
 
 /// `setup` command body: print the plan, optionally execute it.
-/// The target account is resolved BEFORE any host change: the
-/// dry-run keeps the `<user>` placeholder, but `--apply` never
-/// runs tee/modprobe ahead of a doomed usermod.
+/// The target account is resolved from the real effective uid and a
+/// validated `SUDO_USER` passwd entry BEFORE any host change (never
+/// `$USER`); the dry-run keeps the `<user>` placeholder when no safe
+/// account is resolvable, and `--apply` never runs tee/modprobe ahead
+/// of a doomed usermod.
 async fn run_setup(apply: bool) -> Result<()> {
-    let user = std::env::var("USER").unwrap_or_default();
-    if apply && user.trim().is_empty() {
-        bail!("--apply requires a target account: set USER (dry-run shows the placeholder plan)");
-    }
+    let effective_uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| strixd_sysfs::parse_effective_uid(&status));
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let user = resolve_setup_username(apply, effective_uid, sudo_user.as_deref(), &passwd)?
+        .unwrap_or_default();
     let plan = strixd_sysfs::setup_plan(&user);
     print_setup_plan(&plan);
     if apply {
@@ -4954,6 +5160,232 @@ mod tests {
         assert_eq!(
             resolved.overlays[0].path,
             canonical.join(&subdir).join("overlay.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_setup_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let staged = dir.join(format!("{name}.tmp"));
+        std::fs::write(&staged, format!("#!/bin/sh\n{body}\n")).expect("write fake script");
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake script");
+        std::fs::rename(&staged, &path).expect("publish fake script");
+        path
+    }
+
+    #[test]
+    fn setup_target_user_uses_real_euid_and_validated_sudo_user() {
+        const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
+            operator:x:1000:1000:operator:/home/operator:/bin/bash\n\
+            nobody:x:65534:65534:nobody:/:/usr/sbin/nologin\n";
+        assert_eq!(
+            resolve_setup_username(false, Some(0), None, PASSWD).expect("dry-run placeholder"),
+            None
+        );
+        assert_eq!(
+            resolve_setup_username(false, Some(0), Some("operator"), PASSWD).expect("sudo dry-run"),
+            Some("operator".to_string())
+        );
+        assert_eq!(
+            resolve_setup_username(true, Some(0), Some("operator"), PASSWD).expect("apply target"),
+            Some("operator".to_string())
+        );
+        assert_eq!(
+            resolve_setup_username(false, Some(1000), Some("root"), PASSWD)
+                .expect("non-root ignores untrusted SUDO_USER"),
+            Some("operator".to_string())
+        );
+        assert_eq!(
+            resolve_setup_username(false, Some(4242), None, PASSWD).expect("unknown uid dry-run"),
+            None
+        );
+        // Hostile, malformed, missing, or root targets are refused.
+        for hostile in [
+            "ops user; rm -rf /",
+            "-o",
+            "a\nb",
+            "ghost",
+            "root",
+            "x:0:0",
+            "",
+        ] {
+            let result = resolve_setup_username(true, Some(0), Some(hostile), PASSWD);
+            assert!(result.is_err(), "hostile SUDO_USER {hostile:?} must fail");
+        }
+        assert!(resolve_setup_username(true, Some(0), None, PASSWD).is_err());
+        assert!(resolve_setup_username(true, Some(1000), Some("operator"), PASSWD).is_err());
+        assert!(resolve_setup_username(true, None, Some("operator"), PASSWD).is_err());
+        assert!(resolve_setup_username(true, None, None, PASSWD).is_err());
+    }
+
+    #[test]
+    fn setup_plan_display_shell_quotes_hostile_arguments() {
+        let plan = strixd_sysfs::setup_plan("ops user; rm -rf /");
+        let text = format_setup_plan(&plan);
+        assert!(
+            text.contains("$ /usr/sbin/usermod -aG render,video 'ops user; rm -rf /'"),
+            "hostile user must be quoted as one shell word: {text}"
+        );
+        assert!(
+            !text.contains("render,video ops user;"),
+            "unquoted hostile user leaked: {text}"
+        );
+        let quote = strixd_sysfs::setup_plan("a'b");
+        assert!(
+            format_setup_plan(&quote).contains("'a'\\''b'"),
+            "embedded single quote must be escaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_system_programs_ignore_fake_path_shims() {
+        if std::env::var_os("P2_SETUP_PATH_CHILD").is_none() {
+            let dir = unique_temp_dir("setup-path");
+            let fake_bin = dir.join("bin");
+            std::fs::create_dir_all(&fake_bin).expect("fake bin dir");
+            let log = dir.join("shim-executed.log");
+            for name in ["tee", "modprobe", "usermod"] {
+                let body = format!("printf '%s\\n' '{name}' >> '{}'\nexit 0", log.display());
+                write_fake_setup_script(&fake_bin, name, &body);
+            }
+            let exe = std::env::current_exe().expect("current test exe");
+            let status = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("tests::setup_system_programs_ignore_fake_path_shims")
+                .arg("--nocapture")
+                .env("P2_SETUP_PATH_CHILD", "1")
+                .env("P2_SETUP_FAKE_BIN", &fake_bin)
+                .env("PATH", &fake_bin)
+                .status()
+                .expect("spawn fake-path child");
+            assert!(status.success(), "fake-path child failed: {status}");
+            assert!(
+                !log.exists(),
+                "fake PATH shims must never be executed: {}",
+                log.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let fake_bin = PathBuf::from(std::env::var_os("P2_SETUP_FAKE_BIN").expect("fake bin env"));
+        let programs = SetupPrograms::system().expect("trusted setup binaries resolve");
+        for (program, expected_name) in [
+            (&programs.tee, "tee"),
+            (&programs.modprobe, "modprobe"),
+            (&programs.usermod, "usermod"),
+        ] {
+            assert!(
+                program.is_absolute() && is_executable_file(program),
+                "resolved trusted binary must be an absolute executable: {}",
+                program.display()
+            );
+            assert!(
+                !program.starts_with(&fake_bin),
+                "resolver must not use PATH shim {}",
+                program.display()
+            );
+            assert_eq!(
+                program.file_name().and_then(|name| name.to_str()),
+                Some(expected_name)
+            );
+        }
+        assert!(
+            programs.for_program("/tmp/evil/tee").is_err(),
+            "plan programs outside the trusted allowlist must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_setup_plan_stops_on_first_failure_with_injected_programs() {
+        let dir = unique_temp_dir("setup-stop");
+        let log = dir.join("log");
+        let tee = write_fake_setup_script(
+            &dir,
+            "fake-tee",
+            &format!(
+                "printf 'tee:%s\\n' \"$*\" >> '{}'\ncat >/dev/null",
+                log.display()
+            ),
+        );
+        let modprobe = write_fake_setup_script(
+            &dir,
+            "fake-modprobe",
+            &format!(
+                "printf 'modprobe:%s\\n' \"$*\" >> '{}'\nexit 7",
+                log.display()
+            ),
+        );
+        let usermod = write_fake_setup_script(
+            &dir,
+            "fake-usermod",
+            &format!("printf 'usermod:%s\\n' \"$*\" >> '{}'", log.display()),
+        );
+        let programs = SetupPrograms {
+            tee,
+            modprobe,
+            usermod,
+        };
+        let plan = strixd_sysfs::setup_plan("operator");
+        let error = execute_setup_plan_with(&plan, &programs)
+            .await
+            .expect_err("modprobe failure must stop the plan");
+        assert!(error.to_string().contains("exit status: 7"), "{error}");
+        let log_text = std::fs::read_to_string(&log).expect("read setup log");
+        assert!(
+            log_text.contains("tee:/etc/modprobe.d/strixd-ttm.conf"),
+            "{log_text}"
+        );
+        assert!(log_text.contains("modprobe:ttm"), "{log_text}");
+        assert!(
+            !log_text.contains("usermod"),
+            "plan must stop before usermod after modprobe failure: {log_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_setup_plan_passes_hostile_user_literally_without_shell() {
+        let dir = unique_temp_dir("setup-literal");
+        let log = dir.join("args.log");
+        let marker = dir.join("shell-injection-marker");
+        let script = |name: &str, consume_stdin: bool| {
+            let body = format!("printf 'ARG:%s\\n' \"$@\" >> '{}'", log.display());
+            let body = if consume_stdin {
+                format!("{body}\ncat >/dev/null")
+            } else {
+                body
+            };
+            write_fake_setup_script(&dir, name, &body)
+        };
+        let programs = SetupPrograms {
+            tee: script("fake-tee", true),
+            modprobe: script("fake-modprobe", false),
+            usermod: script("fake-usermod", false),
+        };
+        let hostile_user = format!("op; touch {}", marker.display());
+        let plan = strixd_sysfs::setup_plan(&hostile_user);
+        execute_setup_plan_with(&plan, &programs)
+            .await
+            .expect("literal argv execution succeeds");
+        let logged = std::fs::read_to_string(&log).expect("read args log");
+        assert!(
+            logged.contains(&format!("ARG:{hostile_user}")),
+            "hostile user must be passed as one literal argv: {logged}"
+        );
+        assert!(
+            !marker.exists(),
+            "no shell interpretation may occur for hostile user args"
+        );
+        let displayed = format_setup_plan(&plan);
+        assert!(
+            displayed.contains(&format!("'{hostile_user}'")),
+            "display must quote hostile user: {displayed}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

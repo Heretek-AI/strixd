@@ -20,6 +20,14 @@ pub const EXPECTED_TTM_PAGES_LIMIT: u64 = 29_637_704;
 /// Content written to `/etc/modprobe.d/strixd-ttm.conf` by the setup plan.
 pub const MODPROBE_TTM_CONTENT: &str = "options ttm pages_limit=29637704\n";
 
+/// Trusted absolute program paths used by [`setup_plan`] (issue
+/// #269): commands never resolve through the caller's `PATH`.
+pub const SETUP_TEE_PROGRAM: &str = "/usr/bin/tee";
+/// Trusted absolute `modprobe` path used by [`setup_plan`].
+pub const SETUP_MODPROBE_PROGRAM: &str = "/usr/sbin/modprobe";
+/// Trusted absolute `usermod` path used by [`setup_plan`].
+pub const SETUP_USERMOD_PROGRAM: &str = "/usr/sbin/usermod";
+
 /// Snapshot of AMD Strix Halo GPU & unified-RAM telemetry read from Linux `sysfs`/`DRM`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
@@ -956,7 +964,10 @@ fn ttm_fix_steps() -> Vec<FixStep> {
     let mut ttm_conf = fix_step(
         SETUP_STEP_TTM_CONF,
         "Write /etc/modprobe.d/strixd-ttm.conf with \"options ttm pages_limit=29637704\" (run tee with privileges to write /etc)",
-        Some(shell_join(&["tee", "/etc/modprobe.d/strixd-ttm.conf"])),
+        Some(shell_join(&[
+            SETUP_TEE_PROGRAM,
+            "/etc/modprobe.d/strixd-ttm.conf",
+        ])),
     );
     ttm_conf.stdin = Some(MODPROBE_TTM_CONTENT.to_owned());
     vec![
@@ -964,7 +975,7 @@ fn ttm_fix_steps() -> Vec<FixStep> {
         fix_step(
             SETUP_STEP_TTM_APPLY,
             "Apply the ttm module parameters (requires privileges; reboot may be required if ttm is already loaded)",
-            Some(shell_join(&["modprobe", "ttm"])),
+            Some(shell_join(&[SETUP_MODPROBE_PROGRAM, "ttm"])),
         ),
     ]
 }
@@ -977,7 +988,12 @@ fn user_group_fix_steps() -> Vec<FixStep> {
     vec![fix_step(
         SETUP_STEP_USER_GROUPS,
         "Add <user> to the render and video groups (requires privileges)",
-        Some(shell_join(&["usermod", "-aG", "render,video", "<user>"])),
+        Some(shell_join(&[
+            SETUP_USERMOD_PROGRAM,
+            "-aG",
+            "render,video",
+            "<user>",
+        ])),
     )]
 }
 
@@ -2257,7 +2273,7 @@ pub fn setup_plan(user: &str) -> SetupPlan {
         commands: vec![
             SetupCommand {
                 argv: vec![
-                    "tee".to_owned(),
+                    SETUP_TEE_PROGRAM.to_owned(),
                     "/etc/modprobe.d/strixd-ttm.conf".to_owned(),
                 ],
                 description: format!(
@@ -2266,14 +2282,14 @@ pub fn setup_plan(user: &str) -> SetupPlan {
                 stdin: Some(MODPROBE_TTM_CONTENT.to_owned()),
             },
             SetupCommand {
-                argv: vec!["modprobe".to_owned(), "ttm".to_owned()],
+                argv: vec![SETUP_MODPROBE_PROGRAM.to_owned(), "ttm".to_owned()],
                 description: "Apply the ttm module parameters (requires privileges; reboot may be required if ttm is already loaded)"
                     .to_owned(),
                 stdin: None,
             },
             SetupCommand {
                 argv: vec![
-                    "usermod".to_owned(),
+                    SETUP_USERMOD_PROGRAM.to_owned(),
                     "-aG".to_owned(),
                     "render,video".to_owned(),
                     user.to_owned(),
@@ -3179,7 +3195,7 @@ mod tests {
         // The `<user>` placeholder is preserved and shell-quoted.
         assert_eq!(
             entry.next_steps[0].command.as_deref(),
-            Some("usermod -aG render,video '<user>'")
+            Some("/usr/sbin/usermod -aG render,video '<user>'")
         );
         assert!(entry.fixable);
         assert!(report.ok, "a Warn must not fail the report");
@@ -3525,7 +3541,7 @@ mod tests {
         assert_eq!(
             plan.commands[0].argv,
             vec![
-                "tee".to_owned(),
+                SETUP_TEE_PROGRAM.to_owned(),
                 "/etc/modprobe.d/strixd-ttm.conf".to_owned()
             ]
         );
@@ -3535,17 +3551,24 @@ mod tests {
         );
         assert_eq!(
             plan.commands[1].argv,
-            vec!["modprobe".to_owned(), "ttm".to_owned()]
+            vec![SETUP_MODPROBE_PROGRAM.to_owned(), "ttm".to_owned()]
         );
         assert_eq!(
             plan.commands[2].argv,
             vec![
-                "usermod".to_owned(),
+                SETUP_USERMOD_PROGRAM.to_owned(),
                 "-aG".to_owned(),
                 "render,video".to_owned(),
                 "alice".to_owned()
             ]
         );
+        for command in &plan.commands {
+            assert!(
+                Path::new(&command.argv[0]).is_absolute(),
+                "setup programs must be absolute trusted paths: {}",
+                command.argv[0]
+            );
+        }
         for command in &plan.commands {
             assert!(!command.argv.iter().any(|arg| arg == "sh" || arg == "-c"));
             assert_ne!(command.description, "");
