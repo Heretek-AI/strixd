@@ -8,7 +8,6 @@ import { doctorSeverity } from "./lib/format";
 import { AuthGate } from "./ui/AuthGate";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { ToastViewport } from "./ui/Toasts";
-import { ChatView } from "./views";
 
 // S-22 (issue #47): the shell is hash-routed. `useRoute` owns the
 // current view/id/params; both navs render from the AREAS registry
@@ -119,8 +118,7 @@ export function App() {
   }, [route, navigate]);
 
   const activeArea = AREAS.find((area) => area.name === route.view);
-  // ChatView is special-cased below with its route props; every
-  // other registry View takes no props.
+  // Every registry View takes no props.
   const ActiveView = activeArea?.View as unknown as ComponentType | undefined;
 
   // Do not mount authenticated views before the access posture is
@@ -205,26 +203,14 @@ export function App() {
           </header>
 
           {/* pb-24 reserves space for the fixed phone bottom bar
-              (S-52) so page-end content (Logs <pre>, Chat composer)
-              is never hidden under it; md:p-8 restores desktop. */}
+              (S-52) so page-end content (Logs <pre>) is never hidden
+              under it; md:p-8 restores desktop. */}
           <main className="mx-auto max-w-6xl p-4 pb-24 md:p-8">
-            {/* key=view (not view/id): ChatView replaces the route
-                with #/chat/<id> mid-send when a chat is created, and
-                an id-keyed boundary would remount it and lose the
-                in-flight send. resetKey carries view+id so a caught
-                error still resets when the id changes. */}
+            {/* key=view keeps one boundary per view; resetKey carries
+                view+id so a caught error still resets when the id
+                changes. */}
             <ErrorBoundary key={route.view} resetKey={`${route.view}/${route.id ?? ""}`}>
-              {route.view === "chat" ? (
-                <ChatView
-                  promptId={route.params.prompt}
-                  routeChatId={route.id}
-                  onConsumePrompt={(chatId) =>
-                    navigate({ view: "chat", id: chatId }, { replace: true })
-                  }
-                />
-              ) : ActiveView !== undefined ? (
-                <ActiveView />
-              ) : null}
+              {ActiveView !== undefined ? <ActiveView /> : null}
             </ErrorBoundary>
           </main>
         </div>

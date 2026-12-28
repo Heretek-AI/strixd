@@ -22,7 +22,7 @@ describe("ToastViewport (W2-10/#166)", () => {
     let undos = 0;
     let expires = 0;
     pushToast({
-      message: 'Deleted prompt "Smoke prompt"',
+      message: 'Deleted benchmark "Smoke benchmark"',
       undoLabel: "Undo",
       onUndo: () => {
         undos += 1;
@@ -36,7 +36,7 @@ describe("ToastViewport (W2-10/#166)", () => {
       await settle();
       const liveRegion = view.container.querySelector('[aria-live="polite"]');
       expect(liveRegion).not.toBeNull();
-      expect(liveRegion?.textContent).toContain('Deleted prompt "Smoke prompt"');
+      expect(liveRegion?.textContent).toContain('Deleted benchmark "Smoke benchmark"');
 
       const undo = buttonByText(view.container, "Undo");
       click(undo);
@@ -46,7 +46,7 @@ describe("ToastViewport (W2-10/#166)", () => {
       await settle();
       expect(undos).toBe(1);
       expect(expires).toBe(0);
-      expect(view.container.textContent).not.toContain("Smoke prompt");
+      expect(view.container.textContent).not.toContain("Smoke benchmark");
     } finally {
       view.unmount();
     }

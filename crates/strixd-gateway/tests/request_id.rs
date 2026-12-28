@@ -286,23 +286,23 @@ async fn post_raw(
 
 #[tokio::test]
 async fn mgmt_missing_required_field_details_without_value_echo() {
-    // Acceptance field: `CreatePromptRequest.title` is the real
-    // required field (`POST /api/v1/prompts` in `api.rs`).
+    // Acceptance field: `CreateBenchmarkRequest.engine` is the real
+    // required field (`POST /api/v1/benchmarks` in `api.rs`).
     let (base, handle) = spawn_gateway(loopback_state()).await;
     let client = reqwest::Client::new();
     let sentinel = "S10SENTINELVALUE";
     let (status, body, raw) = post_raw(
         &client,
         &base,
-        "/api/v1/prompts",
-        &format!(r#"{{"body":"{sentinel}"}}"#),
+        "/api/v1/benchmarks",
+        &format!(r#"{{"notes":"{sentinel}"}}"#),
     )
     .await;
-    assert_eq!(status, 400, "missing title: {body}");
+    assert_eq!(status, 400, "missing engine: {body}");
     assert_eq!(body["error"]["code"], "invalid_request");
     assert_eq!(
         body["error"]["details"]["fields"][0]["loc"],
-        json!(["title"])
+        json!(["engine"])
     );
     assert_eq!(
         body["error"]["details"]["fields"][0]["type"],
@@ -317,8 +317,8 @@ async fn mgmt_missing_required_field_details_without_value_echo() {
     let (status, body, _raw) = post_raw(
         &client,
         &base,
-        "/api/v1/prompts",
-        r#"{"title":"t","body":"b","bogus_field":"x"}"#,
+        "/api/v1/benchmarks",
+        r#"{"engine":"gufo","bogus_field":"x"}"#,
     )
     .await;
     assert_eq!(status, 400, "unknown field: {body}");
@@ -335,14 +335,14 @@ async fn mgmt_missing_required_field_details_without_value_echo() {
     let (status, body, _raw) = post_raw(
         &client,
         &base,
-        "/api/v1/prompts",
-        r#"{"title":"a","title":"b","body":"c"}"#,
+        "/api/v1/benchmarks",
+        r#"{"engine":"a","engine":"b"}"#,
     )
     .await;
     assert_eq!(status, 400, "duplicate field: {body}");
     assert_eq!(
         body["error"]["details"]["fields"][0]["loc"],
-        json!(["title"])
+        json!(["engine"])
     );
     assert_eq!(
         body["error"]["details"]["fields"][0]["type"],
@@ -361,7 +361,7 @@ async fn mgmt_broken_typed_and_validate_bodies_have_details_without_echo() {
     let (status, body, raw) = post_raw(
         &client,
         &base,
-        "/api/v1/prompts",
+        "/api/v1/benchmarks",
         &format!("{{not json {broken_sentinel}"),
     )
     .await;

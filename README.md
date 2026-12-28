@@ -101,7 +101,8 @@ Safe sequence:
    database and silently back up nothing. Put the snapshot in a
    private temporary directory (`mktemp -d` is `0700`): under a
    typical `umask 022` a snapshot in a world-accessible directory is
-   created world-readable, and it can contain chat messages/prompts.
+   created world-readable, and it can contain model metadata,
+   API key hashes, and audit records.
    Feed `.backup` on stdin with `.bail on`: the sqlite3 CLI splits
    dot-command arguments on whitespace, so an unquoted snapshot path
    breaks whenever `$TMPDIR` (hence the `mktemp -d` path) contains a

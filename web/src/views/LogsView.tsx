@@ -3,12 +3,11 @@ import { useEffect, useRef, useState } from "react";
 import { type DoctorReport, getDoctor, getSlotLogs, getSlots, type Slot } from "../api";
 import { viewHref } from "../app/links";
 import { useRoute } from "../app/route";
-
+import { downloadText } from "../lib/download";
 import { Button } from "../ui/Button";
 import { DiagnosticsButton } from "../ui/DiagnosticsButton";
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonBlock, SkeletonRegion } from "../ui/Skeleton";
-import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
 export function LogsView() {

@@ -9,9 +9,8 @@ const NAV_LABELS = [
   "Playground",
   "Runners",
   "Routes & API",
+  "Tunes",
   "Logs",
-  "Chat",
-  "Prompts",
   "Benchmarks",
 ] as const;
 
@@ -36,7 +35,7 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
   if (isPhoneViewport(page)) {
     // Phone bar (S-52): four short primary links + More; the
     // remaining areas live in the closed drawer.
-    for (const short of ["Dashboard", "Models", "Chat", "Logs"]) {
+    for (const short of ["Dashboard", "Models", "Playground", "Logs"]) {
       await expect(visibleNavLink(page, short)).toHaveCount(1);
     }
     await expect(page.getByRole("button", { name: "More" })).toBeVisible();
@@ -44,6 +43,10 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
     for (const label of NAV_LABELS) {
       await expect(visibleNavLink(page, label)).toHaveCount(1);
     }
+  }
+  // #255: pruned Chat / Prompt Library entries are gone from the nav.
+  for (const removed of ["Chat", "Prompts", "Prompt Library"]) {
+    await expect(visibleNavLink(page, removed)).toHaveCount(0);
   }
   await expectNoSidewaysScroll(page);
 
@@ -56,6 +59,9 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
     page.getByRole("heading", { name: "Endpoint Playground", exact: true }),
   ).toBeVisible();
   await expect(page.getByLabel("Model or Route alias")).toHaveValue("smoke-route");
+  for (const modality of ["LLM", "Embedding", "Reranking", "TTS", "ASR", "Decision", "Image"]) {
+    await expect(page.getByRole("button", { name: modality, exact: true })).toBeVisible();
+  }
 
   await openNavView(page, "Runners");
   await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeVisible();
@@ -65,17 +71,12 @@ test("dashboard shell renders and every nav view opens", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Routes & API", exact: true })).toBeVisible();
   await expect(page.getByRole("cell", { name: "smoke-route" }).first()).toBeVisible();
 
+  await openNavView(page, "Tunes");
+  await expect(page.getByRole("heading", { name: "Tunes", exact: true })).toBeVisible();
+
   await openNavView(page, "Logs");
   await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
   await expect(page.getByText("smoke Slot log line")).toBeVisible();
-
-  await openNavView(page, "Chat");
-  await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
-  await expect(page.getByText("Smoke chat")).toBeVisible();
-
-  await openNavView(page, "Prompts");
-  await expect(page.getByRole("heading", { name: "Prompt Library", exact: true })).toBeVisible();
-  await expect(page.getByText("Smoke prompt")).toBeVisible();
 
   await openNavView(page, "Benchmarks");
   await expect(page.getByRole("heading", { name: "Benchmark Suite", exact: true })).toBeVisible();

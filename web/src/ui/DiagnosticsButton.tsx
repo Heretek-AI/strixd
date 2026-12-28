@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { DoctorReport, Slot, SlotTombstone } from "../api";
 import { buildDiagnosticsBundle, diagnosticsFilename } from "../lib/diagnostics";
-import { downloadText } from "../views/ChatView";
+import { downloadText } from "../lib/download";
 import { Button } from "./Button";
 
 /// "Download diagnostics" button + pre-download caution note

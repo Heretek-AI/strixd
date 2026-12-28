@@ -75,7 +75,9 @@ describe("isInjectedFailureConsoleError", () => {
     const pattern = ["**/api/v1/{doctor,slots}"];
     expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, pattern)).toBe(true);
     expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/slots`, pattern)).toBe(true);
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts`, pattern)).toBe(false);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/benchmarks`, pattern)).toBe(
+      false,
+    );
     expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/doctor`, [])).toBe(false);
   });
 
@@ -91,20 +93,26 @@ describe("isInjectedFailureConsoleError", () => {
   // /[ "<>\u0080-\u{10ffff}]/u, so a pattern holding é/space/"/</> must
   // match the percent-encoded pathname a real request carries.
   test("patterns with non-ASCII/reserved chars match encoded URLs", () => {
-    const cafe = ["**/api/v1/prompts/café"];
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts/caf%C3%A9`, cafe)).toBe(
+    const cafe = ["**/api/v1/benchmarks/café"];
+    expect(
+      isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/benchmarks/caf%C3%A9`, cafe),
+    ).toBe(true);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/benchmarks/café`, cafe)).toBe(
       true,
     );
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts/café`, cafe)).toBe(true);
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/prompts/cafe`, cafe)).toBe(
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/benchmarks/cafe`, cafe)).toBe(
       false,
     );
-    const spaced = ["**/api/v1/my prompts"];
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/my%20prompts`, spaced)).toBe(
+    const spaced = ["**/api/v1/my benchmarks"];
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/my%20benchmarks`, spaced)).toBe(
       true,
     );
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/my prompts`, spaced)).toBe(true);
-    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/myprompts`, spaced)).toBe(false);
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/my benchmarks`, spaced)).toBe(
+      true,
+    );
+    expect(isInjectedFailureConsoleError(TEXT_500, `${BASE}/api/v1/mybenchmarks`, spaced)).toBe(
+      false,
+    );
     for (const [raw, encoded] of [
       ['"', "%22"],
       ["<", "%3C"],

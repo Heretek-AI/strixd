@@ -2,9 +2,9 @@
 //!
 //! The `Store` owns a `SQLite` connection pool opened in `WAL` journal
 //! mode with foreign-key enforcement enabled. Embedded migrations create
-//! the `Slot`, `Route`, download, API key, chat, prompt, benchmark, and
-//! audit tables used by later milestones. Timestamps are Unix epoch
-//! milliseconds unless a column name says otherwise.
+//! the `Slot`, `Route`, download, API key, benchmark, and audit tables
+//! used by later milestones. Timestamps are Unix epoch milliseconds
+//! unless a column name says otherwise.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    12
+    13
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -165,38 +165,6 @@ pub struct ApiKeyRecord {
     /// `admin`; the DB CHECK constrains values, the gateway
     /// parses fail-closed to inference.
     pub scopes: String,
-}
-
-/// One persisted chat conversation bound to a `Route` or a `Recipe`.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct ChatRecord {
-    pub id: String,
-    pub title: String,
-    pub route_alias: Option<String>,
-    pub recipe_id: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-/// One message inside a [`ChatRecord`]; deleted with its chat.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct ChatMessageRecord {
-    pub id: String,
-    pub chat_id: String,
-    pub role: String,
-    pub content: String,
-    pub created_at: i64,
-}
-
-/// One reusable prompt-library entry.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct PromptRecord {
-    pub id: String,
-    pub title: String,
-    pub body: String,
-    pub system_prompt: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 /// One persisted benchmark run for a `Recipe` or `Route`.
@@ -1819,278 +1787,6 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Inserts a chat record and returns it.
-    pub async fn insert_chat(&self, record: &ChatRecord) -> Result<ChatRecord, StoreError> {
-        sqlx::query(
-            "INSERT INTO chats (id, title, route_alias, recipe_id, created_at, \
-             updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&record.id)
-        .bind(&record.title)
-        .bind(&record.route_alias)
-        .bind(&record.recipe_id)
-        .bind(record.created_at)
-        .bind(record.updated_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(record.clone())
-    }
-
-    /// Fetches one chat by id, if present.
-    pub async fn get_chat(&self, id: &str) -> Result<Option<ChatRecord>, StoreError> {
-        let record = sqlx::query_as::<_, ChatRecord>(
-            "SELECT id, title, route_alias, recipe_id, created_at, updated_at \
-             FROM chats WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(record)
-    }
-
-    /// Lists all chat records oldest-first.
-    pub async fn list_chats(&self) -> Result<Vec<ChatRecord>, StoreError> {
-        let records = sqlx::query_as::<_, ChatRecord>(
-            "SELECT id, title, route_alias, recipe_id, created_at, updated_at \
-             FROM chats ORDER BY created_at ASC, id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(records)
-    }
-
-    /// Updates one chat record; returns `true` if a row matched.
-    pub async fn update_chat(&self, record: &ChatRecord) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            "UPDATE chats SET title = ?, route_alias = ?, recipe_id = ?, \
-             created_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(&record.title)
-        .bind(&record.route_alias)
-        .bind(&record.recipe_id)
-        .bind(record.created_at)
-        .bind(record.updated_at)
-        .bind(&record.id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Applies only the present fields to one chat in a single
-    /// atomic UPDATE (fields are `COALESCE`d from the stored row in
-    /// SQL, so concurrent field edits cannot revert each other).
-    /// `created_at` is preserved from the stored row.
-    pub async fn merge_chat_fields(
-        &self,
-        id: &str,
-        title: Option<&str>,
-        route_alias: Option<&str>,
-        recipe_id: Option<&str>,
-        updated_at: i64,
-    ) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            "UPDATE chats SET \
-             title = COALESCE(?, title), \
-             route_alias = COALESCE(?, route_alias), \
-             recipe_id = COALESCE(?, recipe_id), \
-             updated_at = ? \
-             WHERE id = ?",
-        )
-        .bind(title)
-        .bind(route_alias)
-        .bind(recipe_id)
-        .bind(updated_at)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Deletes one chat by id (cascading to its messages); returns `true`
-    /// if a row was removed.
-    pub async fn delete_chat(&self, id: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM chats WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Inserts one chat message and returns it. Fails when `chat_id` does
-    /// not reference an existing chat.
-    pub async fn insert_chat_message(
-        &self,
-        record: &ChatMessageRecord,
-    ) -> Result<ChatMessageRecord, StoreError> {
-        sqlx::query(
-            "INSERT INTO chat_messages (id, chat_id, role, content, created_at) \
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&record.id)
-        .bind(&record.chat_id)
-        .bind(&record.role)
-        .bind(&record.content)
-        .bind(record.created_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(record.clone())
-    }
-
-    /// Fetches one chat message by id, if present.
-    pub async fn get_chat_message(
-        &self,
-        id: &str,
-    ) -> Result<Option<ChatMessageRecord>, StoreError> {
-        let record = sqlx::query_as::<_, ChatMessageRecord>(
-            "SELECT id, chat_id, role, content, created_at \
-             FROM chat_messages WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(record)
-    }
-
-    /// Lists the messages of one chat oldest-first.
-    pub async fn list_chat_messages(
-        &self,
-        chat_id: &str,
-    ) -> Result<Vec<ChatMessageRecord>, StoreError> {
-        let records = sqlx::query_as::<_, ChatMessageRecord>(
-            "SELECT id, chat_id, role, content, created_at \
-             FROM chat_messages WHERE chat_id = ? \
-             ORDER BY created_at ASC, id ASC",
-        )
-        .bind(chat_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(records)
-    }
-
-    /// Updates one chat message; returns `true` if a row matched.
-    pub async fn update_chat_message(
-        &self,
-        record: &ChatMessageRecord,
-    ) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            "UPDATE chat_messages SET chat_id = ?, role = ?, content = ?, \
-             created_at = ? WHERE id = ?",
-        )
-        .bind(&record.chat_id)
-        .bind(&record.role)
-        .bind(&record.content)
-        .bind(record.created_at)
-        .bind(&record.id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Deletes one chat message by id; returns `true` if a row was removed.
-    pub async fn delete_chat_message(&self, id: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM chat_messages WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Inserts a prompt record and returns it.
-    pub async fn insert_prompt(&self, record: &PromptRecord) -> Result<PromptRecord, StoreError> {
-        sqlx::query(
-            "INSERT INTO prompts (id, title, body, system_prompt, created_at, \
-             updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&record.id)
-        .bind(&record.title)
-        .bind(&record.body)
-        .bind(&record.system_prompt)
-        .bind(record.created_at)
-        .bind(record.updated_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(record.clone())
-    }
-
-    /// Fetches one prompt by id, if present.
-    pub async fn get_prompt(&self, id: &str) -> Result<Option<PromptRecord>, StoreError> {
-        let record = sqlx::query_as::<_, PromptRecord>(
-            "SELECT id, title, body, system_prompt, created_at, updated_at \
-             FROM prompts WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(record)
-    }
-
-    /// Lists all prompt records oldest-first.
-    pub async fn list_prompts(&self) -> Result<Vec<PromptRecord>, StoreError> {
-        let records = sqlx::query_as::<_, PromptRecord>(
-            "SELECT id, title, body, system_prompt, created_at, updated_at \
-             FROM prompts ORDER BY created_at ASC, id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(records)
-    }
-
-    /// Updates one prompt record; returns `true` if a row matched.
-    pub async fn update_prompt(&self, record: &PromptRecord) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            "UPDATE prompts SET title = ?, body = ?, system_prompt = ?, \
-             created_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(&record.title)
-        .bind(&record.body)
-        .bind(&record.system_prompt)
-        .bind(record.created_at)
-        .bind(record.updated_at)
-        .bind(&record.id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Applies only the present fields to one prompt in a single
-    /// atomic UPDATE (fields are `COALESCE`d from the stored row in
-    /// SQL, so concurrent field edits cannot revert each other).
-    /// `created_at` is preserved from the stored row.
-    pub async fn merge_prompt_fields(
-        &self,
-        id: &str,
-        title: Option<&str>,
-        body: Option<&str>,
-        system_prompt: Option<&str>,
-        updated_at: i64,
-    ) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            "UPDATE prompts SET \
-             title = COALESCE(?, title), \
-             body = COALESCE(?, body), \
-             system_prompt = COALESCE(?, system_prompt), \
-             updated_at = ? \
-             WHERE id = ?",
-        )
-        .bind(title)
-        .bind(body)
-        .bind(system_prompt)
-        .bind(updated_at)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Deletes one prompt by id; returns `true` if a row was removed.
-    pub async fn delete_prompt(&self, id: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM prompts WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
     /// Inserts a benchmark record and returns it. `NaN` measurements are
     /// rejected because `SQLite` stores them as `NULL`, which would make
     /// the returned record differ from a later read.
@@ -2664,38 +2360,6 @@ mod tests {
         }
     }
 
-    fn sample_chat() -> ChatRecord {
-        ChatRecord {
-            id: "chat-1".to_string(),
-            title: "Hello".to_string(),
-            route_alias: Some("strixd/default".to_string()),
-            recipe_id: Some("libosmos/muse-glimmer-1.5".to_string()),
-            created_at: 1_700_000_000_000,
-            updated_at: 1_700_000_030_000,
-        }
-    }
-
-    fn sample_message() -> ChatMessageRecord {
-        ChatMessageRecord {
-            id: "msg-1".to_string(),
-            chat_id: "chat-1".to_string(),
-            role: "user".to_string(),
-            content: "ping".to_string(),
-            created_at: 1_700_000_040_000,
-        }
-    }
-
-    fn sample_prompt() -> PromptRecord {
-        PromptRecord {
-            id: "prompt-1".to_string(),
-            title: "Concise".to_string(),
-            body: "Answer briefly.".to_string(),
-            system_prompt: Some("You are terse.".to_string()),
-            created_at: 1_700_000_000_000,
-            updated_at: 1_700_000_050_000,
-        }
-    }
-
     fn sample_benchmark() -> BenchmarkRecord {
         BenchmarkRecord {
             id: "bench-1".to_string(),
@@ -2725,9 +2389,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0012 (route failover chain) is the latest
-        // embedded migration (0011 added 7-modality usage labels).
-        assert_eq!(schema_version(), 12);
+        // Migration 0013 (#255) drops the Chat / Prompt Library CMS
+        // tables (0012 added the route failover chain).
+        assert_eq!(schema_version(), 13);
     }
 
     fn sample_tune(id: &str, stamp: &str, edited: bool) -> TuneRecord {
@@ -2809,15 +2473,18 @@ mod tests {
             "routes",
             "downloads",
             "api_keys",
-            "chats",
-            "chat_messages",
-            "prompts",
             "benchmarks",
             "audit",
             "assignments",
             "tunes",
         ] {
             assert!(names.iter().any(|name| name == table), "missing {table}");
+        }
+        for dropped in ["chats", "chat_messages", "prompts"] {
+            assert!(
+                !names.iter().any(|name| name == dropped),
+                "pruned table {dropped} must not exist"
+            );
         }
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(store.pool())
@@ -2950,148 +2617,6 @@ mod tests {
         );
         assert!(store.delete_api_key("key-1").await.expect("delete api key"));
         assert_eq!(store.get_api_key("key-1").await.expect("get deleted"), None);
-    }
-
-    #[tokio::test]
-    async fn chat_messages_crud_fk_rejection_and_cascade() {
-        let store = Store::connect_memory().await.expect("memory store");
-        let chat = sample_chat();
-        store.insert_chat(&chat).await.expect("insert chat");
-        assert_eq!(
-            store.get_chat("chat-1").await.expect("get chat"),
-            Some(chat.clone())
-        );
-        assert_eq!(
-            store.list_chats().await.expect("list chats"),
-            vec![chat.clone()]
-        );
-
-        let mut updated_chat = chat.clone();
-        updated_chat.title = "Hello again".to_string();
-        updated_chat.updated_at = 1_700_000_070_000;
-        assert!(store.update_chat(&updated_chat).await.expect("update chat"));
-
-        let message = sample_message();
-        store
-            .insert_chat_message(&message)
-            .await
-            .expect("insert message");
-        assert_eq!(
-            store.get_chat_message("msg-1").await.expect("get message"),
-            Some(message.clone())
-        );
-        assert_eq!(
-            store
-                .list_chat_messages("chat-1")
-                .await
-                .expect("list messages"),
-            vec![message.clone()]
-        );
-
-        let mut updated_message = message;
-        updated_message.content = "edited".to_string();
-        assert!(
-            store
-                .update_chat_message(&updated_message)
-                .await
-                .expect("update message")
-        );
-        assert_eq!(
-            store
-                .get_chat_message("msg-1")
-                .await
-                .expect("get updated message"),
-            Some(updated_message)
-        );
-
-        let mut orphan = sample_message();
-        orphan.id = "msg-orphan".to_string();
-        orphan.chat_id = "no-such-chat".to_string();
-        assert!(
-            store.insert_chat_message(&orphan).await.is_err(),
-            "message with unknown chat_id must be rejected"
-        );
-
-        assert!(store.delete_chat("chat-1").await.expect("delete chat"));
-        assert!(
-            store
-                .list_chat_messages("chat-1")
-                .await
-                .expect("list cascaded messages")
-                .is_empty(),
-            "deleting a chat must cascade to its messages"
-        );
-        assert_eq!(
-            store.get_chat_message("msg-1").await.expect("get cascaded"),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn merge_chat_fields_concurrent_edits_both_survive() {
-        let store = Store::connect_memory().await.expect("memory store");
-        let chat = sample_chat();
-        store.insert_chat(&chat).await.expect("insert chat");
-        let (title_ok, route_ok) = tokio::join!(
-            store.merge_chat_fields(
-                "chat-1",
-                Some("Renamed concurrently"),
-                None,
-                None,
-                1_700_000_100_000,
-            ),
-            store.merge_chat_fields(
-                "chat-1",
-                None,
-                Some("route/concurrent"),
-                None,
-                1_700_000_101_000,
-            ),
-        );
-        assert!(title_ok.expect("merge title"));
-        assert!(route_ok.expect("merge route"));
-        let merged = store
-            .get_chat("chat-1")
-            .await
-            .expect("get merged")
-            .expect("chat present");
-        assert_eq!(merged.title, "Renamed concurrently");
-        assert_eq!(merged.route_alias.as_deref(), Some("route/concurrent"));
-        assert_eq!(merged.created_at, chat.created_at);
-    }
-
-    #[tokio::test]
-    async fn prompt_crud_round_trip() {
-        let store = Store::connect_memory().await.expect("memory store");
-        let prompt = sample_prompt();
-        store.insert_prompt(&prompt).await.expect("insert prompt");
-        assert_eq!(
-            store.get_prompt("prompt-1").await.expect("get prompt"),
-            Some(prompt.clone())
-        );
-        assert_eq!(
-            store.list_prompts().await.expect("list prompts"),
-            vec![prompt.clone()]
-        );
-
-        let mut updated = prompt;
-        updated.body = "Answer in detail.".to_string();
-        updated.updated_at = 1_700_000_080_000;
-        assert!(store.update_prompt(&updated).await.expect("update prompt"));
-        assert_eq!(
-            store
-                .get_prompt("prompt-1")
-                .await
-                .expect("get updated prompt"),
-            Some(updated)
-        );
-        assert!(
-            store
-                .delete_prompt("prompt-1")
-                .await
-                .expect("delete prompt")
-        );
-        assert_eq!(store.list_prompts().await.expect("list empty"), vec![]);
     }
 
     #[tokio::test]
@@ -4234,6 +3759,97 @@ mod tests {
             .collect();
         files.sort();
         files
+    }
+
+    #[tokio::test]
+    async fn migration_0013_drops_chat_prompt_cms_tables_and_preserves_other_rows() {
+        // #255: upgrade an existing schema-12 database that still has
+        // chat/prompt rows; migration 0013 removes the three tables and
+        // their index while preserving unrelated rows.
+        let dir = s42_temp_dir("prune-0013");
+        let path = dir.join("strixd.db");
+        let subset = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Borrowed(
+                &MIGRATOR.migrations[..MIGRATOR.migrations.len() - 1],
+            ),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("fixture pool");
+        subset.run(&pool).await.expect("apply pre-0013 schema");
+        sqlx::query(
+            "INSERT INTO chats (id, title, route_alias, recipe_id, created_at, updated_at) \
+             VALUES ('chat-old', 'Old chat', 'route-a', 'recipe-a', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed chat");
+        sqlx::query(
+            "INSERT INTO chat_messages (id, chat_id, role, content, created_at) \
+             VALUES ('msg-old', 'chat-old', 'user', 'old message', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed message");
+        sqlx::query(
+            "INSERT INTO prompts (id, title, body, system_prompt, created_at, updated_at) \
+             VALUES ('prompt-old', 'Old prompt', 'Body', NULL, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed prompt");
+        sqlx::query(
+            "INSERT INTO benchmarks (id, engine, created_at) VALUES ('bench-keep', 'llama-cpp', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed surviving benchmark");
+        pool.close().await;
+
+        let store = Store::connect(&path)
+            .await
+            .expect("connect migrates old DB to latest");
+        assert_eq!(schema_version(), 13);
+        assert_eq!(u32::try_from(latest_schema_version()).expect("fits"), 13);
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(store.pool())
+                .await
+                .expect("list tables");
+        for dropped in ["chats", "chat_messages", "prompts"] {
+            assert!(
+                !tables.iter().any(|name| name == dropped),
+                "table {dropped} must be dropped by migration 0013: {tables:?}"
+            );
+        }
+        let indexes: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .fetch_all(store.pool())
+                .await
+                .expect("list indexes");
+        assert!(
+            !indexes
+                .iter()
+                .any(|name| name == "idx_chat_messages_chat_id"),
+            "chat message index must be dropped: {indexes:?}"
+        );
+        let engine: String =
+            sqlx::query_scalar("SELECT engine FROM benchmarks WHERE id = 'bench-keep'")
+                .fetch_one(store.pool())
+                .await
+                .expect("surviving benchmark row");
+        assert_eq!(engine, "llama-cpp");
+        assert_eq!(applied_max_version(&path).await, 13);
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

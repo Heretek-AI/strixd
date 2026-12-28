@@ -21,10 +21,16 @@ describe("AREAS registry", () => {
       "Routes & API",
       "Tunes",
       "Logs",
-      "Chat",
-      "Prompts",
       "Benchmarks",
     ]);
+  });
+
+  test("out-of-scope Chat and Prompt Library areas are pruned (#255)", () => {
+    const names: readonly string[] = AREAS.map((area) => area.name);
+    expect(names).not.toContain("chat");
+    expect(names).not.toContain("prompts");
+    expect(VIEW_NAMES as readonly string[]).not.toContain("chat");
+    expect(VIEW_NAMES as readonly string[]).not.toContain("prompts");
   });
 
   test("every area carries a renderable view component", () => {

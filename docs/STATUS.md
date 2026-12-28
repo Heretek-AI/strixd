@@ -15,7 +15,7 @@ crate, CI gate, or guard baseline changes.
 | Tier Store, downloads, adapters, scheduler | `crates/strixd-runtime` | Implemented; supervisor owns engine process spawns |
 | OpenAI/Anthropic `/v1/*` gateway and API | `crates/strixd-gateway` | Implemented; 7-modality endpoints (`chat`, `responses`, `messages`, `embeddings`, `rerank`, `audio/speech`, `audio/transcriptions`, `audio/translations`, `images/generations`, `images/edits`, `systemone`, `classify`), loopback-only default, bearer auth on non-loopback binds, `strixd.decision.v1` contract |
 | CLI (`serve`, `doctor`, `setup`, `models`, `runners`, `slots`, `routes`, `bench`) | `crates/strixd-cli` | Implemented |
-| Embedded React/TypeScript WebUI | `web/` | Implemented; Bun/Biome/Vitest/Playwright/fallow gates in CI |
+| Embedded React/TypeScript WebUI | `web/` | Implemented; lean 7-modality Endpoint Playground and management views (out-of-scope Chat / Prompt Library CMS pruned, #255); Bun/Biome/build/fallow/Playwright gates in CI |
 | Packaging and release | `packaging/`, `.github/workflows/release.yml`, `scripts/release-*.py` | Implemented; tag policy/gate report/signed release flow |
 
 ## Enforced local and CI guards

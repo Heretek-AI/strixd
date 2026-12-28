@@ -15,13 +15,13 @@ import {
 } from "../api";
 import { summarizeBenchmark, validateGateReportPayload } from "../lib/benchmark";
 import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
+import { downloadText } from "../lib/download";
 import { errorMessage } from "../lib/errors";
 import { formatBytes } from "../lib/format";
 import { Card } from "../ui/Card";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { EmptyState } from "../ui/EmptyState";
 import { Table } from "../ui/Table";
-import { downloadText } from "./ChatView";
 import { QueryError } from "./QueryError";
 
 interface BenchmarkRunInput {

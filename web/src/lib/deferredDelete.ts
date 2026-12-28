@@ -21,7 +21,7 @@ export function removeFromQueryList<T extends { id: string }>(
 const UNDO_WINDOW_MS = 8_000;
 
 interface DeferredDeleteOptions {
-  /// Toast copy, e.g. `Deleted prompt "Smoke prompt"`.
+  /// Toast copy, e.g. `Deleted benchmark "Smoke benchmark"`.
   message: string;
   /// Runs when the undo window closes without an Undo.
   commit: () => Promise<void>;
