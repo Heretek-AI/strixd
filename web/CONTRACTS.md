@@ -91,11 +91,6 @@ The route carries two explicit representations (issue #251):
 | GET | `/api/v1/assignments` | — |
 | GET | `/api/v1/assignments/{name}/effective-tune` | — |
 | GET, POST | `/api/v1/downloads` | `getDownloads`, `createDownload` |
-| GET, POST | `/api/v1/chats` | `listChats`, `createChat` |
-| GET, PUT, DELETE | `/api/v1/chats/{id}` | `getChat`, `updateChat`, `deleteChat` |
-| GET, POST | `/api/v1/chats/{id}/messages` | `listMessages`, `postMessage` |
-| GET, POST | `/api/v1/prompts` | `listPrompts`, `createPrompt` |
-| GET, PUT, DELETE | `/api/v1/prompts/{id}` | `getPrompt`, `updatePrompt`, `deletePrompt` |
 | POST | `/api/v1/benchmarks/gate-report` | `createGateReport` |
 | GET, POST | `/api/v1/benchmarks` | `listBenchmarks`, `createBenchmark` |
 | GET, DELETE | `/api/v1/benchmarks/{id}` | `deleteBenchmark` |
@@ -138,3 +133,10 @@ body ceiling returns structured JSON `413` with code `request_too_large`.
 Routes marked `—` exist on the gateway with no web client fn
 yet (keys/config/audit/events landed server-side first); add
 the fn and fill the cell when the UI consumes them.
+
+Pruned (#255): the out-of-scope Chat and Prompt Library CMS routes
+(`/api/v1/chats`, `/api/v1/chats/{id}`, `/api/v1/chats/{id}/messages`,
+`/api/v1/prompts`, `/api/v1/prompts/{id}`) are removed; requests fall
+through to the gateway's structured JSON `404` (`error.code = "not_found"`).
+The lean built-in 7-modality Endpoint Playground (`PlaygroundView`)
+covers the inference surface directly via `/v1/*`.

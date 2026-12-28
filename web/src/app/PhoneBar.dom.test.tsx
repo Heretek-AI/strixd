@@ -17,7 +17,12 @@ describe("PhoneBar (S-52)", () => {
       const bar = navByLabel(view.container, "Primary phone");
       expect(bar).not.toBeNull();
       const links = [...(bar as Element).querySelectorAll("a")];
-      expect(links.map((a) => a.textContent)).toEqual(["Dashboard", "Models", "Chat", "Logs"]);
+      expect(links.map((a) => a.textContent)).toEqual([
+        "Dashboard",
+        "Models",
+        "Playground",
+        "Logs",
+      ]);
       const active = links.find((a) => a.getAttribute("aria-current") === "page");
       expect(active?.textContent).toBe("Models");
       const more = [...(bar as Element).querySelectorAll("button")][0];
@@ -41,14 +46,7 @@ describe("PhoneBar (S-52)", () => {
       const drawer = navByLabel(view.container, "More");
       expect(drawer).not.toBeNull();
       const rows = [...(drawer as Element).querySelectorAll("a")].map((a) => a.textContent);
-      expect(rows).toEqual([
-        "Playground",
-        "Runners",
-        "Routes & API",
-        "Tunes",
-        "Prompts",
-        "Benchmarks",
-      ]);
+      expect(rows).toEqual(["Runners", "Routes & API", "Tunes", "Benchmarks"]);
     } finally {
       view.unmount();
     }

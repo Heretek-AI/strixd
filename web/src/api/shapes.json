@@ -159,29 +159,6 @@
     "created_at": 0,
     "updated_at": 0
   },
-  "ChatRecord": {
-    "id": "",
-    "title": "",
-    "route_alias": null,
-    "recipe_id": null,
-    "created_at": 0,
-    "updated_at": 0
-  },
-  "ChatMessageRecord": {
-    "id": "",
-    "chat_id": "",
-    "role": "",
-    "content": "",
-    "created_at": 0
-  },
-  "PromptRecord": {
-    "id": "",
-    "title": "",
-    "body": "",
-    "system_prompt": null,
-    "created_at": 0,
-    "updated_at": 0
-  },
   "BenchmarkRecord": {
     "id": "",
     "recipe_id": null,

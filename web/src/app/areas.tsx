@@ -2,12 +2,10 @@ import { useState } from "react";
 import { COPY } from "../copy";
 import {
   BenchmarksView,
-  ChatView,
   DashboardView,
   LogsView,
   ModelsView,
   PlaygroundView,
-  PromptsView,
   RoutesView,
   RunnersView,
   TunesView,
@@ -33,8 +31,6 @@ export const AREAS = [
   { name: "routes", label: COPY.nav.routes, View: RoutesView },
   { name: "tunes", label: COPY.nav.tunes, View: TunesView },
   { name: "logs", label: COPY.nav.logs, View: LogsView },
-  { name: "chat", label: COPY.nav.chat, View: ChatView },
-  { name: "prompts", label: COPY.nav.prompts, View: PromptsView },
   { name: "benchmarks", label: COPY.nav.benchmarks, View: BenchmarksView },
 ] as const;
 
@@ -53,7 +49,7 @@ const IDLE_LINK_CLASS =
 /// Phone bottom bar primary slots (S-52, issue #71): four
 /// areas + a More button opening the drawer with the rest.
 /// Order is the product call from the issue, not AREAS order.
-const PHONE_PRIMARY = ["dashboard", "models", "chat", "logs"] as const;
+const PHONE_PRIMARY = ["dashboard", "models", "playground", "logs"] as const;
 
 const PHONE_ACTIVE_CLASS =
   "flex min-h-11 flex-1 items-center justify-center rounded-md bg-inverse text-xs font-medium text-inverse-fg";

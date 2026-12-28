@@ -213,9 +213,9 @@ async fn audit_query_endpoint_filters_and_validates() {
         .await
         .expect("seed unload");
     let third = store
-        .insert_audit(&seed_audit_row(1_700_000_003_000, "chat.create", "ok"))
+        .insert_audit(&seed_audit_row(1_700_000_003_000, "route.create", "ok"))
         .await
-        .expect("seed chat");
+        .expect("seed route");
     let state = loopback_store_state(store, MockBackend::empty());
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -280,92 +280,68 @@ async fn audit_query_endpoint_filters_and_validates() {
 }
 
 #[tokio::test]
-async fn audit_snapshots_redact_secrets_and_skip_message_bodies() {
+async fn audit_snapshots_redact_secrets_and_strip_key_material() {
     let store = Store::connect_memory().await.expect("memory store");
     let audit_store = store.clone();
     let state = loopback_store_state(store, MockBackend::empty());
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
 
-    // Prompt create: the response echo keeps the caller's title
-    // verbatim; the AUDIT snapshot must mask the secret-shaped
-    // title value and must not copy the prompt body at all.
-    let secret_title = "api_key=sk-auditsecret98765";
-    let prompt_response = client
-        .post(format!("{base}/api/v1/prompts"))
-        .json(&json!({
-            "title": secret_title,
-            "body": "prompt-secret-body-text",
-        }))
+    // Key create: the response echo keeps the caller's label verbatim
+    // and returns the one-time secret; the AUDIT snapshot must mask
+    // secret-shaped label values and must not copy the key secret.
+    let secret_label = "api_key=sk-auditsecret98765";
+    let response = client
+        .post(format!("{base}/api/v1/keys"))
+        .json(&json!({ "label": secret_label }))
         .send()
         .await
-        .expect("create prompt");
-    assert_eq!(prompt_response.status().as_u16(), 201);
-    let prompt_body: Value = prompt_response.json().await.expect("prompt json");
+        .expect("create key");
+    assert_eq!(response.status().as_u16(), 201);
+    let created: Value = response.json().await.expect("key json");
     assert_eq!(
-        prompt_body["title"], secret_title,
+        created["label"], secret_label,
         "response echo fidelity is unchanged (redaction is audit-side)"
     );
-
-    // Chat message: content is user content and must never be
-    // snapshotted into the audit table.
-    let chat_response = client
-        .post(format!("{base}/api/v1/chats"))
-        .json(&json!({}))
-        .send()
-        .await
-        .expect("create chat");
-    assert_eq!(chat_response.status().as_u16(), 201);
-    let chat: Value = chat_response.json().await.expect("chat json");
-    let chat_id = chat["id"].as_str().expect("chat id");
-    let message_response = client
-        .post(format!("{base}/api/v1/chats/{chat_id}/messages"))
-        .json(&json!({ "role": "user", "content": "message-secret-body-text" }))
-        .send()
-        .await
-        .expect("create message");
-    assert_eq!(message_response.status().as_u16(), 201);
+    let issued_secret = created["secret"]
+        .as_str()
+        .expect("one-time secret in create response")
+        .to_string();
+    assert_ne!(issued_secret, "");
 
     let rows = audit_store
-        .list_audit(None, None, None, 50)
+        .list_audit(None, Some("key.create"), None, 10)
         .await
         .expect("list audit");
-    let by_action = |action: &str| -> Vec<&AuditRecord> {
-        rows.iter().filter(|row| row.action == action).collect()
-    };
-
-    let prompt_rows = by_action("prompt.create");
-    assert_eq!(prompt_rows.len(), 1);
-    let prompt_after = prompt_rows[0].after_json.clone().unwrap_or_default();
+    assert_eq!(rows.len(), 1);
+    let after = rows[0].after_json.clone().unwrap_or_default();
     assert!(
-        !prompt_after.contains("sk-auditsecret98765"),
-        "audit snapshot must mask the secret in the title value: {prompt_after}"
+        !after.contains("sk-auditsecret98765"),
+        "audit snapshot must mask the secret in the label value: {after}"
     );
     assert!(
-        prompt_after.contains("***REDACTED***"),
-        "mask sentinel present: {prompt_after}"
+        after.contains("***REDACTED***"),
+        "mask sentinel present: {after}"
     );
     assert!(
-        !prompt_after.contains("prompt-secret-body-text"),
-        "prompt body must not enter the audit snapshot: {prompt_after}"
+        !after.contains(&issued_secret),
+        "one-time key secret must never enter the audit snapshot: {after}"
     );
-
-    let message_rows = by_action("chat_message.create");
-    assert_eq!(message_rows.len(), 1);
-    let message_row = message_rows[0];
-    for cell in [
-        &message_row.before_json,
-        &message_row.after_json,
-        &message_row.error,
-    ] {
-        assert!(
-            !cell
-                .as_ref()
-                .is_some_and(|text| text.contains("message-secret-body-text")),
-            "message content must never be snapshotted: {cell:?}"
-        );
-    }
-    assert_eq!(by_action("chat.create").len(), 1);
+    let snapshot: Value = serde_json::from_str(&after).expect("audit snapshot JSON");
+    assert!(
+        snapshot.get("secret").is_none(),
+        "secret key stripped from audit snapshot: {snapshot}"
+    );
+    assert!(
+        snapshot.get("key_hash").is_none(),
+        "key hash stripped from audit snapshot: {snapshot}"
+    );
+    assert!(
+        snapshot["label"]
+            .as_str()
+            .is_some_and(|label| label.contains("***REDACTED***")),
+        "label retains only the mask sentinel: {snapshot}"
+    );
     handle.abort();
 }
 
@@ -475,10 +451,9 @@ async fn store_key_matching_ui_token_records_api_key_actor() {
 #[tokio::test]
 async fn oversized_create_response_forwards_verbatim_and_audits() {
     // Review hardening (HTTP level, within the 2 MiB request cap):
-    // a prompt whose stored body + title still produce a large
-    // echo must forward the FULL response while the audit
-    // snapshot stays content-minimized. The >16 MiB capture-cap
-    // tee behaviour itself is unit-pinned in api.rs
+    // a key create with a large label must forward the full response
+    // while the audit snapshot stays secret-minimized. The >16 MiB
+    // capture-cap tee behaviour itself is unit-pinned in api.rs
     // (`tee_capture_body` tests) because the mgmt request limit
     // (413) makes such responses unreachable over HTTP today.
     let store = Store::connect_memory().await.expect("memory store");
@@ -486,26 +461,30 @@ async fn oversized_create_response_forwards_verbatim_and_audits() {
     let state = loopback_store_state(store, MockBackend::empty());
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
-    let big_body = "y".repeat(1024 * 1024);
+    let big_label = "y".repeat(1024 * 1024);
     let response = client
-        .post(format!("{base}/api/v1/prompts"))
-        .json(&json!({
-            "title": "big prompt",
-            "body": big_body,
-            "system_prompt": "",
-        }))
+        .post(format!("{base}/api/v1/keys"))
+        .json(&json!({ "label": big_label }))
         .send()
         .await
-        .expect("create prompt");
+        .expect("create key");
     assert_eq!(response.status().as_u16(), 201);
     let created: Value = response.json().await.expect("created json");
-    assert_eq!(created["title"], "big prompt");
+    let issued_secret = created["secret"]
+        .as_str()
+        .expect("one-time secret")
+        .to_string();
+    assert_eq!(
+        created["label"].as_str().map(str::len),
+        Some(big_label.len()),
+        "full response forwarded (label intact)"
+    );
     assert!(
         created["id"].as_str().is_some_and(|id| !id.is_empty()),
         "full response forwarded (id present): {created}"
     );
     let rows = audit_store
-        .list_audit(None, Some("prompt.create"), None, 10)
+        .list_audit(None, Some("key.create"), None, 10)
         .await
         .expect("list audit");
     assert_eq!(rows.len(), 1, "large create still audited");
@@ -513,10 +492,15 @@ async fn oversized_create_response_forwards_verbatim_and_audits() {
     let snapshot = rows[0]
         .after_json
         .as_deref()
-        .expect("after snapshot recorded (minimized metadata)");
+        .expect("after snapshot recorded");
     assert!(
-        !snapshot.contains("yyyyyyyyyy"),
-        "prompt body must never enter the audit snapshot"
+        !snapshot.contains(&issued_secret),
+        "one-time key secret must never enter the audit snapshot"
+    );
+    let parsed: Value = serde_json::from_str(snapshot).expect("snapshot JSON");
+    assert!(
+        parsed.get("secret").is_none(),
+        "secret stripped from minimized snapshot"
     );
     handle.abort();
 }

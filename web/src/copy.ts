@@ -13,8 +13,6 @@ const NAV_COPY = {
   routes: "Routes & API",
   tunes: "Tunes",
   logs: "Logs",
-  chat: "Chat",
-  prompts: "Prompts",
   benchmarks: "Benchmarks",
 } as const;
 
@@ -25,7 +23,7 @@ export const COPY = {
   navShort: {
     dashboard: "Dashboard",
     models: "Models",
-    chat: "Chat",
+    playground: "Playground",
     logs: "Logs",
   },
   actions: {

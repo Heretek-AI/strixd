@@ -17,7 +17,6 @@
 // - Error envelope `{error:{message,type,code}}`: `api_error` in api.rs.
 
 import { notifyUnauthorized } from "./lib/authEvents";
-import { type CompletionMessage, completionContentFromJson } from "./lib/chatStream";
 import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
 import { isRecord, SseDeltaParser } from "./lib/sse";
 import { storedToken } from "./lib/token";
@@ -447,37 +446,10 @@ export interface DownloadRecord {
   updated_at: number;
 }
 
-// Chat / Prompt Library / Benchmark shapes mirror the store records
+// Benchmark shapes mirror the store records
 // (`crates/strixd-store/src/lib.rs`) as serialized by the handlers
-// in `crates/strixd-gateway/src/api.rs` (`chat_json`, `message_json`,
-// `prompt_json`, `benchmark_json`); nullable store columns are
-// `null` on the wire.
-
-export interface ChatRecord {
-  id: string;
-  title: string;
-  route_alias: string | null;
-  recipe_id: string | null;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface ChatMessageRecord {
-  id: string;
-  chat_id: string;
-  role: string;
-  content: string;
-  created_at: number;
-}
-
-export interface PromptRecord {
-  id: string;
-  title: string;
-  body: string;
-  system_prompt: string | null;
-  created_at: number;
-  updated_at: number;
-}
+// in `crates/strixd-gateway/src/api.rs` (`benchmark_json`); nullable
+// store columns are `null` on the wire.
 
 export interface BenchmarkRecord {
   id: string;
@@ -518,24 +490,6 @@ export interface GateReport {
   hardware?: Record<string, unknown>;
   evaluated_at: string;
   metrics?: Record<string, unknown>;
-}
-
-interface CreateChatInput {
-  title?: string;
-  route_alias?: string;
-  recipe_id?: string;
-}
-
-interface CreatePromptInput {
-  title: string;
-  body: string;
-  system_prompt?: string;
-}
-
-interface UpdatePromptInput {
-  title?: string;
-  body?: string;
-  system_prompt?: string;
 }
 
 interface CreateBenchmarkInput {
@@ -593,18 +547,6 @@ type ApiKind =
   | "routes"
   | "downloads"
   | "downloadCreate"
-  | "chats"
-  | "chatCreate"
-  | "chatGet"
-  | "chatUpdate"
-  | "chatDelete"
-  | "chatMessages"
-  | "chatMessageCreate"
-  | "prompts"
-  | "promptCreate"
-  | "promptGet"
-  | "promptUpdate"
-  | "promptDelete"
   | "benchmarks"
   | "benchmarkCreate"
   | "benchmarkDelete"
@@ -771,41 +713,6 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
       case "downloads":
       case "downloadCreate": {
         const url = new URL("/api/v1/downloads", origin);
-        assertTrustedOrigin(url);
-        return fetch(url, options);
-      }
-      case "chats":
-      case "chatCreate": {
-        const url = new URL("/api/v1/chats", origin);
-        assertTrustedOrigin(url);
-        return fetch(url, options);
-      }
-      case "chatGet":
-      case "chatUpdate":
-      case "chatDelete": {
-        const url = new URL(`/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}`, origin);
-        assertTrustedOrigin(url);
-        return fetch(url, options);
-      }
-      case "chatMessages":
-      case "chatMessageCreate": {
-        const url = new URL(
-          `/api/v1/chats/${encodeURIComponent(segments[0] ?? "")}/messages`,
-          origin,
-        );
-        assertTrustedOrigin(url);
-        return fetch(url, options);
-      }
-      case "prompts":
-      case "promptCreate": {
-        const url = new URL("/api/v1/prompts", origin);
-        assertTrustedOrigin(url);
-        return fetch(url, options);
-      }
-      case "promptGet":
-      case "promptUpdate":
-      case "promptDelete": {
-        const url = new URL(`/api/v1/prompts/${encodeURIComponent(segments[0] ?? "")}`, origin);
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
@@ -1058,90 +965,6 @@ export function getDownloads(): Promise<DownloadRecord[]> {
   return request<DownloadRecord[]>("downloads", []);
 }
 
-export function createChat(input: CreateChatInput): Promise<ChatRecord> {
-  const body: CreateChatInput = {};
-  if (input.title !== undefined) {
-    body.title = input.title;
-  }
-  if (input.route_alias !== undefined) {
-    body.route_alias = input.route_alias;
-  }
-  if (input.recipe_id !== undefined) {
-    body.recipe_id = input.recipe_id;
-  }
-  return request<ChatRecord>("chatCreate", [], {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-}
-
-export function listChats(): Promise<ChatRecord[]> {
-  return request<ChatRecord[]>("chats", []);
-}
-
-export function updateChat(
-  id: string,
-  input: { title?: string; route_alias?: string; recipe_id?: string },
-): Promise<ChatRecord> {
-  return request<ChatRecord>("chatUpdate", [id], {
-    method: "PUT",
-    body: JSON.stringify(input),
-  });
-}
-
-export function getChat(id: string): Promise<ChatRecord> {
-  return request<ChatRecord>("chatGet", [id]);
-}
-
-export function listMessages(chatId: string): Promise<ChatMessageRecord[]> {
-  return request<ChatMessageRecord[]>("chatMessages", [chatId]);
-}
-
-export function postMessage(
-  chatId: string,
-  role: string,
-  content: string,
-): Promise<ChatMessageRecord> {
-  return request<ChatMessageRecord>("chatMessageCreate", [chatId], {
-    method: "POST",
-    body: JSON.stringify({ role, content }),
-  });
-}
-
-export function deleteChat(id: string): Promise<{ id: string; deleted: boolean }> {
-  return request<{ id: string; deleted: boolean }>("chatDelete", [id], {
-    method: "DELETE",
-  });
-}
-
-export function createPrompt(input: CreatePromptInput): Promise<PromptRecord> {
-  return request<PromptRecord>("promptCreate", [], {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
-}
-
-export function listPrompts(): Promise<PromptRecord[]> {
-  return request<PromptRecord[]>("prompts", []);
-}
-
-export function getPrompt(id: string): Promise<PromptRecord> {
-  return request<PromptRecord>("promptGet", [id]);
-}
-
-export function updatePrompt(id: string, input: UpdatePromptInput): Promise<PromptRecord> {
-  return request<PromptRecord>("promptUpdate", [id], {
-    method: "PUT",
-    body: JSON.stringify(input),
-  });
-}
-
-export function deletePrompt(id: string): Promise<{ id: string; deleted: boolean }> {
-  return request<{ id: string; deleted: boolean }>("promptDelete", [id], {
-    method: "DELETE",
-  });
-}
-
 export function listBenchmarks(): Promise<BenchmarkRecord[]> {
   return request<BenchmarkRecord[]>("benchmarks", []);
 }
@@ -1272,7 +1095,26 @@ function completionOrAuthHeaders(): Record<string, string> {
   return headers;
 }
 
-// --- M11 pure helpers (unit-tested) ---
+// --- completion helpers (unit-tested) ---
+
+interface CompletionMessage {
+  role: string;
+  content: string;
+}
+
+/// Extracts assistant content from a non-streaming
+/// `/v1/chat/completions` JSON response; empty string for any other
+/// shape.
+export function completionContentFromJson(value: unknown): string {
+  if (!isRecord(value) || !Array.isArray(value.choices)) {
+    return "";
+  }
+  const first: unknown = value.choices[0];
+  if (!isRecord(first) || !isRecord(first.message)) {
+    return "";
+  }
+  return typeof first.message.content === "string" ? first.message.content : "";
+}
 
 interface CompletionRequest {
   model: string;

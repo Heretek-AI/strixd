@@ -5,21 +5,16 @@ import type {
   ApiKeyRecord,
   AuthStatus,
   BenchmarkRecord,
-  ChatMessageRecord,
-  ChatRecord,
   DoctorReport,
   DownloadRecord,
   deleteBenchmark,
-  deleteChat,
   deleteKey,
-  deletePrompt,
   GateReport,
   getRoutes,
   getRunners,
   getSlotLogs,
   getSlots,
   MemoryStatus,
-  PromptRecord,
   pinSlot,
   Recipe,
   RecipeFit,
@@ -34,12 +29,7 @@ import type {
 
 type PinAck = Awaited<ReturnType<typeof pinSlot>>;
 type UnloadAck = Awaited<ReturnType<typeof unloadSlot>>;
-type DeleteAck = Awaited<
-  | ReturnType<typeof deleteChat>
-  | ReturnType<typeof deletePrompt>
-  | ReturnType<typeof deleteBenchmark>
-  | ReturnType<typeof deleteKey>
->;
+type DeleteAck = Awaited<ReturnType<typeof deleteBenchmark> | ReturnType<typeof deleteKey>>;
 
 // S-21 route-mock layer (issue #46): network-level `page.route`
 // stubs only — no in-page application mock. Every endpoint the
@@ -53,19 +43,17 @@ type DeleteAck = Awaited<
 //
 // Polling note: views poll (Slots 5s, slot logs 2s, downloads
 // 2s/10s), so GET handlers are deliberately stateless/idempotent —
-// a refetch replays the same canned payload. Chat messages are the
-// one stateful exception (POST then GET-after-invalidate must show
-// what was posted).
+// a refetch replays the same canned payload. (The out-of-scope Chat /
+// Prompt Library stubs were pruned with #255; benchmarks and keys
+// retain stateful DELETE handling for the deferred-delete specs.)
 
 type RunnersManifest = Awaited<ReturnType<typeof getRunners>>;
 type SlotsEnvelope = Awaited<ReturnType<typeof getSlots>>;
 type RouteList = Awaited<ReturnType<typeof getRoutes>>;
 type SlotLogsBody = Awaited<ReturnType<typeof getSlotLogs>>;
 
-const SMOKE_CHAT_ID = "chat-smoke-1";
 const SMOKE_ROUTE_ALIAS = "smoke-route";
-export const SMOKE_REPLY = "Smoke reply from the mocked Route.";
-export const SMOKE_USER_TEXT = "Hello from the smoke spec";
+const SMOKE_REPLY = "Smoke reply from the mocked Route.";
 
 const FIXED_TS = 1_767_225_600_000;
 
@@ -132,24 +120,6 @@ const defaultRunners: RunnersManifest = {
       },
     },
   ],
-};
-
-const defaultChat: ChatRecord = {
-  id: SMOKE_CHAT_ID,
-  title: "Smoke chat",
-  route_alias: SMOKE_ROUTE_ALIAS,
-  recipe_id: "recipe-smoke",
-  created_at: FIXED_TS,
-  updated_at: FIXED_TS,
-};
-
-const defaultPrompt: PromptRecord = {
-  id: "prompt-smoke-1",
-  title: "Smoke prompt",
-  body: "Answer briefly.",
-  system_prompt: null,
-  created_at: FIXED_TS,
-  updated_at: FIXED_TS,
 };
 
 const defaultBenchmark: BenchmarkRecord = {
@@ -269,9 +239,6 @@ export interface MockApiOverrides {
   runners?: RunnersManifest;
   routes?: RouteList;
   downloads?: DownloadRecord[];
-  chats?: ChatRecord[];
-  initialMessages?: Record<string, ChatMessageRecord[]>;
-  prompts?: PromptRecord[];
   benchmarks?: BenchmarkRecord[];
   gateReport?: GateReport;
   telemetry?: TelemetrySnapshot;
@@ -310,10 +277,6 @@ export interface MockApiHandle {
   readonly createdRouteAliases: string[];
   /// S-23: sources passed to POST /api/v1/downloads.
   readonly createdDownloadSources: string[];
-  /// Chat ids passed to DELETE /api/v1/chats/<id>.
-  readonly deletedChatIds: string[];
-  /// Prompt ids passed to DELETE /api/v1/prompts/<id> (W2-10).
-  readonly deletedPromptIds: string[];
   /// Benchmark ids passed to DELETE /api/v1/benchmarks/<id> (W2-10).
   readonly deletedBenchmarkIds: string[];
   /// API key ids passed to DELETE /api/v1/keys/<id> (W2-10).
@@ -393,8 +356,6 @@ export async function installMockApi(
     unloadedSlots: [],
     createdRouteAliases: [],
     createdDownloadSources: [],
-    deletedChatIds: [],
-    deletedPromptIds: [],
     deletedBenchmarkIds: [],
     deletedKeyIds: [],
     injectedFailurePatterns: [],
@@ -408,20 +369,13 @@ export async function installMockApi(
     slotsState.length = 0;
     slotsState.push(...slots);
   };
-  const chats: ChatRecord[] = [...(overrides.chats ?? [defaultChat])];
   const routes: RouteList = [
     ...(overrides.routes ?? [
       { alias: SMOKE_ROUTE_ALIAS, assignment_name: SMOKE_ROUTE_ALIAS, recipe_id: "recipe-smoke" },
     ]),
   ];
-  const prompts: PromptRecord[] = [...(overrides.prompts ?? [defaultPrompt])];
   const benchmarksState: BenchmarkRecord[] = [...(overrides.benchmarks ?? [defaultBenchmark])];
   const keysState: ApiKeyRecord[] = [...(overrides.keys ?? [defaultKey])];
-  const messagesByChat = new Map<string, ChatMessageRecord[]>(
-    Object.entries(overrides.initialMessages ?? {}),
-  );
-  let createdChats = 0;
-  let messageCounter = 0;
 
   // The built app references no favicon; answer 204 so a browser
   // favicon probe can never surface as a guard-tripping console 404.
@@ -777,163 +731,6 @@ export async function installMockApi(
     return false;
   };
 
-  const handleChats: MockRouteHandler = async (ctx) => {
-    if (ctx.path === "/api/v1/chats" && ctx.method === "GET") {
-      await fulfillJson(ctx.route, chats);
-      return true;
-    }
-    if (ctx.path === "/api/v1/chats" && ctx.method === "POST") {
-      createdChats += 1;
-      const created: ChatRecord = {
-        id: `chat-created-${createdChats}`,
-        title: strField(ctx.body, "title") ?? "Untitled chat",
-        route_alias: strField(ctx.body, "route_alias"),
-        recipe_id: strField(ctx.body, "recipe_id"),
-        created_at: FIXED_TS,
-        updated_at: FIXED_TS,
-      };
-      chats.push(created);
-      await fulfillJson(ctx.route, created);
-      return true;
-    }
-    return false;
-  };
-
-  const handleChatMessages: MockRouteHandler = async (ctx) => {
-    if (!segIs(ctx, "chats", 5) || ctx.seg[4] !== "messages") {
-      return false;
-    }
-    const chatId = ctx.seg[3] ?? "";
-    if (ctx.method === "GET") {
-      await fulfillJson(ctx.route, messagesByChat.get(chatId) ?? []);
-      return true;
-    }
-    if (ctx.method === "POST") {
-      messageCounter += 1;
-      const record: ChatMessageRecord = {
-        id: `msg-smoke-${messageCounter}`,
-        chat_id: chatId,
-        role: strField(ctx.body, "role") ?? "user",
-        content: strField(ctx.body, "content") ?? "",
-        created_at: FIXED_TS + messageCounter,
-      };
-      const stored = messagesByChat.get(chatId) ?? [];
-      stored.push(record);
-      messagesByChat.set(chatId, stored);
-      await fulfillJson(ctx.route, record);
-      return true;
-    }
-    return false;
-  };
-
-  const handleChatGet: MockRouteHandler = async (ctx) => {
-    if (!segIs(ctx, "chats", 4) || ctx.method !== "GET") {
-      return false;
-    }
-    const chatId = ctx.seg[3] ?? "";
-    await fulfillJson(
-      ctx.route,
-      chats.find((chat) => chat.id === chatId) ?? { ...defaultChat, id: chatId },
-    );
-    return true;
-  };
-
-  const handleChatUpdate: MockRouteHandler = async (ctx) => {
-    if (!segIs(ctx, "chats", 4) || ctx.method !== "PUT") {
-      return false;
-    }
-    const chatId = ctx.seg[3] ?? "";
-    const existing = chats.find((chat) => chat.id === chatId) ?? { ...defaultChat, id: chatId };
-    const updated: ChatRecord = {
-      ...existing,
-      title: strField(ctx.body, "title") ?? existing.title,
-      route_alias: strField(ctx.body, "route_alias") ?? existing.route_alias,
-      recipe_id: strField(ctx.body, "recipe_id") ?? existing.recipe_id,
-    };
-    const index = chats.findIndex((chat) => chat.id === chatId);
-    if (index >= 0) {
-      chats[index] = updated;
-    }
-    await fulfillJson(ctx.route, updated);
-    return true;
-  };
-
-  const handleChatDelete: MockRouteHandler = async (ctx) => {
-    if (!segIs(ctx, "chats", 4) || ctx.method !== "DELETE") {
-      return false;
-    }
-    const chatId = ctx.seg[3] ?? "";
-    handle.deletedChatIds.push(chatId);
-    const index = chats.findIndex((chat) => chat.id === chatId);
-    if (index >= 0) {
-      chats.splice(index, 1);
-    }
-    const chatDeleteAck: DeleteAck = { id: chatId, deleted: true };
-    await fulfillJson(ctx.route, chatDeleteAck);
-    return true;
-  };
-
-  const handlePromptsCollection: MockRouteHandler = async (ctx) => {
-    if (ctx.path === "/api/v1/prompts" && ctx.method === "GET") {
-      await fulfillJson(ctx.route, prompts);
-      return true;
-    }
-    if (ctx.path === "/api/v1/prompts" && ctx.method === "POST") {
-      const created: PromptRecord = {
-        id: "prompt-created-1",
-        title: strField(ctx.body, "title") ?? "",
-        body: strField(ctx.body, "body") ?? "",
-        system_prompt: strField(ctx.body, "system_prompt"),
-        created_at: FIXED_TS,
-        updated_at: FIXED_TS,
-      };
-      prompts.push(created);
-      await fulfillJson(ctx.route, created);
-      return true;
-    }
-    return false;
-  };
-
-  const handlePromptGet: MockRouteHandler = async (ctx) => {
-    if (!segIs(ctx, "prompts", 4) || ctx.method !== "GET") {
-      return false;
-    }
-    const promptId = ctx.seg[3] ?? "";
-    await fulfillJson(
-      ctx.route,
-      prompts.find((prompt) => prompt.id === promptId) ?? prompts[0] ?? defaultPrompt,
-    );
-    return true;
-  };
-
-  const handlePromptUpdateDelete: MockRouteHandler = async (ctx) => {
-    if (!segIs(ctx, "prompts", 4)) {
-      return false;
-    }
-    const promptId = ctx.seg[3] ?? "";
-    if (ctx.method === "PUT") {
-      const existing = prompts.find((prompt) => prompt.id === promptId) ?? defaultPrompt;
-      const updated: PromptRecord = {
-        ...existing,
-        title: strField(ctx.body, "title") ?? existing.title,
-        body: strField(ctx.body, "body") ?? existing.body,
-      };
-      await fulfillJson(ctx.route, updated);
-      return true;
-    }
-    if (ctx.method === "DELETE") {
-      handle.deletedPromptIds.push(promptId);
-      const index = prompts.findIndex((prompt) => prompt.id === promptId);
-      if (index >= 0) {
-        prompts.splice(index, 1);
-      }
-      const promptDeleteAck: DeleteAck = { id: promptId, deleted: true };
-      await fulfillJson(ctx.route, promptDeleteAck);
-      return true;
-    }
-    return false;
-  };
-
   const handleBenchmarks: MockRouteHandler = async (ctx) => {
     if (ctx.path === "/api/v1/benchmarks/gate-report" && ctx.method === "POST") {
       await fulfillJson(ctx.route, overrides.gateReport ?? defaultGateReport);
@@ -1249,14 +1046,6 @@ export async function installMockApi(
     handleRecipesRunners,
     handleRoutes,
     handleDownloads,
-    handleChats,
-    handleChatMessages,
-    handleChatGet,
-    handleChatUpdate,
-    handleChatDelete,
-    handlePromptsCollection,
-    handlePromptGet,
-    handlePromptUpdateDelete,
     handleBenchmarks,
     handleKeys,
   ];

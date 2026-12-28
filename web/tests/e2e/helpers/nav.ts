@@ -5,7 +5,7 @@ import type { Page } from "@playwright/test";
 const PHONE_SHORT: Record<string, string> = {
   Dashboard: "Dashboard",
   "Models & Recipes": "Models",
-  Chat: "Chat",
+  Playground: "Playground",
   Logs: "Logs",
 };
 

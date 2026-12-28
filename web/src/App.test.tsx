@@ -1,17 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   assertSameOriginPath,
-  type ChatMessageRecord,
-  type ChatRecord,
+  completionContentFromJson,
   type DoctorReport,
   type DownloadRecord,
-  type PromptRecord,
   type RunnerEntry,
   type Slot,
   unpackRecipes,
 } from "./api";
 import { summarizeBenchmark, validateGateReportPayload } from "./lib/benchmark";
-import { buildSystemMessage, exportChatJson, exportChatMarkdown } from "./lib/chatStream";
 import {
   doctorSeverity,
   failingChecks,
@@ -252,62 +249,6 @@ describe("formatTemp and shortDigest", () => {
   });
 });
 
-function sampleChat(): ChatRecord {
-  return {
-    id: "chat-1",
-    title: "Hello bench",
-    route_alias: "fast-chat",
-    recipe_id: null,
-    created_at: 1000,
-    updated_at: 2000,
-  };
-}
-
-function sampleMessages(): ChatMessageRecord[] {
-  return [
-    { id: "m1", chat_id: "chat-1", role: "user", content: "Hi", created_at: 1100 },
-    { id: "m2", chat_id: "chat-1", role: "assistant", content: "Hello!", created_at: 1200 },
-  ];
-}
-
-describe("exportChatMarkdown", () => {
-  test("renders the exact heading, metadata, and role sections", () => {
-    expect(exportChatMarkdown(sampleChat(), sampleMessages())).toBe(
-      [
-        "# Hello bench",
-        "",
-        "- Chat: chat-1",
-        "- Route: fast-chat",
-        "- Recipe: —",
-        "- Created: 1000",
-        "- Updated: 2000",
-        "",
-        "## user",
-        "",
-        "Hi",
-        "",
-        "## assistant",
-        "",
-        "Hello!",
-        "",
-      ].join("\n"),
-    );
-  });
-
-  test("an empty thread is just the header plus a newline", () => {
-    const text = exportChatMarkdown(sampleChat(), []);
-    expect(text.endsWith("- Updated: 2000\n")).toBe(true);
-    expect(text.includes("##")).toBe(false);
-  });
-});
-
-describe("exportChatJson", () => {
-  test("serializes the {chat, messages} shape", () => {
-    const parsed = JSON.parse(exportChatJson(sampleChat(), sampleMessages())) as unknown;
-    expect(parsed).toEqual({ chat: sampleChat(), messages: sampleMessages() });
-  });
-});
-
 describe("estimateTokens", () => {
   test("uses the chars/4 ceil heuristic over code points", () => {
     expect(estimateTokens("")).toBe(0);
@@ -422,33 +363,17 @@ describe("SseDeltaParser", () => {
   });
 });
 
-describe("buildSystemMessage", () => {
-  function prompt(systemPrompt: string | null, body: string): PromptRecord {
-    return {
-      id: "p1",
-      title: "Terse",
-      body,
-      system_prompt: systemPrompt,
-      created_at: 1,
-      updated_at: 2,
-    };
-  }
-
-  test("prefers system_prompt, falls back to body, null when empty", () => {
-    expect(buildSystemMessage(prompt("Be terse.", "Answer briefly."))).toEqual({
-      role: "system",
-      content: "Be terse.",
-    });
-    expect(buildSystemMessage(prompt(null, "Answer briefly."))).toEqual({
-      role: "system",
-      content: "Answer briefly.",
-    });
-    expect(buildSystemMessage(prompt("  ", "Body text."))).toEqual({
-      role: "system",
-      content: "Body text.",
-    });
-    expect(buildSystemMessage(prompt(null, "  "))).toBeNull();
-    expect(buildSystemMessage(null)).toBeNull();
-    expect(buildSystemMessage(undefined)).toBeNull();
+describe("completionContentFromJson", () => {
+  test("extracts assistant content from chat completion shapes", () => {
+    expect(
+      completionContentFromJson({
+        choices: [{ message: { role: "assistant", content: "hello" } }],
+      }),
+    ).toBe("hello");
+    expect(completionContentFromJson({ choices: [{ message: { content: 7 } }] })).toBe("");
+    expect(completionContentFromJson({ choices: [] })).toBe("");
+    expect(completionContentFromJson({ data: [] })).toBe("");
+    expect(completionContentFromJson(null)).toBe("");
+    expect(completionContentFromJson("text")).toBe("");
   });
 });

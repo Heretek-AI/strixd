@@ -22,37 +22,37 @@ describe("parseHash", () => {
   });
 
   test("parses a single id segment and trailing slashes", () => {
-    expect(parseHash("#/chat/chat-1")).toEqual({
-      view: "chat",
-      id: "chat-1",
+    expect(parseHash("#/logs/slot-1")).toEqual({
+      view: "logs",
+      id: "slot-1",
       params: {},
     });
-    expect(parseHash("#/chat/chat-1/")).toEqual({
-      view: "chat",
-      id: "chat-1",
+    expect(parseHash("#/logs/slot-1/")).toEqual({
+      view: "logs",
+      id: "slot-1",
       params: {},
     });
     expect(parseHash("#/logs///")).toEqual({ view: "logs", params: {} });
   });
 
   test("parses and decodes query params (last duplicate wins)", () => {
-    expect(parseHash("#/chat?prompt=p1")).toEqual({
-      view: "chat",
-      params: { prompt: "p1" },
+    expect(parseHash("#/logs?slot=slot-1")).toEqual({
+      view: "logs",
+      params: { slot: "slot-1" },
     });
-    expect(parseHash("#/chat/chat-1?prompt=p1")).toEqual({
-      view: "chat",
-      id: "chat-1",
-      params: { prompt: "p1" },
+    expect(parseHash("#/logs/slot-1?slot=slot-1")).toEqual({
+      view: "logs",
+      id: "slot-1",
+      params: { slot: "slot-1" },
     });
     expect(parseHash("#/logs?x=1&x=2")).toEqual({ view: "logs", params: { x: "2" } });
-    expect(parseHash("#/chat?prompt=a+b%26c%3Dd")).toEqual({
-      view: "chat",
-      params: { prompt: "a b&c=d" },
+    expect(parseHash("#/logs?slot=a+b%26c%3Dd")).toEqual({
+      view: "logs",
+      params: { slot: "a b&c=d" },
     });
-    expect(parseHash("#/chat?prompt=")).toEqual({
-      view: "chat",
-      params: { prompt: "" },
+    expect(parseHash("#/logs?slot=")).toEqual({
+      view: "logs",
+      params: { slot: "" },
     });
   });
 
@@ -70,25 +70,34 @@ describe("parseHash", () => {
   });
 
   test("decodes id segments, falling back to raw on malformed escapes", () => {
-    expect(parseHash("#/chat/a%20b")).toEqual({ view: "chat", id: "a b", params: {} });
-    expect(parseHash("#/chat/%zz")).toEqual({ view: "chat", id: "%zz", params: {} });
+    expect(parseHash("#/logs/a%20b")).toEqual({ view: "logs", id: "a b", params: {} });
+    expect(parseHash("#/logs/%zz")).toEqual({ view: "logs", id: "%zz", params: {} });
   });
 
   test("unknown views fall back to dashboard and drop params/id", () => {
     const expected: Route = { view: "dashboard", params: {}, fallback: true };
     expect(parseHash("#/bogus")).toEqual(expected);
-    expect(parseHash("#/bogus?prompt=p1")).toEqual(expected);
-    expect(parseHash("#/bogus/some-id?prompt=p1")).toEqual(expected);
+    expect(parseHash("#/bogus?slot=slot-1")).toEqual(expected);
+    expect(parseHash("#/bogus/some-id?slot=slot-1")).toEqual(expected);
     expect(parseHash("#/%zz")).toEqual(expected);
   });
 
+  test("removed chat/prompts views fall back to dashboard like any unknown view (#255)", () => {
+    const expected: Route = { view: "dashboard", params: {}, fallback: true };
+    expect(parseHash("#/chat")).toEqual(expected);
+    expect(parseHash("#/chat/chat-1")).toEqual(expected);
+    expect(parseHash("#/chat?prompt=p1")).toEqual(expected);
+    expect(parseHash("#/prompts")).toEqual(expected);
+    expect(parseHash("#/prompts/prompt-1")).toEqual(expected);
+  });
+
   test("extra segments beyond id fall back to dashboard", () => {
-    expect(parseHash("#/chat/a/b")).toEqual({
+    expect(parseHash("#/logs/a/b")).toEqual({
       view: "dashboard",
       params: {},
       fallback: true,
     });
-    expect(parseHash("#/chat/a/b?prompt=p1")).toEqual({
+    expect(parseHash("#/logs/a/b?slot=slot-1")).toEqual({
       view: "dashboard",
       params: {},
       fallback: true,
@@ -99,18 +108,16 @@ describe("parseHash", () => {
 describe("toHash", () => {
   test("builds minimal forms (no trailing ? or / when absent)", () => {
     expect(toHash({ view: "dashboard" })).toBe("#/dashboard");
-    expect(toHash({ view: "chat", params: {} })).toBe("#/chat");
-    expect(toHash({ view: "chat", id: "" })).toBe("#/chat");
-    expect(toHash({ view: "chat", id: "chat-1" })).toBe("#/chat/chat-1");
-    expect(toHash({ view: "chat", params: { prompt: "p1" } })).toBe("#/chat?prompt=p1");
+    expect(toHash({ view: "logs", params: {} })).toBe("#/logs");
+    expect(toHash({ view: "logs", id: "" })).toBe("#/logs");
+    expect(toHash({ view: "logs", id: "slot-1" })).toBe("#/logs/slot-1");
+    expect(toHash({ view: "logs", params: { slot: "slot-1" } })).toBe("#/logs?slot=slot-1");
   });
 
   test("encodes id and params via encodeURIComponent / URLSearchParams", () => {
-    expect(toHash({ view: "chat", id: "a b" })).toBe("#/chat/a%20b");
-    expect(toHash({ view: "chat", id: "a/b" })).toBe("#/chat/a%2Fb");
-    expect(toHash({ view: "chat", params: { prompt: "a b&c=d" } })).toBe(
-      "#/chat?prompt=a+b%26c%3Dd",
-    );
+    expect(toHash({ view: "logs", id: "a b" })).toBe("#/logs/a%20b");
+    expect(toHash({ view: "logs", id: "a/b" })).toBe("#/logs/a%2Fb");
+    expect(toHash({ view: "logs", params: { slot: "a b&c=d" } })).toBe("#/logs?slot=a+b%26c%3Dd");
   });
 });
 
@@ -124,20 +131,20 @@ describe("parseHash/toHash round-trip", () => {
       expected: { view, params: {} } satisfies Route,
     })),
     {
-      input: { view: "chat", id: "chat-1" },
-      expected: { view: "chat", id: "chat-1", params: {} },
+      input: { view: "logs", id: "slot-1" },
+      expected: { view: "logs", id: "slot-1", params: {} },
     },
     {
-      input: { view: "chat", id: "a/b?c" },
-      expected: { view: "chat", id: "a/b?c", params: {} },
+      input: { view: "logs", id: "a/b?c" },
+      expected: { view: "logs", id: "a/b?c", params: {} },
     },
     {
-      input: { view: "chat", params: { prompt: "p1" } },
-      expected: { view: "chat", params: { prompt: "p1" } },
+      input: { view: "logs", params: { slot: "slot-1" } },
+      expected: { view: "logs", params: { slot: "slot-1" } },
     },
     {
-      input: { view: "chat", id: "chat-1", params: { prompt: "café & thé" } },
-      expected: { view: "chat", id: "chat-1", params: { prompt: "café & thé" } },
+      input: { view: "logs", id: "slot-1", params: { slot: "café & thé" } },
+      expected: { view: "logs", id: "slot-1", params: { slot: "café & thé" } },
     },
     {
       input: { view: "logs", params: { prompt: "", q: "x y" } },

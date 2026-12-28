@@ -7004,3 +7004,37 @@ Verification commands (LXC 156):
   `fetch_manifest_rejects_loopback_under_production_policy`, and gateway
   `download_create_rejects_non_public_sources_without_requesting_them` /
   injected-downloader loopback completion.
+
+## P2 #255 — prune out-of-scope Chat and Prompt Library CMS
+
+- Removed WebUI views, routes, nav entries, copy, client bindings, and
+  tests for the persistent Chat app (`ChatView.tsx`, `chatStream.ts`,
+  `chat.e2e.ts`, `chat-races.e2e.ts`, `ChatView.test.ts`), the Prompt
+  Library CMS (`PromptsView.tsx`, `PromptsView.test.ts`), and their
+  visual baselines. `PHONE_PRIMARY` is now Dashboard / Models /
+  Playground / Logs; the lean built-in 7-modality Endpoint Playground
+  remains the inference surface. `downloadText` moved to
+  `lib/download.ts`; `CompletionMessage`/`completionContentFromJson`
+  moved into `api.ts` (`streamChatCompletion` stays for the Playground
+  LLM panel and Benchmarks).
+- Removed the management API routes, handlers, audit helpers, authz
+  entries, and tests for `/api/v1/chats`, `/api/v1/chats/{id}`,
+  `/api/v1/chats/{id}/messages`, `/api/v1/prompts`, and
+  `/api/v1/prompts/{id}`. Requests now fall through to the gateway's
+  structured JSON `404` (`error.code = "not_found"`), pinned by
+  `removed_chat_and_prompt_endpoints_return_structured_not_found`.
+- Store: new migration `0013_drop_chat_prompt_cms.sql` drops
+  `prompts`, `chat_messages`, and `chats` (and
+  `idx_chat_messages_chat_id`) after the earlier migrations created
+  them; `schema_version()` and `scripts/release-policy.py`
+  `SCHEMA_FLOOR` bumped 12 -> 13. Removed the chat/message/prompt
+  record structs, CRUD methods, and tests; added
+  `migration_0013_drops_chat_prompt_cms_tables_and_preserves_other_rows`
+  proving a seeded schema-12 DB upgrades cleanly while unrelated rows
+  survive.
+- Docs/contracts updated: `README.md` database-contents caution,
+  `docs/STATUS.md` WebUI row, `web/CONTRACTS.md` route inventory
+  (removed rows + pruned-route 404 note), and `web/src/api/shapes.json`
+  (removed `ChatRecord`/`ChatMessageRecord`/`PromptRecord`). The 8
+  remaining view screenshot baselines (16 PNGs) were regenerated in
+  the Playwright 1.66.1 noble container.

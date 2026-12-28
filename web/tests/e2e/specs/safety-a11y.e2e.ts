@@ -617,14 +617,18 @@ test("Enter in the download and route forms enters the arm-then-confirm flow", a
   await expect.poll(() => mockApi.createdRouteAliases, { timeout: 10_000 }).toEqual(["fast2"]);
 });
 
-test("chat delete uses the shared confirmation as its final step", async ({ page, mockApi }) => {
+test("benchmark delete uses the shared confirmation as its final step", async ({
+  page,
+  mockApi,
+}) => {
   await page.goto("/");
-  await openView(page, "Chat");
-  await expect(page.getByText("Smoke chat")).toBeVisible();
+  await openView(page, "Benchmarks");
+  const section = page.getByLabel("Benchmark Suite", { exact: true });
+  await expect(section.locator("tbody tr")).toHaveCount(1);
 
-  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await section.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "Delete chat Smoke chat?", exact: true }),
+    page.getByRole("button", { name: "Delete benchmark benchmark-smoke-1?", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirm delete", exact: true })).toHaveCount(0);
 
@@ -632,13 +636,17 @@ test("chat delete uses the shared confirmation as its final step", async ({ page
   // behind the W2-10 Undo toast (#166) — no DELETE until the
   // toast is dismissed. Undo restoration is covered in
   // toast-undo.e2e.ts.
-  await page.getByRole("button", { name: "Delete chat Smoke chat?", exact: true }).click();
-  await expect(page.getByText('Deleted chat "Smoke chat"')).toBeVisible();
-  expect(mockApi.deletedChatIds).toEqual([]);
+  await page
+    .getByRole("button", { name: "Delete benchmark benchmark-smoke-1?", exact: true })
+    .click();
+  await expect(page.getByText(/Deleted benchmark llama\.cpp run/)).toBeVisible();
+  expect(mockApi.deletedBenchmarkIds).toEqual([]);
 
   await page.getByRole("button", { name: /Dismiss notification/ }).click();
-  await expect.poll(() => mockApi.deletedChatIds, { timeout: 10_000 }).toEqual(["chat-smoke-1"]);
-  await expect(page.getByText("Smoke chat")).toHaveCount(0);
+  await expect
+    .poll(() => mockApi.deletedBenchmarkIds, { timeout: 10_000 })
+    .toEqual(["benchmark-smoke-1"]);
+  await expect(section.locator("tbody tr")).toHaveCount(0);
 });
 
 mockTest({ slotLogsDelayMs: 1500, slotLogLines: longLogLines() })(

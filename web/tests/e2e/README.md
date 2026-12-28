@@ -67,10 +67,11 @@ from claiming each other's files.
 
 - `**/api/v1/**` — every management endpoint in the closed
   dispatch of `src/api.ts` (doctor, Slots (+ tombstones envelope),
-  Recipes, Runners, Routes, downloads, chats/messages, prompts,
-  benchmarks/gate-report), typed via the `src/api.ts` response
-  types. Default canned payloads use canonical glossary terms
-  (Recipe/Runner/Slot/Route/Channel/Memory Budget).
+  Recipes, Runners, Routes, downloads, benchmarks/gate-report,
+  keys/tunes/usage, and the playground connect surface), typed via
+  the `src/api.ts` response types. Default canned payloads use
+  canonical glossary terms (Recipe/Runner/Slot/Route/Channel/Memory
+  Budget).
 - `**/v1/**` (and bare `**/v1`) — fallback registered **before**
   the completions stub: any other `/v1/...` path is recorded in
   `unmocked` and answered 404 locally, so it can never escape to
@@ -89,8 +90,9 @@ not `EventSource`; a fulfilled single-chunk event-stream body
 reader, so no DOM-level shim and no guard allowlist for it exists.
 
 Views poll (Slots 5s, slot logs 2s, downloads 2s/10s), so GET
-handlers are stateless and replay the same payload; chat messages
-are stateful (POST appends, GET-after-invalidate returns them).
+handlers are stateless and replay the same payload; benchmark and key
+DELETE handlers mutate their lists so the deferred-delete toast specs
+observe the committed delete.
 
 An unmocked gateway request is recorded and answered `404` with
 the `{error:{message,type,code}}` envelope; the teardown guard

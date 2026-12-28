@@ -3,7 +3,7 @@ import { expect, test } from "../fixtures/test";
 
 /// S-69 (issue #85): per-view visual baselines.
 ///
-/// 10 views × 2 viewports = 20 committed PNGs under
+/// 8 views × 2 viewports = 16 committed PNGs under
 /// `screenshots.e2e.ts-snapshots/`. Every view is captured in its
 /// settled loaded state against the canonical route-mock data
 /// (fixed timestamps, static telemetry stream) with animations
@@ -100,30 +100,6 @@ const VIEWS: readonly ViewShot[] = [
     ready: async (page) => {
       await expect(page.getByRole("heading", { name: "Logs", exact: true })).toBeVisible();
       await expect(page.locator("pre")).toContainText("smoke Slot log line");
-    },
-  },
-  {
-    name: "chat",
-    hash: "/#/chat",
-    ready: async (page) => {
-      await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
-      await expect(page.getByText("Smoke chat").first()).toBeVisible();
-      await expect(page.getByPlaceholder("Message via the selected Route…")).toBeVisible();
-      // Independent routes/prompts queries and the auto-selected
-      // chat's messages query have all settled.
-      await expect(page.getByLabel("Route")).toHaveValue("smoke-route");
-      await expect(page.getByLabel("System prompt")).toContainText("Smoke prompt");
-      await expect(page.getByText("No messages in this chat yet.")).toBeVisible();
-    },
-  },
-  {
-    name: "prompts",
-    hash: "/#/prompts",
-    ready: async (page) => {
-      await expect(
-        page.getByRole("heading", { name: "Prompt Library", exact: true }),
-      ).toBeVisible();
-      await expect(page.getByText("Smoke prompt").first()).toBeVisible();
     },
   },
   {

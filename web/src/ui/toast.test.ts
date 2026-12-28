@@ -17,7 +17,7 @@ describe("toast store undo-once (W2-10/#166)", () => {
     let undos = 0;
     let expires = 0;
     const id = pushToast({
-      message: 'Deleted prompt "Smoke prompt"',
+      message: 'Deleted benchmark "Smoke benchmark"',
       undoLabel: "Undo",
       onUndo: () => {
         undos += 1;
@@ -27,7 +27,7 @@ describe("toast store undo-once (W2-10/#166)", () => {
       },
     });
     expect(getToasts()).toEqual([
-      { id, message: 'Deleted prompt "Smoke prompt"', kind: "info", undoLabel: "Undo" },
+      { id, message: 'Deleted benchmark "Smoke benchmark"', kind: "info", undoLabel: "Undo" },
     ]);
     expect(activateToastUndo(id)).toBe(true);
     expect(activateToastUndo(id)).toBe(false);
@@ -41,7 +41,7 @@ describe("toast store undo-once (W2-10/#166)", () => {
     let undos = 0;
     let expires = 0;
     const id = pushToast({
-      message: "Deleted chat",
+      message: "Deleted benchmark",
       undoLabel: "Undo",
       onUndo: () => {
         undos += 1;

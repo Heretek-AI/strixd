@@ -96,7 +96,7 @@ export function TunesView() {
   // selection changes to a different tune (or clears) — never on
   // refetch, so staged edits survive background refetches but
   // can never leak into the next tune's form. The baseline is
-  // the document as loaded at seed time (PromptsView pattern).
+  // the document as loaded at seed time.
   const [seededForId, setSeededForId] = useState<string | null>(null);
   useEffect(() => {
     if (selected === null) {

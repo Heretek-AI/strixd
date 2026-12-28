@@ -9,13 +9,13 @@ import { useCallback, useEffect, useState } from "react";
 // - "" / "#" / "#/" (no segments) => dashboard, NOT a fallback (the
 //   shell does not rewrite an absent hash on cold load).
 // - Unknown view name, or more than two path segments
-//   (`#/chat/a/b`), => dashboard with `fallback: true` and params/id
+//   (`#/logs/a/b`), => dashboard with `fallback: true` and params/id
 //   DROPPED; App replaces the hash with `#/dashboard` (no extra
 //   history entry).
 // - `id` is a single path segment; a malformed percent escape falls
 //   back to the raw segment instead of throwing.
-// - Trailing/duplicate slashes are normalized away (#/chat// ==
-//   #/chat).
+// - Trailing/duplicate slashes are normalized away (#/logs// ==
+//   #/logs).
 // - Params parse via URLSearchParams (duplicate keys: last wins);
 //   toHash encodes via URLSearchParams in insertion order.
 
@@ -27,8 +27,6 @@ export const VIEW_NAMES = [
   "routes",
   "tunes",
   "logs",
-  "chat",
-  "prompts",
   "benchmarks",
 ] as const;
 

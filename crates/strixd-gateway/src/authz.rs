@@ -83,8 +83,8 @@ pub enum RouteClass {
     Inference,
     /// Read-only management surface (`GET /api/v1/*` reads and
     /// streams: `Slot`/`Recipe`/`Runner`/`Route` listings,
-    /// telemetry and log `SSE` streams, chats/prompts/benchmarks
-    /// reads, health/doctor).
+    /// telemetry and log `SSE` streams, benchmark reads,
+    /// health/doctor).
     Management,
     /// Mutating management surface (`POST`/`PUT`/`DELETE`
     /// `/api/v1/*`). Classification-only in S-08; S-40 tiers
@@ -228,11 +228,6 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/assignments",
             "/api/v1/assignments/{name}/effective-tune",
             "/api/v1/downloads",
-            "/api/v1/chats",
-            "/api/v1/chats/{id}",
-            "/api/v1/chats/{id}/messages",
-            "/api/v1/prompts",
-            "/api/v1/prompts/{id}",
             "/api/v1/benchmarks",
             "/api/v1/benchmarks/{id}",
             "/api/v1/audit",
@@ -271,7 +266,6 @@ static ROUTE_RUNS: &[RouteRun] = &[
         patterns: &[
             "/api/v1/routes",
             "/api/v1/downloads",
-            "/api/v1/chats",
             "/api/v1/keys",
             "/api/v1/keys/{id}/rotate",
             "/api/v1/lineups/converge",
@@ -281,7 +275,6 @@ static ROUTE_RUNS: &[RouteRun] = &[
         method: MethodTag::Put,
         class: RouteClass::ManagementWrite,
         patterns: &[
-            "/api/v1/chats/{id}",
             "/api/v1/config",
             "/api/v1/tunes/{id}",
             "/api/v1/tool-defaults",
@@ -311,26 +304,7 @@ static ROUTE_RUNS: &[RouteRun] = &[
     RouteRun {
         method: MethodTag::Delete,
         class: RouteClass::ManagementWrite,
-        patterns: &[
-            "/api/v1/chats/{id}",
-            "/api/v1/keys/{id}",
-            "/api/v1/tool-defaults",
-        ],
-    },
-    RouteRun {
-        method: MethodTag::Post,
-        class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/chats/{id}/messages", "/api/v1/prompts"],
-    },
-    RouteRun {
-        method: MethodTag::Put,
-        class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/prompts/{id}"],
-    },
-    RouteRun {
-        method: MethodTag::Delete,
-        class: RouteClass::ManagementWrite,
-        patterns: &["/api/v1/prompts/{id}"],
+        patterns: &["/api/v1/keys/{id}", "/api/v1/tool-defaults"],
     },
     RouteRun {
         method: MethodTag::Post,
@@ -653,11 +627,6 @@ mod tests {
             (Method::GET, "/api/v1/assignments"),
             (Method::GET, "/api/v1/assignments/chat/effective-tune"),
             (Method::GET, "/api/v1/downloads"),
-            (Method::GET, "/api/v1/chats"),
-            (Method::GET, "/api/v1/chats/chat-1"),
-            (Method::GET, "/api/v1/chats/chat-1/messages"),
-            (Method::GET, "/api/v1/prompts"),
-            (Method::GET, "/api/v1/prompts/prompt-1"),
             (Method::GET, "/api/v1/benchmarks"),
             (Method::GET, "/api/v1/benchmarks/bench-1"),
             (Method::GET, "/api/v1/audit"),
@@ -678,13 +647,6 @@ mod tests {
             (Method::DELETE, "/api/v1/slots/slot-1"),
             (Method::POST, "/api/v1/routes"),
             (Method::POST, "/api/v1/downloads"),
-            (Method::POST, "/api/v1/chats"),
-            (Method::PUT, "/api/v1/chats/chat-1"),
-            (Method::DELETE, "/api/v1/chats/chat-1"),
-            (Method::POST, "/api/v1/chats/chat-1/messages"),
-            (Method::POST, "/api/v1/prompts"),
-            (Method::PUT, "/api/v1/prompts/prompt-1"),
-            (Method::DELETE, "/api/v1/prompts/prompt-1"),
             (Method::POST, "/api/v1/benchmarks/gate-report"),
             (Method::POST, "/api/v1/benchmarks"),
             (Method::DELETE, "/api/v1/benchmarks/bench-1"),
@@ -728,6 +690,11 @@ mod tests {
             (Method::DELETE, "/api/v1/routes"),
             (Method::PUT, "/api/v1/slots"),
             (Method::GET, "/api/v1/slots/slot-1/pin"),
+            // #255 pruned Chat / Prompt Library routes from the table;
+            // they fall through to deny-by-default, not Management.
+            (Method::GET, "/api/v1/chats"),
+            (Method::POST, "/api/v1/prompts"),
+            (Method::GET, "/api/v1/chats/chat-1/messages"),
             // Non-GET SPA paths are not the public fallback; the
             // fallback handler itself answers 404 (see docs).
             (Method::POST, "/some/spa/route"),

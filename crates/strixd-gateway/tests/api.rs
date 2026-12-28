@@ -1543,128 +1543,60 @@ async fn download_create_rejects_insufficient_space_with_507_before_inserting_ro
 }
 
 #[tokio::test]
-async fn chats_crud_messages_and_foreign_key_400() {
-    // Store absent: store-backed endpoints are `503`.
-    let (base, handle) = spawn_gateway(loopback_state(
-        vec![test_route("test-model")],
-        Arc::new(UnavailableBackend),
-        Vec::new(),
-    ))
-    .await;
-    let client = reqwest::Client::new();
-    let (status, body) = get_json(&client, &format!("{base}/api/v1/chats")).await;
-    assert_eq!(status, 503);
-    assert_eq!(body["error"]["code"], "store_not_configured");
-    handle.abort();
-
-    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend)).await;
-    let (base, handle) = spawn_gateway(state).await;
-
-    let response = client
-        .post(format!("{base}/api/v1/chats"))
-        .json(&json!({ "title": "Hello", "route_alias": "test-model" }))
-        .send()
-        .await
-        .expect("create chat");
-    assert_eq!(response.status().as_u16(), 201);
-    let chat: Value = response.json().await.expect("chat json");
-    let chat_id = chat["id"].as_str().expect("chat id").to_string();
-    assert_eq!(chat["title"], "Hello");
-
-    let (status, body) = get_json(&client, &format!("{base}/api/v1/chats/{chat_id}")).await;
-    assert_eq!(status, 200);
-    assert_eq!(body["id"], chat_id);
-    let (status, body) = get_json(&client, &format!("{base}/api/v1/chats")).await;
-    assert_eq!(status, 200);
-    assert_eq!(body.as_array().expect("chats array").len(), 1);
-
-    let response = client
-        .post(format!("{base}/api/v1/chats/{chat_id}/messages"))
-        .json(&json!({ "role": "user", "content": "hi" }))
-        .send()
-        .await
-        .expect("create message");
-    assert_eq!(response.status().as_u16(), 201);
-
-    // Foreign key: a message for a missing chat is `400`.
-    let response = client
-        .post(format!("{base}/api/v1/chats/no-such-chat/messages"))
-        .json(&json!({ "role": "user", "content": "orphan" }))
-        .send()
-        .await
-        .expect("orphan message");
-    assert_eq!(response.status().as_u16(), 400);
-    let body: Value = response.json().await.expect("fk json");
-    assert_eq!(body["error"]["code"], "foreign_key_violation");
-
-    let (status, body) =
-        get_json(&client, &format!("{base}/api/v1/chats/{chat_id}/messages")).await;
-    assert_eq!(status, 200);
-    let messages = body.as_array().expect("messages array");
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["content"], "hi");
-
-    let response = client
-        .delete(format!("{base}/api/v1/chats/{chat_id}"))
-        .send()
-        .await
-        .expect("delete chat");
-    assert_eq!(response.status().as_u16(), 200);
-    let (status, _) = get_json(&client, &format!("{base}/api/v1/chats/{chat_id}")).await;
-    assert_eq!(status, 404);
-    let (status, _) = get_json(&client, &format!("{base}/api/v1/chats/{chat_id}/messages")).await;
-    assert_eq!(status, 404);
-    handle.abort();
-}
-
-#[tokio::test]
-async fn prompts_crud_round_trip() {
+async fn removed_chat_and_prompt_endpoints_return_structured_not_found() {
+    // #255: out-of-scope Chat / Prompt Library management endpoints
+    // are pruned; unknown `/api/v1/*` routes answer a structured 404
+    // envelope (never 200/201).
     let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend)).await;
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
 
-    let response = client
-        .post(format!("{base}/api/v1/prompts"))
-        .json(&json!({ "title": "Terse", "body": "Answer briefly.", "system_prompt": "Be terse." }))
-        .send()
-        .await
-        .expect("create prompt");
-    assert_eq!(response.status().as_u16(), 201);
-    let prompt: Value = response.json().await.expect("prompt json");
-    let prompt_id = prompt["id"].as_str().expect("prompt id").to_string();
-
-    let response = client
-        .put(format!("{base}/api/v1/prompts/{prompt_id}"))
-        .json(&json!({ "body": "Answer in detail." }))
-        .send()
-        .await
-        .expect("update prompt");
-    assert_eq!(response.status().as_u16(), 200);
-    let updated: Value = response.json().await.expect("updated json");
-    assert_eq!(updated["body"], "Answer in detail.");
-    assert_eq!(updated["title"], "Terse");
-    assert_eq!(updated["system_prompt"], "Be terse.");
-
-    let (status, body) = get_json(&client, &format!("{base}/api/v1/prompts")).await;
-    assert_eq!(status, 200);
-    assert_eq!(body.as_array().expect("prompts array").len(), 1);
-
-    let response = client
-        .put(format!("{base}/api/v1/prompts/missing"))
-        .json(&json!({ "body": "x" }))
-        .send()
-        .await
-        .expect("update missing prompt");
-    assert_eq!(response.status().as_u16(), 404);
-
-    let response = client
-        .delete(format!("{base}/api/v1/prompts/{prompt_id}"))
-        .send()
-        .await
-        .expect("delete prompt");
-    assert_eq!(response.status().as_u16(), 200);
-    let (status, _) = get_json(&client, &format!("{base}/api/v1/prompts/{prompt_id}")).await;
-    assert_eq!(status, 404);
+    let cases = [
+        ("GET", "/api/v1/chats"),
+        ("POST", "/api/v1/chats"),
+        ("GET", "/api/v1/chats/chat-1"),
+        ("PUT", "/api/v1/chats/chat-1"),
+        ("DELETE", "/api/v1/chats/chat-1"),
+        ("GET", "/api/v1/chats/chat-1/messages"),
+        ("POST", "/api/v1/chats/chat-1/messages"),
+        ("GET", "/api/v1/prompts"),
+        ("POST", "/api/v1/prompts"),
+        ("GET", "/api/v1/prompts/prompt-1"),
+        ("PUT", "/api/v1/prompts/prompt-1"),
+        ("DELETE", "/api/v1/prompts/prompt-1"),
+    ];
+    for (method, path) in cases {
+        let response = match method {
+            "GET" => client.get(format!("{base}{path}")).send().await,
+            "POST" => {
+                client
+                    .post(format!("{base}{path}"))
+                    .json(&json!({}))
+                    .send()
+                    .await
+            }
+            "PUT" => {
+                client
+                    .put(format!("{base}{path}"))
+                    .json(&json!({}))
+                    .send()
+                    .await
+            }
+            "DELETE" => client.delete(format!("{base}{path}")).send().await,
+            other => panic!("unsupported method {other}"),
+        }
+        .expect("request");
+        assert_eq!(response.status().as_u16(), 404, "{method} {path}");
+        let body: Value = response.json().await.expect("error envelope");
+        assert_eq!(
+            body["error"]["code"], "not_found",
+            "{method} {path}: {body}"
+        );
+        assert_eq!(
+            body["error"]["type"], "not_found_error",
+            "{method} {path}: {body}"
+        );
+    }
     handle.abort();
 }
 
