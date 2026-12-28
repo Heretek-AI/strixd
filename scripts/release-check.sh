@@ -24,8 +24,9 @@
 #      SCHEMA_FLOOR in scripts/release-policy.py (drift fails; the
 #      store is the source of truth and the script value is a
 #      duplicated floor).
-#   3. WebUI: bun run lint, bun test, bun run build, fallow
-#      dead-code (dependencies are assumed present; no install).
+#   3. WebUI: bun run lint, bun test, bun run build, bun run
+#      dead-code (dependencies are assumed present from the frozen
+#      lockfile; no unpinned npx/bunx download).
 #   4. Runner-pin readiness: when STRIXD_RUNNERS_URL is configured
 #      (the env var crates/strixd-cli reads), its manifest URL must
 #      be reachable. When unset this gate is SKIP-noted, not passed.
@@ -38,13 +39,13 @@
 #      gate is SKIP-noted, not passed.
 #
 # Strictness decision (fail-closed ritual): a MISSING REQUIRED TOOL
-# (cargo, cargo-deny, python3, bun, fallow/npx, nfpm, curl when a
-# runners URL is configured) FAILS the rehearsal with an install
-# hint -- a ritual that silently passes without its tools proves
-# nothing. The two operator-supplied evidence gates above (runners
-# URL configured? gate report supplied?) SKIP-note instead, because
-# --local by definition cannot fabricate that evidence; a skip is
-# listed in the summary and is never reported as a pass.
+# (cargo, cargo-deny, python3, bun, fallow via the pinned web
+# devDependency, nfpm, curl when a runners URL is configured) FAILS
+# the rehearsal with an install hint -- a ritual that silently passes
+# without its tools proves nothing. The two operator-supplied evidence
+# gates above (runners URL configured? gate report supplied?) SKIP-note
+# instead, because --local by definition cannot fabricate that evidence;
+# a skip is listed in the summary and is never reported as a pass.
 
 set -uo pipefail
 
@@ -212,7 +213,7 @@ fi
 step "3. WebUI: bun lint, test, build, fallow (deps assumed present)"
 
 if ! command -v bun >/dev/null 2>&1; then
-  fail "bun not found -- install Bun 1.4.4 (see docs/IMPLEMENTATION_PROMPT.md toolchain baseline)"
+  fail "bun not found -- install pinned Bun 1.4.4 (SHA-256-verified steps in .github/workflows/ci.yml)"
 else
   if (cd web && bun run lint); then
     info "web: bun run lint"
@@ -229,20 +230,10 @@ else
   else
     fail "web: bun run build"
   fi
-  if command -v fallow >/dev/null 2>&1; then
-    if (cd web && fallow dead-code --no-cache); then
-      info "web: fallow dead-code --no-cache"
-    else
-      fail "web: fallow dead-code --no-cache"
-    fi
-  elif command -v npx >/dev/null 2>&1; then
-    if (cd web && npx --yes "fallow@3.53.0" dead-code --no-cache); then
-      info "web: npx fallow@3.53.0 dead-code --no-cache (CI-pinned fallback)"
-    else
-      fail "web: npx fallow@3.53.0 dead-code --no-cache"
-    fi
+  if (cd web && bun run dead-code); then
+    info "web: bun run dead-code (fallow 3.53.0 from the pinned lockfile)"
   else
-    fail "fallow not found and no npx fallback -- install fallow 3.53.0 (or npx --yes fallow@3.53.0, as in .github/workflows/ci.yml)"
+    fail "web: bun run dead-code (install pinned devDependencies with bun install --frozen-lockfile --ignore-scripts)"
   fi
 fi
 

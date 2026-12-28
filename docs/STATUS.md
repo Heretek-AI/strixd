@@ -33,7 +33,7 @@ crate, CI gate, or guard baseline changes.
 | Seven-modality surface gate (routes, `RecipeTask`, connect fields, authz) | `python3 scripts/check-modality-surface.py` | #273 |
 | Live hardware verification + release publish gate (tag/commit-bound report artifact) | `.github/workflows/live-verify.yml`, `release.yml` `gate_report_run_id`, `python3 scripts/check-gate-report.py --require ...`, `scripts/modality-probes.py` | #273 |
 | Rust formatting, clippy, tests, cargo-deny | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check` | `.github/workflows/ci.yml` |
-| Web lint/test/build/fallow/Playwright | `cd web && bun run lint && bun test && bun run build && npx --yes "fallow@3.53.0" dead-code --no-cache` | `.github/workflows/ci.yml` |
+| Web lint/test/build/fallow/Playwright | `cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun test && bun run build && bun run dead-code`; `bun run e2e:install` | `.github/workflows/ci.yml` |
 
 Dependency licenses/advisories/bans/sources are owned by `cargo deny
 check` and `deny.toml`; `scripts/check-notices.py` only checks that the

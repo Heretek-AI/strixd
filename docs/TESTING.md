@@ -16,7 +16,7 @@ commands and trimmed output in the PR evidence section.
 | Runtime/supervisor/scheduler | `cargo test -p strixd-runtime`; check ratchet changes if adding spawn/env sites |
 | Gateway routes/auth/streaming | `cargo test -p strixd-gateway`; live checks via `scripts/hw-smoke.py` / gate report when a route is loaded. Run `hw-smoke.py` only against a disposable slot: after a successful doctor check it unloads the selected slot even if the chat probe fails. |
 | CLI | `cargo test -p strixd-cli`; `cargo run -p strixd-cli -- --help` |
-| WebUI | `cd web && bun run lint && bun test && bun run build && npx --yes fallow@3.53.0 dead-code --no-cache`, plus `bun run test:e2e` for route/UI changes (stop any server already listening on port 4173 first so Playwright builds the current checkout instead of reusing a stale server) |
+| WebUI | `cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun test && bun run build && bun run dead-code` (fallow 3.53.0 and Playwright 1.66.1 are exact devDependencies pinned by `bun.lock`), plus `bun run test:e2e` for route/UI changes after `bun run e2e:install` (stop any server already listening on port 4173 first so Playwright builds the current checkout instead of reusing a stale server) |
 | Packaging/release | `bash scripts/release-check.sh` (local rehearsal only; never publishes) |
 | Performance claim | Correctness probe first, then `scripts/bench-report.py` artifact + `scripts/prof.py`/`scripts/isa_mix.py` analysis; no hand-edited table numbers |
 

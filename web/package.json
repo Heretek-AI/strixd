@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "test": "bun test",
     "test:e2e": "playwright test",
-    "lint": "bunx --bun @biomejs/biome check .",
+    "e2e:install": "playwright install --with-deps chromium",
+    "lint": "biome check .",
     "dead-code": "fallow dead-code --no-cache"
   },
   "dependencies": {
@@ -24,6 +25,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "fallow": "3.53.0",
     "happy-dom": "^21.0.4",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.8.0",
