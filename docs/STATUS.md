@@ -22,7 +22,7 @@ crate, CI gate, or guard baseline changes.
 
 | Guard | Command | Owner |
 | --- | --- | --- |
-| Cross-repo drift (glossary, Engine set, ADR refs, schema pins) | `python3 scripts/check-drift.py --all --ci` | `scripts/check-drift.py` |
+| Cross-repo drift (glossary, Engine/Task sets, ADR refs, schema pins, portable sibling script) | `python3 scripts/check-drift.py --all --ci` | `scripts/check-drift.py` |
 | Python guard/unit tests | `python3 -m unittest discover -s scripts/tests` | `scripts/tests/` |
 | Documentation links, anchors, JSON examples, required docs/skills | `python3 scripts/check-docs.py` | MB-10 |
 | Notice/dependency policy presence and MBufo attribution | `python3 scripts/check-notices.py` | MB-10 |

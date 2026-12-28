@@ -40,6 +40,17 @@ CI passes the PR title through an environment variable
 (`--title-env PR_TITLE`) so untrusted text is not interpolated into shell
 commands.
 
+`scripts/check-drift.py` is self-contained and carries the pinned
+GLOSSARY/schema hashes plus the Engine and RecipeTask sets, so the same
+script copy can run in `strixd-recipes` and `strixd-runners` CI. Every
+selected check must verify at least one local pinned contract owner even
+under `--ci` (missing owners or drifted local copies fail closed; sibling
+checkouts are additionally cross-compared when present). strixd CI checks
+out the two public sibling repos beside strixd for that cross-check; the
+sibling CI copies run `python3 scripts/check-drift.py --glossary --engines
+--tasks --recipe-schema --lineup-schema --ci` (recipes) and
+`python3 scripts/check-drift.py --glossary --engines --ci` (runners).
+
 ## Golden fixtures and differential parity
 
 Golden fixtures and reviewed-reason divergences follow

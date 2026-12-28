@@ -160,6 +160,30 @@ class CiGuardWiringTests(unittest.TestCase):
         self.assertIn("fallow@3.53.0", lock)
         self.assertIn("playwright@1.66.1", lock)
 
+    def test_drift_job_checks_siblings_and_pinned_contracts(self):
+        text = CI.read_text(encoding="utf-8")
+        start = text.index("\n  drift:\n")
+        end = text.index("\n  shellcheck:\n", start)
+        job = text[start:end]
+        self.assertIn("python3 scripts/check-drift.py --all --ci", job)
+        self.assertNotIn("--allow-absent-siblings", job)
+        self.assertIn("repository: Heretek-AI/strixd-recipes", job)
+        self.assertIn("repository: Heretek-AI/strixd-runners", job)
+        drift = (REPO_ROOT / "scripts" / "check-drift.py").read_text(
+            encoding="utf-8"
+        )
+        for pin in (
+            "PINNED_GLOSSARY_SHA256",
+            "PINNED_RECIPE_SCHEMA_SHA256",
+            "PINNED_LINEUP_SCHEMA_SHA256",
+            "PINNED_ENGINES",
+            "PINNED_TASKS",
+        ):
+            self.assertIn(pin, drift)
+        # Portable layout support for the self-contained sibling copy.
+        self.assertIn('"schemas/recipe.schema.json"', drift)
+        self.assertIn('"scripts/validate-recipes.py"', drift)
+
     def test_all_workflow_actions_are_pinned_to_full_sha(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             for line in path.read_text(encoding="utf-8").splitlines():

@@ -114,21 +114,34 @@ jobs:
         run: python3 scripts/check-pr-title.py --title-env PR_TITLE
 
   drift:
-    name: Cross-repo drift (glossary hash, Engine set, ADR refs)
+    name: Cross-repo drift (glossary, schemas, Engine/Task sets, ADR refs)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
+      # #275: lay out strixd + sibling public repos side by side under
+      # the workspace so --ci cross-compares pinned GLOSSARY, recipe/
+      # lineup schemas, Engine/Task sets, and the self-contained drift
+      # script enforces local pins even without siblings.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: strixd
           persist-credentials: false
 
-      # S-24: pinned GLOSSARY hash + pinned Engine set + ADR
-      # citation/index integrity. Sibling checkouts are absent
-      # in CI, so --ci enforces the pinned comparisons; the
-      # local three-repo layout additionally cross-checks the
-      # sibling copies when present.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Heretek-AI/strixd-recipes
+          path: strixd-recipes
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Heretek-AI/strixd-runners
+          path: strixd-runners
+          persist-credentials: false
+
       - name: Drift checks (S-24)
+        working-directory: strixd
         run: python3 scripts/check-drift.py --all --ci
 
   shellcheck:

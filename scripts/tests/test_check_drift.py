@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,15 +67,22 @@ class EngineTests(unittest.TestCase):
     def test_diverged_rust_enum_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = make_root(tmp)
-            (root / "crates/strixd-core" / "lib.rs").write_text(
-                'pub enum Engine { Libosmos, Gufo }\n'
-                'impl Engine { pub const fn as_str(self) -> &\'static str {\n'
+            (root / "crates/strixd-core/src").mkdir(parents=True)
+            (root / "crates/strixd-core/src/lib.rs").write_text(
+                "pub enum Engine {\n"
+                "    Libosmos,\n"
+                "    Gufo,\n"
+                "}\n"
+                "impl Engine { pub const fn as_str(self) -> &'static str {\n"
                 '    match self { Self::Libosmos => "libosmos", '
                 'Self::Gufo => "gufo" } } }\n'
             )
             errors = check_drift.check_engines(root, ci_mode=True)
             self.assertTrue(
-                any("strixd-core Engine enum (Rust)" in e for e in errors),
+                any(
+                    "strixd-core Engine enum (Rust)" in e and "differs" in e
+                    for e in errors
+                ),
                 errors,
             )
 
@@ -151,7 +160,166 @@ class AdrRefTests(unittest.TestCase):
     def test_real_repo_passes_all_checks(self) -> None:
         self.assertEqual(check_drift.check_glossary(REPO_ROOT, ci_mode=True), [])
         self.assertEqual(check_drift.check_engines(REPO_ROOT, ci_mode=True), [])
+        self.assertEqual(check_drift.check_tasks(REPO_ROOT, ci_mode=True), [])
         self.assertEqual(check_drift.check_adr_refs(REPO_ROOT), [])
+        self.assertEqual(
+            check_drift.main(["--root", str(REPO_ROOT), "--all", "--ci"]), 0
+        )
+
+
+class PinnedContractLayoutTests(unittest.TestCase):
+    """Issue #275: --ci must validate local pinned contracts in every
+    repo layout (strixd or strixd-recipes) without requiring sibling
+    checkouts, and fail closed on drift."""
+
+    def _recipes_root(self, tmp: str) -> Path:
+        root = Path(tmp) / "strixd-recipes"
+        (root / "schemas").mkdir(parents=True)
+        (root / "scripts").mkdir(parents=True)
+        shutil.copyfile(
+            REPO_ROOT / "crates/strixd-core/schemas/recipe.schema.json",
+            root / "schemas/recipe.schema.json",
+        )
+        shutil.copyfile(
+            REPO_ROOT / "crates/strixd-core/schemas/lineup.schema.json",
+            root / "schemas/lineup.schema.json",
+        )
+        shutil.copyfile(REPO_ROOT / "GLOSSARY.md", root / "GLOSSARY.md")
+        (root / "scripts/validate-recipes.py").write_text(
+            'VALID_ENGINES = {\n'
+            '    "crucible-strix-halo", "gufo", "libosmos",\n'
+            '    "llama-cpp", "project-maya",\n'
+            '}\n'
+            'VALID_TASKS = {\n'
+            '    "llm", "embedding", "rerank", "tts", "asr",\n'
+            '    "decision", "image",\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        return root
+
+    def test_ci_passes_local_pins_in_recipes_layout_without_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._recipes_root(tmp)
+            self.assertEqual(
+                check_drift.main(
+                    [
+                        "--root",
+                        str(root),
+                        "--glossary",
+                        "--engines",
+                        "--tasks",
+                        "--recipe-schema",
+                        "--lineup-schema",
+                        "--ci",
+                    ]
+                ),
+                0,
+            )
+
+    def test_ci_fails_on_drifted_recipes_schema_and_glossary_without_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._recipes_root(tmp)
+            with (root / "schemas/recipe.schema.json").open("a", encoding="utf-8") as handle:
+                handle.write("\n")
+            with (root / "GLOSSARY.md").open("a", encoding="utf-8") as handle:
+                handle.write("<!-- drifted -->\n")
+            for flag, needle in (
+                ("--recipe-schema", "recipe.schema.json"),
+                ("--glossary", "GLOSSARY.md"),
+            ):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--root",
+                        str(root),
+                        flag,
+                        "--ci",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("FAIL", result.stdout)
+                self.assertIn(needle, result.stdout)
+
+    def test_ci_fails_when_a_selected_contract_has_no_local_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "empty-repo"
+            root.mkdir()
+            for flag in (
+                "--glossary",
+                "--engines",
+                "--tasks",
+                "--recipe-schema",
+                "--lineup-schema",
+            ):
+                self.assertEqual(
+                    check_drift.main(["--root", str(root), flag, "--ci"]),
+                    1,
+                    flag,
+                )
+
+    def test_recipes_engines_check_detects_validator_and_schema_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._recipes_root(tmp)
+            validator = root / "scripts/validate-recipes.py"
+            validator.write_text(
+                validator.read_text(encoding="utf-8").replace(
+                    '"gufo", ', ""
+                ),
+                encoding="utf-8",
+            )
+            errors = check_drift.check_engines(root, ci_mode=True)
+            self.assertTrue(
+                any("strixd-recipes VALID_ENGINES" in error for error in errors),
+                errors,
+            )
+
+    def test_recipes_tasks_check_detects_validator_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._recipes_root(tmp)
+            validator = root / "scripts/validate-recipes.py"
+            validator.write_text(
+                validator.read_text(encoding="utf-8").replace(', "image"', ""),
+                encoding="utf-8",
+            )
+            errors = check_drift.check_tasks(root, ci_mode=True)
+            self.assertTrue(
+                any("VALID_TASKS" in error for error in errors), errors
+            )
+
+    def test_runners_layout_checks_local_engine_set_and_glossary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "strixd-runners"
+            root.mkdir()
+            shutil.copyfile(REPO_ROOT / "GLOSSARY.md", root / "GLOSSARY.md")
+            (root / "runners.json").write_text(
+                json.dumps(
+                    {
+                        "runners": [
+                            {"engine": "gufo"},
+                            {"engine": "libosmos"},
+                            {"engine": "project-maya"},
+                            {"engine": "crucible-strix-halo"},
+                            {"engine": "llama-cpp"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_drift.check_glossary(root, ci_mode=True), [])
+            self.assertEqual(check_drift.check_engines(root, ci_mode=True), [])
+            (root / "runners.json").write_text(
+                json.dumps({"runners": [{"engine": "rogue-engine"}]}),
+                encoding="utf-8",
+            )
+            errors = check_drift.check_engines(root, ci_mode=True)
+            self.assertTrue(
+                any("runners.json" in error for error in errors), errors
+            )
 
 
 if __name__ == "__main__":
