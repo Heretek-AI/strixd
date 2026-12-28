@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { jsonResponse } from "../test/fixtures";
 import { click, mount, settle } from "../test/mount";
 import { filterLogLines, LogsView } from "./LogsView";
 
@@ -20,13 +21,6 @@ describe("filterLogLines", () => {
     expect(filterLogLines(["a"], "zzz")).toEqual([]);
   });
 });
-
-function jsonResponse(payload: unknown): Response {
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: { "content-type": "application/json" },
-  });
-}
 
 /// Mirrors the real gateway contract (#251): `?format=json` answers a
 /// finite snapshot, while the default route is an SSE stream. A client

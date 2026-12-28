@@ -1,5 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { getDoctor, streamTelemetry } from "../api";
+import { jsonResponse } from "../test/fixtures";
+import { isolateTestStorageAndFetch } from "../test/helpers";
 import {
   notifyTokenChanged,
   notifyUnauthorized,
@@ -9,45 +11,16 @@ import {
 } from "./authEvents";
 import { clearToken, saveToken } from "./token";
 
-function memoryStorage(): Storage {
-  const values = new Map<string, string>();
-  return {
-    get length() {
-      return values.size;
-    },
-    clear: () => values.clear(),
-    getItem: (key) => values.get(key) ?? null,
-    key: (index) => [...values.keys()][index] ?? null,
-    removeItem: (key) => {
-      values.delete(key);
-    },
-    setItem: (key, value) => {
-      values.set(key, String(value));
-    },
-  };
-}
-
-function jsonResponse(body: unknown, status: number): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+function unauthorizedFetch(): typeof fetch {
+  return (async () =>
+    jsonResponse(
+      { error: { message: "token required", type: "auth", code: "unauthorized" } },
+      401,
+    )) as unknown as typeof fetch;
 }
 
 describe("authEvents signals", () => {
-  const originalFetch = globalThis.fetch;
-
-  beforeEach(() => {
-    const globalStore = globalThis as unknown as Record<string, unknown>;
-    globalStore.localStorage = memoryStorage();
-    globalStore.sessionStorage = memoryStorage();
-    clearToken();
-  });
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    clearToken();
-  });
+  isolateTestStorageAndFetch();
 
   test("subscribeUnauthorized/notifyUnauthorized dispatch and unsubscribe", () => {
     let calls = 0;
@@ -66,11 +39,7 @@ describe("authEvents signals", () => {
     const unsubscribe = subscribeUnauthorized(() => {
       unauthorized += 1;
     });
-    globalThis.fetch = (async () =>
-      jsonResponse(
-        { error: { message: "token required", type: "auth", code: "unauthorized" } },
-        401,
-      )) as unknown as typeof fetch;
+    globalThis.fetch = unauthorizedFetch();
     try {
       await expect(getDoctor()).rejects.toThrow("token required");
       expect(unauthorized).toBe(1);
@@ -84,11 +53,7 @@ describe("authEvents signals", () => {
     const unsubscribe = subscribeUnauthorized(() => {
       unauthorized += 1;
     });
-    globalThis.fetch = (async () =>
-      jsonResponse(
-        { error: { message: "token required", type: "auth", code: "unauthorized" } },
-        401,
-      )) as unknown as typeof fetch;
+    globalThis.fetch = unauthorizedFetch();
     try {
       await expect(streamTelemetry(new AbortController().signal, () => {})).rejects.toThrow(
         "Telemetry request failed (401)",

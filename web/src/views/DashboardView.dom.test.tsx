@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { authHeaderWord, doctorHeaderWord } from "../App";
 import type { DoctorReport, Slot, SlotTombstone } from "../api";
-import { clearToken, saveToken } from "../lib/token";
+import { saveToken } from "../lib/token";
+import { doctorCheck, doctorReport, emptyUsageRollup, jsonResponse } from "../test/fixtures";
+import { isolateTestStorageAndFetch, withClient } from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
 import {
   DashboardView,
@@ -12,24 +13,6 @@ import {
   MemoryBudgetPanel,
   SlotCard,
 } from "./DashboardView";
-
-function memoryStorage(): Storage {
-  const values = new Map<string, string>();
-  return {
-    get length() {
-      return values.size;
-    },
-    clear: () => values.clear(),
-    getItem: (key) => values.get(key) ?? null,
-    key: (index) => [...values.keys()][index] ?? null,
-    removeItem: (key) => {
-      values.delete(key);
-    },
-    setItem: (key, value) => {
-      values.set(key, String(value));
-    },
-  };
-}
 
 function check(name: string, status: "pass" | "warn" | "fail") {
   return {
@@ -98,13 +81,6 @@ const SLOT: Slot = {
   estimated_ram_bytes: 1_000_000,
   last_used_at_unix_ms: 0,
 };
-
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
 
 describe("SlotCard pin mutation", () => {
   const originalFetch = globalThis.fetch;
@@ -395,44 +371,15 @@ describe("DeadSlotsPanel (S-77)", () => {
 });
 
 describe("Dashboard telemetry re-auth (#254)", () => {
-  const originalFetch = globalThis.fetch;
-  beforeEach(() => {
-    const globalStore = globalThis as unknown as Record<string, unknown>;
-    globalStore.localStorage = memoryStorage();
-    globalStore.sessionStorage = memoryStorage();
-    clearToken();
-  });
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    clearToken();
-  });
+  isolateTestStorageAndFetch();
 
   test("a token change restarts the telemetry stream with the new bearer", async () => {
     saveToken("inference-key");
     const telemetryAuthHeaders: string[] = [];
-    const json = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { "content-type": "application/json" },
-      });
     const fixtures: Record<string, unknown> = {
-      "/api/v1/doctor": {
-        checks: [
-          {
-            name: "AMD card",
-            id: "amd_gpu_card",
-            status: "pass",
-            severity: "ok",
-            confidence: "high",
-            detail: "found AMD card card0 (vendor 0x1002, gfx1151)",
-            evidence: [],
-            next_steps: [],
-            fixable: false,
-          },
-        ],
-        ok: true,
-        amd_card: "card0",
-      },
+      "/api/v1/doctor": doctorReport("card0", [
+        doctorCheck("AMD card", "amd_gpu_card", "found AMD card card0 (vendor 0x1002, gfx1151)"),
+      ]),
       "/api/v1/memory": {
         configured_max_bytes: 1000,
         configured_reserve_bytes: 100,
@@ -446,20 +393,7 @@ describe("Dashboard telemetry re-auth (#254)", () => {
         headroom_bytes: 0,
       },
       "/api/v1/slots": { slots: [], tombstones: [] },
-      "/api/v1/usage": {
-        sample_count: 0,
-        ok_count: 0,
-        error_count: 0,
-        cancelled_count: 0,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0,
-        upstream_count: 0,
-        unknown_count: 0,
-        avg_ttft_ms: null,
-        avg_duration_ms: null,
-        tokens_source: "upstream",
-      },
+      "/api/v1/usage": emptyUsageRollup,
     };
     const telemetryFrame = {
       gpu_busy_percent: 12,
@@ -476,7 +410,10 @@ describe("Dashboard telemetry re-auth (#254)", () => {
       if (url.includes("/api/v1/telemetry/stream")) {
         telemetryAuthHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
         if (telemetryAuthHeaders.length === 1) {
-          return json({ error: { message: "forbidden", type: "auth", code: "forbidden" } }, 403);
+          return jsonResponse(
+            { error: { message: "forbidden", type: "auth", code: "forbidden" } },
+            403,
+          );
         }
         return new Response(`data: ${JSON.stringify(telemetryFrame)}\n\n`, {
           status: 200,
@@ -484,7 +421,7 @@ describe("Dashboard telemetry re-auth (#254)", () => {
         });
       }
       const fixtureKey = Object.keys(fixtures).find((path) => url.includes(path));
-      return json(fixtureKey === undefined ? [] : fixtures[fixtureKey]);
+      return jsonResponse(fixtureKey === undefined ? [] : fixtures[fixtureKey]);
     }) as unknown as typeof fetch;
 
     const view = mount(withClient(<DashboardView />));

@@ -1,18 +1,6 @@
 import type { Slot } from "../../../src/api";
-import { installMockApi, type MockApiHandle, type MockApiOverrides } from "../fixtures/mockApi";
-import { expect, test } from "../fixtures/test";
-
-/// Per-spec mock overrides through the fixture override path
-/// (fixtures/test.ts): the auto-guard asserts THIS handle's
-/// unmocked list, unlike a second installMockApi call in a test.
-function mockTest(overrides: MockApiOverrides) {
-  return test.extend<{ mockApi: MockApiHandle }>({
-    mockApi: async ({ page }, use) => {
-      const handle = await installMockApi(page, overrides);
-      await use(handle);
-    },
-  });
-}
+import { expect } from "../fixtures/test";
+import { mockTest } from "../helpers/mockTest";
 
 const LIVE_SLOT: Slot = {
   id: "slot-live-1",

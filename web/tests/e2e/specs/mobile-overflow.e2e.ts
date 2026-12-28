@@ -1,19 +1,7 @@
-import { installMockApi, type MockApiHandle, type MockApiOverrides } from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
+import { mockTest } from "../helpers/mockTest";
 import { openNavView } from "../helpers/nav";
 import { expectNoSidewaysScroll } from "../helpers/viewports";
-
-/// Per-spec mock overrides through the fixture override path
-/// (fixtures/test.ts): the auto-guard asserts THIS handle's
-/// unmocked list, unlike a second installMockApi call in a test.
-function mockTest(overrides: MockApiOverrides) {
-  return test.extend<{ mockApi: MockApiHandle }>({
-    mockApi: async ({ page }, use) => {
-      const handle = await installMockApi(page, overrides);
-      await use(handle);
-    },
-  });
-}
 
 // #253: with zero Routes the Routes & API view falls back to the
 // generic OpenAI/Anthropic snippet cards. Their `<pre>` blocks must

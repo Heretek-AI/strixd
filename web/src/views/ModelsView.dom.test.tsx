@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { withClient } from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
 import { ModelsView } from "./ModelsView";
 
@@ -42,13 +42,6 @@ const memory = {
   host_ram_gib: 128,
   headroom_bytes: 0,
 };
-
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
 
 describe("ModelsView fit preview (MB-06)", () => {
   const originalFetch = globalThis.fetch;

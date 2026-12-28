@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { type AuthStatus, getAuthStatus } from "../api";
+import { closeModalDialog, showModalDialog } from "../lib/dialog";
 import { clearToken, hasStoredToken, isValidToken, saveToken, storedToken } from "../lib/token";
 
 type GateVariant = "screen" | "modal";
@@ -121,18 +122,10 @@ export function AuthGate({
     }
     openerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    if (!dialog.open) {
-      if (typeof dialog.showModal === "function") {
-        dialog.showModal();
-      } else {
-        dialog.setAttribute("open", "");
-      }
-    }
+    showModalDialog(dialog);
     inputRef.current?.focus();
     return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
+      closeModalDialog(dialog);
       openerRef.current?.focus();
     };
   }, [variant]);

@@ -23,6 +23,8 @@ import {
 } from "./lib/format";
 import { SseDeltaParser } from "./lib/sse";
 import { estimateTokens, isValidToken } from "./lib/token";
+import { doctorCheck } from "./test/fixtures";
+import { validGateReportPayload } from "./test/gateFixtures";
 import { formatMemoryGiB } from "./views/DashboardView";
 
 describe("unpackRecipes (S-60 kits envelope)", () => {
@@ -116,17 +118,11 @@ describe("doctorSeverity and failingChecks", () => {
     status: "pass" | "warn" | "fail",
     detail: string,
   ): DoctorReport["checks"][number] {
-    return {
-      name,
-      id: name,
+    return doctorCheck(name, name, detail, {
       status,
       severity: status === "pass" ? "ok" : status,
-      confidence: "high",
-      detail,
       evidence: [detail],
-      next_steps: [],
-      fixable: false,
-    };
+    });
   }
 
   test("pass-only report is ok", () => {
@@ -302,19 +298,7 @@ describe("summarizeBenchmark", () => {
 });
 
 describe("validateGateReportPayload", () => {
-  const valid = {
-    runner_id: "gufo-rocm-gfx1151",
-    version: "1.2.3",
-    sha256: "a".repeat(64),
-    url: "https://example.com/gufo.deb",
-    result: "pass",
-    outcome: "ok",
-    lane: "rocm-gfx1151",
-    device: "card0",
-    workload: { kind: "chat", prompt_tokens: 128, gen_tokens: 64 },
-    correctness: { prompt: "2+2?", passed: true, budget_tokens: 64 },
-    runner_image_digest: "a".repeat(64),
-  };
+  const valid = validGateReportPayload;
 
   test("accepts a canonical payload with S-38 pass evidence", () => {
     expect(validateGateReportPayload(valid)).toEqual([]);

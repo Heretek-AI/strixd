@@ -11,24 +11,29 @@ const unauthorizedListeners = new Set<Listener>();
 const tokenChangeListeners = new Set<Listener>();
 let tokenRevision = 0;
 
-export function subscribeUnauthorized(listener: Listener): () => void {
-  unauthorizedListeners.add(listener);
+function subscribe(listeners: Set<Listener>, listener: Listener): () => void {
+  listeners.add(listener);
   return () => {
-    unauthorizedListeners.delete(listener);
+    listeners.delete(listener);
   };
 }
 
-export function notifyUnauthorized(): void {
-  for (const listener of unauthorizedListeners) {
+function notify(listeners: Set<Listener>): void {
+  for (const listener of listeners) {
     listener();
   }
 }
 
+export function subscribeUnauthorized(listener: Listener): () => void {
+  return subscribe(unauthorizedListeners, listener);
+}
+
+export function notifyUnauthorized(): void {
+  notify(unauthorizedListeners);
+}
+
 export function subscribeTokenChange(listener: Listener): () => void {
-  tokenChangeListeners.add(listener);
-  return () => {
-    tokenChangeListeners.delete(listener);
-  };
+  return subscribe(tokenChangeListeners, listener);
 }
 
 export function tokenChangeRevision(): number {
@@ -37,7 +42,5 @@ export function tokenChangeRevision(): number {
 
 export function notifyTokenChanged(): void {
   tokenRevision += 1;
-  for (const listener of tokenChangeListeners) {
-    listener();
-  }
+  notify(tokenChangeListeners);
 }

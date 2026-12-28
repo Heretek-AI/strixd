@@ -1,55 +1,28 @@
+import type { Page } from "@playwright/test";
 import type { DoctorReport } from "../../../src/api";
-import { installMockApi, type MockApiHandle, type MockApiOverrides } from "../fixtures/mockApi";
-import { expect, test } from "../fixtures/test";
+import { doctorCheck, doctorReport } from "../../../src/test/fixtures";
+import { expect } from "../fixtures/test";
+import { mockTest } from "../helpers/mockTest";
 
-/// Per-spec mock overrides through the fixture override path
-/// (fixtures/test.ts): the auto-guard asserts THIS handle's
-/// unmocked list, unlike a second installMockApi call in a test.
-function mockTest(overrides: MockApiOverrides) {
-  return test.extend<{ mockApi: MockApiHandle }>({
-    mockApi: async ({ page }, use) => {
-      const handle = await installMockApi(page, overrides);
-      await use(handle);
-    },
-  });
-}
-
-function doctorReport(
+function hardwareDoctor(
   card: string | null,
   gfxDetail: string | null,
   npuDetail: string | null,
 ): DoctorReport {
   const checks: DoctorReport["checks"] = [];
   if (gfxDetail !== null) {
-    checks.push({
-      name: "AMD card",
-      id: "amd_gpu_card",
-      status: "pass",
-      severity: "ok",
-      confidence: "high",
-      detail: gfxDetail,
-      evidence: [],
-      next_steps: [],
-      fixable: false,
-    });
+    checks.push(doctorCheck("AMD card", "amd_gpu_card", gfxDetail));
   }
   if (npuDetail !== null) {
-    checks.push({
-      name: "NPU readiness",
-      id: "npu_readiness",
-      status: "pass",
-      severity: "ok",
-      confidence: "medium",
-      detail: npuDetail,
-      evidence: [],
-      next_steps: [],
-      fixable: false,
-    });
+    checks.push(doctorCheck("NPU readiness", "npu_readiness", npuDetail, { confidence: "medium" }));
   }
-  return { checks, ok: true, amd_card: card };
+  return doctorReport(card, checks);
 }
 
-async function shellText(page: import("@playwright/test").Page) {
+async function openHardwareShell(page: Page) {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+  await expect(page.getByText("Doctor checks pass")).toBeVisible();
   return page.evaluate(() => ({
     aside: document.querySelector("aside")?.textContent ?? "",
     header: document.querySelector("header")?.textContent ?? "",
@@ -59,31 +32,25 @@ async function shellText(page: import("@playwright/test").Page) {
 // #257: the shell chrome must reflect Doctor hardware facts, not a
 // hardcoded gfx1151 / RDNA 3.5 / XDNA 2 string.
 mockTest({
-  doctor: doctorReport(
+  doctor: hardwareDoctor(
     "card0",
     "found AMD card card0 (vendor 0x1002, gfx1151)",
     "NPU passive readout (presence only, not validated): accel=yes",
   ),
 })("shell chrome derives gfx1151 and XDNA 2 from Doctor", async ({ page }) => {
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
-  await expect(page.getByText("Doctor checks pass")).toBeVisible();
-  const text = await shellText(page);
+  const text = await openHardwareShell(page);
   expect(text.aside).toContain("card0 · gfx1151 · RDNA 3.5 · XDNA 2");
   expect(text.header).toContain("AMD card0 gfx1151 · Inference Control Plane");
 });
 
 mockTest({
-  doctor: doctorReport(
+  doctor: hardwareDoctor(
     "card1",
     "found AMD card card1 (vendor 0x1002, gfx1150)",
     "NPU passive readout (presence only, not validated): accel=no",
   ),
 })("shell chrome shows gfx1150 and absent NPU without gfx1151/XDNA claims", async ({ page }) => {
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
-  await expect(page.getByText("Doctor checks pass")).toBeVisible();
-  const text = await shellText(page);
+  const text = await openHardwareShell(page);
   expect(text.aside).toContain("card1 · gfx1150 · RDNA 3.5 · NPU absent");
   expect(text.header).toContain("AMD card1 gfx1150 · Inference Control Plane");
   expect(text.aside).not.toContain("gfx1151");
@@ -93,12 +60,9 @@ mockTest({
 });
 
 mockTest({
-  doctor: doctorReport(null, null, null),
+  doctor: hardwareDoctor(null, null, null),
 })("shell chrome makes no hardware claims when Doctor reports none", async ({ page }) => {
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
-  await expect(page.getByText("Doctor checks pass")).toBeVisible();
-  const text = await shellText(page);
+  const text = await openHardwareShell(page);
   expect(text.aside).toContain("Hardware unknown");
   expect(text.header).toContain("Hardware unknown · Inference Control Plane");
   for (const claimed of ["gfx1151", "gfx1150", "RDNA", "XDNA", "Strix Halo"]) {

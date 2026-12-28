@@ -15,7 +15,7 @@ import {
 } from "../api";
 import {
   GATE_OUTCOMES,
-  type GateCorrectness,
+  type GateEvidenceFields,
   type GateOutcome,
   summarizeBenchmark,
   validateGateReportPayload,
@@ -846,15 +846,6 @@ interface GateEvidenceDraft {
   runnerImageDigest: string;
 }
 
-interface GateEvidencePayload {
-  outcome?: GateOutcome;
-  lane?: string;
-  device?: string;
-  workload?: Record<string, unknown>;
-  correctness?: GateCorrectness;
-  runner_image_digest?: string;
-}
-
 function parseGateWorkload(
   text: string,
 ): { ok: true; workload?: Record<string, unknown> } | { ok: false; error: string } {
@@ -875,12 +866,12 @@ function parseGateWorkload(
 
 function gateEvidenceFromDraft(
   draft: GateEvidenceDraft,
-): { ok: true; evidence: GateEvidencePayload } | { ok: false; error: string } {
+): { ok: true; evidence: GateEvidenceFields } | { ok: false; error: string } {
   const parsedWorkload = parseGateWorkload(draft.workloadText);
   if (!parsedWorkload.ok) {
     return parsedWorkload;
   }
-  const evidence: GateEvidencePayload = {};
+  const evidence: GateEvidenceFields = {};
   if (draft.outcome !== "") {
     evidence.outcome = draft.outcome;
   }

@@ -1,4 +1,5 @@
 import type { Request } from "@playwright/test";
+import { authStatus } from "../../../src/test/fixtures";
 import { failRoute, installMockApi } from "../fixtures/mockApi";
 import { test as baseTest, expect } from "../fixtures/test";
 
@@ -12,24 +13,12 @@ const INFERENCE_KEY = "strixd-inference-key";
 function authFromRequest(request: Request) {
   const { authorization = "" } = request.headers();
   if (authorization === `Bearer ${VALID_TOKEN}`) {
-    return {
-      bind_loopback: false,
-      auth_required: true,
-      presented_tier: "ui_token",
-    };
+    return authStatus({ presented_tier: "ui_token" });
   }
   if (authorization === `Bearer ${INFERENCE_KEY}`) {
-    return {
-      bind_loopback: false,
-      auth_required: true,
-      presented_tier: "api_key",
-    };
+    return authStatus({ presented_tier: "api_key" });
   }
-  return {
-    bind_loopback: false,
-    auth_required: true,
-    presented_tier: "unauthenticated",
-  };
+  return authStatus();
 }
 
 const test = baseTest.extend({

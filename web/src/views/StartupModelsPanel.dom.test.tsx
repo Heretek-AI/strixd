@@ -1,14 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { withClient } from "../test/helpers";
 import { click, mount, settle } from "../test/mount";
 import { StartupModelsPanel } from "./ModelsView";
-
-function withClient(element: React.ReactElement) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  return <QueryClientProvider client={client}>{element}</QueryClientProvider>;
-}
 
 describe("StartupModelsPanel (MB-06)", () => {
   const originalFetch = globalThis.fetch;

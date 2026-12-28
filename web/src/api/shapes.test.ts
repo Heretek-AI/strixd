@@ -160,20 +160,37 @@ describe("shapes.json", () => {
     expect(drifts.join("\n")).toContain("DoctorReport.checks[0].evidence");
   });
 
-  test("top-level keys match the TS interfaces in api.ts", () => {
-    const apiText = readFileSync(join(ROOT, "web/src/api.ts"), "utf8");
-    const interfaces = new Map<string, string[]>();
-    for (const match of apiText.matchAll(/(?:export\s+)?interface\s+(\w+)\s*\{([\s\S]*?)\n\}/g)) {
-      const fields = topLevelInterfaceFields(match[2]);
-      interfaces.set(match[1], fields);
+  test("top-level keys match the TS interfaces in api.ts and shared contract types", () => {
+    const apiText = [
+      readFileSync(join(ROOT, "web/src/api.ts"), "utf8"),
+      readFileSync(join(ROOT, "web/src/lib/benchmark.ts"), "utf8"),
+    ].join("\n");
+    const interfaces = new Map<string, { extends: string[]; fields: string[] }>();
+    for (const match of apiText.matchAll(
+      /(?:export\s+)?interface\s+(\w+)(?:\s+extends\s+([\w,\s]+))?\s*\{([\s\S]*?)\n\}/g,
+    )) {
+      interfaces.set(match[1], {
+        extends: (match[2] ?? "")
+          .split(",")
+          .map((name) => name.trim())
+          .filter((name) => name.length > 0),
+        fields: topLevelInterfaceFields(match[3]),
+      });
+    }
+    function fieldsFor(name: string, seen: Set<string> = new Set()): string[] {
+      const iface = interfaces.get(name);
+      if (iface === undefined || seen.has(name)) {
+        return [];
+      }
+      seen.add(name);
+      return [...iface.extends.flatMap((base) => fieldsFor(base, seen)), ...iface.fields];
     }
     for (const [root, shape] of Object.entries(shapes)) {
       if (root === "ErrorEnvelope") {
         continue;
       }
-      const iface = interfaces.get(root);
-      expect(iface, `interface ${root} exists in api.ts`).toBeDefined();
-      expect(Object.keys(shape as object).sort()).toEqual([...(iface ?? [])].sort());
+      expect(interfaces.has(root), `interface ${root} exists in api.ts`).toBe(true);
+      expect(Object.keys(shape as object).sort()).toEqual([...fieldsFor(root)].sort());
     }
   });
 });

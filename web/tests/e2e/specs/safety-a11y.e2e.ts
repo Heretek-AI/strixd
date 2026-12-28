@@ -1,65 +1,33 @@
 import type { Page } from "@playwright/test";
 import type { DoctorReport } from "../../../src/api";
-import {
-  failRoute,
-  installMockApi,
-  type MockApiHandle,
-  type MockApiOverrides,
-} from "../fixtures/mockApi";
+import { doctorCheck, doctorReport } from "../../../src/test/fixtures";
+import { failRoute } from "../fixtures/mockApi";
 import { expect, test } from "../fixtures/test";
+import { mockTest } from "../helpers/mockTest";
 import { openNavView } from "../helpers/nav";
 
 // S-23 (issue #48): keyboard focus ring, reduced-motion kill,
 // skeleton CLS reservation, and inline second-click confirms.
 
-/// Per-spec mock overrides through the fixture override path
-/// (fixtures/test.ts): the auto-guard asserts THIS handle's
-/// unmocked list, unlike a second installMockApi call in a test.
-function mockTest(overrides: MockApiOverrides) {
-  return test.extend<{ mockApi: MockApiHandle }>({
-    mockApi: async ({ page }, use) => {
-      const handle = await installMockApi(page, overrides);
-      await use(handle);
-    },
-  });
-}
-
-const WARN_DOCTOR: DoctorReport = {
-  checks: [
-    {
-      name: "user_groups",
-      id: "user_groups",
-      status: "warn",
-      severity: "warn",
-      confidence: "high",
-      detail: "Smoke warning detail.",
-      evidence: ["smoke"],
-      next_steps: [],
-      fixable: false,
-    },
-  ],
-  ok: true,
-  amd_card: "gfx1151 smoke",
-};
-
-const LONG_FAIL_DOCTOR: DoctorReport = {
-  checks: Array.from({ length: 12 }, (_, index) => {
-    const name = `failing_check_${index}`;
-    return {
-      name,
-      id: name,
-      status: "fail" as const,
-      severity: "fail" as const,
-      confidence: "high",
-      detail: "Smoke failure detail.",
-      evidence: ["smoke"],
-      next_steps: [],
-      fixable: false,
-    };
+const WARN_DOCTOR: DoctorReport = doctorReport("gfx1151 smoke", [
+  doctorCheck("user_groups", "user_groups", "Smoke warning detail.", {
+    status: "warn",
+    severity: "warn",
+    evidence: ["smoke"],
   }),
-  ok: false,
-  amd_card: "gfx1151 smoke",
-};
+]);
+
+const LONG_FAIL_DOCTOR: DoctorReport = doctorReport(
+  "gfx1151 smoke",
+  Array.from({ length: 12 }, (_, index) => {
+    const name = `failing_check_${index}`;
+    return doctorCheck(name, name, "Smoke failure detail.", {
+      status: "fail",
+      severity: "fail",
+      evidence: ["smoke"],
+    });
+  }),
+);
 
 async function tabUntil(
   page: Page,

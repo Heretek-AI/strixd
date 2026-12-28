@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DoctorReport } from "../api";
+import { doctorCheck, doctorReport } from "../test/fixtures";
 import { shellHardware } from "./hardware";
 
 function doctor(overrides: {
@@ -10,36 +11,20 @@ function doctor(overrides: {
 }): DoctorReport {
   const checks: DoctorReport["checks"] = overrides.checks ?? [];
   if (overrides.gfxCheck !== undefined) {
-    checks.push({
-      name: "AMD card",
-      id: "amd_gpu_card",
-      status: "pass",
-      severity: "ok",
-      confidence: "high",
-      detail: overrides.gfxCheck.detail,
-      evidence: overrides.gfxCheck.evidence ?? [],
-      next_steps: [],
-      fixable: false,
-    });
+    checks.push(
+      doctorCheck("AMD card", "amd_gpu_card", overrides.gfxCheck.detail, {
+        evidence: overrides.gfxCheck.evidence ?? [],
+      }),
+    );
   }
   if (overrides.npuDetail !== undefined) {
-    checks.push({
-      name: "NPU readiness",
-      id: "npu_readiness",
-      status: "pass",
-      severity: "ok",
-      confidence: "medium",
-      detail: overrides.npuDetail,
-      evidence: [],
-      next_steps: [],
-      fixable: false,
-    });
+    checks.push(
+      doctorCheck("NPU readiness", "npu_readiness", overrides.npuDetail, {
+        confidence: "medium",
+      }),
+    );
   }
-  return {
-    checks,
-    ok: checks.every((check) => check.status !== "fail"),
-    amd_card: overrides.amd_card === undefined ? "card0" : overrides.amd_card,
-  };
+  return doctorReport(overrides.amd_card === undefined ? "card0" : overrides.amd_card, checks);
 }
 
 describe("shellHardware (#257)", () => {

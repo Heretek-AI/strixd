@@ -62,13 +62,23 @@ export const GATE_OUTCOMES = [
 
 export type GateOutcome = (typeof GATE_OUTCOMES)[number];
 
-export interface GateCorrectness {
+interface GateCorrectness {
   prompt: string;
   passed: boolean;
   budget_tokens: number;
 }
 
-interface GateValidationInput {
+export interface GateEvidenceFields {
+  outcome?: GateOutcome;
+  lane?: string;
+  device?: string;
+  workload?: Record<string, unknown>;
+  correctness?: GateCorrectness;
+  runner_image_digest?: string;
+}
+
+interface GateValidationInput
+  extends Omit<GateEvidenceFields, "outcome" | "workload" | "correctness"> {
   runner_id: string;
   version: string;
   sha256: string;
@@ -77,11 +87,8 @@ interface GateValidationInput {
   hardware?: unknown;
   metrics?: unknown;
   outcome?: string;
-  lane?: string;
-  device?: string;
   workload?: unknown;
   correctness?: unknown;
-  runner_image_digest?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

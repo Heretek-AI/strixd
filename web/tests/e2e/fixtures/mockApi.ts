@@ -26,6 +26,7 @@ import type {
   UsageRollup,
   unloadSlot,
 } from "../../../src/api";
+import { doctorCheck, doctorReport, smokeRunnersManifest } from "../../../src/test/fixtures";
 
 type PinAck = Awaited<ReturnType<typeof pinSlot>>;
 type UnloadAck = Awaited<ReturnType<typeof unloadSlot>>;
@@ -57,34 +58,17 @@ const SMOKE_REPLY = "Smoke reply from the mocked Route.";
 
 const FIXED_TS = 1_767_225_600_000;
 
-const defaultDoctor: DoctorReport = {
-  checks: [
-    {
-      name: "AMD card",
-      id: "amd_gpu_card",
-      status: "pass",
-      severity: "ok",
-      confidence: "high",
-      detail: "found AMD card card0 (vendor 0x1002, gfx1151)",
-      evidence: ["smoke", "gfx target = gfx1151"],
-      next_steps: [],
-      fixable: false,
-    },
-    {
-      name: "NPU readiness",
-      id: "npu_readiness",
-      status: "pass",
-      severity: "ok",
-      confidence: "medium",
-      detail: "NPU passive readout (presence only, not validated): accel=yes; amd-vpu module=yes",
-      evidence: ["smoke"],
-      next_steps: [],
-      fixable: false,
-    },
-  ],
-  ok: true,
-  amd_card: "card0",
-};
+const defaultDoctor: DoctorReport = doctorReport("card0", [
+  doctorCheck("AMD card", "amd_gpu_card", "found AMD card card0 (vendor 0x1002, gfx1151)", {
+    evidence: ["smoke", "gfx target = gfx1151"],
+  }),
+  doctorCheck(
+    "NPU readiness",
+    "npu_readiness",
+    "NPU passive readout (presence only, not validated): accel=yes; amd-vpu module=yes",
+    { confidence: "medium", evidence: ["smoke"] },
+  ),
+]);
 
 const defaultSlots: Slot[] = [
   {
@@ -111,29 +95,10 @@ const defaultRecipes: Recipe[] = [
   },
 ];
 
-const defaultRunners: RunnersManifest = {
-  schema: "strixd.runners.v1",
-  rocm_base: {
-    target: "gfx1151",
-    source_index: "smoke",
-    channels: { nightly: null, verified: null },
-  },
-  runners: [
-    {
-      id: "runner-smoke",
-      engine: "llama-cpp",
-      upstream_repo: "smoke/upstream",
-      configuration: "smoke config",
-      recipe_dir: "recipes/smoke",
-      supports: { draft_kinds: [], accel: "accel0" },
-      channels: {
-        nightly: { version: "1.0.0-smoke", url: "https://example.invalid/runner-smoke" },
-        verified: null,
-      },
-    },
-  ],
-};
-
+const defaultRunners: RunnersManifest = smokeRunnersManifest({
+  version: "1.0.0-smoke",
+  url: "https://example.invalid/runner-smoke",
+});
 const defaultBenchmark: BenchmarkRecord = {
   id: "benchmark-smoke-1",
   recipe_id: "recipe-smoke",
