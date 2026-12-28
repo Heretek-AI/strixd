@@ -350,6 +350,9 @@ export interface TuneSnapshot {
   quarantined: string | null;
 }
 
+// #251: `GET /api/v1/slots/{id}/logs?format=json` snapshot shape.
+// The bare route defaults to an open-ended SSE stream; the WebUI
+// must request the finite snapshot explicitly.
 interface SlotLogs {
   slot_id: string;
   lines: string[];
@@ -706,7 +709,13 @@ async function request<T>(kind: ApiKind, segments: string[], init?: RequestInit)
         return fetch(url, options);
       }
       case "slotLogs": {
-        const url = new URL(`/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs`, origin);
+        // #251: ask for the finite JSON snapshot; the default route
+        // is an open-ended SSE stream that `response.json()` cannot
+        // settle on a live gateway.
+        const url = new URL(
+          `/api/v1/slots/${encodeURIComponent(segments[0] ?? "")}/logs?format=json`,
+          origin,
+        );
         assertTrustedOrigin(url);
         return fetch(url, options);
       }
@@ -956,6 +965,9 @@ export function unloadSlot(id: string): Promise<{ id: string; unloaded: boolean 
   });
 }
 
+/// One-shot JSON snapshot of a Slot's log lines (S-11 redaction is
+/// server-side). Polled by the Logs view and used by Dashboard
+/// diagnostics so both resolve without holding an SSE stream open.
 export function getSlotLogs(id: string): Promise<SlotLogs> {
   return request<SlotLogs>("slotLogs", [id]);
 }

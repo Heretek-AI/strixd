@@ -131,6 +131,44 @@ describe("installMockApi /v1 fallback (CodeRabbit PR #115 regression)", () => {
   });
 });
 
+describe("installMockApi slot logs contract (#251)", () => {
+  test("?format=json fulfills the finite JSON snapshot shape", async () => {
+    const { page, handle } = await installFake();
+    const { route, state } = fakeRoute(`${BASE}/api/v1/slots/slot-smoke-1/logs?format=json`);
+    await page.handlerFor("**/api/v1/**")(route);
+    expect(handle.unmocked).toEqual([]);
+    expect(state.fulfilled?.status).toBe(200);
+    expect(state.fulfilled?.contentType).toBe("application/json");
+    const body = JSON.parse(state.fulfilled?.body ?? "{}") as {
+      slot_id?: string;
+      lines?: string[];
+    };
+    expect(body).toEqual({ slot_id: "slot-smoke-1", lines: ["smoke Slot log line"] });
+  });
+
+  test("default logs request is text/event-stream SSE frames, not JSON", async () => {
+    const { page, handle } = await installFake();
+    const { route, state } = fakeRoute(`${BASE}/api/v1/slots/slot-smoke-1/logs`);
+    await page.handlerFor("**/api/v1/**")(route);
+    expect(handle.unmocked).toEqual([]);
+    expect(state.fulfilled?.status).toBe(200);
+    expect(state.fulfilled?.contentType).toBe("text/event-stream");
+    const body = state.fulfilled?.body ?? "";
+    expect(body).toContain('data: {"slot_id":"slot-smoke-1","line":"smoke Slot log line"}\n\n');
+    expect(() => JSON.parse(body)).toThrow();
+  });
+
+  test("unknown format returns 400 invalid_format", async () => {
+    const { page, handle } = await installFake();
+    const { route, state } = fakeRoute(`${BASE}/api/v1/slots/slot-smoke-1/logs?format=bogus`);
+    await page.handlerFor("**/api/v1/**")(route);
+    expect(handle.unmocked).toEqual([]);
+    expect(state.fulfilled?.status).toBe(400);
+    expect(state.fulfilled?.contentType).toBe("application/json");
+    expect(state.fulfilled?.body).toContain('"code":"invalid_format"');
+  });
+});
+
 describe("failRoute injected-failure registration", () => {
   test("records the pattern on the handle and fulfills the error envelope", async () => {
     const { handle } = await installFake();

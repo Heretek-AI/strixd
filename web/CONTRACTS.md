@@ -18,6 +18,25 @@ not codegen — the TS interfaces remain hand-owned).
 - `GET /api/v1/slots` wraps: `{ "slots": [...], "tombstones": [...] }`
   (bare-array drift is exactly what `shapes.json` guards).
 
+## Slot logs (`GET /api/v1/slots/{id}/logs`)
+
+The route carries two explicit representations (issue #251):
+
+- Default (no `format` query, or `format=sse`): open-ended SSE stream
+  (`Content-Type: text/event-stream`), one frame per line
+  `data: {"slot_id":"…","line":"…"}` plus `: keep-alive` heartbeats
+  while polling. Existing streaming API clients keep this contract.
+- Snapshot (`?format=json`): finite one-shot JSON
+  (`Content-Type: application/json`) with shape
+  `{ "slot_id": "...", "lines": ["..."] }`. `getSlotLogs` in
+  `web/src/api.ts` requests this mode so `useQuery` (Logs view,
+  2 s poll) and Dashboard diagnostics resolve without reading a live
+  SSE stream as JSON.
+- Unknown `format` values answer `400` with error code
+  `invalid_format`.
+- Unknown slots answer `404` before either representation starts, and
+  log lines are redacted on read in both modes (S-11).
+
 ## 503 conditions
 
 | Code | Where | Meaning |

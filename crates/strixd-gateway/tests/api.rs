@@ -622,6 +622,105 @@ async fn slot_logs_stream_redacts_secrets_on_read() {
 }
 
 #[tokio::test]
+async fn slot_logs_snapshot_json_is_finite_and_redacted() {
+    // #251: the Logs view polls the explicit `?format=json` snapshot
+    // (the default route remains the SSE stream). The snapshot must be a
+    // finite `{slot_id, lines}` JSON body with secrets redacted on read.
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_slots(vec![sample_slot("slot-1", false)])
+            .with_logs(vec![
+                "boot".to_string(),
+                "HF_TOKEN=supersecretvalue1".to_string(),
+                "ready".to_string(),
+            ]),
+    );
+    let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .get(format!("{base}/api/v1/slots/slot-1/logs?format=json"))
+            .send(),
+    )
+    .await
+    .expect("snapshot response within timeout")
+    .expect("logs snapshot request");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("application/json"),
+        "expected JSON snapshot, got {content_type}"
+    );
+    let body = tokio::time::timeout(Duration::from_secs(5), response.json::<Value>())
+        .await
+        .expect("snapshot body completes within timeout")
+        .expect("snapshot json");
+    assert_eq!(body["slot_id"], "slot-1");
+    let lines: Vec<&str> = body["lines"]
+        .as_array()
+        .expect("lines array")
+        .iter()
+        .map(|line| line.as_str().expect("line string"))
+        .collect();
+    assert_eq!(lines.len(), 3, "lines: {lines:?}");
+    assert_eq!(lines[0], "boot");
+    assert!(
+        !lines[1].contains("supersecretvalue1"),
+        "secret must not reach the snapshot: {lines:?}"
+    );
+    assert!(
+        lines[1].contains("HF_TOKEN=***REDACTED***"),
+        "prefix-preserved mask expected: {lines:?}"
+    );
+    assert_eq!(lines[2], "ready");
+
+    // Explicit SSE selector keeps the streaming contract; the default
+    // (no query) is covered by the existing stream tests above.
+    let response = client
+        .get(format!("{base}/api/v1/slots/slot-1/logs?format=sse"))
+        .send()
+        .await
+        .expect("format=sse request");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE stream for format=sse, got {content_type}"
+    );
+    drop(response);
+
+    let (status, _) = get_json(
+        &client,
+        &format!("{base}/api/v1/slots/missing/logs?format=json"),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let response = client
+        .get(format!("{base}/api/v1/slots/slot-1/logs?format=bogus"))
+        .send()
+        .await
+        .expect("invalid format request");
+    assert_eq!(response.status().as_u16(), 400);
+    let body: Value = response.json().await.expect("invalid format json");
+    assert_eq!(body["error"]["code"], "invalid_format");
+    handle.abort();
+}
+
+#[tokio::test]
 async fn slots_echo_redacts_tombstone_last_error() {
     // S-11 echo choke point: a secret embedded in free-text
     // `last_error` (innocent key name) is text-scanned on the way out.

@@ -2209,19 +2209,46 @@ async fn unload_slot_inner(state: GatewayState, id: String) -> Response {
     }
 }
 
-/// SSE stream of slot log lines: emits the current snapshot, then
-/// polls the backend (adapter-funded interval) for new lines until
-/// the client disconnects (stream drop cancels the unfold future).
-/// Unknown slots 404 BEFORE the stream starts.
+/// Query selector for the two explicit slot-log representations
+/// (issue #251): omitted/`sse` keeps the open-ended SSE stream;
+/// `json` answers one finite `{slot_id, lines}` snapshot.
+#[derive(Debug, Deserialize)]
+struct SlotLogsQuery {
+    format: Option<String>,
+}
+
+/// Per-`Slot` log lines. Default (or `?format=sse`): SSE stream that
+/// emits the current snapshot, then polls the backend (adapter-funded
+/// interval) for new lines until the client disconnects (stream drop
+/// cancels the unfold future). `?format=json`: finite one-shot
+/// snapshot `{slot_id, lines}` for pollers such as the `WebUI`.
+/// Unknown slots 404 BEFORE either response starts; log lines are
+/// redacted on read in both modes.
 async fn slot_logs(
     State(state): State<GatewayState>,
     actor: Option<Extension<crate::authz::ActorInfo>>,
     Path(id): Path<String>,
+    Query(query): Query<SlotLogsQuery>,
 ) -> Response {
+    let snapshot = match query.format.as_deref() {
+        None | Some("sse") => false,
+        Some("json") => true,
+        Some(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported logs format; use format=json for a snapshot or omit for SSE",
+                "invalid_request_error",
+                "invalid_format",
+            );
+        }
+    };
     let first = match state.backend.slot_logs(&id).await {
         Ok(lines) => lines,
         Err(error) => return backend_error(&error),
     };
+    if snapshot {
+        return Json(log_snapshot_payload(&id, &first)).into_response();
+    }
     // S-40: same revocation registration as the telemetry stream.
     let (fingerprint, key_id) = match &actor {
         Some(Extension(info))
@@ -2281,10 +2308,19 @@ struct LogStreamState {
     last_check: Instant,
 }
 
+/// One finite log snapshot (`?format=json`): `{slot_id, lines}`.
+/// S-11: redacts every line through the same read choke point as the
+/// SSE frames so secrets never reach the wire in either mode.
+fn log_snapshot_payload(slot_id: &str, lines: &[String]) -> Value {
+    let redacted: Vec<String> = lines.iter().map(|line| redact_log_line(line)).collect();
+    json!({"slot_id": slot_id, "lines": redacted})
+}
+
 /// One SSE log frame: `data: {"slot_id":...,"line":...}`.
 /// S-11: `Slot` log lines are `Engine` stdout and may carry
-/// environment values or keys — redact on READ here, the single
-/// choke point covering both the initial snapshot and polled lines.
+/// environment values or keys — redact on READ here (and in
+/// [`log_snapshot_payload`]), the single choke point covering both
+/// the initial snapshot and polled lines.
 fn log_line_payload(slot_id: &str, line: &str) -> String {
     format!(
         "data: {}\n\n",
