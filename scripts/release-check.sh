@@ -306,10 +306,18 @@ import tarfile
 from pathlib import Path
 
 # Expected paths are the ones packaging/nfpm.yaml ships (S-17
-# system service model): /usr/bin/strixd and
-# /usr/lib/systemd/system/strixd.service. The pre-S-17 user unit
-# path must NOT come back.
-EXPECTED = {"usr/bin/strixd", "usr/lib/systemd/system/strixd.service"}
+# system service model plus #246 license/notice texts):
+# /usr/bin/strixd, /usr/lib/systemd/system/strixd.service, and
+# /usr/share/doc/strixd/{LICENSE,THIRD_PARTY_NOTICES.md,
+# licenses/MBufo-MIT.txt}. The pre-S-17 user unit path must NOT come
+# back.
+EXPECTED = {
+    "usr/bin/strixd",
+    "usr/lib/systemd/system/strixd.service",
+    "usr/share/doc/strixd/LICENSE",
+    "usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
+    "usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+}
 FORBIDDEN = {"usr/lib/systemd/user/strixd.service"}
 
 data = Path(os.environ["STRIXD_DEB"]).read_bytes()
@@ -345,7 +353,7 @@ if forbidden:
     sys.exit(1)
 PY
       then
-        info "nfpm .deb contains /usr/bin/strixd and /usr/lib/systemd/system/strixd.service (no user unit)"
+        info "nfpm .deb contains /usr/bin/strixd, systemd system unit, and LICENSE/THIRD_PARTY_NOTICES/license texts (no user unit)"
       else
         fail "nfpm .deb package contents (see packaging/nfpm.yaml)"
       fi

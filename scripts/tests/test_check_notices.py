@@ -66,6 +66,11 @@ class NoticeGuardTests(unittest.TestCase):
     def test_valid_fixture_passes(self):
         root = self._fixture(
             {
+                "LICENSE": (
+                    "Apache License\nVersion 2.0, January 2004\n"
+                    "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n"
+                    "END OF TERMS AND CONDITIONS\n"
+                ),
                 "THIRD_PARTY_NOTICES.md": notice_content(["scripts/adapted.py"]),
                 "scripts/adapted.py": '#!/usr/bin/env python3\n"""Adapted from MBufo tools/x.py."""\n',
                 "deny.toml": DENY,
@@ -140,6 +145,17 @@ class NoticeGuardTests(unittest.TestCase):
         _count, errors = check_notices.check_notices(root)
         self.assertTrue(any("does not exist" in error for error in errors), errors)
         self.assertTrue(any("[licenses]" in error for error in errors), errors)
+
+    def test_missing_root_license_fails(self):
+        root = self._fixture(
+            {
+                "THIRD_PARTY_NOTICES.md": notice_content(["scripts/adapted.py"]),
+                "scripts/adapted.py": "# Adapted from MBufo\n",
+                "deny.toml": DENY,
+            }
+        )
+        _count, errors = check_notices.check_notices(root)
+        self.assertTrue(any("LICENSE" in error for error in errors), errors)
 
     def test_real_repository_passes_cli(self):
         result = subprocess.run(

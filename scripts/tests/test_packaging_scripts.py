@@ -18,6 +18,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POSTREMOVE = REPO_ROOT / "packaging" / "scripts" / "postremove.sh"
 FRESH_TEST = REPO_ROOT / "scripts" / "fresh-test.sh"
+NFPM = REPO_ROOT / "packaging" / "nfpm.yaml"
+LICENSE = REPO_ROOT / "LICENSE"
 
 
 class PostremovePurgeContractTests(unittest.TestCase):
@@ -64,6 +66,61 @@ class PostremovePurgeContractTests(unittest.TestCase):
             "/etc/apt/keyrings/strixd-nightly.gpg",
         ):
             self.assertIn(watched, script, f"fresh-test residue guard missing {watched}")
+
+
+class LicenseAndNoticesPackagingTests(unittest.TestCase):
+    def test_root_license_is_canonical_apache_2_0(self) -> None:
+        self.assertTrue(LICENSE.is_file(), "repository root LICENSE missing")
+        text = LICENSE.read_text(encoding="utf-8")
+        for needle in (
+            "Apache License",
+            "Version 2.0, January 2004",
+            "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+            "END OF TERMS AND CONDITIONS",
+            "APPENDIX: How to apply the Apache License to your work.",
+        ):
+            self.assertIn(needle, text)
+        self.assertIn('license = "Apache-2.0"', (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+
+    def test_nfpm_manifest_ships_license_and_third_party_notices(self) -> None:
+        manifest = NFPM.read_text(encoding="utf-8")
+        for src in (
+            "src: ./LICENSE",
+            "src: ./THIRD_PARTY_NOTICES.md",
+            "src: ./licenses/MBufo-MIT.txt",
+        ):
+            self.assertIn(src, manifest)
+        for dst in (
+            "/usr/share/doc/strixd/LICENSE",
+            "/usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
+            "/usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+        ):
+            self.assertIn(dst, manifest)
+        self.assertIn('license: "Apache-2.0"', manifest)
+
+    def test_package_contents_ci_asserts_license_and_notice_paths(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for rel in (
+            "./usr/share/doc/strixd/LICENSE",
+            "./usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
+            "./usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+        ):
+            self.assertIn(rel, ci)
+        for rel in (
+            "/usr/share/doc/strixd/LICENSE",
+            "/usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
+            "/usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+        ):
+            self.assertIn(rel, ci)
+
+    def test_release_check_package_gate_asserts_license_and_notice_paths(self) -> None:
+        script = (REPO_ROOT / "scripts" / "release-check.sh").read_text(encoding="utf-8")
+        for rel in (
+            "usr/share/doc/strixd/LICENSE",
+            "usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
+            "usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+        ):
+            self.assertIn(rel, script)
 
 
 if __name__ == "__main__":

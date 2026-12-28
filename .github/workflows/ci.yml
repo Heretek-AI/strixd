@@ -249,6 +249,14 @@ jobs:
           dpkg-deb -c "$RUNNER_TEMP/pkg/strixd.deb" | tee "$RUNNER_TEMP/pkg/deb-list.txt"
           grep -Fq "./usr/bin/strixd" "$RUNNER_TEMP/pkg/deb-list.txt"
           grep -Fq "./usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"
+          # #246 license/notice compliance: both packages ship LICENSE,
+          # THIRD_PARTY_NOTICES.md, and the MBufo MIT license text.
+          for doc_path in \
+            "./usr/share/doc/strixd/LICENSE" \
+            "./usr/share/doc/strixd/THIRD_PARTY_NOTICES.md" \
+            "./usr/share/doc/strixd/licenses/MBufo-MIT.txt"; do
+            grep -Fq "$doc_path" "$RUNNER_TEMP/pkg/deb-list.txt"
+          done
           if grep -Fq "usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"; then
             echo "ERROR: .deb still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
             exit 1
@@ -340,6 +348,12 @@ jobs:
           rpm -qpl "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-list.txt"
           grep -Fxq "/usr/bin/strixd" "$RUNNER_TEMP/pkg/rpm-list.txt"
           grep -Fxq "/usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          for doc_path in \
+            "/usr/share/doc/strixd/LICENSE" \
+            "/usr/share/doc/strixd/THIRD_PARTY_NOTICES.md" \
+            "/usr/share/doc/strixd/licenses/MBufo-MIT.txt"; do
+            grep -Fxq "$doc_path" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          done
           if grep -Fxq "/usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"; then
             echo "ERROR: .rpm still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
             exit 1
