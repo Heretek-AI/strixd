@@ -278,7 +278,7 @@ else
 fi
 
 # ── 5. Package contents (nfpm .deb) ───────────────────────────────────────────
-step "5. Package contents: nfpm .deb contains /usr/bin/strixd + systemd system unit"
+step "5. Package contents: nfpm .deb contains /usr/bin/strixd, unit, notices, and runtime deps"
 
 if ! command -v nfpm >/dev/null 2>&1; then
   fail "nfpm not found -- install pinned nfpm 2.49.2 (SHA-256-verified steps in .github/workflows/release.yml)"
@@ -324,8 +324,8 @@ data = Path(os.environ["STRIXD_DEB"]).read_bytes()
 if not data.startswith(b"!<arch>\n"):
     print("FAIL  built .deb is not an ar archive", file=sys.stderr)
     sys.exit(1)
+members: dict[str, bytes] = {}
 offset = 8
-member = None
 while offset + 60 <= len(data):
     header = data[offset:offset + 60]
     name = header[0:16].decode("ascii", "replace").strip().rstrip("/")
@@ -333,14 +333,15 @@ while offset + 60 <= len(data):
         size = int(header[48:58].decode("ascii").strip())
     except ValueError:
         break
-    if name.startswith("data.tar"):
-        member = data[offset + 60:offset + 60 + size]
-        break
+    if name.startswith(("data.tar", "control.tar")):
+        members[name] = data[offset + 60:offset + 60 + size]
     offset += 60 + size + (size % 2)
-if member is None:
+data_member = next((value for key, value in members.items() if key.startswith("data.tar")), None)
+control_member = next((value for key, value in members.items() if key.startswith("control.tar")), None)
+if data_member is None:
     print("FAIL  built .deb has no data.tar member", file=sys.stderr)
     sys.exit(1)
-with tarfile.open(fileobj=io.BytesIO(member), mode="r:*") as archive:
+with tarfile.open(fileobj=io.BytesIO(data_member), mode="r:*") as archive:
     names = {entry.name.lstrip("./") for entry in archive.getmembers()}
 print("deb contents: " + ", ".join(sorted(names)))
 missing = sorted(EXPECTED - names)
@@ -351,9 +352,25 @@ forbidden = sorted(FORBIDDEN & names)
 if forbidden:
     print(f"FAIL  built .deb still ships the pre-S-17 user unit path(s): {forbidden}", file=sys.stderr)
     sys.exit(1)
+if control_member is None:
+    print("FAIL  built .deb has no control.tar member", file=sys.stderr)
+    sys.exit(1)
+with tarfile.open(fileobj=io.BytesIO(control_member), mode="r:*") as archive:
+    control_entry = archive.extractfile("./control")
+    control = control_entry.read().decode("utf-8", "replace") if control_entry else ""
+depends_lines = [line for line in control.splitlines() if line.startswith("Depends:")]
+if not depends_lines:
+    print("FAIL  built .deb control has no Depends: field", file=sys.stderr)
+    sys.exit(1)
+depends = " ".join(depends_lines)
+for requirement in ("libc6 (>= 2.39)", "libgcc-s1"):
+    if requirement not in depends:
+        print(f"FAIL  built .deb Depends missing {requirement!r}: {depends}", file=sys.stderr)
+        sys.exit(1)
+print(f"deb Depends: {depends}")
 PY
       then
-        info "nfpm .deb contains /usr/bin/strixd, systemd system unit, and LICENSE/THIRD_PARTY_NOTICES/license texts (no user unit)"
+        info "nfpm .deb contains /usr/bin/strixd, systemd system unit, LICENSE/THIRD_PARTY_NOTICES/license texts, and libc6>=2.39/libgcc-s1 deps (no user unit)"
       else
         fail "nfpm .deb package contents (see packaging/nfpm.yaml)"
       fi

@@ -262,9 +262,15 @@ jobs:
             exit 1
           fi
 
+          echo "== .deb runtime dependencies (#271)"
+          dpkg-deb -f "$RUNNER_TEMP/pkg/strixd.deb" Depends | tee "$RUNNER_TEMP/pkg/deb-depends.txt"
+          grep -Fq "libc6 (>= 2.39)" "$RUNNER_TEMP/pkg/deb-depends.txt"
+          grep -Fq "libgcc-s1" "$RUNNER_TEMP/pkg/deb-depends.txt"
+
           echo "== .deb maintainer scripts (postinst/prerm/postrm must drive systemctl)"
           mkdir -p "$RUNNER_TEMP/pkg/deb-control"
           dpkg-deb -e "$RUNNER_TEMP/pkg/strixd.deb" "$RUNNER_TEMP/pkg/deb-control"
+          grep -Fq "Depends:" "$RUNNER_TEMP/pkg/deb-control/control"
           for script in postinst prerm postrm; do
             test -f "$RUNNER_TEMP/pkg/deb-control/$script"
             grep -Fq "systemctl" "$RUNNER_TEMP/pkg/deb-control/$script"
@@ -358,6 +364,11 @@ jobs:
             echo "ERROR: .rpm still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
             exit 1
           fi
+
+          echo "== .rpm runtime dependencies (#271)"
+          rpm -qp --requires "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-requires.txt"
+          grep -Fq "glibc >= 2.39" "$RUNNER_TEMP/pkg/rpm-requires.txt"
+          grep -Fq "libgcc" "$RUNNER_TEMP/pkg/rpm-requires.txt"
 
           echo "== .rpm scriptlets (must drive systemctl)"
           rpm -qp --scripts "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-scripts.txt"

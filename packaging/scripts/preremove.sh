@@ -13,20 +13,40 @@
 # policy-gated start/stop action and stays a direct systemctl
 # call; the rpm path keeps plain systemctl stop.
 #
-# Fail-soft by contract: never fail the package transaction.
+# Fail-closed on active systemd (#271): a failed stop/disable is
+# reported on stderr and fails the removal instead of silently
+# claiming the service was stopped. On systems without systemd the
+# script is a guarded no-op and exits 0.
 set -u
+
+FAILED=0
+
+report_failure() {
+  printf 'ERROR: strixd preremove: %s\n' "$*" >&2
+  FAILED=1
+}
 
 case "${1:-}" in
 remove | 0)
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     if command -v deb-systemd-invoke >/dev/null 2>&1; then
-      deb-systemd-invoke stop strixd.service || true
+      if ! deb-systemd-invoke stop strixd.service; then
+        report_failure "deb-systemd-invoke stop strixd.service failed"
+      fi
     else
-      systemctl stop strixd.service || true
+      if ! systemctl stop strixd.service; then
+        report_failure "systemctl stop strixd.service failed"
+      fi
     fi
-    systemctl disable strixd.service || true
+    if ! systemctl disable strixd.service; then
+      report_failure "systemctl disable strixd.service failed"
+    fi
   fi
   ;;
 esac
 
+if [ "$FAILED" -ne 0 ]; then
+  printf 'ERROR: strixd preremove failed; service stop/disable did not complete cleanly\n' >&2
+  exit 1
+fi
 exit 0

@@ -54,3 +54,20 @@ scripts:
   postinstall: ./packaging/scripts/postinstall.sh
   preremove: ./packaging/scripts/preremove.sh
   postremove: ./packaging/scripts/postremove.sh
+
+# Runtime ABI dependencies (#271). The release binary's NEEDED entries
+# are libgcc_s.so.1, libm.so.6, libc.so.6, and ld-linux-x86-64.so.2,
+# and its highest required symbol version is GLIBC_2.39. `libm` is part
+# of the `libc6`/`glibc` package on the supported Debian and Fedora
+# baselines. Express the distro-specific package names per packager so
+# installing on an older glibc host fails dependency resolution instead
+# of silently installing a non-executable binary.
+overrides:
+  deb:
+    depends:
+      - "libc6 (>= 2.39)"
+      - libgcc-s1
+  rpm:
+    depends:
+      - "glibc >= 2.39"
+      - libgcc
