@@ -4,7 +4,9 @@
 //! each installed/state path managed by strixd must have. Doctor
 //! audits present rows read-only (absent rows are skipped so
 //! user-mode/dev hosts are not flagged); `doctor --fix` (root-gated
-//! by the CLI) converges drift. Under the S-17 `DynamicUser` service
+//! by the CLI) converges drift by walking from the opened audit root
+//! with `O_NOFOLLOW` and mutating only the opened fd (`fchown`/`fchmod`)
+//! after `fstat` kind/device/inode checks. Under the S-17 `DynamicUser` service
 //! the `strixd` UID exists only while the service is active, so
 //! ownership is resolved from `/etc/passwd` or systemd's
 //! `/run/systemd/dynamic-uid/`; when neither resolves the service
@@ -22,9 +24,12 @@
 //! | `binary` | `/usr/bin/strixd` | file | root:root | 0755 |
 //! | `unit_file` | `/usr/lib/systemd/system/strixd.service` | file | root:root | 0644 |
 
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{DoctorCheck, DoctorConfidence, DoctorStatus, diagnosed, fix_step};
 
@@ -219,6 +224,10 @@ pub struct PermAuditEntry {
     pub actual_uid: Option<u32>,
     /// Observed group gid.
     pub actual_gid: Option<u32>,
+    /// Observed device id (`st_dev`), when present.
+    pub actual_dev: Option<u64>,
+    /// Observed inode number (`st_ino`), when present.
+    pub actual_ino: Option<u64>,
     /// Expected owner uid (`None` when a service row's account is
     /// unresolvable and ownership is skipped).
     pub expected_uid: Option<u32>,
@@ -292,12 +301,17 @@ fn absent_entry(
         actual_mode: None,
         actual_uid: None,
         actual_gid: None,
+        actual_dev: None,
+        actual_ino: None,
         expected_uid: wanted.0,
         expected_gid: wanted.1,
         problem,
         fixable: false,
     }
 }
+
+const STATE_DIR_PATH: &str = "var/lib/strixd";
+const STATE_DIR_CANONICAL_PATH: &str = "var/lib/private/strixd";
 
 /// Returns true when a `state_dir` symlink targets the systemd
 /// `DynamicUser=yes` `StateDirectory` so the audit follows it:
@@ -323,6 +337,30 @@ fn is_systemd_state_dir_target(root: &Path, link_path: &Path, target: &Path) -> 
         && link_path
             .parent()
             .is_some_and(|parent| parent.join(target) == expected)
+}
+
+fn present_entry(
+    entry: &'static PermEntry,
+    path: PathBuf,
+    metadata: &fs::Metadata,
+    wanted: (Option<u32>, Option<u32>),
+    problem: Option<String>,
+    fixable: bool,
+) -> PermAuditEntry {
+    PermAuditEntry {
+        entry,
+        path,
+        present: true,
+        actual_mode: Some(metadata.mode() & 0o7777),
+        actual_uid: Some(metadata.uid()),
+        actual_gid: Some(metadata.gid()),
+        actual_dev: Some(metadata.dev()),
+        actual_ino: Some(metadata.ino()),
+        expected_uid: wanted.0,
+        expected_gid: wanted.1,
+        problem,
+        fixable,
+    }
 }
 
 fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) -> PermAuditEntry {
@@ -379,18 +417,14 @@ fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) 
             PermKind::Directory => "directory",
             PermKind::File => "regular file",
         };
-        return PermAuditEntry {
+        return present_entry(
             entry,
             path,
-            present: true,
-            actual_mode: Some(mode),
-            actual_uid: Some(owner),
-            actual_gid: Some(group),
-            expected_uid: wanted.0,
-            expected_gid: wanted.1,
-            problem: Some(format!("expected {expected}, found {found}")),
-            fixable: false,
-        };
+            &metadata,
+            wanted,
+            Some(format!("expected {expected}, found {found}")),
+            false,
+        );
     }
     let mut problems = Vec::new();
     if mode != entry.mode {
@@ -413,18 +447,8 @@ fn audit_entry(root: &Path, identity: &PermIdentity, entry: &'static PermEntry) 
         ));
     }
     let fixable = !problems.is_empty();
-    PermAuditEntry {
-        entry,
-        path,
-        present: true,
-        actual_mode: Some(mode),
-        actual_uid: Some(owner),
-        actual_gid: Some(group),
-        expected_uid: wanted.0,
-        expected_gid: wanted.1,
-        problem: (!problems.is_empty()).then(|| problems.join("; ")),
-        fixable,
-    }
+    let problem = (!problems.is_empty()).then(|| problems.join("; "));
+    present_entry(entry, path, &metadata, wanted, problem, fixable)
 }
 
 const fn owner_label(owner: PermOwner) -> &'static str {
@@ -542,16 +566,24 @@ pub fn permission_check(audit: &PermAudit) -> DoctorCheck {
 /// Outcome of one [`fix_permissions`] pass.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PermFixOutcome {
-    /// Paths converged (and verified by re-audit).
+    /// Paths converged (and verified by `fstat` on the same fd).
     pub fixed: Vec<String>,
     /// Paths that could not be converged, with the reason.
     pub failed: Vec<String>,
 }
 
 /// Applies chown/chmod for every fixable drifted row in
-/// [`PERMISSION_TABLE`] and verifies each row by re-audit.
+/// [`PERMISSION_TABLE`] and verifies each row on the opened fd.
 /// Ownership changes and system-path writes require root; the CLI
 /// gates `doctor --fix` on effective uid 0 before calling this.
+///
+/// Every managed path is walked component-by-component from the
+/// opened root directory with `O_NOFOLLOW`/`O_DIRECTORY` (using
+/// `/proc/self/fd/<parent>/<component>`), the leaf is `fstat`-checked
+/// against the audited device/inode, and ownership/mode are mutated
+/// only through that fd (`fchown`/`fchmod`). Symlinks, swapped
+/// ancestors, and swapped leaves are reported as failures and never
+/// followed.
 #[must_use]
 pub fn fix_permissions(root: &Path, identity: &PermIdentity) -> PermFixOutcome {
     let audit = audit_permissions(root, identity);
@@ -565,41 +597,228 @@ pub fn fix_permissions(root: &Path, identity: &PermIdentity) -> PermFixOutcome {
             ));
             continue;
         }
-        let mut errors: Vec<String> = Vec::new();
-        let owner_differs = entry
-            .expected_uid
-            .is_some_and(|expected| entry.actual_uid != Some(expected))
-            || entry
-                .expected_gid
-                .is_some_and(|expected| entry.actual_gid != Some(expected));
-        if owner_differs
-            && let Err(error) =
-                std::os::unix::fs::chown(&entry.path, entry.expected_uid, entry.expected_gid)
-        {
-            errors.push(format!("chown: {error}"));
-        }
-        if entry.actual_mode != Some(entry.entry.mode)
-            && let Err(error) =
-                fs::set_permissions(&entry.path, fs::Permissions::from_mode(entry.entry.mode))
-        {
-            errors.push(format!("chmod: {error}"));
-        }
-        let still_drifted = audit_permissions(root, identity)
-            .entries
-            .iter()
-            .any(|after| after.entry.id == entry.entry.id && after.is_drifted());
-        if still_drifted && errors.is_empty() {
-            errors.push("still drifted after fix".to_string());
-        }
-        if errors.is_empty() {
-            outcome.fixed.push(entry.path.display().to_string());
-        } else {
-            outcome
+        match fix_entry_via_fd(root, entry) {
+            Ok(()) => outcome.fixed.push(entry.path.display().to_string()),
+            Err(error) => outcome
                 .failed
-                .push(format!("{}: {}", entry.path.display(), errors.join("; ")));
+                .push(format!("{}: {error}", entry.path.display())),
         }
     }
     outcome
+}
+
+/// Maps a managed table path under `var/lib/strixd` to the canonical
+/// systemd `StateDirectory` target when the well-known symlink is
+/// present. The returned relative path never contains a symlink that
+/// `fix_permissions` would follow; it is walked with `O_NOFOLLOW`.
+fn resolve_fix_relative_path(root: &Path, entry: &PermEntry) -> Result<PathBuf, String> {
+    let suffix = if entry.path == STATE_DIR_PATH {
+        Some("")
+    } else {
+        entry
+            .path
+            .strip_prefix(STATE_DIR_PATH)
+            .and_then(|rest| rest.strip_prefix('/'))
+    };
+    let Some(suffix) = suffix else {
+        return Ok(PathBuf::from(entry.path));
+    };
+    let state_link = root.join(STATE_DIR_PATH);
+    match fs::symlink_metadata(&state_link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = fs::read_link(&state_link)
+                .map_err(|error| format!("cannot read state_dir symlink: {error}"))?;
+            if !is_systemd_state_dir_target(root, &state_link, &target) {
+                return Err(format!(
+                    "refusing symlink at {} (not the systemd StateDirectory target)",
+                    state_link.display()
+                ));
+            }
+            let canonical = if suffix.is_empty() {
+                STATE_DIR_CANONICAL_PATH.to_string()
+            } else {
+                format!("{STATE_DIR_CANONICAL_PATH}/{suffix}")
+            };
+            Ok(PathBuf::from(canonical))
+        }
+        Ok(_) => Ok(PathBuf::from(entry.path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PathBuf::from(entry.path)),
+        Err(error) => Err(format!(
+            "cannot stat state_dir {}: {error}",
+            state_link.display()
+        )),
+    }
+}
+
+fn open_root_dir(root: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC);
+    options
+        .open(root)
+        .map_err(|error| match error.raw_os_error() {
+            Some(code) if code == libc::ELOOP => format!("root {} is a symlink", root.display()),
+            Some(code) if code == libc::ENOTDIR => {
+                format!("root {} is not a directory", root.display())
+            }
+            _ => format!("open root {}: {error}", root.display()),
+        })
+}
+
+fn open_component_nofollow(parent: &File, component: &OsStr, flags: i32) -> Result<File, String> {
+    let path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(component);
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(flags);
+    options
+        .open(&path)
+        .map_err(|error| describe_component_error(component, &error))
+}
+
+fn describe_component_error(component: &OsStr, error: &io::Error) -> String {
+    let name = component.to_string_lossy();
+    match error.raw_os_error() {
+        Some(code) if code == libc::ELOOP => {
+            format!("refusing symlink at path component `{name}`")
+        }
+        Some(code) if code == libc::ENOTDIR => {
+            format!("path component `{name}` is not a directory (symlinks are not followed)")
+        }
+        Some(code) if code == libc::ENOENT => format!("path component `{name}` is missing"),
+        _ => format!("open path component `{name}`: {error}"),
+    }
+}
+
+/// Opens `relative` below the already-open `root` directory without
+/// following symlinks: each parent component is opened with
+/// `O_NOFOLLOW | O_DIRECTORY` through `/proc/self/fd/<parent_fd>` and
+/// `fstat`-checked as a directory, then the leaf is opened with
+/// `O_NOFOLLOW` and flags matching `kind`.
+fn open_relative_nofollow(root: &Path, relative: &Path, kind: PermKind) -> Result<File, String> {
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => components.push(name),
+            _ => {
+                return Err(format!(
+                    "managed path {} is not a plain relative path",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    let leaf = components
+        .pop()
+        .ok_or_else(|| format!("managed path {} is empty", relative.display()))?;
+    let mut current = open_root_dir(root)?;
+    for component in components {
+        let child = open_component_nofollow(
+            &current,
+            component,
+            libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )?;
+        let metadata = child.metadata().map_err(|error| {
+            format!(
+                "fstat path component `{}`: {error}",
+                component.to_string_lossy()
+            )
+        })?;
+        if !metadata.file_type().is_dir() {
+            return Err(format!(
+                "path component `{}` is not a directory",
+                component.to_string_lossy()
+            ));
+        }
+        current = child;
+    }
+    let leaf_flags = match kind {
+        PermKind::Directory => libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        PermKind::File => libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    };
+    open_component_nofollow(&current, leaf, leaf_flags)
+}
+
+fn verify_leaf_metadata(metadata: &fs::Metadata, entry: &PermAuditEntry) -> Result<(), String> {
+    let (expected, kind_ok) = match entry.entry.kind {
+        PermKind::Directory => ("directory", metadata.file_type().is_dir()),
+        PermKind::File => ("regular file", metadata.file_type().is_file()),
+    };
+    if !kind_ok {
+        let found = if metadata.file_type().is_dir() {
+            "directory"
+        } else {
+            "non-regular file"
+        };
+        return Err(format!("expected {expected}, found {found}"));
+    }
+    let (Some(dev), Some(ino)) = (entry.actual_dev, entry.actual_ino) else {
+        return Err("audit entry missing device/inode identity".to_string());
+    };
+    if metadata.dev() != dev || metadata.ino() != ino {
+        return Err(format!(
+            "inode changed since audit (expected dev {dev} ino {ino}, found dev {} ino {})",
+            metadata.dev(),
+            metadata.ino()
+        ));
+    }
+    Ok(())
+}
+
+fn fix_entry_via_fd(root: &Path, entry: &PermAuditEntry) -> Result<(), String> {
+    let relative = resolve_fix_relative_path(root, entry.entry)?;
+    let file = open_relative_nofollow(root, &relative, entry.entry.kind)?;
+    let before = file
+        .metadata()
+        .map_err(|error| format!("fstat {}: {error}", entry.path.display()))?;
+    verify_leaf_metadata(&before, entry)?;
+
+    let mut errors: Vec<String> = Vec::new();
+    let owner_differs = entry
+        .expected_uid
+        .is_some_and(|expected| before.uid() != expected)
+        || entry
+            .expected_gid
+            .is_some_and(|expected| before.gid() != expected);
+    if owner_differs && let Err(error) = fchown(&file, entry.expected_uid, entry.expected_gid) {
+        errors.push(format!("chown: {error}"));
+    }
+    if (before.mode() & 0o7777) != entry.entry.mode
+        && let Err(error) = file.set_permissions(fs::Permissions::from_mode(entry.entry.mode))
+    {
+        errors.push(format!("chmod: {error}"));
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    let after = file
+        .metadata()
+        .map_err(|error| format!("fstat after fix {}: {error}", entry.path.display()))?;
+    verify_leaf_metadata(&after, entry)?;
+    if (after.mode() & 0o7777) != entry.entry.mode {
+        return Err(format!(
+            "mode {:04o} still drifted after fix, expected {:04o}",
+            after.mode() & 0o7777,
+            entry.entry.mode
+        ));
+    }
+    if let Some(expected) = entry.expected_uid
+        && after.uid() != expected
+    {
+        return Err(format!(
+            "owner uid {} still drifted after fix, expected {expected}",
+            after.uid()
+        ));
+    }
+    if let Some(expected) = entry.expected_gid
+        && after.gid() != expected
+    {
+        return Err(format!(
+            "group gid {} still drifted after fix, expected {expected}",
+            after.gid()
+        ));
+    }
+    Ok(())
 }
 
 /// Parses the effective uid (second field) from `/proc/self/status`
