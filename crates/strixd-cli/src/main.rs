@@ -1517,9 +1517,13 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
-async fn ensure_parent_dir(path: &Path) -> Result<()> {
+fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+        strixd_core::fs_perms::create_dir_all_with_mode(
+            parent,
+            strixd_core::fs_perms::STATE_DIR_MODE,
+        )
+        .map_err(|error| {
             anyhow::anyhow!("failed to create data dir {}: {error}", parent.display())
         })?;
     }
@@ -1592,7 +1596,7 @@ async fn run_serve(options: ServeOptions) -> Result<()> {
             "cannot determine data directory: set STATE_DIRECTORY (system service), XDG_DATA_HOME or HOME"
         )
     })?;
-    ensure_parent_dir(&db_path).await?;
+    ensure_parent_dir(&db_path)?;
     let store = Store::connect(&db_path).await.map_err(|error| {
         anyhow::anyhow!("failed to open store at {}: {error}", db_path.display())
     })?;
@@ -3228,6 +3232,43 @@ mod tests {
         assert_eq!(resolve_serve_bind(None, "127.0.0.1:8080"), "127.0.0.1:8080");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ensure_parent_dir_creates_private_state_dir_under_umask_000() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("P2_UMASK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 000; exec \"$0\" --exact \"$1\" --nocapture")
+                .arg(&exe)
+                .arg("tests::ensure_parent_dir_creates_private_state_dir_under_umask_000")
+                .env("P2_UMASK_CHILD", "1")
+                .status()
+                .expect("spawn umask child");
+            assert!(status.success(), "child under umask 000 failed: {status}");
+            return;
+        }
+        let root = unique_temp_dir("umask-000");
+        let db = root.join("xdg").join("strixd").join("strixd.db");
+        ensure_parent_dir(&db).expect("create state dir");
+        let xdg = root.join("xdg");
+        let state = xdg.join("strixd");
+        for dir in [&xdg, &state] {
+            assert_eq!(
+                std::fs::metadata(dir)
+                    .expect("stat created dir")
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o750,
+                "{} must be 0750",
+                dir.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn data_db_path_prefers_state_then_xdg_then_home() {
         let state = OsString::from("/var/lib/strixd");
@@ -4254,6 +4295,7 @@ mod tests {
         let unit = include_str!("../../../packaging/strixd.service");
         assert!(unit.contains("StateDirectoryMode=0750"));
         assert!(unit.contains("ConfigurationDirectoryMode=0750"));
+        assert!(unit.contains("UMask=0027"));
         for id in ["state_dir", "config_dir"] {
             let row = strixd_sysfs::PERMISSION_TABLE
                 .iter()

@@ -288,7 +288,10 @@ impl TierStoreManager {
                 .clone()
                 .ok_or(RuntimeError::TierNotConfigured)?,
         };
-        std::fs::create_dir_all(&root)?;
+        strixd_core::fs_perms::create_dir_all_with_mode(
+            &root,
+            strixd_core::fs_perms::STATE_DIR_MODE,
+        )?;
         lstat_existing_components(&root)?;
         let canonical_root = std::fs::canonicalize(&root)?;
         if !std::fs::metadata(&canonical_root)?.is_dir() {
@@ -314,7 +317,10 @@ impl TierStoreManager {
                     return Err(RuntimeError::PathEscape { path: candidate });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    match std::fs::create_dir(&candidate) {
+                    match strixd_core::fs_perms::create_dir_with_mode(
+                        &candidate,
+                        strixd_core::fs_perms::STATE_DIR_MODE,
+                    ) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             match std::fs::symlink_metadata(&candidate) {

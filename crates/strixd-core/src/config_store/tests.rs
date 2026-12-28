@@ -271,6 +271,72 @@ fn writer_round_trips_and_preserves_comments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn writer_creates_private_modes_under_umask_000() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("P2_UMASK_CHILD").is_none() {
+        // `umask` is process-global; re-exec this exact test in a
+        // child shell with umask 000.
+        let exe = std::env::current_exe().expect("current test exe");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("umask 000; exec \"$0\" --exact \"$1\" --nocapture")
+            .arg(&exe)
+            .arg("config_store::tests::writer_creates_private_modes_under_umask_000")
+            .env("P2_UMASK_CHILD", "1")
+            .status()
+            .expect("spawn umask child");
+        assert!(status.success(), "child under umask 000 failed: {status}");
+        return;
+    }
+    let mode_of =
+        |path: &PathBuf| fs::metadata(path).expect("stat path").permissions().mode() & 0o7777;
+    let dir = unique_temp_dir("umask-000");
+    let parent = dir.join("strixd");
+    let path = parent.join("config.toml");
+    let store = ConfigStore::new(&path);
+    let default = StrixdConfig::default();
+    let after = StrixdConfig {
+        bind_addr: "127.0.0.1:9090".to_string(),
+        ..default.clone()
+    };
+    store
+        .write_if_unchanged(&default, &after)
+        .expect("first write");
+    assert_eq!(mode_of(&parent), 0o750, "config dir must not be 0777");
+    assert_eq!(mode_of(&path), 0o640, "config file must not be 0666");
+
+    // An existing overly permissive file is clamped to the managed
+    // contract on the next atomic replace.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+    let current = store.load().expect("load");
+    let mut next = current.clone();
+    next.bind_addr = "127.0.0.1:9091".to_string();
+    store
+        .write_if_unchanged(&current, &next)
+        .expect("second write");
+    assert_eq!(mode_of(&path), 0o640, "existing 0666 must be clamped");
+
+    // A stricter existing mode is preserved, never widened.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let current = store.load().expect("load");
+    let mut next = current.clone();
+    next.bind_addr = "127.0.0.1:9092".to_string();
+    store
+        .write_if_unchanged(&current, &next)
+        .expect("third write");
+    assert_eq!(mode_of(&path), 0o600, "stricter existing mode must stay");
+
+    // The cross-process sidecar lock is created 0600 as well.
+    let lock_target = dir.join("lock-probe.toml");
+    let guard =
+        acquire_file_lock(&lock_target, Duration::from_secs(1)).expect("acquire sidecar lock");
+    assert_eq!(mode_of(&lock_sidecar_path(&lock_target)), 0o600);
+    drop(guard);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn writer_creates_missing_file_and_parent_dirs() {
     let dir = unique_temp_dir("create");

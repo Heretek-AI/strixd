@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 
+use crate::fs_perms::{CONFIG_FILE_MODE, LOCK_FILE_MODE, STATE_DIR_MODE, create_dir_all_with_mode};
 use crate::{CoreError, StrixdConfig};
 
 /// When a settings change takes effect (S-28 attribute table).
@@ -590,12 +591,24 @@ fn acquire_file_lock(path: &Path, timeout: Duration) -> Result<FileLockGuard, Co
     let sidecar = lock_sidecar_path(path);
     let deadline = Instant::now() + timeout;
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&sidecar)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(LOCK_FILE_MODE);
+        }
+        match options.open(&sidecar) {
             Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(LOCK_FILE_MODE))
+                        .map_err(|source| ConfigWriteError::Io {
+                            path: sidecar.clone(),
+                            source,
+                        })?;
+                }
                 let stamp = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |duration| duration.as_millis());
@@ -855,18 +868,38 @@ fn atomic_replace(target: &Path, rendered: &str) -> Result<(), ConfigWriteError>
         armed: true,
     };
     {
-        let mut temp = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(CONFIG_FILE_MODE);
+        }
+        let mut temp = options
             .open(&temp_path)
             .map_err(|source| ConfigWriteError::Io {
                 path: temp_path.clone(),
                 source,
             })?;
-        // Preserve an existing target's permissions across the
-        // rename (the temp carries umask defaults).
-        if let Ok(metadata) = std::fs::metadata(target) {
-            let _ = temp.set_permissions(metadata.permissions());
+        // Explicit private mode independent of the ambient umask.
+        // Preserve a stricter existing target mode, but never widen
+        // beyond the managed config contract (0640).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let desired = std::fs::metadata(target).map_or(CONFIG_FILE_MODE, |metadata| {
+                let masked = metadata.mode() & 0o7777 & CONFIG_FILE_MODE;
+                if masked == 0 {
+                    CONFIG_FILE_MODE
+                } else {
+                    masked
+                }
+            });
+            temp.set_permissions(std::fs::Permissions::from_mode(desired))
+                .map_err(|source| ConfigWriteError::Io {
+                    path: temp_path.clone(),
+                    source,
+                })?;
         }
         temp.write_all(rendered.as_bytes())
             .map_err(|source| ConfigWriteError::Io {
@@ -979,9 +1012,11 @@ impl ConfigStore {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent).map_err(|source| ConfigWriteError::Io {
-                path: parent.to_path_buf(),
-                source,
+            create_dir_all_with_mode(parent, STATE_DIR_MODE).map_err(|source| {
+                ConfigWriteError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                }
             })?;
         }
         // Process lock first (cheap, in-process), then the

@@ -156,11 +156,11 @@ Safe sequence:
     sudo sh -c 'for f in /var/lib/strixd/strixd.db*; do [ -e "$f" ] || continue; cp -a "$f" "$1/" || exit 1; done' _ "$destbak" \
       || { echo "destination backup failed; keeping $destbak, not removing anything" >&2; exit 1; }
     sudo rm -f /var/lib/strixd/strixd.db /var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm
-    sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0644 \
+    sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0600 \
       "$snap" /var/lib/strixd/strixd.db \
       || { echo "install failed; keep $snapdir and do not start the service" >&2; exit 1; }
     cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"
-    test -f "$cfg" && sudo install -m 0644 "$cfg" /etc/strixd/config.toml  # optional
+    test -f "$cfg" && sudo install -m 0640 "$cfg" /etc/strixd/config.toml  # optional
     ```
 
     The `[ -e "$f" ] || continue` loop handles the fresh-install

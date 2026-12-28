@@ -20,7 +20,7 @@
 //! | `config_file` | `/etc/strixd/config.toml` | file | strixd:strixd | 0640 |
 //! | `state_dir` | `/var/lib/strixd` | dir | strixd:strixd | 0750 |
 //! | `models_dir` | `/var/lib/strixd/models` | dir | strixd:strixd | 0750 |
-//! | `store_db` | `/var/lib/strixd/strixd.db` | file | strixd:strixd | 0644 |
+//! | `store_db` | `/var/lib/strixd/strixd.db` | file | strixd:strixd | 0600 |
 //! | `binary` | `/usr/bin/strixd` | file | root:root | 0755 |
 //! | `unit_file` | `/usr/lib/systemd/system/strixd.service` | file | root:root | 0644 |
 
@@ -110,7 +110,7 @@ pub const PERMISSION_TABLE: &[PermEntry] = &[
         kind: PermKind::File,
         owner: PermOwner::Service,
         group: PermOwner::Service,
-        mode: 0o644,
+        mode: 0o600,
     },
     PermEntry {
         id: "binary",
@@ -876,7 +876,7 @@ mod tests {
         }
         let files = [
             ("etc/strixd/config.toml", 0o640),
-            ("var/lib/strixd/strixd.db", 0o644),
+            ("var/lib/strixd/strixd.db", 0o600),
             ("usr/bin/strixd", 0o755),
             ("usr/lib/systemd/system/strixd.service", 0o644),
         ];

@@ -10,6 +10,7 @@ pub mod accounting;
 pub mod budget;
 pub mod cache_contracts;
 pub mod config_store;
+pub mod fs_perms;
 pub mod host_guard;
 pub mod lineup;
 pub mod local_scan;

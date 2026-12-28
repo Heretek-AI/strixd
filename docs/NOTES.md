@@ -5568,7 +5568,8 @@ Commands run locally (trimmed):
 - `strixd-sysfs::perms` owns the single `PERMISSION_TABLE`:
   `/etc/strixd` 0750, `/etc/strixd/config.toml` 0640,
   `/var/lib/strixd` 0750, `/var/lib/strixd/models` 0750,
-  `/var/lib/strixd/strixd.db` 0644 (service:service), and
+  `/var/lib/strixd/strixd.db` 0600 (service:service; tightened from
+  0644 by issue #264), and
   `/usr/bin/strixd` 0755 / `/usr/lib/systemd/system/strixd.service`
   0644 (root:root). `packaging/strixd.service` sets
   `StateDirectoryMode=0750` / `ConfigurationDirectoryMode=0750`
