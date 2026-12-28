@@ -45,6 +45,15 @@ pub const fn supports_native_anthropic(engine: Engine) -> bool {
     matches!(engine, Engine::ProjectMaya | Engine::CrucibleStrixHalo)
 }
 
+/// Returns whether an `Engine` natively exposes the `OpenAI`
+/// Responses `/v1/responses` API. Only `gufo` (`MBufo`) has a
+/// verified native implementation; the gateway translates
+/// `/v1/responses` to `/v1/chat/completions` for every other engine.
+#[must_use]
+pub const fn supports_native_responses(engine: Engine) -> bool {
+    matches!(engine, Engine::Gufo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,5 +65,14 @@ mod tests {
         assert!(!supports_native_anthropic(Engine::Libosmos));
         assert!(!supports_native_anthropic(Engine::Gufo));
         assert!(!supports_native_anthropic(Engine::LlamaCpp));
+    }
+
+    #[test]
+    fn native_responses_capabilities_match_engine_roster() {
+        assert!(supports_native_responses(Engine::Gufo));
+        assert!(!supports_native_responses(Engine::Libosmos));
+        assert!(!supports_native_responses(Engine::ProjectMaya));
+        assert!(!supports_native_responses(Engine::CrucibleStrixHalo));
+        assert!(!supports_native_responses(Engine::LlamaCpp));
     }
 }

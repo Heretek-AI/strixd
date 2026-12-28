@@ -4588,18 +4588,26 @@ async fn lineup_protects_stored_pinned_quarantined_rows_and_redacts_secrets() {
         .expect("quar kept");
     assert_eq!(stored_quar.recipe_id, "recipes/test");
     assert!(stored_quar.pinned);
-    // Persistence kept the real secret value; only responses redact.
+    // #262: persisted assignment overrides are redacted at the write
+    // edge too (only in-memory live values keep the real secret).
     let stored_fresh = store
         .get_assignment("fresh")
         .await
         .expect("get")
         .expect("fresh created");
+    let stored_overrides = stored_fresh
+        .overrides_json
+        .as_deref()
+        .expect("overrides persisted");
     assert!(
-        stored_fresh
-            .overrides_json
-            .as_deref()
-            .is_some_and(|raw| raw.contains("example-value"))
+        !stored_overrides.contains("example-value"),
+        "raw secret persisted in overrides_json: {stored_overrides}"
     );
+    assert!(
+        stored_overrides.contains("***REDACTED***"),
+        "{stored_overrides}"
+    );
+    assert!(stored_overrides.contains("--api-key"), "{stored_overrides}");
     // The converge audit snapshot is redacted too.
     let audits = store
         .list_audit(None, Some("lineup.converge"), None, 10)

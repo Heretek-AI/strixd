@@ -373,7 +373,7 @@ async fn responses_nonstream_records_input_output_names() {
         )
     }))
     .await;
-    let backend = MockBackend::new(&mock, Engine::LlamaCpp);
+    let backend = MockBackend::new(&mock, Engine::Gufo);
     let store = Store::connect_memory().await.expect("memory store");
     let usage_store = store.clone();
     let state = loopback_store_state(store, vec![test_route("test-model")], backend);
@@ -466,6 +466,101 @@ async fn undispatched_unknown_model_writes_no_row() {
         .await
         .expect("list usage rows");
     assert_eq!(rows.len(), 0, "pre-dispatch rejections are not usage");
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn responses_translated_nonstream_records_upstream_usage() {
+    let mock = spawn_mock(FnResponder::new(|request, _| {
+        if request.path == "/v1/chat/completions" {
+            (
+                200_u16,
+                "application/json",
+                br#"{"id":"chatcmpl-t","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":4,"total_tokens":17}}"#
+                    .to_vec(),
+            )
+        } else {
+            (
+                404_u16,
+                "application/json",
+                br#"{"error":{"message":"not found"}}"#.to_vec(),
+            )
+        }
+    }))
+    .await;
+    let backend = MockBackend::new(&mock, Engine::LlamaCpp);
+    let store = Store::connect_memory().await.expect("memory store");
+    let usage_store = store.clone();
+    let state = loopback_store_state(store, vec![test_route("test-model")], backend);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/v1/responses"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"test-model","input":"hi"}"#)
+        .send()
+        .await
+        .expect("responses request");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: serde_json::Value = response.json().await.expect("responses json");
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["usage"]["input_tokens"], 13);
+    assert_eq!(body["usage"]["output_tokens"], 4);
+
+    let rows = poll_usage_rows(&usage_store, 1).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.endpoint, "responses");
+    assert_eq!(row.tokens_source, "upstream");
+    assert_eq!(row.prompt_tokens, Some(13));
+    assert_eq!(row.completion_tokens, Some(4));
+    assert_eq!(row.total_tokens, Some(17));
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
+async fn responses_translated_stream_without_usage_records_unknown_not_zeros() {
+    let sse = "data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-s\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let mock = spawn_mock(FnResponder::new(move |request, _| {
+        if request.path == "/v1/chat/completions" {
+            (200_u16, "text/event-stream", sse.as_bytes().to_vec())
+        } else {
+            (
+                404_u16,
+                "application/json",
+                br#"{"error":{"message":"not found"}}"#.to_vec(),
+            )
+        }
+    }))
+    .await;
+    let backend = MockBackend::new(&mock, Engine::Libosmos);
+    let store = Store::connect_memory().await.expect("memory store");
+    let usage_store = store.clone();
+    let state = loopback_store_state(store, vec![test_route("test-model")], backend);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/v1/responses"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"test-model","input":"hi","stream":true}"#)
+        .send()
+        .await
+        .expect("responses stream request");
+    assert_eq!(response.status().as_u16(), 200);
+    mock.release_stream();
+    let text = response.text().await.expect("stream text");
+    assert!(text.contains("response.completed"), "{text}");
+
+    let rows = poll_usage_rows(&usage_store, 1).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.endpoint, "responses");
+    assert!(row.stream);
+    assert_eq!(row.tokens_source, "unknown");
+    assert_eq!(row.prompt_tokens, None);
+    assert_eq!(row.completion_tokens, None);
     handle.abort();
     mock.stop();
 }

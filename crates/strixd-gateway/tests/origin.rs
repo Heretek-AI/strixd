@@ -386,3 +386,116 @@ fn invalid_allowlist_entry_is_a_boot_error_at_parse_level() {
     assert!(parse_allowed_origins(Some("https://ok.example")).is_ok());
     assert!(parse_allowed_origins(None).is_ok());
 }
+
+fn authority(base: &str) -> String {
+    base.trim_start_matches("http://").to_string()
+}
+
+#[tokio::test]
+async fn loopback_rejects_foreign_host_and_origin_on_management_reads() {
+    let state = loopback_state(OriginPolicy::default());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let host = authority(&base);
+
+    // DNS rebinding: foreign Host on loopback management reads.
+    for path in ["/api/v1/keys", "/api/v1/slots", "/metrics"] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .header("Host", "evil.example:18621")
+            .send()
+            .await
+            .expect("foreign host request");
+        assert_eq!(response.status().as_u16(), 403, "GET {path} evil Host");
+        let body: Value = response.json().await.expect("host forbidden json");
+        assert_eq!(body["error"]["code"], "host_forbidden", "{path}: {body}");
+    }
+
+    // Cross-origin GET on sensitive management reads is rejected even
+    // when the Host is a trusted loopback literal.
+    for path in ["/api/v1/keys", "/api/v1/slots", "/metrics"] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .header("Host", &host)
+            .header("Origin", "https://attacker.example")
+            .send()
+            .await
+            .expect("cross-origin read");
+        assert_eq!(response.status().as_u16(), 403, "GET {path} evil Origin");
+        let body: Value = response.json().await.expect("origin forbidden json");
+        assert_eq!(body["error"]["code"], "origin_forbidden", "{path}: {body}");
+    }
+
+    // Legitimate loopback CLI/same-origin/localhost requests pass.
+    for (label, host_header, origin) in [
+        ("cli", host.clone(), None),
+        ("same-origin", host.clone(), Some(base.as_str())),
+        (
+            "localhost",
+            format!("localhost:{}", host.rsplit(':').next().unwrap_or("80")),
+            None,
+        ),
+        ("loopback-range", "127.0.0.2:8080".to_string(), None),
+        ("ipv6-loopback", "[::1]:8080".to_string(), None),
+    ] {
+        let mut request = client
+            .get(format!("{base}/api/v1/slots"))
+            .header("Host", host_header);
+        if let Some(origin) = origin {
+            request = request.header("Origin", origin);
+        }
+        let response = request.send().await.expect("trusted loopback read");
+        assert_eq!(response.status().as_u16(), 200, "{label}");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lan_rejects_foreign_host_and_cross_origin_reads_but_allows_allowlisted() {
+    let state = lan_state(OriginPolicy::default());
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let host = authority(&base);
+
+    // Evil Host is rejected pre-auth (403, not 401) with or without a key.
+    for bearer in [None, Some("secret")] {
+        let mut request = client
+            .get(format!("{base}/api/v1/keys"))
+            .header("Host", "evil.example:8080");
+        if let Some(key) = bearer {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.expect("evil host LAN");
+        assert_eq!(response.status().as_u16(), 403, "host forbidden");
+        let body: Value = response.json().await.expect("host json");
+        assert_eq!(body["error"]["code"], "host_forbidden", "{body}");
+    }
+
+    // Sensitive GET cross-origin with valid credential is rejected.
+    let response = client
+        .get(format!("{base}/api/v1/keys"))
+        .header("Host", &host)
+        .header("Origin", "https://attacker.example")
+        .bearer_auth("secret")
+        .send()
+        .await
+        .expect("cross-origin LAN read");
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.expect("origin json");
+    assert_eq!(body["error"]["code"], "origin_forbidden", "{body}");
+    handle.abort();
+
+    // Allowlisted WebUI origin passes sensitive GET with trusted Host.
+    let state = lan_state(allowlist("https://ui.example.com"));
+    let (base, handle) = spawn_gateway(state).await;
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .header("Host", "127.0.0.1:8080")
+        .header("Origin", "https://ui.example.com")
+        .bearer_auth("secret")
+        .send()
+        .await
+        .expect("allowlisted LAN read");
+    assert_eq!(response.status().as_u16(), 200);
+    handle.abort();
+}

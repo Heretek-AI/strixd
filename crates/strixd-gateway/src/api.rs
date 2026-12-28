@@ -55,6 +55,7 @@ use strixd_store::{
 };
 
 use super::{GatewayError, GatewayState, SlotBackend, TuneSnapshot, WebAssets, is_loopback_bind};
+use crate::tune_record_json;
 
 /// Default `SSE` telemetry tick interval (tests override to `50ms`).
 pub const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -2432,7 +2433,7 @@ pub(crate) async fn list_recipes(State(state): State<GatewayState>) -> Response 
 /// text scanning cannot see together. Mask the element following a
 /// secret-flag element (no `=` in the flag element; `--flag=value`
 /// single elements are already handled by the text scan).
-fn redact_secret_argv(value: &mut Value) {
+pub(crate) fn redact_secret_argv(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, entry) in map.iter_mut() {
@@ -2750,11 +2751,6 @@ fn tune_json(snapshot: &TuneSnapshot) -> Value {
     redact_config(&mut value);
     redact_secret_argv(&mut value);
     value
-}
-
-/// Serializes one `Tune` for persistence (store `tune_json`).
-fn tune_record_json(tune: &Tune) -> String {
-    serde_json::to_string(tune).unwrap_or_default()
 }
 
 /// `GET /api/v1/tunes` (W2-08): every catalog `Tune` with its
@@ -4903,7 +4899,10 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let draft = DownloadRecord {
         id: new_record_id(),
         recipe_id: request.recipe_id.clone(),
-        source: request.source.clone(),
+        // #262: never persist raw download credentials (userinfo,
+        // signed-URL query tokens); the live download uses
+        // `download_url` below and the API echo is already redacted.
+        source: redact_log_line(&request.source),
         dest_path: dest.display().to_string(),
         total_bytes: None,
         downloaded_bytes: 0,

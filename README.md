@@ -58,9 +58,20 @@ variables explicitly) with `SupplementaryGroups=render video` for
 > [Service]
 > ExecStart=
 > ExecStart=/usr/bin/strixd serve --bind 0.0.0.0:8080
-> # STRIXD_API_KEYS=… (root-only)
+> # STRIXD_API_KEYS=infer-key,admin:admin-key (root-only)
 > EnvironmentFile=/etc/strixd/strixd.env
 > ```
+>
+> `STRIXD_API_KEYS` is a comma-separated plaintext key list. Bare
+> entries (or explicit `inference:<key>`) are inference-scoped only —
+> the safe default. Prefix an entry with `admin:` (for example
+> `STRIXD_API_KEYS=infer-key,admin:admin-key`) to grant admin scope
+> for management routes (`/api/v1/*`, `/metrics`), the embedded WebUI
+> and `/mcp/admin`; alternatively set `STRIXD_UI_TOKEN` as the
+> management bearer secret. `admin:` and `inference:` are reserved
+> entry prefixes; malformed entries and duplicate keys fail startup
+> loudly without echoing key material. The CLI prefers the first
+> `admin:` entry when `--token` is omitted.
 
 > **Container mode (rootless podman/docker):** supported under the
 > packaged service. The unit runs as the static `strixd` account with

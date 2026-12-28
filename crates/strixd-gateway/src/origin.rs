@@ -19,15 +19,25 @@
 //!   this check (for non-`Public` classes) → loopback bypass →
 //!   bearer credential. The loopback bypass therefore does
 //!   NOT exempt a request from the `Origin` check.
-//! * Methods: only state-changing methods are checked
-//!   (`POST`/`PUT`/`PATCH`/`DELETE`). `GET`/`HEAD` are safe
-//!   reads and stay exempt (a cross-origin `GET` still needs
-//!   its ordinary credential on a LAN bind); `OPTIONS` is
-//!   exempt because preflight is not state-changing and has
-//!   its own `Origin` semantics (this gateway registers no
-//!   `CORS` handling today; an `OPTIONS` on a protected path
-//!   still requires a credential on a LAN bind under the
-//!   pre-existing auth layer, then answers `405`).
+//! * Methods: state-changing methods (`POST`/`PUT`/`PATCH`/
+//!   `DELETE`) are always checked, and sensitive GET/HEAD reads
+//!   (management classes, including `/metrics` and `/api/v1/*`)
+//!   are checked `#268`. Safe public/inference reads stay exempt
+//!   (a cross-origin `GET` still needs its ordinary credential on
+//!   a LAN bind); `OPTIONS` is exempt because preflight is not
+//!   state-changing and has its own `Origin` semantics (this
+//!   gateway registers no `CORS` handling today; an `OPTIONS` on a
+//!   protected path still requires a credential on a LAN bind
+//!   under the pre-existing auth layer, then answers `405`).
+//! * `Host` validation (`#268`): every credential-required request
+//!   must carry a syntactically valid single `Host`/`:authority`
+//!   header naming a trusted authority. Trusted means: loopback IP
+//!   literals (`127.0.0.0/8`, `::1`) or `localhost` for loopback and
+//!   wildcard binds; any IP literal for wildcard binds; the exact
+//!   bind IP for concrete non-loopback binds; or any host listed in
+//!   `STRIXD_ALLOWED_ORIGINS`. DNS-rebinding requests with a foreign
+//!   `Host` fail closed with `403 host_forbidden` before credential
+//!   handling, independent of `Origin`.
 //! * Scope: the check applies when the route classifies as
 //!   non-`Public` (checked by class, reused via
 //!   `classify_route`, never a second path table). There are
@@ -76,6 +86,8 @@
 //! `Origin` ⇒ allow; present `Origin` ⇒ allowlisted or
 //! IP-literal same-host) instead of the method wrapper. The
 //! unit tests cover this WS-shaped handshake explicitly.
+
+use std::net::{IpAddr, SocketAddr};
 
 use axum::http::header;
 use axum::http::{HeaderMap, Method};
@@ -149,20 +161,21 @@ impl OriginPolicy {
         }
     }
 
-    /// `HeaderMap` form of [`Self::origin_permitted`] for the
-    /// `require_auth` middleware: multiple `Origin` headers
-    /// or a non-UTF8 value fail closed; multiple `Host`
-    /// headers (or a non-UTF8 one) leave only the allowlist
-    /// path. `uri_authority` is the HTTP/2 `:authority`
-    /// fallback used when no `Host` header is present.
+    /// `HeaderMap` form of [`Self::origin_permitted`] when the
+    /// caller has already decided the request needs the Origin
+    /// check: multiple `Origin` headers or a non-UTF8 value fail
+    /// closed; multiple `Host` headers (or a non-UTF8 one) leave
+    /// only the allowlist path. `uri_authority` is the HTTP/2
+    /// `:authority` fallback used when no `Host` header is
+    /// present.
     #[must_use]
-    pub(crate) fn allows_with_host_fallback(
+    pub(crate) fn allows_origin_headers(
         &self,
-        method: &Method,
+        origin_checked: bool,
         headers: &HeaderMap,
         uri_authority: Option<&str>,
     ) -> bool {
-        if !is_state_changing(method) {
+        if !origin_checked {
             return true;
         }
         let mut origins = headers.get_all(header::ORIGIN).iter();
@@ -177,6 +190,25 @@ impl OriginPolicy {
         };
         let host = single_header_value(headers, header::HOST).or(uri_authority);
         self.origin_permitted(Some(origin), host)
+    }
+
+    /// `HeaderMap` form of [`Self::origin_permitted`] for the
+    /// `require_auth` middleware: state-changing methods require a
+    /// present `Origin` to be permitted; other methods pass here
+    /// (sensitive reads are routed through
+    /// [`Self::allows_origin_headers`] with `origin_checked = true`).
+    #[must_use]
+    pub(crate) fn allows_with_host_fallback(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        uri_authority: Option<&str>,
+    ) -> bool {
+        self.allows_origin_headers(is_state_changing(method), headers, uri_authority)
+    }
+
+    fn trusts_host_name(&self, host: &str) -> bool {
+        self.allowed.iter().any(|entry| entry.host == host)
     }
 
     /// Whether a request with `method`/`headers` passes the
@@ -454,6 +486,53 @@ fn parse_host_header(value: &str) -> Result<(String, Option<u16>), &'static str>
     Ok((host, port))
 }
 
+/// Validates the request `Host` (or HTTP/2 `:authority`) against
+/// the bind posture and trusted host set (`#268`). Multiple/missing/
+/// non-UTF8/malformed Host headers fail closed. Loopback (`localhost`
+/// and loopback IP literals) is trusted on loopback and wildcard
+/// binds; wildcard binds trust any IP literal; concrete non-loopback
+/// binds trust only their own IP; hosts from
+/// `STRIXD_ALLOWED_ORIGINS` are always trusted.
+pub(crate) fn request_host_allowed(
+    bind: &SocketAddr,
+    policy: &OriginPolicy,
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let raw = match hosts.next() {
+        Some(first) => {
+            if hosts.next().is_some() {
+                return false;
+            }
+            match first.to_str() {
+                Ok(value) => Some(value),
+                Err(_) => return false,
+            }
+        }
+        None => uri_authority,
+    };
+    let Some(raw) = raw else {
+        return false;
+    };
+    let Ok((host, _port)) = parse_host_header(raw) else {
+        return false;
+    };
+    if policy.trusts_host_name(&host) {
+        return true;
+    }
+    let loopback_name =
+        host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let bind_ip = bind.ip();
+    if bind_ip.is_loopback() {
+        return loopback_name;
+    }
+    if bind_ip.is_unspecified() {
+        return loopback_name || host.parse::<IpAddr>().is_ok();
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip == bind_ip)
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderName, HeaderValue};
@@ -669,6 +748,172 @@ mod tests {
                 "got {err:?} for {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn host_validation_loopback_and_wildcard_binds() {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let wildcard: SocketAddr = "0.0.0.0:8080".parse().expect("addr");
+        let empty = OriginPolicy::default();
+        let allowlisted = policy(Some("https://ui.example.com, http://evil.example:8080"));
+        let headers = |value: &'static str| {
+            let mut map = HeaderMap::new();
+            map.insert(header::HOST, HeaderValue::from_static(value));
+            map
+        };
+
+        // Loopback bind: loopback literals and localhost only.
+        for accepted in [
+            "127.0.0.1:8080",
+            "127.0.0.2:9999",
+            "localhost:8080",
+            "[::1]:8080",
+            "127.0.0.1",
+        ] {
+            assert!(
+                request_host_allowed(&loopback, &empty, &headers(accepted), None),
+                "loopback accepts {accepted}"
+            );
+        }
+        for rejected in [
+            "evil.example:8080",
+            "192.168.1.5:8080",
+            "10.0.0.1:8080",
+            "127.0.0.1.evil.example",
+        ] {
+            assert!(
+                !request_host_allowed(&loopback, &empty, &headers(rejected), None),
+                "loopback rejects {rejected}"
+            );
+        }
+        // Explicit allowlist entries are trusted hosts.
+        assert!(request_host_allowed(
+            &loopback,
+            &allowlisted,
+            &headers("ui.example.com:8080"),
+            None
+        ));
+        // HTTP/2 :authority fallback works when Host is absent.
+        assert!(request_host_allowed(
+            &loopback,
+            &empty,
+            &HeaderMap::new(),
+            Some("127.0.0.1:8080")
+        ));
+        assert!(!request_host_allowed(
+            &loopback,
+            &empty,
+            &HeaderMap::new(),
+            None
+        ));
+        // Multiple Host headers fail closed even if one is valid.
+        let mut duplicate = headers("127.0.0.1:8080");
+        duplicate.append(header::HOST, HeaderValue::from_static("evil.example:8080"));
+        assert!(!request_host_allowed(&loopback, &empty, &duplicate, None));
+        // Malformed Host fails closed.
+        assert!(!request_host_allowed(
+            &loopback,
+            &empty,
+            &headers("evil.example/path"),
+            None
+        ));
+
+        // Wildcard bind: any IP literal plus loopback/localhost and
+        // explicit allowlist hosts; arbitrary DNS names stay rejected.
+        for accepted in [
+            "192.168.1.5:8080",
+            "10.1.2.3:8080",
+            "[2001:db8::1]:8080",
+            "127.0.0.1:8080",
+            "localhost:8080",
+        ] {
+            assert!(
+                request_host_allowed(&wildcard, &empty, &headers(accepted), None),
+                "wildcard accepts {accepted}"
+            );
+        }
+        assert!(!request_host_allowed(
+            &wildcard,
+            &empty,
+            &headers("evil.example:8080"),
+            None
+        ));
+        assert!(request_host_allowed(
+            &wildcard,
+            &allowlisted,
+            &headers("ui.example.com:8080"),
+            None
+        ));
+    }
+
+    #[test]
+    fn host_validation_lan_bind_allows_own_ip_and_allowlisted_hosts() {
+        let lan: SocketAddr = "192.168.1.5:8080".parse().expect("addr");
+        let empty = OriginPolicy::default();
+        let allowlisted = policy(Some("https://ui.example.com"));
+        let headers = |value: &'static str| {
+            let mut map = HeaderMap::new();
+            map.insert(header::HOST, HeaderValue::from_static(value));
+            map
+        };
+        assert!(request_host_allowed(
+            &lan,
+            &empty,
+            &headers("192.168.1.5:8080"),
+            None
+        ));
+        assert!(!request_host_allowed(
+            &lan,
+            &empty,
+            &headers("192.168.1.6:8080"),
+            None
+        ));
+        assert!(!request_host_allowed(
+            &lan,
+            &empty,
+            &headers("127.0.0.1:8080"),
+            None
+        ));
+        assert!(!request_host_allowed(
+            &lan,
+            &empty,
+            &headers("evil.example:8080"),
+            None
+        ));
+        assert!(request_host_allowed(
+            &lan,
+            &allowlisted,
+            &headers("ui.example.com:8080"),
+            None
+        ));
+    }
+
+    #[test]
+    fn sensitive_read_origin_check_rejects_cross_origin_get() {
+        let allowlist = OriginPolicy::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://attacker.example"),
+        );
+        // Legacy method wrapper still exempts GET for non-sensitive
+        // callers, but the sensitive-read path checks it.
+        assert!(allowlist.allows_with_host_fallback(&Method::GET, &headers, None));
+        assert!(!allowlist.allows_origin_headers(true, &headers, None));
+        assert!(allowlist.allows_origin_headers(false, &headers, None));
+        // Same-origin IP literal passes the sensitive-read check.
+        let mut same = HeaderMap::new();
+        same.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        same.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        assert!(allowlist.allows_origin_headers(true, &same, None));
+        // Absent Origin (curl/CLI) passes.
+        let mut cli = HeaderMap::new();
+        cli.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(allowlist.allows_origin_headers(true, &cli, None));
     }
 
     #[test]

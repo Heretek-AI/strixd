@@ -543,3 +543,73 @@ async fn events_stream_epoch_replay_and_live_delivery() {
     assert!(reset.contains("epoch_mismatch"), "{reset}");
     handle.abort();
 }
+
+#[tokio::test]
+async fn env_admin_scoped_key_admits_management_and_mints_keys() {
+    let config = strixd_gateway::gateway_config_from_parts(
+        "0.0.0.0:0".parse().expect("wildcard bind"),
+        Some("infer-only,admin:admin-only"),
+        None,
+        None,
+    )
+    .expect("valid env config");
+    assert_eq!(config.api_keys.len(), 2);
+    let store = strixd_store::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let state = GatewayState::with_store(
+        vec![test_route("test-model")],
+        config.api_keys,
+        config.ui_token,
+        "0.0.0.0:0".parse().expect("wildcard bind"),
+        Arc::new(UnavailableBackend),
+        Some(store),
+    )
+    .expect("state");
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    // Inference key still serves inference but not management.
+    let response = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth("infer-only")
+        .send()
+        .await
+        .expect("models");
+    assert_eq!(response.status().as_u16(), 200);
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .bearer_auth("infer-only")
+        .send()
+        .await
+        .expect("infer management");
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.expect("scope json");
+    assert_eq!(body["error"]["code"], "insufficient_scope", "{body}");
+
+    // Admin env key serves management and can mint a stored admin key.
+    let response = client
+        .get(format!("{base}/api/v1/slots"))
+        .bearer_auth("admin-only")
+        .send()
+        .await
+        .expect("admin management");
+    assert_eq!(response.status().as_u16(), 200);
+    let response = client
+        .post(format!("{base}/api/v1/keys"))
+        .bearer_auth("admin-only")
+        .json(&json!({"label": "minted", "scopes": "admin"}))
+        .send()
+        .await
+        .expect("mint key");
+    assert_eq!(response.status().as_u16(), 201);
+    let response = client
+        .get(format!("{base}/api/v1/auth/status"))
+        .bearer_auth("admin-only")
+        .send()
+        .await
+        .expect("admin status");
+    let body: Value = response.json().await.expect("status json");
+    assert_eq!(body["presented_tier"], "api_key_admin", "{body}");
+    handle.abort();
+}

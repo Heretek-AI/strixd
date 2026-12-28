@@ -5,13 +5,18 @@
 //! with native `Anthropic` support and translated to/from
 //! `/v1/chat/completions` for the rest (see [`anthropic`]).
 //!
-//! Requests to `/v1/chat/completions` and `/v1/responses` are
-//! resolved through a [`SlotBackend`]: a `Route` alias maps to its
-//! first `Recipe`, the scheduler ensures that `Recipe` is loaded in
-//! a `Slot`, and the request body is proxied unchanged to the
-//! `Engine` serving the `Slot` on loopback. Streaming (`SSE`)
-//! responses pass through chunk by chunk; non-streaming responses
-//! are buffered and returned as JSON.
+//! Requests to `/v1/chat/completions` are resolved through a
+//! [`SlotBackend`]: a `Route` alias maps to its first `Recipe`, the
+//! scheduler ensures that `Recipe` is loaded in a `Slot`, and the
+//! request body is proxied unchanged to the `Engine` serving the
+//! `Slot` on loopback. Streaming (`SSE`) responses pass through chunk
+//! by chunk; non-streaming responses are buffered and returned as
+//! JSON. `/v1/responses` passes through natively on engines with
+//! native support (`gufo`) and is translated to/from
+//! `/v1/chat/completions` (request, response, and SSE) for the rest
+//! (see [`responses`], `#284`). Endpoint requests are additionally
+//! checked against the resolved `RecipeTask` before any `Slot` load
+//! (`#283`).
 //!
 //! Auth is bind-aware: loopback binds (`127.0.0.0/8`, `::1`) allow
 //! unauthenticated local use, while non-loopback binds refuse to
@@ -35,12 +40,16 @@
 //! when a registered route has no table row.
 //!
 //! Since S-09 the middleware also runs a pre-auth `Origin`
-//! defence ([`origin`]): for state-changing methods on
-//! non-`Public` classes a present `Origin` must be allowlisted
-//! (`STRIXD_ALLOWED_ORIGINS`) or IP-literal same-host, checked
-//! BEFORE the loopback bypass and the credential check at
-//! every bind posture; rejection is `403` in the surface's own
-//! error envelope and never echoes the raw `Origin` value.
+//! defence ([`origin`]): for state-changing methods and sensitive
+//! management reads (`GET`/`HEAD` on `Management`/`ManagementWrite`
+//! classes, `#268`) on non-`Public` classes a present `Origin` must
+//! be allowlisted (`STRIXD_ALLOWED_ORIGINS`) or IP-literal
+//! same-host, checked BEFORE the loopback bypass and the credential
+//! check at every bind posture; rejection is `403` in the surface's
+//! own error envelope and never echoes the raw `Origin` value. The
+//! same boundary validates the `Host`/`:authority` header against
+//! the bind posture and trusted hosts (`403 host_forbidden`), closing
+//! DNS-rebinding read exposure on loopback and LAN binds (`#268`).
 //!
 //! Since S-10 every response carries `X-Request-Id` (echoed
 //! when the client supplied a valid token, otherwise a minted
@@ -61,7 +70,7 @@ use axum::body::Body;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::header;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -78,8 +87,9 @@ use strixd_core::budget::{
 use strixd_core::host_guard::{HostGuardPolicy, HostGuardSnapshot, HostGuardStatus};
 use strixd_core::redaction::redact_log_line;
 use strixd_core::{
-    ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, Route, Slot,
-    SlotBreakerState, SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
+    ApiKeyConfig, Assignment, Channel, EffectiveTune, Engine, ExecutionMode, Recipe, RecipeTask,
+    Route, Slot, SlotBreakerState, SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides,
+    TuneResolver,
 };
 use strixd_runtime::{
     BeginLoad, DEFAULT_SLOT_PRIORITY, Downloader, FitAssessment, LaunchComponents, LiveFootprint,
@@ -1643,7 +1653,12 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
     let overrides_json = if assignment.overrides.is_empty() {
         None
     } else {
-        serde_json::to_string(&assignment.overrides).ok()
+        serde_json::to_value(&assignment.overrides)
+            .ok()
+            .map(|mut value| {
+                redact_persisted_secrets(&mut value);
+                serde_json::to_string(&value).unwrap_or_default()
+            })
     };
     AssignmentRecord {
         name: assignment.name.clone(),
@@ -1660,6 +1675,23 @@ pub fn assignment_record_from_core(assignment: &Assignment, now_ms: i64) -> Assi
         created_at: now_ms,
         updated_at: now_ms,
     }
+}
+
+/// Applies every write-edge redaction layer to a value that is
+/// about to be persisted verbatim (SQLite/WAL): key-name projection,
+/// free-text secret scan, and argv flag/value masking (`#262`).
+pub(crate) fn redact_persisted_secrets(value: &mut Value) {
+    strixd_core::redaction::redact_text_tree(value);
+    strixd_core::redaction::redact_config(value);
+    api::redact_secret_argv(value);
+}
+
+/// Serializes one `Tune` for persistence (store `tune_json`) with
+/// secret-bearing extra-args redacted at the write edge (`#262`).
+pub(crate) fn tune_record_json(tune: &Tune) -> String {
+    let mut value = serde_json::to_value(tune).unwrap_or(Value::Null);
+    redact_persisted_secrets(&mut value);
+    serde_json::to_string(&value).unwrap_or_default()
 }
 
 /// Operator-facing view of one catalog `Tune` (W2-08/ADR-0007):
@@ -1800,8 +1832,7 @@ async fn reconcile_tune_record(
         // Refresh unedited rows to the current shipped values.
         let fresh = TuneRecord {
             id: record.id.clone(),
-            tune_json: serde_json::to_string(shipped_tune)
-                .unwrap_or_else(|_| record.tune_json.clone()),
+            tune_json: tune_record_json(shipped_tune),
             seed_stamp: shipped_stamp.to_string(),
             edited: false,
             created_at: record.created_at,
@@ -1852,7 +1883,7 @@ async fn reconcile_tune_record(
         // Edit-back to the shipped tuple drops the edit.
         let fresh = TuneRecord {
             id: record.id.clone(),
-            tune_json: record.tune_json.clone(),
+            tune_json: tune_record_json(&stored),
             seed_stamp: shipped_stamp.to_string(),
             edited: false,
             created_at: record.created_at,
@@ -1874,6 +1905,28 @@ async fn reconcile_tune_record(
         outcome
             .stamps
             .insert(record.id.clone(), record.seed_stamp.clone());
+    }
+    // #262: scrub legacy rows that still hold raw argv secrets; the
+    // live in-memory resolver keeps the parsed values for this boot.
+    let persisted_json = tune_record_json(&stored);
+    if persisted_json != record.tune_json
+        && let Some(store) = store
+        && let Err(error) = store
+            .upsert_tune(&TuneRecord {
+                id: record.id.clone(),
+                tune_json: persisted_json,
+                seed_stamp: record.seed_stamp.clone(),
+                edited: record.edited,
+                created_at: record.created_at,
+                updated_at: now_unix_ms(),
+            })
+            .await
+    {
+        warn!(
+            error = %error,
+            tune = %record.id,
+            "failed to persist redacted tune row (continuing)"
+        );
     }
     resolver.set_tune_override(stored);
     resolver.mark_edited(&record.id);
@@ -1897,7 +1950,7 @@ async fn seed_absent_tunes(
         }
         let fresh = TuneRecord {
             id: id.clone(),
-            tune_json: serde_json::to_string(tune).unwrap_or_default(),
+            tune_json: tune_record_json(tune),
             seed_stamp: tune.seed_stamp(),
             edited: false,
             created_at: now_ms,
@@ -4765,6 +4818,26 @@ impl Default for GatewayConfig {
     }
 }
 
+/// Required `RecipeTask` for a gateway modality endpoint (`#283`).
+/// `/v1/messages` and `/v1/responses` are LLM endpoints; each
+/// companion modality maps to its canonical task. `None` for
+/// non-inference paths or unknown paths.
+#[must_use]
+pub fn endpoint_required_task(path: &str) -> Option<RecipeTask> {
+    match path {
+        "/v1/chat/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" => {
+            Some(RecipeTask::Llm)
+        }
+        "/v1/embeddings" => Some(RecipeTask::Embedding),
+        "/v1/rerank" | "/v2/rerank" => Some(RecipeTask::Rerank),
+        "/v1/audio/speech" => Some(RecipeTask::Tts),
+        "/v1/audio/transcriptions" | "/v1/audio/translations" => Some(RecipeTask::Asr),
+        "/v1/images/generations" | "/v1/images/edits" => Some(RecipeTask::Image),
+        "/v1/systemone" | "/v1/classify" => Some(RecipeTask::Decision),
+        _ => None,
+    }
+}
+
 /// Returns `true` when `addr` is a loopback address
 /// (`127.0.0.0/8` or `::1`).
 #[must_use]
@@ -4897,33 +4970,119 @@ pub(crate) async fn presented_tier_for_state(
     authz::presented_tier_for(false, scope, ui)
 }
 
+/// One parsed `STRIXD_API_KEYS` entry (`#267`): `admin:<key>` grants
+/// admin scope; `inference:<key>` (or a bare key, the safe backward-
+/// compatible default) grants inference scope only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvApiKey {
+    /// Plaintext key value with the scope prefix stripped (never
+    /// logged or stored).
+    pub key: String,
+    /// Effective credential scope.
+    pub scope: strixd_core::KeyScope,
+}
+
+/// Parses `STRIXD_API_KEYS` entries with optional scope prefixes:
+/// comma-separated entries, trimmed, empty entries skipped;
+/// `admin:<key>` marks an admin-scoped key, `inference:<key>` (or
+/// bare `<key>`) is inference-scoped. Invalid prefixes with an empty
+/// key, whitespace/control characters in a key, and duplicate keys
+/// fail loud without echoing key material.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::InvalidConfig`] on malformed/duplicate
+/// entries (fail-closed boot).
+pub fn parse_env_api_key_entries(value: Option<&str>) -> Result<Vec<EnvApiKey>, GatewayError> {
+    let Some(raw) = value else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw_entry in raw.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (scope, key) = if let Some(rest) = entry.strip_prefix("admin:") {
+            (strixd_core::KeyScope::Admin, rest)
+        } else if let Some(rest) = entry.strip_prefix("inference:") {
+            (strixd_core::KeyScope::Inference, rest)
+        } else {
+            (strixd_core::KeyScope::Inference, entry)
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(GatewayError::InvalidConfig(
+                "invalid STRIXD_API_KEYS entry: empty key after scope prefix".to_string(),
+            ));
+        }
+        if key.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(GatewayError::InvalidConfig(
+                "invalid STRIXD_API_KEYS entry: key contains whitespace or control characters"
+                    .to_string(),
+            ));
+        }
+        if !seen.insert(key.to_string()) {
+            return Err(GatewayError::InvalidConfig(
+                "duplicate key entry in STRIXD_API_KEYS (key values are never echoed)".to_string(),
+            ));
+        }
+        entries.push(EnvApiKey {
+            key: key.to_string(),
+            scope,
+        });
+    }
+    Ok(entries)
+}
+
 /// Builds [`ApiKeyConfig`]s from plaintext bearer keys.
 ///
 /// Keys are hashed with `SHA-256` at load; plaintext is never
-/// stored. Ids are `env-1`, `env-2`, ... in order.
+/// stored. Ids are `env-1`, `env-2`, ... in order. All keys are
+/// inference-scoped (the safe default).
 #[must_use]
 pub fn api_keys_from_plaintext(keys: &[String]) -> Vec<ApiKeyConfig> {
+    plaintext_keys_with_scope(keys, strixd_core::KeyScope::Inference, "env")
+}
+
+fn plaintext_keys_with_scope(
+    keys: &[String],
+    scope: strixd_core::KeyScope,
+    prefix: &str,
+) -> Vec<ApiKeyConfig> {
     keys.iter()
         .enumerate()
         .map(|(index, key)| ApiKeyConfig {
-            id: format!("env-{}", index + 1),
+            id: format!("{prefix}-{}", index + 1),
             label: String::new(),
             key_hash: sha256_hex(key),
             created_at_unix_ms: None,
             disabled: false,
-            scopes: strixd_core::KeyScope::Inference,
+            scopes: scope,
         })
         .collect()
 }
 
-/// Parses comma-separated plaintext keys from an environment value.
+/// Parses comma-separated plaintext keys from an environment value,
+/// stripping an optional `admin:`/`inference:` scope prefix (legacy
+/// inference-only helper; scoped parsing lives in
+/// [`parse_env_api_key_entries`]).
 #[must_use]
 pub fn parse_env_api_keys(value: Option<&str>) -> Vec<String> {
     value.map_or_else(Vec::new, |raw| {
         raw.split(',')
             .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                entry
+                    .strip_prefix("admin:")
+                    .or_else(|| entry.strip_prefix("inference:"))
+                    .unwrap_or(entry)
+                    .trim()
+                    .to_string()
+            })
             .filter(|key| !key.is_empty())
-            .map(ToString::to_string)
             .collect()
     })
 }
@@ -5726,6 +5885,37 @@ impl GatewayState {
         )
     }
 
+    /// Returns the resolved `RecipeTask` of any attempt in `model`'s
+    /// chain that is known from the backend catalog and differs
+    /// from `required`. `None` means every known attempt matches
+    /// (or no task metadata is available, e.g. test doubles).
+    /// Checked before `ensure_target_for_model` so a cross-modality
+    /// request is rejected without loading a `Slot`.
+    pub(crate) async fn incompatible_model_task(
+        &self,
+        model: &str,
+        required: RecipeTask,
+    ) -> Option<RecipeTask> {
+        let attempts = self.inference_attempts(model).await?;
+        let recipes = self.backend.recipes().await;
+        let tasks_by_id: HashMap<&str, RecipeTask> = recipes
+            .iter()
+            .map(|recipe| (recipe.id.as_str(), recipe.task))
+            .collect();
+        for attempt in &attempts {
+            let Some(recipe_id) = attempt.recipe_id.as_deref() else {
+                continue;
+            };
+            let Some(task) = tasks_by_id.get(recipe_id).copied() else {
+                continue;
+            };
+            if task != required {
+                return Some(task);
+            }
+        }
+        None
+    }
+
     /// Attempts the resolved chain in order on backend/load failures,
     /// logging one structured decision line per attempt with the
     /// alias, recipe, slot, and reason/fallback cause. Stops on the
@@ -5891,6 +6081,10 @@ struct ModelEntry {
     /// Resolved sampling preset defaults metadata (metadata-only; the
     /// gateway does not inject these unless explicitly opted in).
     sampling_defaults: Value,
+    /// Declared `RecipeTask` of the model's resolved Recipe (`#283`);
+    /// omitted when the backend snapshot carries no assignment/recipe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<&'static str>,
 }
 
 fn collect_model_identifiers(
@@ -5953,6 +6147,15 @@ async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
             identifiers.iter().map(String::as_str),
             None,
         );
+        let task = assignments
+            .iter()
+            .find(|assignment| assignment.name == route.assignment_name)
+            .and_then(|assignment| {
+                recipes
+                    .iter()
+                    .find(|recipe| recipe.id == assignment.recipe_id)
+            })
+            .map(|recipe| recipe.task.as_str());
         data.push(ModelEntry {
             id: route.assignment_name.clone(),
             object: "model",
@@ -5961,6 +6164,7 @@ async fn list_models(State(state): State<GatewayState>) -> Json<Value> {
             reasoning: capability.to_json(),
             reasoning_options: capability.options_json(),
             sampling_defaults,
+            task,
         });
     }
     Json(json!({ "object": "list", "data": data }))
@@ -6736,6 +6940,11 @@ pub(crate) async fn proxy_with_model(
         log_route_decision(&model, None, None, "unresolved: unknown model");
         return model_not_found(&model);
     }
+    if let Some(required) = endpoint_required_task(path)
+        && let Some(actual) = state.incompatible_model_task(&model, required).await
+    {
+        return endpoint_task_mismatch_response(path, &model, required, actual);
+    }
     let decision_spec = match path {
         "/v1/systemone" => {
             match decision::validate_request(decision::DecisionRoute::SystemOne, &parsed_body) {
@@ -6848,6 +7057,43 @@ pub(crate) async fn proxy_with_model(
     };
     let target = selected.target;
     let selected_assignment = selected.assignment_name;
+    // Issue #284: engines without native `/v1/responses` get a
+    // Responses -> Chat Completions request translator; native
+    // engines (`gufo`) keep byte-exact passthrough.
+    let translate_responses =
+        path == "/v1/responses" && !strixd_runtime::supports_native_responses(target.engine);
+    let upstream_path = if translate_responses {
+        "/v1/chat/completions"
+    } else {
+        path
+    };
+    let forwarded_body = if translate_responses {
+        let mut translated = responses::responses_request_to_chat(&parsed_body);
+        if let Some(applied) = &reasoning_applied {
+            responses::apply_resolved_reasoning_to_chat_request(
+                &parsed_body,
+                &mut translated,
+                &capability,
+                applied,
+            );
+        }
+        if state.loop_guard_enabled() {
+            let _ = loop_guard::wash_chat_body(&mut translated);
+        }
+        match serde_json::to_vec(&translated) {
+            Ok(bytes) => axum::body::Bytes::from(bytes),
+            Err(_) => {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to encode translated upstream request",
+                    "server_error",
+                    "translation_failed",
+                );
+            }
+        }
+    } else {
+        forwarded_body
+    };
     // MB-05 liveness gate: sticky device_lost refuses without
     // Retry-After; a wedged slot (active work, no progress) sheds
     // pre-engine with slot_unresponsive + Retry-After.
@@ -6935,7 +7181,11 @@ pub(crate) async fn proxy_with_model(
         request_id,
         http_status: None,
         stream,
-        tap: usage::UsageTap::default(),
+        tap: if translate_responses {
+            usage::UsageTap::translated_tap()
+        } else {
+            usage::UsageTap::default()
+        },
         saw_item: false,
         original_cell: Arc::new(std::sync::Mutex::new(usage::ExtractedUsage::default())),
     });
@@ -6943,10 +7193,13 @@ pub(crate) async fn proxy_with_model(
     let mut response = proxy_to_upstream_guarded(
         state,
         &target,
-        path,
-        forwarded_body,
-        stream,
-        headers,
+        UpstreamCall {
+            path: upstream_path,
+            body: forwarded_body,
+            stream,
+            headers,
+            responses_fallback_model: translate_responses.then_some(model.as_str()),
+        },
         DispatchGuards {
             slot_guard: guard,
             admission_permit,
@@ -7222,85 +7475,186 @@ impl Drop for OutcomeRecorder {
     }
 }
 
+struct UpstreamCall<'a> {
+    path: &'a str,
+    body: axum::body::Bytes,
+    stream: bool,
+    headers: &'a HeaderMap,
+    /// Original model name when the upstream call is a translated
+    /// `/v1/responses` request (`#284`); `None` for passthrough.
+    responses_fallback_model: Option<&'a str>,
+}
+
 async fn proxy_to_upstream_guarded(
     state: &GatewayState,
     target: &UpstreamTarget,
-    path: &str,
-    body: axum::body::Bytes,
-    stream: bool,
-    headers: &HeaderMap,
+    call: UpstreamCall<'_>,
     guards: DispatchGuards,
 ) -> Response {
+    let UpstreamCall {
+        path,
+        body,
+        stream,
+        headers,
+        responses_fallback_model,
+    } = call;
     let response = proxy_to_upstream(state, target, path, body, stream, headers).await;
     let (parts, body) = response.into_parts();
-    // Hold the guards in the stream map closure's capture: they
-    // drop (releasing the slot mark and the admission permit)
-    // when the stream finishes, errors, or is cancelled.
     let mut guards = guards;
     let decision_spec = guards.decision.take();
     if let Some(capture) = &mut guards.outcome.usage {
         capture.http_status = Some(i64::from(parts.status.as_u16()));
     }
     if !stream {
-        // Non-stream terminal JSON: buffer the (already-complete)
-        // body here so token extraction sees the whole document,
-        // then record from the extracted counts — detached, so a
-        // slow/locked store never delays the response or the
-        // admission release (review). Error statuses keep their
-        // passthrough bytes even when the read fails midway.
-        let mut outcome = guards.outcome.take_for_finish();
-        let bytes = axum::body::to_bytes(body, usize::MAX).await;
-        match bytes {
-            Ok(bytes) => {
-                if parts.status.is_success()
-                    && let Some(spec) = &decision_spec
-                    && let Err(reason) = decision::validate_response_bytes(spec, &bytes)
-                {
-                    outcome.saw_error = true;
-                    if let Some(capture) = &mut outcome.usage {
-                        capture.http_status = Some(i64::from(StatusCode::BAD_GATEWAY.as_u16()));
-                    }
-                    outcome.finish_async(true);
-                    let reason: String = reason.chars().take(240).collect();
-                    return openai_error_with_param(
-                        StatusCode::BAD_GATEWAY,
-                        &format!(
-                            "upstream decision response violated strixd.decision.v1: {reason}"
-                        ),
-                        "server_error",
-                        preflight::ErrorCode::InvalidDecisionResponse.as_str(),
-                        None,
-                    );
-                }
-                outcome.note_nonstream_body(&bytes);
-                outcome.finish_async(true);
-                return Response::from_parts(parts, Body::from(bytes));
-            }
-            Err(error) => {
-                outcome.saw_error = true;
-                outcome.finish_async(false);
-                let _ = error;
-                if parts.status.is_success() {
-                    return backend_unavailable(&GatewayError::InvalidConfig(
-                        "invalid upstream response".to_string(),
-                    ));
-                }
-                // Non-success passthrough preserved: empty body
-                // with the upstream status (bytes were lost to the
-                // read failure; the status contract is kept).
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = parts.status;
-                return resp;
-            }
-        }
+        return finish_nonstream_guarded(
+            parts,
+            body,
+            decision_spec,
+            responses_fallback_model,
+            guards.outcome,
+        )
+        .await;
     }
     let mapped = body.into_data_stream().map(
         |item| -> Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>> {
             item.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         },
     );
+    finish_stream_guarded(parts, mapped, responses_fallback_model, guards)
+}
+
+async fn finish_nonstream_guarded(
+    parts: axum::http::response::Parts,
+    body: Body,
+    decision_spec: Option<decision::DecisionSpec>,
+    responses_fallback_model: Option<&str>,
+    mut outcome: OutcomeRecorder,
+) -> Response {
+    // Non-stream terminal JSON: buffer the (already-complete)
+    // body here so token extraction sees the whole document,
+    // then record from the extracted counts — detached, so a
+    // slow/locked store never delays the response or the
+    // admission release (review). Error statuses keep their
+    // passthrough bytes even when the read fails midway.
+    let bytes = axum::body::to_bytes(body, usize::MAX).await;
+    match bytes {
+        Ok(bytes) => {
+            if parts.status.is_success()
+                && let Some(spec) = &decision_spec
+                && let Err(reason) = decision::validate_response_bytes(spec, &bytes)
+            {
+                outcome.saw_error = true;
+                if let Some(capture) = &mut outcome.usage {
+                    capture.http_status = Some(i64::from(StatusCode::BAD_GATEWAY.as_u16()));
+                }
+                outcome.finish_async(true);
+                let reason: String = reason.chars().take(240).collect();
+                return openai_error_with_param(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream decision response violated strixd.decision.v1: {reason}"),
+                    "server_error",
+                    preflight::ErrorCode::InvalidDecisionResponse.as_str(),
+                    None,
+                );
+            }
+            let bytes = match translate_nonstream_body(
+                &mut outcome,
+                parts.status,
+                bytes,
+                responses_fallback_model,
+            ) {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
+            outcome.note_nonstream_body(&bytes);
+            outcome.finish_async(true);
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(error) => {
+            outcome.saw_error = true;
+            outcome.finish_async(false);
+            let _ = error;
+            if parts.status.is_success() {
+                return backend_unavailable(&GatewayError::InvalidConfig(
+                    "invalid upstream response".to_string(),
+                ));
+            }
+            // Non-success passthrough preserved: empty body
+            // with the upstream status (bytes were lost to the
+            // read failure; the status contract is kept).
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = parts.status;
+            resp
+        }
+    }
+}
+
+fn translate_nonstream_body(
+    outcome: &mut OutcomeRecorder,
+    status: StatusCode,
+    bytes: axum::body::Bytes,
+    responses_fallback_model: Option<&str>,
+) -> Result<axum::body::Bytes, Response> {
+    let Some(fallback_model) = responses_fallback_model else {
+        return Ok(bytes);
+    };
+    if !status.is_success() {
+        return Ok(bytes);
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(chat) => {
+            if let Some(capture) = &outcome.usage
+                && let Ok(mut cell) = capture.original_cell.lock()
+            {
+                *cell = usage::extract_openai_usage(&chat);
+            }
+            let translated = responses::chat_response_to_responses(&chat, Some(fallback_model));
+            Ok(serde_json::to_vec(&translated).map_or(bytes, axum::body::Bytes::from))
+        }
+        Err(error) => {
+            outcome.saw_error = true;
+            if let Some(capture) = &mut outcome.usage {
+                capture.http_status = Some(i64::from(StatusCode::BAD_GATEWAY.as_u16()));
+            }
+            outcome.finish_async(true);
+            Err(openai_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("invalid upstream response: {error}"),
+                "server_error",
+                "invalid_upstream_response",
+            ))
+        }
+    }
+}
+
+fn finish_stream_guarded<S>(
+    mut parts: axum::http::response::Parts,
+    mapped: S,
+    responses_fallback_model: Option<&str>,
+    guards: DispatchGuards,
+) -> Response
+where
+    S: futures_util::Stream<
+            Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>,
+        > + Send
+        + 'static,
+{
+    let inner: stream::ByteStream = if let Some(model) = responses_fallback_model
+        && parts.status.is_success()
+    {
+        let original_cell = guards.outcome.usage.as_ref().map_or_else(
+            || Arc::new(std::sync::Mutex::new(usage::ExtractedUsage::default())),
+            |capture| Arc::clone(&capture.original_cell),
+        );
+        if let Ok(content_type) = HeaderValue::from_str("text/event-stream") {
+            parts.headers.insert(header::CONTENT_TYPE, content_type);
+        }
+        responses::translate_chat_stream_to_responses(mapped, Some(model), original_cell)
+    } else {
+        Box::pin(mapped)
+    };
     let stream = GuardedStream {
-        inner: Box::pin(mapped),
+        inner,
         outcome: guards.outcome,
         guard: guards.slot_guard,
         permit: guards.admission_permit,
@@ -7685,9 +8039,43 @@ pub(crate) fn bearer_token(value: &str) -> Option<&str> {
     parts.next().map(str::trim)
 }
 
+/// `400` response for an endpoint/model task mismatch (`#283`):
+/// explicit error in the surface's own envelope, naming the
+/// endpoint, required task, and the model's declared task.
+pub(crate) fn endpoint_task_mismatch_response(
+    path: &str,
+    model: &str,
+    required: RecipeTask,
+    actual: RecipeTask,
+) -> Response {
+    let message = format!(
+        "endpoint {path} requires recipe task `{}`, but model {model:?} declares task `{}`",
+        required.as_str(),
+        actual.as_str()
+    );
+    if is_anthropic_envelope_path(path) {
+        return anthropic::anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &message,
+        );
+    }
+    openai_error_with_param(
+        StatusCode::BAD_REQUEST,
+        &message,
+        "invalid_request_error",
+        "endpoint_task_mismatch",
+        Some("model"),
+    )
+}
+
 /// `403` body text for `Origin` rejections (S-09): names the
 /// policy, never echoes the untrusted `Origin` value.
 const ORIGIN_FORBIDDEN_MESSAGE: &str = "request Origin is not allowed";
+
+/// `403` body text for `Host` rejections (`#268`): names the
+/// policy, never echoes the untrusted `Host` value.
+const HOST_FORBIDDEN_MESSAGE: &str = "request Host is not allowed";
 
 /// `403` for a cross-origin state-changing request, in the
 /// error envelope of the surface being hit (S-09):
@@ -7719,8 +8107,83 @@ fn origin_forbidden(path: &str) -> Response {
     )
 }
 
+fn host_forbidden(path: &str) -> Response {
+    if is_anthropic_envelope_path(path) {
+        return anthropic::anthropic_error(
+            StatusCode::FORBIDDEN,
+            "api_error",
+            HOST_FORBIDDEN_MESSAGE,
+        );
+    }
+    if path == "/api/v1" || path.starts_with("/api/v1/") {
+        return api::api_error(
+            StatusCode::FORBIDDEN,
+            HOST_FORBIDDEN_MESSAGE,
+            "forbidden_error",
+            "host_forbidden",
+        );
+    }
+    openai_error(
+        StatusCode::FORBIDDEN,
+        HOST_FORBIDDEN_MESSAGE,
+        "invalid_request_error",
+        "host_forbidden",
+    )
+}
+
 fn is_anthropic_envelope_path(path: &str) -> bool {
     path == "/v1/messages" || path == "/v1/messages/count_tokens"
+}
+
+fn pre_auth_request_checks(
+    state: &GatewayState,
+    request: &Request<Body>,
+    class: RouteClass,
+) -> Option<Response> {
+    if !class.requires_credential() {
+        return None;
+    }
+    let path = request.uri().path().to_string();
+    let uri_authority = request
+        .uri()
+        .authority()
+        .map(axum::http::uri::Authority::as_str);
+    // S-09/#268: pre-auth Origin defence, BEFORE the loopback bypass
+    // and the credential check. State-changing methods and sensitive
+    // management reads (`GET`/`HEAD` on Management/ManagementWrite
+    // classes) are checked; absent Origin headers (curl/CLI) pass.
+    let sensitive_read = matches!(*request.method(), Method::GET | Method::HEAD)
+        && matches!(class, RouteClass::Management | RouteClass::ManagementWrite);
+    let origin_checked = is_state_changing(request.method()) || sensitive_read;
+    if !state
+        .origin_policy
+        .allows_origin_headers(origin_checked, request.headers(), uri_authority)
+    {
+        warn!(
+            origin = %origin::origin_header_for_log(request.headers()),
+            path = %path,
+            method = %request.method(),
+            "rejected cross-origin or sensitive-read request"
+        );
+        return Some(origin_forbidden(&path));
+    }
+    // #268: DNS-rebinding Host boundary. A foreign Host on a
+    // loopback/LAN bind is rejected pre-auth (never reaches loopback
+    // bypass or credential handling).
+    if !origin::request_host_allowed(
+        &state.bind,
+        &state.origin_policy,
+        request.headers(),
+        uri_authority,
+    ) {
+        warn!(
+            path = %path,
+            method = %request.method(),
+            "rejected untrusted Host header"
+        );
+        return Some(host_forbidden(&path));
+    }
+    None
 }
 
 async fn require_auth(
@@ -7736,30 +8199,8 @@ async fn require_auth(
     // Management/ManagementWrite split is classification-only
     // groundwork for S-40 (see `authz`).
     let class = classify_route(request.method(), request.uri().path());
-    // S-09: pre-auth Origin defence, BEFORE the loopback
-    // bypass and the credential check (see `origin` module
-    // docs for the ordering, method-scope and rebinding
-    // decisions). Only non-Public classes are checked; the
-    // helper itself exempts non-state-changing methods and
-    // absent Origin headers.
-    if class.requires_credential()
-        && !state.origin_policy.allows_with_host_fallback(
-            request.method(),
-            request.headers(),
-            request
-                .uri()
-                .authority()
-                .map(axum::http::uri::Authority::as_str),
-        )
-    {
-        let path = request.uri().path().to_string();
-        warn!(
-            origin = %origin::origin_header_for_log(request.headers()),
-            path = %path,
-            method = %request.method(),
-            "rejected cross-origin state-changing request"
-        );
-        return origin_forbidden(&path);
+    if let Some(response) = pre_auth_request_checks(&state, &request, class) {
+        return response;
     }
     // S-12: every pass path plants the audit `ActorInfo`
     // extension (tier label + API-key fingerprint prefix, never
@@ -7953,33 +8394,85 @@ pub async fn serve(state: GatewayState) -> Result<(), GatewayError> {
     Ok(())
 }
 
-/// Loads environment bootstrap credentials.
+/// Pure env bootstrap configuration builder (testable without
+/// mutating process environment).
 ///
-/// `STRIXD_API_KEYS` (comma-separated plaintext, hashed at load)
-/// and `STRIXD_UI_TOKEN` seed the in-memory key set. Store-backed
-/// keys are consulted additionally when the state carries a
-/// `Store` (see `store_key_auth`). `STRIXD_ALLOWED_ORIGINS`
-/// (comma-separated `scheme://host[:port]` entries, S-09) seeds
-/// the `Origin` allowlist.
+/// `STRIXD_API_KEYS` entries are comma-separated plaintext keys;
+/// `admin:<key>` grants admin scope (management/WebUI/`/mcp/admin`)
+/// while bare or `inference:<key>` entries stay inference-scoped
+/// (`#267`). Malformed/duplicate entries fail loud as
+/// [`GatewayError::InvalidConfig`] without echoing key material.
+/// `STRIXD_UI_TOKEN` is the alternate management bearer credential;
+/// `STRIXD_ALLOWED_ORIGINS` seeds the `Origin` allowlist (also
+/// fail-loud on invalid entries).
 ///
 /// # Errors
 ///
-/// Returns [`GatewayError::InvalidConfig`] when
-/// `STRIXD_ALLOWED_ORIGINS` holds an invalid entry (fail-loud
-/// at boot — see [`parse_allowed_origins`]).
-pub fn env_gateway_config(bind: SocketAddr) -> Result<GatewayConfig, GatewayError> {
-    let keys = parse_env_api_keys(std::env::var("STRIXD_API_KEYS").ok().as_deref());
-    let ui_token = std::env::var("STRIXD_UI_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty());
-    let allowed_origins =
-        parse_allowed_origins(std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref())?;
+/// Returns [`GatewayError::InvalidConfig`] on invalid/duplicate key
+/// entries or invalid `STRIXD_ALLOWED_ORIGINS` entries.
+pub fn gateway_config_from_parts(
+    bind: SocketAddr,
+    api_keys_value: Option<&str>,
+    ui_token_value: Option<&str>,
+    allowed_origins_value: Option<&str>,
+) -> Result<GatewayConfig, GatewayError> {
+    let entries = parse_env_api_key_entries(api_keys_value)?;
+    let plain_keys: Vec<String> = entries.iter().map(|entry| entry.key.clone()).collect();
+    let mut api_keys = api_keys_from_plaintext(&plain_keys);
+    let mut inference_index = 0_usize;
+    let mut admin_index = 0_usize;
+    for (config, entry) in api_keys.iter_mut().zip(entries.iter()) {
+        config.scopes = entry.scope;
+        config.id = match entry.scope {
+            strixd_core::KeyScope::Inference => {
+                inference_index += 1;
+                format!("env-{inference_index}")
+            }
+            strixd_core::KeyScope::Admin => {
+                admin_index += 1;
+                format!("env-admin-{admin_index}")
+            }
+        };
+    }
+    let ui_token = ui_token_value
+        .filter(|token| !token.trim().is_empty())
+        .map(ToString::to_string);
+    let allowed_origins = parse_allowed_origins(allowed_origins_value)?;
     Ok(GatewayConfig {
         bind,
-        api_keys: api_keys_from_plaintext(&keys),
+        api_keys,
         ui_token,
         allowed_origins,
     })
+}
+
+/// Loads environment bootstrap credentials.
+///
+/// `STRIXD_API_KEYS` (comma-separated plaintext, hashed at load,
+/// inference-scoped by default with optional `admin:<key>` entries
+/// for management/WebUI/MCP) and `STRIXD_UI_TOKEN` seed the
+/// in-memory key set (`#267`). Store-backed keys are consulted
+/// additionally when the state carries a `Store` (see
+/// `store_key_auth`). `STRIXD_ALLOWED_ORIGINS` (comma-separated
+/// `scheme://host[:port]` entries, S-09) seeds the `Origin`
+/// allowlist.
+///
+/// # Errors
+///
+/// Returns [`GatewayError::InvalidConfig`] on malformed/duplicate
+/// `STRIXD_API_KEYS` entries or when `STRIXD_ALLOWED_ORIGINS` holds
+/// an invalid entry (fail-loud at boot — see
+/// [`parse_allowed_origins`]).
+pub fn env_gateway_config(bind: SocketAddr) -> Result<GatewayConfig, GatewayError> {
+    let api_keys = std::env::var("STRIXD_API_KEYS").ok();
+    let ui_token = std::env::var("STRIXD_UI_TOKEN").ok();
+    let allowed_origins = std::env::var(ALLOWED_ORIGINS_ENV).ok();
+    gateway_config_from_parts(
+        bind,
+        api_keys.as_deref(),
+        ui_token.as_deref(),
+        allowed_origins.as_deref(),
+    )
 }
 
 /// Builds a stateful loopback `GatewayState` from environment keys.
@@ -8007,6 +8500,29 @@ pub fn env_state(bind: SocketAddr) -> Result<GatewayState, GatewayError> {
 mod tests {
     use super::*;
     use strixd_core::TuneSource;
+
+    #[test]
+    fn endpoint_task_matrix_covers_all_seven_modalities() {
+        for (path, expected) in [
+            ("/v1/chat/completions", RecipeTask::Llm),
+            ("/v1/responses", RecipeTask::Llm),
+            ("/v1/messages", RecipeTask::Llm),
+            ("/v1/messages/count_tokens", RecipeTask::Llm),
+            ("/v1/embeddings", RecipeTask::Embedding),
+            ("/v1/rerank", RecipeTask::Rerank),
+            ("/v2/rerank", RecipeTask::Rerank),
+            ("/v1/audio/speech", RecipeTask::Tts),
+            ("/v1/audio/transcriptions", RecipeTask::Asr),
+            ("/v1/audio/translations", RecipeTask::Asr),
+            ("/v1/images/generations", RecipeTask::Image),
+            ("/v1/images/edits", RecipeTask::Image),
+            ("/v1/systemone", RecipeTask::Decision),
+            ("/v1/classify", RecipeTask::Decision),
+        ] {
+            assert_eq!(endpoint_required_task(path), Some(expected), "{path}");
+        }
+        assert_eq!(endpoint_required_task("/v1/models"), None);
+    }
 
     #[test]
     fn router_constructs_cleanly() {
@@ -8069,6 +8585,59 @@ mod tests {
         );
         assert_eq!(parse_env_api_keys(None), Vec::<String>::new());
         assert_eq!(parse_env_api_keys(Some("")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn admin_scoped_env_keys_parse_scopes_and_duplicates_fail_closed() {
+        let bind: SocketAddr = "0.0.0.0:8080".parse().expect("bind");
+        let config = gateway_config_from_parts(
+            bind,
+            Some(" infer-key , , inference:infer-two , admin:admin-key "),
+            None,
+            None,
+        )
+        .expect("valid config");
+        assert_eq!(config.api_keys.len(), 3);
+        assert_eq!(config.api_keys[0].id, "env-1");
+        assert_eq!(config.api_keys[0].scopes, strixd_core::KeyScope::Inference);
+        assert_eq!(config.api_keys[1].id, "env-2");
+        assert_eq!(config.api_keys[1].scopes, strixd_core::KeyScope::Inference);
+        assert_eq!(config.api_keys[2].id, "env-admin-1");
+        assert_eq!(config.api_keys[2].scopes, strixd_core::KeyScope::Admin);
+        assert_eq!(config.api_keys[2].key_hash.len(), 64, "admin env key hash");
+        assert_ne!(config.api_keys[2].key_hash, "admin-key");
+        assert!(validate_bind_auth(bind, &config.api_keys, None).is_ok());
+
+        // Default stays inference-only when no admin: entry is set.
+        let inference_only =
+            gateway_config_from_parts(bind, Some("only-infer"), None, None).expect("valid config");
+        assert_eq!(inference_only.api_keys.len(), 1);
+        assert_eq!(
+            inference_only.api_keys[0].scopes,
+            strixd_core::KeyScope::Inference
+        );
+
+        // Fail-closed: empty scoped keys, whitespace, duplicates, and
+        // the same key in two scopes are refused without echoing keys.
+        for raw in [
+            "admin:",
+            "inference:",
+            "admin:   ",
+            "has space",
+            "dup,dup",
+            "same-key,admin:same-key",
+            "admin:same-key,same-key",
+        ] {
+            let err = gateway_config_from_parts(bind, Some(raw), None, None)
+                .expect_err("malformed env keys must refuse to boot");
+            assert!(matches!(err, GatewayError::InvalidConfig(_)), "{err:?}");
+            assert!(
+                !err.to_string().contains("same-key")
+                    && !err.to_string().contains("dup,dup")
+                    && !err.to_string().contains("has space"),
+                "error must not echo key material: {err}"
+            );
+        }
     }
 
     #[test]

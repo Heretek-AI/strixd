@@ -415,3 +415,50 @@ async fn edited_tune_wins_base_keys_assignment_override_still_wins() {
     assert_eq!(body["sources"]["context_length"], json!("assignment"));
     handle2.abort();
 }
+
+#[tokio::test]
+async fn tune_edit_redacts_secret_extra_args_before_persisting() {
+    let shipped = shipped_tune();
+    let (store, state) = tuned_state(shipped.clone(), Vec::new()).await;
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let mut edited = shipped.clone();
+    edited.launch.extra_args = vec![
+        "--api-key".to_string(),
+        "TUNELEAK_SECRET_24680".to_string(),
+        "--password=plain-secret".to_string(),
+        "--flash-attn".to_string(),
+    ];
+    let response = client
+        .put(format!("{base}/api/v1/tunes/test-tune"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_string(&edited).expect("edited json"))
+        .send()
+        .await
+        .expect("put tune");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("tune json");
+    assert_eq!(body["active"]["launch"]["extra_args"][1], "***REDACTED***");
+    assert_eq!(
+        body["active"]["launch"]["extra_args"][2],
+        "--password=***REDACTED***"
+    );
+    assert_eq!(body["active"]["launch"]["extra_args"][3], "--flash-attn");
+    let row = store
+        .get_tune("test-tune")
+        .await
+        .expect("get tune")
+        .expect("row");
+    assert!(
+        !row.tune_json.contains("TUNELEAK_SECRET_24680") && !row.tune_json.contains("plain-secret"),
+        "tune row persisted raw secret: {}",
+        row.tune_json
+    );
+    assert!(
+        row.tune_json.contains("***REDACTED***"),
+        "{}",
+        row.tune_json
+    );
+    assert!(row.tune_json.contains("--flash-attn"), "{}", row.tune_json);
+    handle.abort();
+}

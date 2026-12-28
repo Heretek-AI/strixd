@@ -7,9 +7,11 @@ Wants=network-online.target
 Type=simple
 # Default bind is loopback (127.0.0.1:8080, clap default in
 # strixd-cli). Binding a LAN address requires an explicit
-# ExecStart override (systemctl edit strixd) AND bearer auth
-# (STRIXD_API_KEYS): the gateway refuses to start keyless on a
-# non-loopback bind. See README "Service (systemd)".
+# ExecStart override (systemctl edit strixd) AND bearer auth:
+# STRIXD_API_KEYS (bare entries are inference-only; admin:<key>
+# entries add management/WebUI/MCP scope) or STRIXD_UI_TOKEN; the
+# gateway refuses to start keyless on a non-loopback bind. See
+# README "Service (systemd)".
 ExecStart=/usr/bin/strixd serve
 Restart=on-failure
 RestartSec=3

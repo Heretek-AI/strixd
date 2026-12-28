@@ -212,6 +212,12 @@ pub trait EngineAdapter {
     fn supports_anthropic(&self) -> bool {
         crate::supports_native_anthropic(self.engine())
     }
+    /// Whether the `Engine` natively exposes `OpenAI` Responses
+    /// `/v1/responses`. Defaults to
+    /// [`crate::supports_native_responses`].
+    fn supports_responses(&self) -> bool {
+        crate::supports_native_responses(self.engine())
+    }
     /// Health/readiness URL for `host:port` on this `Engine`.
     fn health_url(&self, host: &str, port: u16) -> String;
     /// Post-health readiness probe kind. Defaults to
@@ -276,6 +282,20 @@ pub(crate) fn sanitize_slot_name(recipe_id: &str) -> String {
 /// Other engines fail closed rather than guessing upstream flags.
 const fn engine_supports_components(engine: Engine) -> bool {
     matches!(engine, Engine::Gufo | Engine::LlamaCpp)
+}
+
+/// Whether this `Engine`'s adapter has a verified launch shape for
+/// `task`. Only `gufo` takes an explicit task subcommand
+/// (`serve ... <task> ...`); every other engine's adapter emits an
+/// LLM-only argv, so non-LLM launches fail closed at validation
+/// instead of silently starting a chat server for another modality.
+const fn engine_supports_task(engine: Engine, task: RecipeTask) -> bool {
+    match engine {
+        Engine::Gufo => true,
+        Engine::Libosmos | Engine::ProjectMaya | Engine::CrucibleStrixHalo | Engine::LlamaCpp => {
+            matches!(task, RecipeTask::Llm)
+        }
+    }
 }
 
 /// Engines with a verified KV-cache precision CLI flag. gufo 0.45.0
@@ -400,6 +420,14 @@ fn validate_request(engine: Engine, req: &LaunchRequest) -> Result<String, Runti
             req.recipe.id,
             req.recipe.engine.as_str(),
             engine.as_str()
+        )));
+    }
+    if !engine_supports_task(engine, req.recipe.task) {
+        return Err(invalid(format!(
+            "Engine {} adapter does not support recipe task `{}` for recipe {} (no verified non-LLM launch flags; only llm launches are supported on this Engine)",
+            engine.as_str(),
+            req.recipe.task.as_str(),
+            req.recipe.id
         )));
     }
     if req.host.is_empty() || req.host.chars().any(char::is_whitespace) {
@@ -1324,6 +1352,11 @@ mod tests {
                 crate::supports_native_anthropic(engine),
                 "{engine:?} supports_anthropic must mirror supports_native_anthropic"
             );
+            assert_eq!(
+                adapter.supports_responses(),
+                crate::supports_native_responses(engine),
+                "{engine:?} supports_responses must mirror supports_native_responses"
+            );
         }
     }
 
@@ -1902,6 +1935,46 @@ mod tests {
             command_b.args.last().map(String::as_str),
             Some("--speculative")
         );
+    }
+
+    #[test]
+    fn non_gufo_adapters_reject_non_llm_tasks_fail_closed() {
+        for engine in [
+            Engine::Libosmos,
+            Engine::ProjectMaya,
+            Engine::CrucibleStrixHalo,
+            Engine::LlamaCpp,
+        ] {
+            for task in [
+                RecipeTask::Embedding,
+                RecipeTask::Rerank,
+                RecipeTask::Tts,
+                RecipeTask::Asr,
+                RecipeTask::Decision,
+                RecipeTask::Image,
+            ] {
+                let mut req = request(engine, ExecutionMode::Native);
+                req.recipe.task = task;
+                let error = adapter(engine)
+                    .build_command(&req)
+                    .expect_err("non-gufo adapter must reject non-LLM task");
+                assert!(
+                    matches!(error, RuntimeError::InvalidLaunch(_)),
+                    "{engine:?} task {}: {error:?}",
+                    task.as_str()
+                );
+                let message = error.to_string();
+                assert!(
+                    message.contains(task.as_str()) && message.contains(engine.as_str()),
+                    "error names task and engine: {message}"
+                );
+            }
+            // The LLM default stays supported for every engine.
+            let llm = request(engine, ExecutionMode::Native);
+            adapter(engine)
+                .build_command(&llm)
+                .expect("LLM task remains supported");
+        }
     }
 
     #[test]

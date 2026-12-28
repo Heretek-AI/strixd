@@ -30,8 +30,8 @@ struct Cli {
     /// `runners`, `slots`, `routes`, `bench`).
     #[arg(long, global = true, default_value = "http://127.0.0.1:8080")]
     api_url: String,
-    /// Bearer token for the gateway API (default: first entry of
-    /// `STRIXD_API_KEYS`).
+    /// Bearer token for the gateway API (default: first `admin:`
+    /// entry of `STRIXD_API_KEYS`, else its first entry).
     #[arg(long, global = true)]
     token: Option<String>,
     #[command(subcommand)]
@@ -406,18 +406,33 @@ fn effective_serve_config(
     Ok(config)
 }
 
-/// First non-empty comma-separated entry of an env value.
+/// First non-empty comma-separated entry of an env value, preferring
+/// an `admin:`-scoped `STRIXD_API_KEYS` entry (`#267`) and stripping
+/// the scope prefix from the returned bearer token.
 fn first_env_key(value: Option<&str>) -> Option<String> {
-    value.and_then(|raw| {
-        raw.split(',')
+    let raw = value?;
+    let entries: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if let Some(admin) = entries.iter().find_map(|entry| {
+        entry
+            .strip_prefix("admin:")
             .map(str::trim)
-            .find(|entry| !entry.is_empty())
-            .map(ToString::to_string)
+            .filter(|key| !key.is_empty())
+    }) {
+        return Some(admin.to_string());
+    }
+    entries.first().and_then(|entry| {
+        let key = entry.strip_prefix("inference:").unwrap_or(entry).trim();
+        (!key.is_empty()).then(|| key.to_string())
     })
 }
 
 /// Resolves the bearer token: the `--token` flag wins, otherwise
-/// the first entry of `STRIXD_API_KEYS`.
+/// the first `admin:` entry of `STRIXD_API_KEYS` (admin keys work on
+/// both management and inference), else its first entry (`#267`).
 fn resolve_token_from(flag: Option<&str>, env_value: Option<&str>) -> Option<String> {
     flag.filter(|token| !token.trim().is_empty())
         .map(ToString::to_string)
@@ -1773,7 +1788,8 @@ async fn run_serve(options: ServeOptions) -> Result<()> {
     // persisted Slots, catalog recipes + derived model paths,
     // persisted Routes, and a scheduler-backed gateway honoring
     // the configured execution mode. Auth from the env bootstrap
-    // (`STRIXD_API_KEYS` / `STRIXD_UI_TOKEN` / `STRIXD_ALLOWED_ORIGINS`).
+    // (`STRIXD_API_KEYS`, including `admin:` entries / `STRIXD_UI_TOKEN` /
+    // `STRIXD_ALLOWED_ORIGINS`).
     let loaded_config = load_config()
         .map_err(|detail| anyhow::anyhow!("invalid config (refusing to serve): {detail}"))?;
     // S-17 system service model: an unset Tier Store model_dir
@@ -3371,6 +3387,28 @@ mod tests {
         assert_eq!(resolve_token_from(None, Some(" , ,")), None);
         assert_eq!(resolve_token_from(None, None), None);
         assert_eq!(first_env_key(Some(",,second")), Some("second".to_string()));
+        // #267: admin: entries win for management-capable CLI
+        // clients; inference: prefix is stripped for the bearer wire.
+        assert_eq!(
+            resolve_token_from(None, Some("infer-one, admin:admin-one")),
+            Some("admin-one".to_string())
+        );
+        assert_eq!(
+            resolve_token_from(None, Some("inference:infer-one, admin:admin-one")),
+            Some("admin-one".to_string())
+        );
+        assert_eq!(
+            resolve_token_from(None, Some("inference:infer-one")),
+            Some("infer-one".to_string())
+        );
+        assert_eq!(
+            resolve_token_from(Some("flag"), Some("infer-one, admin:admin-one")),
+            Some("flag".to_string())
+        );
+        assert_eq!(
+            first_env_key(Some("inference:infer-one, admin:admin-one")),
+            Some("admin-one".to_string())
+        );
     }
 
     #[test]
