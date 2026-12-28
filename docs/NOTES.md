@@ -3883,10 +3883,14 @@ Python unittests; workflow embedded-Python scenario simulations
 now `/usr/lib/systemd/system/strixd.service` and
 `release-check.sh` asserts that path with the user-unit path
 forbidden; the "today's paths" wording quoted there is the
-pre-S-17 state. Also recorded in review: container mode under
-the DynamicUser system service is unsupported (no
+pre-S-17 state. The original S-17 note recorded container mode
+as unsupported under the DynamicUser system service (no
 subuid/subgid, no runtime dir, NoNewPrivileges blocks
-newuidmap) — documented in README + unit comments; explicit
+newuidmap); #240 supersedes that limitation with a static
+`strixd` account (sysusers.d + postinstall subuid/subgid),
+working HOME/XDG_RUNTIME_DIR, `NoNewPrivileges=no`, and explicit
+`KillMode=control-group`, while keeping the other sandbox
+directives — see README "Service (systemd)". Explicit
 Tier Store dirs must live under $STATE_DIRECTORY or
 ReadWritePaths; writing the compiled model_dir default
 verbatim counts as unset for the system-mode remap.)
@@ -3976,13 +3980,18 @@ reshaped: evidence carries the MemTotal/pool/gtt/vram numbers
 or the unread `meminfo` path; a capped ceiling gets the
 label-only raise step.
 
-**CLI/API parity:** the gateway `/api/v1/doctor` handler and
-the CLI both call the shared `strixd_sysfs::doctor()` and
-serialize the same `DoctorReport` (only the CLI appends the
-`config` check, which is necessarily CLI-side because only
-the CLI loads config that way). Classification is identical
-by construction; the snapshot test pins the serialized id set
-both surfaces emit. The web `DoctorCheck` TS type gained the
+**CLI/API parity (corrected in #237):** the original S-18 text
+claimed only the CLI appended the `config` check. In fact the CLI
+also appended `schema_version`, `context_envelope`, and
+`permissions` while `/api/v1/doctor` returned only the 13 sysfs
+checks. #237 moved the whole composition into
+`strixd_gateway::doctor::assemble_doctor_report`; the CLI and the
+gateway handler now both call it, so the API emits the same 16
+checks (13 sysfs + `schema_version`, `context_envelope`,
+`permissions`) plus the CLI-only `config` parse-error check when
+present. Parity is pinned by `crates/strixd-cli/tests/doctor_parity.rs`
+(spawns the real binary CLI + isolated serve and compares the check
+ids and diagnosis fields). The web `DoctorCheck` TS type gained the
 additive fields (`severity`, `confidence`, `evidence`,
 `next_steps`, `fixable`, `id`); `DoctorBanner` rendering is
 unchanged.
@@ -7043,3 +7052,109 @@ Verification commands (LXC 156):
   (removed `ChatRecord`/`ChatMessageRecord`/`PromptRecord`). The 8
   remaining view screenshot baselines (16 PNGs) were regenerated in
   the Playwright 1.66.1 noble container.
+
+
+## T02-08 (#236) — `sclk_mhz` parser accepts kernel `Mhz` casing
+
+- `strixd_sysfs::parse_active_sclk_mhz` now strips an ASCII
+  case-insensitive `MHz` suffix (`MHz`/`Mhz`/`mhz`, etc.) via
+  `strip_mhz_suffix`, so the kernel's gfx1151 `pp_dpm_sclk` lines
+  (`2: 2900Mhz *`) yield the active clock instead of `None`.
+  Regression test `parses_active_sclk_suffix_case_insensitively` in
+  `crates/strixd-sysfs/src/lib.rs` fails before the change and passes
+  after; live isolated telemetry stream verified under the GPU lock.
+
+## T02-09 (#237) — doctor CLI/API parity
+
+- New shared `strixd_gateway::doctor::assemble_doctor_report`
+  composes sysfs checks + optional config-error + store schema
+  (`schema_version`) + context envelope + managed-path permissions;
+  both `run_doctor` and `GET /api/v1/doctor` call it.
+  `GatewayState::with_doctor_paths(DoctorPaths)` gained injectable
+  `audit_root`, `passwd`, `dynamic_uid_dir`, and `data_db_path`
+  fixtures (keeping `SysfsRoots`'s public shape unchanged).
+  The false parity claim in S-18 above is corrected. Parity test
+  `crates/strixd-cli/tests/doctor_parity.rs` compares CLI JSON with
+  an isolated loopback serve (`schema_version`, `context_envelope`,
+  `permissions` now present in the API).
+
+## T02-10 (#238) — slot log SSE survives ring wrap
+
+- `LogRing` in `strixd-runtime` retains a monotonic `next_seq`
+  sequence counter alongside the bounded 500-line ring;
+  `SlotLogSnapshot { lines, next_seq }` flows through
+  `SlotSupervisor::log_snapshot`, `SlotControl::Logs`,
+  `SlotScheduler::log_snapshot_for`, and the gateway
+  `SlotBackend::slot_log_snapshot`. `LogStreamState` tracks
+  `next_seq` and `pull_log_lines` computes the new lines from the
+  snapshot base/head, so appends after the ring wraps are emitted
+  (redaction and `?format=json` snapshot mode unchanged).
+  Regression test `log_stream_emits_new_lines_after_ring_wraps`
+  (500 lines, trim L0 + append L500) fails before and passes after.
+
+## T02-11 (#239) — Engine child lifecycle/orphan cleanup
+
+- Native/container children are spawned with `.process_group(0)`
+  and `.kill_on_drop(true)`; `SlotSupervisor::drop` synchronously
+  kills the native process group (or removes the named container)
+  and `send_signal` targets the process group. Pending starters get
+  a cooperative `SlotLaunch::with_cancel` flag (`ManagedSlot`
+  `startup_cancel`); gateway shutdown latches cancellation for all
+  pending loads, drains settlement, and `shutdown_all` no longer
+  silently detaches pending starters. Every child carries the
+  `STRXD_SLOT_OWNER` identity marker; `Store::reconcile_stale_slots`
+  returns pre-reconcile PIDs and
+  `strixd_runtime::reconcile_orphan_slot_pids` verifies `/proc`
+  identity (marker or engine/runtime cmdline) before killing,
+  leaving unrelated PIDs untouched. `packaging/strixd.service` sets
+  explicit `KillMode=control-group`. Tests: supervisor drop probe
+  (`dropping_spawned_child_kills_it`), reconcile identity/spare test
+  (`kills_verified_marked_orphan_and_spares_unrelated_pid`), pending
+  shutdown cancellation (`shutdown_cancels_long_pending_load_and_kills_child`),
+  and store pre-reconcile pid preservation.
+
+## T05-02 (#261) — Engine child environment cleared
+
+- `build_spawn_command` now calls `.env_clear()` and passes only
+  PATH (runner bin dir prepended for native), LD_LIBRARY_PATH,
+  HOME, temp dirs, XDG runtime dirs, ROCm/HSA/GPU allowlisted
+  variables, and explicit `launch.command.env`; container runtime
+  terminate/remove/kill commands use the same cleared minimal
+  environment. Canary regression test
+  `child_env_clears_daemon_secrets_and_preserves_path` spawns
+  `/usr/bin/env` via `SlotSupervisor::start` in an isolated child
+  test with `STRIXD_API_KEYS`/`STRIXD_UI_TOKEN`/`UNRELATED_HOST_SECRET`
+  canaries, asserting secrets are absent, PATH is present, and the
+  explicit launch env is preserved.
+
+## T02-12 (#240) — per-engine container images + packaged rootless containers
+
+- `StrixdConfig.container_images: BTreeMap<String,String>` supports
+  `"<engine>"` and `"<engine>/<runner_configuration>"` keys with
+  validation (known engine prefix, non-empty/no-whitespace image
+  values) and `resolve_container_image` precedence
+  config-specific → engine → global `container_image` fallback.
+  `SchedulerWorker::begin_ensure` selects the image per recipe
+  engine/Tune runner configuration and `SchedulerBackend` gained
+  `set_container_images` (shared map installed by the CLI backend
+  builder); config_store supports
+  map leaves through settings changesets and the comment-preserving
+  TOML writer. Tests: core parse/resolve/validation,
+  gateway `per_engine_and_runner_configuration_images_reach_adapter`.
+- Packaging: `packaging/sysusers.d/strixd.conf` defines the static
+  `strixd` account packaged via nfpm; postinstall materializes it and
+  adds subuid/subgid ranges (`100000-165535`) with usermod; the
+  service unit uses static `User=/Group=strixd`, `RuntimeDirectory=strixd`,
+  `HOME=/var/lib/strixd`, `XDG_RUNTIME_DIR=/run/strixd`,
+  `KillMode=control-group`, and `NoNewPrivileges=no` (required for
+  setuid newuidmap/newgidmap) while retaining `ProtectSystem=strict`,
+  `ProtectHome=yes`, `PrivateTmp=yes`, and
+  `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. README documents
+  container mode support and the `[container_images]` table; unit
+  invariants pinned by Rust test
+  `packaged_unit_supports_rootless_containers_and_kills_group`.
+  Lightweight live smoke under the GPU lock (`docker run --rm ...
+  ubuntu:24.04` with `--network=host --device=/dev/kfd
+  --device=/dev/dri` from cached image) passed against the host's
+  Docker 29.10.2 daemon; rootless podman/systemd unit execution itself
+  is not live-tested on this host (no podman/uidmap installed).

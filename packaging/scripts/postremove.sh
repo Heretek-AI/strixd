@@ -41,6 +41,19 @@ remove | purge | 0)
   case "${1:-}" in
   purge | 0)
     rm -rf "$STATE_DIR" "$CONFIG_DIR" || true
+    # #240: purge also removes the static service account and its
+    # subordinate-ID ranges (never touched for a plain remove).
+    if [ -z "$ROOT" ]; then
+      if command -v userdel >/dev/null 2>&1 && getent passwd strixd >/dev/null 2>&1; then
+        userdel --system strixd >/dev/null 2>&1 || true
+      fi
+      if [ -f /etc/subuid ]; then
+        sed -i '/^strixd:/d' /etc/subuid || true
+      fi
+      if [ -f /etc/subgid ]; then
+        sed -i '/^strixd:/d' /etc/subgid || true
+      fi
+    fi
     runners_installed=false
     if [ -z "$ROOT" ] && command -v dpkg-query >/dev/null 2>&1; then
       if dpkg-query -W -f='${Status}\n' 'strixd-runner-*' 2>/dev/null | grep -q '^install ok installed'; then

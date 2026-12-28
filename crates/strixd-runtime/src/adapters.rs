@@ -251,7 +251,7 @@ fn health_url_for(host: &str, port: u16, path: &str) -> String {
     format!("http://{host}:{port}{path}")
 }
 
-fn sanitize_slot_name(recipe_id: &str) -> String {
+pub(crate) fn sanitize_slot_name(recipe_id: &str) -> String {
     // Injective encoding: port-safe characters pass through and
     // everything else is percent-escaped, so distinct identities
     // (`a/b` vs `a-b` vs `a%2Fb`) never collapse onto one container

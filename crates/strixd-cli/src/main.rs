@@ -439,14 +439,7 @@ fn data_db_path_from(
     xdg_data_home: Option<&OsString>,
     home: Option<&OsString>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = first_path_entry(state_directory) {
-        return Some(dir.join("strixd.db"));
-    }
-    if let Some(dir) = xdg_data_home.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir).join("strixd").join("strixd.db"));
-    }
-    home.filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/share/strixd/strixd.db"))
+    strixd_gateway::doctor::data_db_path_from(state_directory, xdg_data_home, home)
 }
 
 fn data_db_path() -> Option<PathBuf> {
@@ -1377,7 +1370,7 @@ fn build_scheduler_backend(
             strixd_sysfs::guard::read_host_guard_fields(Path::new("/proc"));
         strixd_core::host_guard::HostGuardSnapshot::new(gpu_usable_free_bytes, order9_free_bytes)
     });
-    SchedulerBackend::with_tune_resolver(
+    let backend = SchedulerBackend::with_tune_resolver(
         config.memory_budget,
         Arc::new(|engine| strixd_runtime::adapter_for(engine)),
         routes,
@@ -1399,7 +1392,9 @@ fn build_scheduler_backend(
         shipped_tunes,
         config.host_guard,
         Some(host_guard_probe),
-    )
+    );
+    backend.set_container_images(config.container_images.clone());
+    backend
 }
 
 /// Installs the boot snapshots on the worker (S-63 quarantine
@@ -1574,20 +1569,25 @@ async fn persisted_routes(store: &Store) -> Vec<Route> {
     routes
 }
 
-/// Boot reconciliation (S-01): persisted `Slot` rows left in a
+/// Boot reconciliation (S-01, #239): persisted `Slot` rows left in a
 /// live state by a previous daemon process become
-/// `Failed{daemon_restart}` with pins preserved. Nothing is
-/// respawned or adopted (adoption would require a prior
-/// port/pid/cmdline probe). Failures warn and never block boot.
+/// `Failed{daemon_restart}` with pins preserved. Each pre-reconcile
+/// PID is verified via `/proc` (marker or engine/runtime cmdline)
+/// and only verified orphaned Engine processes are signalled; DB
+/// `pid` values are cleared. Failures warn and never block boot.
 async fn reconcile_stale_slots_at_boot(store: &Store) {
     match store.reconcile_stale_slots().await {
         Ok(rows) if !rows.is_empty() => {
             let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+            let cleanup = strixd_runtime::reconcile_orphan_slot_pids(&rows).await;
             warn!(
                 count = rows.len(),
                 slot_ids = ?ids,
+                killed_pids = ?cleanup.killed,
+                skipped_pids = ?cleanup.skipped,
                 "reconciled stale slots from a previous daemon run to failed \
-                 (daemon_restart); pins preserved, nothing respawned or adopted"
+                 (daemon_restart); verified orphans killed, pins preserved, \
+                 nothing respawned or adopted"
             );
         }
         Ok(_) => {}
@@ -2867,30 +2867,23 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
 
 /// S-68 ownership/permissions drift audit over managed system paths
 /// (read-only). With root-gated `--fix`, converge first so the
-/// report shows the converged state.
-fn append_permissions_check(report: &mut strixd_sysfs::DoctorReport, fix: bool) {
+/// shared report assembly below audits and reports the converged state.
+fn fix_managed_permissions() {
     let identity = strixd_sysfs::PermIdentity::resolve(
         std::path::Path::new("/etc/passwd"),
         std::path::Path::new("/run/systemd/dynamic-uid"),
     );
     let audit_root = std::path::Path::new("/");
-    let mut permissions = strixd_sysfs::audit_permissions(audit_root, &identity);
-    if fix {
-        let outcome = strixd_sysfs::fix_permissions(audit_root, &identity);
-        for failure in &outcome.failed {
-            eprintln!("permission fix failed: {failure}");
-        }
-        if !outcome.fixed.is_empty() {
-            eprintln!(
-                "converged {} managed path(s) (S-68 permissions)",
-                outcome.fixed.len()
-            );
-        }
-        permissions = strixd_sysfs::audit_permissions(audit_root, &identity);
+    let outcome = strixd_sysfs::fix_permissions(audit_root, &identity);
+    for failure in &outcome.failed {
+        eprintln!("permission fix failed: {failure}");
     }
-    report
-        .checks
-        .push(strixd_sysfs::permission_check(&permissions));
+    if !outcome.fixed.is_empty() {
+        eprintln!(
+            "converged {} managed path(s) (S-68 permissions)",
+            outcome.fixed.len()
+        );
+    }
 }
 
 /// Root gate for `doctor --fix` (S-68): explicit, checked before
@@ -2917,6 +2910,7 @@ fn require_root_for_doctor_fix(proc_status: &std::path::Path) -> Result<()> {
 async fn run_doctor(json: bool, write_report: bool, fix: bool) -> Result<()> {
     if fix {
         require_root_for_doctor_fix(std::path::Path::new("/proc/self/status"))?;
+        fix_managed_permissions();
     }
     // `doctor` command body (config-aware `O_DIRECT` probe).
     // Config load so the `O_DIRECT` probe sees the configured
@@ -2929,79 +2923,18 @@ async fn run_doctor(json: bool, write_report: bool, fix: bool) -> Result<()> {
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default();
-    let mut report = strixd_sysfs::doctor(
-        Path::new("/sys"),
-        Path::new("/dev"),
-        Path::new("/opt"),
-        Path::new("/proc/self/status"),
-        Path::new("/etc/group"),
-        &path_dirs,
-        cfg.tier_store.nvme_tier_dir.as_deref(),
-    );
-    if let Some(detail) = config_error {
-        report
-            .checks
-            .push(strixd_sysfs::DoctorCheck::config_error(format!(
-                "invalid config (using defaults): {detail}"
-            )));
-        report.ok = false;
-    }
-    // S-42: surface the on-disk store schema against this
-    // binary's embedded version + upgrade floor. Read-only: the
-    // probe never creates or migrates the database.
-    let embedded = strixd_store::schema_version();
-    let floor = strixd_store::MIN_SCHEMA_VERSION;
-    let schema_check = match data_db_path() {
-        Some(db_path) => match strixd_store::applied_schema_version_at(&db_path).await {
-            Ok(applied) => strixd_sysfs::DoctorCheck::schema_version(applied, embedded, floor),
-            Err(error) => strixd_sysfs::DoctorCheck::schema_version_unreadable(
-                format!("{}: {error}", db_path.display()),
-                embedded,
-                floor,
-            ),
-        },
-        None => strixd_sysfs::DoctorCheck::schema_version_unreadable(
-            "no data directory resolvable: STATE_DIRECTORY, XDG_DATA_HOME and \
-             HOME are all unset or empty (serve refuses this environment)"
-                .to_string(),
-            embedded,
-            floor,
-        ),
-    };
-    if matches!(schema_check.status, strixd_sysfs::DoctorStatus::Fail) {
-        report.ok = false;
-    }
-    report.checks.push(schema_check);
-    // S-36: context/KV envelope join over the configured
-    // catalog (advisory Warn only; never fails the report).
-    // The envelope is the live-capped ceiling the scheduler
-    // enforces: allocatable capped by the host live pool from
-    // the same counters the host_memory check read. No
-    // catalog configured (or unreadable) is reported as
-    // unchecked, never as assessed-fit.
-    let live_pool = strixd_sysfs::HostMemoryReader::live()
-        .read()
-        .live_pool_bytes();
-    let envelope = cfg.memory_budget.allocatable_capped(live_pool);
-    let (worst_detail, checked) = match &cfg.catalog_path {
-        Some(path) => match RecipeCatalog::load_from_path(path) {
-            Ok(catalog) => (
-                strixd_core::worst_context_advisory(&catalog.recipes, &catalog.tunes, envelope)
-                    .map(|(recipe_id, advisory)| format!("{recipe_id}: {}", advisory.reason())),
-                true,
-            ),
-            Err(_) => (None, false),
-        },
-        None => (None, false),
-    };
-    report
-        .checks
-        .push(strixd_sysfs::DoctorCheck::context_envelope(
-            worst_detail,
-            checked,
-            envelope,
-        ));
-    append_permissions_check(&mut report, fix);
+    // #237: shared assembly with the gateway `/api/v1/doctor`
+    // handler so the CLI-appended checks (config error,
+    // schema_version, context_envelope, permissions) cannot drift.
+    let report =
+        strixd_gateway::doctor::assemble_doctor_report(strixd_gateway::doctor::DoctorRequest {
+            roots: strixd_gateway::SysfsRoots::default(),
+            config: cfg,
+            config_error,
+            paths: strixd_gateway::doctor::DoctorPaths::default(),
+            path_dirs,
+        })
+        .await;
     if write_report {
         write_install_report(&report)?;
     }
@@ -4877,6 +4810,31 @@ mod tests {
                 .expect("permission row");
             assert_eq!(row.mode, 0o750, "{id}");
         }
+    }
+
+    #[test]
+    fn packaged_unit_supports_rootless_containers_and_kills_group() {
+        let unit = include_str!("../../../packaging/strixd.service");
+        assert!(unit.contains("User=strixd"));
+        assert!(unit.contains("Group=strixd"));
+        assert!(
+            !unit.contains("DynamicUser=yes"),
+            "container mode needs a static user with subuid/subgid"
+        );
+        assert!(unit.contains("KillMode=control-group"));
+        assert!(unit.contains("RuntimeDirectory=strixd"));
+        assert!(unit.contains("Environment=HOME="));
+        assert!(unit.contains("Environment=XDG_RUNTIME_DIR="));
+        // Unrelated hardening stays intact.
+        assert!(unit.contains("ProtectSystem=strict"));
+        assert!(unit.contains("ProtectHome=yes"));
+        assert!(unit.contains("PrivateTmp=yes"));
+        assert!(unit.contains("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"));
+        let postinstall = include_str!("../../../packaging/scripts/postinstall.sh");
+        assert!(postinstall.contains("--add-subuids"));
+        assert!(postinstall.contains("--add-subgids"));
+        let sysusers = include_str!("../../../packaging/sysusers.d/strixd.conf");
+        assert!(sysusers.contains("strixd"));
     }
 
     #[test]

@@ -1112,13 +1112,13 @@ impl Store {
     /// Boot reconciliation: persisted `Slot` rows still in a live
     /// state (`pending`/`starting`/`warming`/`running`) belonged to a previous
     /// daemon process, so they are moved to `failed` with reason
-    /// `daemon_restart` and their `pid` cleared. `pinned` (and every
-    /// other field) is preserved, so an operator's pin survives for
-    /// the next explicit load. Nothing is respawned or adopted here:
-    /// adoption would first need a port/pid/cmdline probe proving
-    /// the recorded process is the same `Engine` (deferred; see
-    /// `docs/NOTES.md`). Returns the reconciled rows in their new
-    /// shape. Rows already in terminal states are untouched.
+    /// `daemon_restart` and their persisted `pid` cleared. `pinned`
+    /// (and every other field) is preserved, so an operator's pin
+    /// survives for the next explicit load. Nothing is respawned or
+    /// adopted here; returned rows keep their pre-reconcile `pid` so
+    /// boot can verify and terminate orphaned Engine processes before
+    /// clearing them (see `strixd_runtime::reconcile_orphan_slot_pids`).
+    /// Rows already in terminal states are untouched.
     pub async fn reconcile_stale_slots(&self) -> Result<Vec<SlotRecord>, StoreError> {
         let stale: Vec<SlotRecord> = sqlx::query_as::<_, SlotRecord>(
             "SELECT id, recipe_id, engine, state, pinned, estimated_ram_bytes, \
@@ -1143,7 +1143,9 @@ impl Store {
             .map(|mut record| {
                 record.state = "failed".to_string();
                 record.failure_reason = Some(DAEMON_RESTART_FAILURE.to_string());
-                record.pid = None;
+                // Keep the pre-reconcile pid on the returned row so
+                // boot orphan cleanup can verify/kill the process;
+                // the persisted row above already cleared it.
                 record
             })
             .collect())
@@ -3316,6 +3318,13 @@ mod tests {
         let reconciled = store.reconcile_stale_slots().await.expect("reconcile");
         let ids: Vec<&str> = reconciled.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, vec!["slot-1", "slot-starting", "slot-warming"]);
+        // #239: returned rows retain the pre-reconcile pid so boot can
+        // verify/kill the orphan; the persisted row clears it below.
+        let slot_one = reconciled
+            .iter()
+            .find(|row| row.id == "slot-1")
+            .expect("reconciled slot-1");
+        assert_eq!(slot_one.pid, running.pid);
 
         let row = store
             .get_slot("slot-1")

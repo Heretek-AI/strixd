@@ -12,7 +12,7 @@
 //! pattern) plus a loopback health server on the first
 //! scheduler-allocated port.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -2615,6 +2615,55 @@ async fn shutdown_with_inflight_gated_load_leaves_no_orphan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #239 regression: a pending starter with a long health budget
+/// (300s) must be cancelled and its child killed promptly on
+/// backend shutdown (not waits for drain deadline or detaches).
+#[tokio::test]
+async fn shutdown_cancels_long_pending_load_and_kills_child() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let dir = unique_temp_dir("lane-shutdown-cancel");
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = gated_backend(
+        lane_routes(&["lane-cancel"]),
+        None,
+        dir.clone(),
+        Arc::clone(&builds),
+        std::time::Duration::from_secs(300),
+        std::time::Duration::from_millis(100),
+    );
+
+    let a_backend = Arc::clone(&backend);
+    let load = tokio::spawn(async move { a_backend.ensure_loaded("lane-cancel").await });
+    let pid = wait_lane_child_pid(&dir, "lane-cancel").await;
+    load.abort();
+    assert!(load.await.is_err(), "aborted caller task must cancel");
+
+    let started = tokio::time::Instant::now();
+    drop(backend);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "shutdown with long pending load must cancel promptly: {:?}",
+        started.elapsed()
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .await
+            .expect("kill -0 probe");
+        if !status.success() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pending-load child pid {pid} still alive after shutdown"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// S-29 acceptance 6 (sink + idempotence): the S-01 persisted
 /// row lands when the lane completes, and a second Ensure for
 /// the now-Running alias returns the same target without a
@@ -3333,6 +3382,103 @@ fn assert_single_launch(
     if let Some(image) = image {
         assert_eq!(recorded[0].container_image.as_deref(), Some(image));
     }
+}
+
+#[tokio::test]
+async fn per_engine_and_runner_configuration_images_reach_adapter() {
+    let _port_guard = SLOT_PORT_LOCK.lock().await;
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut recipes = HashMap::new();
+    for (id, engine) in [
+        ("recipes/gufo", Engine::Gufo),
+        ("recipes/llama", Engine::LlamaCpp),
+        ("recipes/fallback", Engine::Libosmos),
+    ] {
+        let mut recipe = fake_recipe();
+        recipe.id = id.to_string();
+        recipe.engine = engine;
+        recipes.insert(id.to_string(), recipe);
+    }
+    let model_paths = HashMap::from([
+        ("recipes/gufo".to_string(), PathBuf::from("model.gguf")),
+        ("recipes/llama".to_string(), PathBuf::from("model.gguf")),
+        ("recipes/fallback".to_string(), PathBuf::from("model.gguf")),
+    ]);
+    let mut config_tune = test_tune();
+    config_tune.id = "config-tune".to_string();
+    config_tune.launch.runner_configuration = Some("rocm-gfx1151-npu".to_string());
+    let resolver = TuneResolver::from_tunes(vec![test_tune(), config_tune]);
+    let mut assignments = HashMap::new();
+    for (alias, recipe, tune_ref) in [
+        ("engine-image", "recipes/gufo", "test-tune"),
+        ("config-image", "recipes/llama", "config-tune"),
+        ("fallback-image", "recipes/fallback", "test-tune"),
+    ] {
+        let mut assignment = test_assignment(alias, recipe);
+        assignment.tune_ref = Some(tune_ref.to_string());
+        assignments.insert(alias.to_string(), assignment);
+    }
+    let container_images = BTreeMap::from([
+        ("gufo".to_string(), "ghcr.io/example/gufo:1".to_string()),
+        (
+            "llama-cpp/rocm-gfx1151-npu".to_string(),
+            "ghcr.io/example/llama-npu:1".to_string(),
+        ),
+    ]);
+    let backend = SchedulerBackend::with_tune_resolver(
+        MemoryBudget {
+            max_bytes: 40 * 1024 * 1024 * 1024,
+            reserve_bytes: 0,
+        },
+        recording_factory(Arc::clone(&recorded)),
+        lane_routes(&["engine-image", "config-image", "fallback-image"]),
+        recipes,
+        model_paths,
+        strixd_core::ExecutionMode::Container,
+        Some("ghcr.io/example/fallback:1".to_string()),
+        strixd_core::Channel::Nightly,
+        None,
+        None,
+        std::time::Duration::ZERO,
+        strixd_core::budget::HEALTH_TIMEOUT,
+        strixd_core::budget::HEALTH_INTERVAL,
+        assignments,
+        resolver,
+        std::time::Duration::ZERO,
+        std::path::PathBuf::from("/nonexistent-strixd-test-sysfs"),
+        Vec::new(),
+        Vec::new(),
+        strixd_core::host_guard::HostGuardPolicy::default(),
+        None,
+    );
+    backend.set_container_images(container_images);
+    for alias in ["engine-image", "config-image", "fallback-image"] {
+        backend
+            .ensure_loaded(alias)
+            .await
+            .unwrap_or_else(|error| panic!("load {alias}: {error}"));
+    }
+    let commands = recorded.lock().expect("recorded launches");
+    let image_for = |slot: &str| {
+        commands
+            .iter()
+            .find(|command| command.container_name.as_deref() == Some(slot))
+            .and_then(|command| command.container_image.clone())
+    };
+    assert_eq!(
+        image_for("engine-image").as_deref(),
+        Some("ghcr.io/example/gufo:1")
+    );
+    assert_eq!(
+        image_for("config-image").as_deref(),
+        Some("ghcr.io/example/llama-npu:1")
+    );
+    assert_eq!(
+        image_for("fallback-image").as_deref(),
+        Some("ghcr.io/example/fallback:1")
+    );
+    drop(commands);
+    drop(backend);
 }
 
 #[tokio::test]

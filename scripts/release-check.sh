@@ -299,17 +299,18 @@ import tarfile
 from pathlib import Path
 
 # Expected paths are the ones packaging/nfpm.yaml ships (S-17
-# system service model plus #246 license/notice texts):
-# /usr/bin/strixd, /usr/lib/systemd/system/strixd.service, and
+# system service model + #246 license/notice texts + #240 sysusers):
+# /usr/bin/strixd, /usr/lib/systemd/system/strixd.service,
 # /usr/share/doc/strixd/{LICENSE,THIRD_PARTY_NOTICES.md,
-# licenses/MBufo-MIT.txt}. The pre-S-17 user unit path must NOT come
-# back.
+# licenses/MBufo-MIT.txt}, and /usr/lib/sysusers.d/strixd.conf. The
+# pre-S-17 user unit path must NOT come back.
 EXPECTED = {
     "usr/bin/strixd",
     "usr/lib/systemd/system/strixd.service",
     "usr/share/doc/strixd/LICENSE",
     "usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
     "usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+    "usr/lib/sysusers.d/strixd.conf",
 }
 FORBIDDEN = {"usr/lib/systemd/user/strixd.service"}
 
@@ -363,7 +364,7 @@ for requirement in ("libc6 (>= 2.39)", "libgcc-s1"):
 print(f"deb Depends: {depends}")
 PY
       then
-        info "nfpm .deb contains /usr/bin/strixd, systemd system unit, LICENSE/THIRD_PARTY_NOTICES/license texts, and libc6>=2.39/libgcc-s1 deps (no user unit)"
+        info "nfpm .deb contains /usr/bin/strixd, systemd system unit, LICENSE/THIRD_PARTY_NOTICES/license texts, sysusers fragment, and libc6>=2.39/libgcc-s1 deps (no user unit)"
       else
         fail "nfpm .deb package contents (see packaging/nfpm.yaml)"
       fi

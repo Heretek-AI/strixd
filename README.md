@@ -33,10 +33,12 @@ install over a non-executable binary. Both packages install
 `/usr/share/doc/strixd/THIRD_PARTY_NOTICES.md`, and
 `/usr/share/doc/strixd/licenses/MBufo-MIT.txt`.
 
-The service runs as a systemd `DynamicUser` named `strixd` (no static
-account is created; needs systemd ≥ 244 — the release the man page
-annotates for `$STATE_DIRECTORY` / `$CONFIGURATION_DIRECTORY`, which
-the CLI honors ahead of the XDG/HOME paths; the unit also sets those
+The service runs as a static system account named `strixd`
+(created by the packaged `sysusers.d` fragment, with
+`/etc/subuid` / `/etc/subgid` ranges added by postinstall; needs
+systemd ≥ 244 — the release the man page annotates for
+`$STATE_DIRECTORY` / `$CONFIGURATION_DIRECTORY`, which the CLI
+honors ahead of the XDG/HOME paths; the unit also sets those
 variables explicitly) with `SupplementaryGroups=render video` for
 `/dev/kfd` and `/dev/dri` access. Paths under the system service:
 
@@ -60,14 +62,37 @@ variables explicitly) with `SupplementaryGroups=render video` for
 > EnvironmentFile=/etc/strixd/strixd.env
 > ```
 
-> **Container mode limitation:** `execution_mode = "container"`
-> (rootless podman by default) is **not supported** under this
-> `DynamicUser` system service — the dynamic user has no
-> subuid/subgid ranges, no logind runtime dir or writable HOME,
-> and `NoNewPrivileges` blocks setuid `newuidmap`/`newgidmap`,
-> so container Slot loads fail at runtime while the service
-> itself stays active. Use native mode under the system service,
-> or run user-mode (below) for container launches.
+> **Container mode (rootless podman/docker):** supported under the
+> packaged service. The unit runs as the static `strixd` account with
+> `HOME=/var/lib/strixd`, `XDG_RUNTIME_DIR=/run/strixd`
+> (`RuntimeDirectory=strixd`), subuid/subgid ranges
+> (`100000-165535` by default, added by postinstall), and
+> `NoNewPrivileges=no` so the setuid `newuidmap`/`newgidmap`
+> helpers from the `uidmap` package can map the rootless user
+> namespace. Install a rootless podman or docker runtime plus `uidmap`
+> on the host; all other hardening (`ProtectSystem=strict`,
+> `ProtectHome=yes`, `PrivateTmp=yes`, `RestrictAddressFamilies=`) is
+> retained. Per-engine and per-runner-configuration images avoid
+> forcing every container Engine into one global image:
+>
+> ```toml
+> execution_mode = "container"
+> # Optional global fallback:
+> container_image = "ghcr.io/heretek-ai/strixd-runner:latest"
+> [container_images]
+> "gufo" = "ghcr.io/heretek-ai/gufo-rocm-gfx1151:latest"
+> "gufo/rocm-gfx1151-npu" = "ghcr.io/heretek-ai/gufo-rocm-gfx1151-npu:latest"
+> "llama-cpp" = "ghcr.io/heretek-ai/llama-cpp-rocm-gfx1151:latest"
+> ```
+>
+> Image resolution is most-specific-first:
+> `"<engine>/<runner_configuration>"`, then `"<engine>"`, then the
+> global `container_image` fallback. Keys must name a known engine
+> (`libosmos`, `project-maya`, `gufo`, `crucible-strix-halo`,
+> `llama-cpp`) and optional runner configuration; values must be
+> non-blank image references without whitespace (validated at boot).
+> Container mode requires either the global fallback or at least one
+> `[container_images]` entry.
 
 Explicit Tier Store paths (`model_dir`, `nvme_tier_dir`) must
 live under `/var/lib/strixd` (the unit's writable state
@@ -141,16 +166,16 @@ Safe sequence:
    would be discarded with the snapshot — then remove all three
    files together. Two hazards shape the commands: your shell
    expands `strixd.db*` *before* `sudo` runs, and the state
-   directory sits behind `/var/lib/private` (the `DynamicUser`
-   symlink), which unprivileged users cannot traverse — so the glob
-   must expand inside the privileged shell (`sudo sh -c '...'` with
-   the destination passed as `$1`), and removal must only run after
-   the backup succeeded. Ownership likewise: with
-   `DynamicUser=yes`, `/var/lib/strixd` is a symlink into
-   `/var/lib/private`, so a plain `stat` reads the link's (root)
-   ownership; use `sudo stat -Lc %u/%g` to dereference and take
-   numeric IDs, which also survive the dynamic account disappearing
-   while the service is stopped. Install the snapshot with the state
+   directory may sit behind `/var/lib/private` (older `DynamicUser`
+   installs symlink `/var/lib/strixd` there), which unprivileged users
+   cannot traverse — so the glob must expand inside the privileged
+   shell (`sudo sh -c '...'` with the destination passed as `$1`),
+   and removal must only run after the backup succeeded. Ownership
+   likewise: old `DynamicUser` installs have `/var/lib/strixd` as a
+   symlink into `/var/lib/private`, so a plain `stat` reads the
+   link's (root) ownership; use `sudo stat -Lc %u/%g` to dereference
+   and take numeric IDs. The static `strixd` account's ownership is
+   resolved from `/etc/passwd`. Install the snapshot with the state
    directory's effective service ownership — a root-copied file
    would be root-owned, systemd does not re-own files beneath an
    already-correctly-owned state directory, and the service could

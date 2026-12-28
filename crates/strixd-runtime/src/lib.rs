@@ -10,6 +10,7 @@
 mod adapters;
 mod downloader;
 mod error;
+mod reconcile;
 mod registry;
 mod scheduler;
 mod supervisor;
@@ -26,13 +27,14 @@ pub use downloader::{
     resumable_prefix_len,
 };
 pub use error::RuntimeError;
+pub use reconcile::{OrphanCleanup, reconcile_orphan_slot_pids};
 pub use registry::RunnerRegistryClient;
 pub use scheduler::{
     AdapterFactory, AdmissionPlan, BeginLoad, DEFAULT_SLOT_PRIORITY, EvictionCandidate,
     FitAssessment, FitVerdict, HostGuardProbe, LiveFootprint, LiveProbe, PendingUnloadEvent,
     PendingUnloadSchedule, SlotScheduler, estimated_bytes,
 };
-pub use supervisor::{SlotLaunch, SlotSupervisor};
+pub use supervisor::{SlotLaunch, SlotLogSnapshot, SlotSupervisor};
 pub use tier_store::{MigrationOutcome, TierStoreManager, final_path, part_path};
 
 use strixd_core::Engine;

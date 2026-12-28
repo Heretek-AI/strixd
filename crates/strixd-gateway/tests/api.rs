@@ -140,6 +140,15 @@ impl TempRoot {
             group: self.path.join("etc/group"),
         }
     }
+
+    fn doctor_paths(&self) -> strixd_gateway::doctor::DoctorPaths {
+        strixd_gateway::doctor::DoctorPaths {
+            audit_root: self.path.clone(),
+            passwd: self.path.join("etc/passwd"),
+            dynamic_uid_dir: self.path.join("run/systemd/dynamic-uid"),
+            data_db_path: Some(self.path.join("state/strixd.db")),
+        }
+    }
 }
 
 impl Drop for TempRoot {
@@ -248,6 +257,7 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
         Vec::new(),
     )
     .with_sysfs_roots(root.roots())
+    .with_doctor_paths(root.doctor_paths())
     .with_config(config);
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -279,6 +289,11 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
             "container_runtime",
             "o_direct_nvme_tier_dir",
             "npu_readiness",
+            // #237: CLI-appended checks are now part of the shared
+            // API report too.
+            "schema_version",
+            "context_envelope",
+            "permissions",
         ]
     );
     // W4-02: the NPU readout is informational Pass on any host
@@ -311,7 +326,8 @@ async fn doctor_endpoint_pass_and_fail_fixtures() {
         Arc::new(UnavailableBackend),
         Vec::new(),
     )
-    .with_sysfs_roots(empty.roots());
+    .with_sysfs_roots(empty.roots())
+    .with_doctor_paths(empty.doctor_paths());
     let (base, handle) = spawn_gateway(state).await;
     let (status, body) = get_json(&client, &format!("{base}/api/v1/doctor")).await;
     assert_eq!(status, 200);
