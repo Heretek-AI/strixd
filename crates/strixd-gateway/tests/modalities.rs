@@ -830,7 +830,8 @@ async fn connect_endpoint_lists_all_seven_modality_routes() {
         .as_str()
         .expect("curl");
     assert!(asr.contains("/v1/audio/transcriptions"), "{asr}");
-    assert!(asr.contains("-F") || asr.contains("--form"), "{asr}");
+    assert!(asr.contains("--form-string 'model=asr-model'"), "{asr}");
+    assert!(asr.contains("-F 'file=@speech.wav'"), "{asr}");
     let image = by_task["image"]["snippets"][0]["text"]
         .as_str()
         .expect("curl");

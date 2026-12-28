@@ -11,10 +11,17 @@
 //! (`/v1/systemone`, `/v1/classify`), and MBufo-style decision
 //! backends.
 
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 use strixd_core::validation::validate_response_format;
 
 use crate::preflight::{ErrorCode, PreflightFailure};
+
+mod decimal;
+
+use decimal::{Decimal, canonical_value_key, decimal_bound, json_values_equal};
 
 /// Decision endpoint identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +130,15 @@ fn validate_input(input: Option<&Value>) -> Result<(), PreflightFailure> {
             "'input' must be a non-empty string",
         )),
         Value::Array(items) if !items.is_empty() => {
+            let all_strings = items.iter().all(Value::is_string);
+            let all_messages = items.iter().all(Value::is_object);
+            if !all_strings && !all_messages {
+                return Err(failure(
+                    ErrorCode::InvalidRequest,
+                    Some("input"),
+                    "input array must contain either only strings or only role/content messages",
+                ));
+            }
             for item in items {
                 validate_input_item(item)?;
             }
@@ -450,10 +466,30 @@ fn validate_scores_map(
     Ok(())
 }
 
+fn validate_classify_flat_map(
+    object: &Map<String, Value>,
+    labels: Option<&[String]>,
+) -> Result<(), String> {
+    for (label, value) in object {
+        if label.trim().is_empty() {
+            return Err("label keys must be non-empty strings".to_string());
+        }
+        ensure_label_member(labels, label, "classify map")?;
+        validate_probability(value, "score map value")?;
+    }
+    Ok(())
+}
+
 fn validate_classify_base(
     object: &Map<String, Value>,
     labels: Option<&[String]>,
 ) -> Result<(), String> {
+    // A flat label-to-score map takes precedence when every top-level
+    // value is numeric, so labels literally named `label` or `scores`
+    // work without being reinterpreted as wrapper fields.
+    if !object.is_empty() && object.values().all(Value::is_number) {
+        return validate_classify_flat_map(object, labels);
+    }
     let mut matched = false;
     if let Some(label_value) = object.get("label") {
         matched = true;
@@ -478,19 +514,7 @@ fn validate_classify_base(
     if object.is_empty() {
         return Err("classify response must contain a classification result".to_string());
     }
-    for (label, value) in object {
-        if !value.is_number() {
-            return Err(
-                "classify response must contain label, scores, or a label-to-score map".to_string(),
-            );
-        }
-        if label.trim().is_empty() {
-            return Err("label keys must be non-empty strings".to_string());
-        }
-        ensure_label_member(labels, label, "classify map")?;
-        validate_probability(value, "score map value")?;
-    }
-    Ok(())
+    Err("classify response must contain label, scores, or a label-to-score map".to_string())
 }
 
 fn validate_systemone_base(
@@ -556,12 +580,14 @@ fn validate_object_instance(
     path: &str,
 ) -> Result<(), String> {
     if let Some(expected) = schema.get("const")
-        && instance != expected
+        && !json_values_equal(instance, expected)
     {
         return Err(format!("{path} does not match const"));
     }
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
-        && !allowed.contains(instance)
+        && !allowed
+            .iter()
+            .any(|candidate| json_values_equal(instance, candidate))
     {
         return Err(format!("{path} is not an allowed enum value"));
     }
@@ -620,18 +646,9 @@ fn type_matches(instance: &Value, kind: &str) -> bool {
         "array" => instance.is_array(),
         "string" => instance.is_string(),
         "number" => instance.is_number(),
-        "integer" => instance
-            .as_f64()
-            .is_some_and(|value| value.is_finite() && value.fract() == 0.0),
+        "integer" => Decimal::from_value(instance).is_some_and(|value| value.is_integer()),
         _ => false,
     }
-}
-
-fn number_bound(schema: &Map<String, Value>, key: &str) -> Option<f64> {
-    schema
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite())
 }
 
 fn validate_number_constraints(
@@ -639,40 +656,35 @@ fn validate_number_constraints(
     schema: &Map<String, Value>,
     path: &str,
 ) -> Result<(), String> {
-    let Some(number) = instance.as_f64() else {
+    let Some(number) = Decimal::from_value(instance) else {
         return Ok(());
     };
-    if let Some(min) = number_bound(schema, "minimum")
-        && number < min
+    if let Some(min) = decimal_bound(schema, "minimum")
+        && number.cmp_decimal(&min) == Ordering::Less
     {
         return Err(format!("{path} is below minimum"));
     }
-    if let Some(max) = number_bound(schema, "maximum")
-        && number > max
+    if let Some(max) = decimal_bound(schema, "maximum")
+        && number.cmp_decimal(&max) == Ordering::Greater
     {
         return Err(format!("{path} exceeds maximum"));
     }
-    if let Some(min) = number_bound(schema, "exclusiveMinimum")
-        && number <= min
+    if let Some(min) = decimal_bound(schema, "exclusiveMinimum")
+        && number.cmp_decimal(&min) != Ordering::Greater
     {
         return Err(format!("{path} must exceed exclusiveMinimum"));
     }
-    if let Some(max) = number_bound(schema, "exclusiveMaximum")
-        && number >= max
+    if let Some(max) = decimal_bound(schema, "exclusiveMaximum")
+        && number.cmp_decimal(&max) != Ordering::Less
     {
         return Err(format!("{path} must be below exclusiveMaximum"));
     }
-    if let Some(step) = number_bound(schema, "multipleOf") {
-        let quotient = number / step;
-        if !quotient.is_finite() || (quotient - quotient.round()).abs() > 1e-9 {
-            return Err(format!("{path} is not a multipleOf value"));
-        }
+    if let Some(step) = decimal_bound(schema, "multipleOf")
+        && !number.is_multiple_of(&step)
+    {
+        return Err(format!("{path} is not a multipleOf value"));
     }
     Ok(())
-}
-
-fn count_as_f64(count: usize) -> f64 {
-    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 fn validate_string_constraints(
@@ -683,14 +695,14 @@ fn validate_string_constraints(
     let Some(text) = instance.as_str() else {
         return Ok(());
     };
-    let length = count_as_f64(text.chars().count());
-    if let Some(min) = number_bound(schema, "minLength")
-        && length < min
+    let length = Decimal::from_count(text.chars().count());
+    if let Some(min) = decimal_bound(schema, "minLength")
+        && length.cmp_decimal(&min) == Ordering::Less
     {
         return Err(format!("{path} is shorter than minLength"));
     }
-    if let Some(max) = number_bound(schema, "maxLength")
-        && length > max
+    if let Some(max) = decimal_bound(schema, "maxLength")
+        && length.cmp_decimal(&max) == Ordering::Greater
     {
         return Err(format!("{path} is longer than maxLength"));
     }
@@ -705,23 +717,22 @@ fn validate_array_constraints(
     let Some(array) = instance.as_array() else {
         return Ok(());
     };
-    let count = count_as_f64(array.len());
-    if let Some(min) = number_bound(schema, "minItems")
-        && count < min
+    let count = Decimal::from_count(array.len());
+    if let Some(min) = decimal_bound(schema, "minItems")
+        && count.cmp_decimal(&min) == Ordering::Less
     {
         return Err(format!("{path} has fewer items than minItems"));
     }
-    if let Some(max) = number_bound(schema, "maxItems")
-        && count > max
+    if let Some(max) = decimal_bound(schema, "maxItems")
+        && count.cmp_decimal(&max) == Ordering::Greater
     {
         return Err(format!("{path} has more items than maxItems"));
     }
     if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
-        for left in 0..array.len() {
-            for right in (left + 1)..array.len() {
-                if array[left] == array[right] {
-                    return Err(format!("{path} items must be unique"));
-                }
+        let mut seen = HashSet::with_capacity(array.len());
+        for item in array {
+            if !seen.insert(canonical_value_key(item)) {
+                return Err(format!("{path} items must be unique"));
             }
         }
     }
@@ -741,14 +752,14 @@ fn validate_object_constraints(
     let Some(object) = instance.as_object() else {
         return Ok(());
     };
-    let count = count_as_f64(object.len());
-    if let Some(min) = number_bound(schema, "minProperties")
-        && count < min
+    let count = Decimal::from_count(object.len());
+    if let Some(min) = decimal_bound(schema, "minProperties")
+        && count.cmp_decimal(&min) == Ordering::Less
     {
         return Err(format!("{path} has fewer properties than minProperties"));
     }
-    if let Some(max) = number_bound(schema, "maxProperties")
-        && count > max
+    if let Some(max) = decimal_bound(schema, "maxProperties")
+        && count.cmp_decimal(&max) == Ordering::Greater
     {
         return Err(format!("{path} has more properties than maxProperties"));
     }
@@ -894,6 +905,321 @@ mod tests {
         ] {
             assert!(defs.contains_key(name), "missing $defs.{name}");
         }
+        let request = &schema["$defs"]["DecisionRequest"]["properties"];
+        assert!(
+            request["stream"]["enum"]
+                .as_array()
+                .is_some_and(|values| values.contains(&Value::Null))
+        );
+        assert!(
+            request["stream"]["type"]
+                .as_array()
+                .is_some_and(|values| values.contains(&json!("null")))
+        );
+        assert!(
+            request["labels"]["anyOf"]
+                .as_array()
+                .is_some_and(|branches| branches.iter().any(|branch| branch["type"] == "null"))
+        );
+        assert!(
+            request["output_schema"]["type"]
+                .as_array()
+                .is_some_and(|values| values.contains(&json!("null")))
+        );
+        assert!(
+            request["response_format"]["type"]
+                .as_array()
+                .is_some_and(|values| values.contains(&json!("null")))
+        );
+        assert_eq!(
+            schema["$defs"]["ClassifyRequest"]["allOf"][1]["properties"]["labels"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            schema["$defs"]["ClassifyResponse"]["anyOf"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn nullable_request_fields_align_with_runtime_and_schema() {
+        for (route, labels) in [
+            (DecisionRoute::Classify, Some(json!(["a"]))),
+            (DecisionRoute::SystemOne, None),
+        ] {
+            let mut body = json!({
+                "model": "m",
+                "input": "x",
+                "stream": null,
+                "output_schema": null,
+                "response_format": null
+            });
+            if let Some(labels) = labels {
+                body["labels"] = labels;
+            } else {
+                body["labels"] = Value::Null;
+            }
+            validate_request(route, &body).expect("nullable fields match schema");
+        }
+        let error = validate_request(
+            DecisionRoute::Classify,
+            &json!({"model": "m", "input": "x", "labels": null}),
+        )
+        .expect_err("classify labels null rejected");
+        assert_eq!(error.param, Some("labels"));
+    }
+
+    #[test]
+    fn mixed_input_arrays_rejected_while_homogeneous_forms_remain_valid() {
+        for mixed in [
+            json!(["x", {"role": "user", "content": "y"}]),
+            json!([{"role": "user", "content": "y"}, "x"]),
+            json!(["x", 1]),
+        ] {
+            let error = validate_request(
+                DecisionRoute::SystemOne,
+                &json!({"model": "m", "input": mixed}),
+            )
+            .expect_err("mixed input array rejected");
+            assert_eq!(error.param, Some("input"));
+        }
+        validate_request(
+            DecisionRoute::SystemOne,
+            &json!({"model": "m", "input": ["x", "y"]}),
+        )
+        .expect("string array accepted");
+        validate_request(
+            DecisionRoute::SystemOne,
+            &json!({"model": "m", "input": [{"role": "user", "content": "y"}]}),
+        )
+        .expect("message array accepted");
+    }
+
+    #[test]
+    fn classify_wrapper_fields_and_flat_numeric_maps_align() {
+        let flat = validate_request(
+            DecisionRoute::Classify,
+            &json!({"model": "m", "input": "x", "labels": ["label", "other"]}),
+        )
+        .expect("spec");
+        assert!(validate_response(&flat, &json!({"label": 0.7, "other": 0.3})).is_ok());
+        assert!(
+            validate_response(&flat, &json!({"label": "label", "scores": {"label": 0.7}})).is_ok()
+        );
+        assert!(
+            validate_response(
+                &flat,
+                &json!({"label": "label", "score": 0.8, "scores": {"label": 0.7}})
+            )
+            .is_ok()
+        );
+        assert!(validate_response(&flat, &json!({"label": "other", "score": "bad"})).is_err());
+        assert!(validate_response(&flat, &json!({"label": "other", "scores": "bad"})).is_err());
+
+        let scores_named = validate_request(
+            DecisionRoute::Classify,
+            &json!({"model": "m", "input": "x", "labels": ["scores", "label"]}),
+        )
+        .expect("spec");
+        assert!(validate_response(&scores_named, &json!({"scores": 0.7, "label": 0.3})).is_ok());
+        assert!(
+            validate_response(
+                &scores_named,
+                &json!({"label": "label", "scores": {"scores": 0.7}})
+            )
+            .is_ok()
+        );
+        let mismatch = validate_request(
+            DecisionRoute::Classify,
+            &json!({"model": "m", "input": "x", "labels": ["a", "b"]}),
+        )
+        .expect("spec");
+        assert!(validate_response(&mismatch, &json!({"label": 0.7, "other": 0.3})).is_err());
+    }
+
+    fn schema_spec(schema: &Value) -> DecisionSpec {
+        validate_request(
+            DecisionRoute::SystemOne,
+            &json!({"model": "m", "input": "x", "output_schema": schema}),
+        )
+        .expect("schema spec")
+    }
+
+    #[test]
+    fn const_enum_and_unique_items_use_semantic_numeric_equality() {
+        let spec = schema_spec(&json!({
+            "type": "object",
+            "properties": {
+                "const_field": {"const": 1},
+                "enum_field": {"enum": [1, 2]},
+                "unique_field": {"type": "array", "uniqueItems": true}
+            }
+        }));
+        assert!(
+            validate_response(
+                &spec,
+                &json!({
+                    "const_field": 1.0,
+                    "enum_field": 1.0,
+                    "unique_field": [1, 2]
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_response(
+                &spec,
+                &json!({
+                    "const_field": 1.0,
+                    "enum_field": 2.0,
+                    "unique_field": [1, 1.0]
+                })
+            )
+            .is_err()
+        );
+        let nested = schema_spec(&json!({
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "uniqueItems": true}
+            }
+        }));
+        assert!(validate_response(&nested, &json!({"items": [{"a": 1}, {"a": 1.0}]})).is_err());
+        assert!(
+            validate_response(
+                &nested,
+                &json!({"items": [{"a": 1, "b": [1]}, {"a": 1, "b": [1.0]}]})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_response(
+                &nested,
+                &json!({"items": [{"a": 1, "b": [1]}, {"a": 2, "b": [1]}]})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn numeric_bounds_preserve_integer_precision_and_float_edges() {
+        let spec = schema_spec(&json!({
+            "type": "object",
+            "properties": {
+                "int_max": {"type": "integer", "maximum": 9_007_199_254_740_992_i64},
+                "int_min": {"type": "integer", "minimum": 9_007_199_254_740_993_i64},
+                "float_max": {"type": "number", "maximum": 9_007_199_254_740_992.0_f64},
+                "exclusive": {
+                    "type": "number",
+                    "exclusiveMinimum": 0.1,
+                    "exclusiveMaximum": 0.2
+                }
+            }
+        }));
+        assert!(
+            validate_response(
+                &spec,
+                &json!({
+                    "int_max": 9_007_199_254_740_992_i64,
+                    "int_min": 9_007_199_254_740_993_i64,
+                    "float_max": 9_007_199_254_740_992_i64,
+                    "exclusive": 0.15
+                })
+            )
+            .is_ok()
+        );
+        for invalid in [
+            json!({
+                "int_max": 9_007_199_254_740_993_i64,
+                "int_min": 9_007_199_254_740_993_i64,
+                "float_max": 9_007_199_254_740_992_i64,
+                "exclusive": 0.15
+            }),
+            json!({
+                "int_max": 9_007_199_254_740_992_i64,
+                "int_min": 9_007_199_254_740_992_i64,
+                "float_max": 9_007_199_254_740_992_i64,
+                "exclusive": 0.15
+            }),
+            json!({
+                "int_max": 9_007_199_254_740_992_i64,
+                "int_min": 9_007_199_254_740_993_i64,
+                "float_max": 9_007_199_254_740_993_i64,
+                "exclusive": 0.15
+            }),
+            json!({
+                "int_max": 9_007_199_254_740_992_i64,
+                "int_min": 9_007_199_254_740_993_i64,
+                "float_max": 9_007_199_254_740_992_i64,
+                "exclusive": 0.1
+            }),
+        ] {
+            assert!(validate_response(&spec, &invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn multiple_of_uses_exact_decimal_divisibility() {
+        let spec = schema_spec(&json!({
+            "type": "object",
+            "properties": {
+                "tenths": {"type": "number", "multipleOf": 0.1},
+                "hundredths": {"type": "number", "multipleOf": 0.01},
+                "ones": {"type": "number", "multipleOf": 1},
+                "even": {"type": "integer", "multipleOf": 2}
+            }
+        }));
+        assert!(
+            validate_response(
+                &spec,
+                &json!({
+                    "tenths": 0.3,
+                    "hundredths": 0.07,
+                    "ones": 10,
+                    "even": 9_007_199_254_740_994_i64
+                })
+            )
+            .is_ok()
+        );
+        for invalid in [
+            json!({"tenths": 0.300_000_000_1, "hundredths": 0.07, "ones": 10, "even": 4}),
+            json!({"tenths": 0.3, "hundredths": 0.071, "ones": 10, "even": 4}),
+            json!({"tenths": 0.3, "hundredths": 0.07, "ones": 1.000_000_000_1, "even": 4}),
+            json!({
+                "tenths": 0.3,
+                "hundredths": 0.07,
+                "ones": 10,
+                "even": 9_007_199_254_740_993_i64
+            }),
+        ] {
+            assert!(validate_response(&spec, &invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn unique_items_large_array_work_is_bounded() {
+        let spec = schema_spec(&json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {"type": "integer"}
+                }
+            }
+        }));
+        let items: Vec<Value> = (0..50_000).map(|value| json!(value)).collect();
+        let started = std::time::Instant::now();
+        validate_response(&spec, &json!({ "items": items })).expect("unique large array");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "uniqueItems validation must be near-linear, took {:?}",
+            started.elapsed()
+        );
+        let mut duplicate = items;
+        duplicate[49_999] = json!(0);
+        assert!(validate_response(&spec, &json!({ "items": duplicate })).is_err());
     }
 
     #[test]

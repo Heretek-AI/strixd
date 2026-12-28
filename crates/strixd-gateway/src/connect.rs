@@ -280,7 +280,7 @@ fn asr_snippets(base: &str, model: &str) -> Vec<Snippet> {
     let curl_url = shell_single_quote(&format!("{base}/v1/audio/transcriptions"));
     let model_field = shell_single_quote(&format!("model={model}"));
     let curl = format!(
-        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -F {model_field} \\\n  -F 'file=@speech.wav'"
+        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  --form-string {model_field} \\\n  -F 'file=@speech.wav'"
     );
     vec![snippet("curl", "curl", "bash", curl)]
 }
@@ -566,6 +566,24 @@ mod tests {
             "{}",
             route.snippets[3].text
         );
+    }
+
+    #[test]
+    fn asr_snippet_uses_form_string_for_model_and_preserves_at_prefix() {
+        let value = build_connect(
+            bind(),
+            None,
+            &[route("@asr-alias")],
+            &[assignment("@asr-alias", "recipes/asr")],
+            &[recipe("recipes/asr", RecipeTask::Asr)],
+        );
+        let snippet = value.routes[0].snippets[0].text.as_str();
+        assert!(
+            snippet.contains("--form-string 'model=@asr-alias'"),
+            "{snippet}"
+        );
+        assert!(snippet.contains("-F 'file=@speech.wav'"), "{snippet}");
+        assert!(!snippet.contains("-F 'model="), "{snippet}");
     }
 
     #[test]

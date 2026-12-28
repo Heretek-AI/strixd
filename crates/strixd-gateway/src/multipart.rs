@@ -404,14 +404,24 @@ fn parse_quoted_parameter(bytes: &[u8], index: &mut usize) -> Result<Vec<u8>, Mu
 
 fn parse_unquoted_parameter(bytes: &[u8], index: &mut usize) -> Result<Vec<u8>, MultipartError> {
     let start = *index;
-    while *index < bytes.len() && bytes[*index] != b';' {
+    while *index < bytes.len() && !matches!(bytes[*index], b';' | b' ' | b'\t') {
         let byte = bytes[*index];
         if byte <= 0x20 || byte == 0x7f || byte == b'"' {
             return Err(MultipartError::Malformed("invalid unquoted parameter"));
         }
         *index += 1;
     }
-    Ok(bytes[start..*index].to_vec())
+    if *index == start {
+        return Err(MultipartError::Malformed("invalid unquoted parameter"));
+    }
+    let value = bytes[start..*index].to_vec();
+    while *index < bytes.len() && matches!(bytes[*index], b' ' | b'\t') {
+        *index += 1;
+    }
+    if *index < bytes.len() && bytes[*index] != b';' {
+        return Err(MultipartError::Malformed("invalid unquoted parameter"));
+    }
+    Ok(value)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -458,6 +468,16 @@ mod tests {
             parse_content_type_boundary("multipart/form-data; boundary=abc;").expect("trailing ;"),
             b"abc"
         );
+        assert_eq!(
+            parse_content_type_boundary("multipart/form-data; boundary=b ; charset=utf-8")
+                .expect("OWS before semicolon"),
+            b"b"
+        );
+        assert_eq!(
+            parse_content_type_boundary("multipart/form-data; boundary=b\t; charset=utf-8")
+                .expect("OWT before semicolon"),
+            b"b"
+        );
     }
 
     #[test]
@@ -469,6 +489,8 @@ mod tests {
             "multipart/form-data; boundary=\"\"",
             "multipart/form-data; boundary=\"unterminated",
             "multipart/form-data; boundary=a b",
+            "multipart/form-data; boundary=a  b",
+            "multipart/form-data; boundary=b c; charset=utf-8",
             "multipart/form-data; boundary=\"a\r\nb\"",
             "multipart/form-data; boundary=abc; boundary=def",
             &format!("multipart/form-data; boundary={}", "x".repeat(71)),

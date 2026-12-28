@@ -24,16 +24,19 @@ unchanged to the engine so model-specific options (for example `prompt`,
 | Field | Required | Shape |
 | --- | --- | --- |
 | `model` | yes | Non-empty string resolving to a Route alias or Assignment name. |
-| `input` | yes | Non-empty string, non-empty array of non-empty strings, or non-empty array of messages `{role, content}`. Message roles: `system`, `user`, `assistant`, `developer`, `tool`; content is a non-empty string. |
-| `labels` | `/v1/classify`: yes; `/v1/systemone`: optional | Non-empty unique array of 1–256 non-empty strings (≤256 bytes each, no control characters). |
-| `output_schema` | no | JSON Schema object applied to the upstream JSON response. |
-| `response_format` | no | OpenAI-compatible `{ "type": "json_object" }` or `{ "type": "json_schema", "json_schema": { "name", "schema" } }`. |
+| `input` | yes | Non-empty string, non-empty array of non-empty strings, or non-empty array of messages `{role, content}`. Arrays are homogeneous: all strings or all messages; mixed arrays are rejected. Message roles: `system`, `user`, `assistant`, `developer`, `tool`; content is a non-empty string. |
+| `labels` | `/v1/classify`: yes, non-null; `/v1/systemone`: optional | Non-empty unique array of 1–256 non-empty strings (≤256 bytes each, no control characters). For `/v1/systemone`, `null` is accepted and treated as absent; `/v1/classify` requires a non-null array. |
+| `output_schema` | no | JSON Schema object applied to the upstream JSON response; `null` is accepted and treated as absent. |
+| `response_format` | no | OpenAI-compatible `{ "type": "json_object" }` or `{ "type": "json_schema", "json_schema": { "name", "schema" } }`; `null` is accepted and treated as absent. |
 | `stream` | no | Must be omitted, `null`, or `false`; `stream: true` is rejected (`400`, `unsupported_parameter`). Decision endpoints return one complete JSON decision. |
 
 Request validation runs on every Decision request (not only when
 `STRIXD_PREFLIGHT=1`). Invalid requests return `400` with the OpenAI
 error envelope and a `param` naming the offending field (`model`, `input`,
-`labels`, `stream`, `output_schema`, or `response_format`).
+`labels`, `stream`, `output_schema`, or `response_format`). The JSON
+Schema mirror in `decision.schema.json` documents the same nullable
+fields (`stream`, `output_schema`, `response_format`, and SystemOne
+`labels`) while keeping Classify `labels` required and non-null.
 
 ### Supported response-schema subset
 
@@ -53,7 +56,12 @@ Unsupported keywords (`pattern`, `format`, `$ref`, `$defs`,
 `patternProperties`, etc.) are rejected with `400
 invalid_response_format` naming the parameter; they are never silently
 ignored. When both `output_schema` and a `response_format.json_schema`
-are supplied, the response must satisfy both.
+are supplied, the response must satisfy both. Numeric equality and
+bounds are semantic across integer/float JSON number spellings (`1` and
+`1.0` compare equal), and `multipleOf` uses exact decimal divisibility
+(`0.3` is a multiple of `0.1`; nearby nonmultiples are rejected).
+`uniqueItems` comparison uses the same semantic numeric equality with
+bounded hashing work (no quadratic scan).
 
 ## Response contract
 
@@ -63,9 +71,15 @@ the object must validate against each declared schema. Otherwise the
 default `strixd.decision.v1` shape applies:
 
 - `/v1/classify`: an object carrying one of:
-  - `{"label": "<string>", "score": <0..1 number optional>}`;
-  - `{"scores": {"<label>": <0..1 number>, ...}}` (non-empty map);
-  - a flat non-empty label-to-score map `{"<label>": <0..1 number>, ...}`.
+  - wrapper fields `label` (`<string>`) and/or `score` (`0..1` number)
+    and/or `scores` (`{"<label>": <0..1 number>, ...}`, non-empty map).
+    `label` and `scores` may appear together; every recognized wrapper
+    field present is validated;
+  - a flat non-empty numeric label-to-score map
+    `{"<label>": <0..1 number>, ...}`. When every top-level value is a
+    number, the object is interpreted as this flat map before wrapper
+    interpretation, so labels literally named `label` or `scores` work
+    as map keys.
   Any returned label/score key must be a member of the request `labels`.
 - `/v1/systemone`: an object carrying at least one of `decision`,
   `answer`, `choice`, `label`, `score`, `scores`, `result`, `output`, or
@@ -73,7 +87,8 @@ default `strixd.decision.v1` shape applies:
   `decision` values and `scores` keys must be members of `labels`.
 
 When a schema is declared, the custom schema constraints are enforced;
-label membership is still checked for any recognized string/`scores`
+the default result shapes above apply only when no schema is declared.
+Label membership is still checked for any recognized string/`scores`
 result field that is present.
 
 A successful `2xx` response that is non-JSON, not an object, or violates

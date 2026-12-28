@@ -1098,6 +1098,7 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
     let slots = state.backend.list_slots().await;
     let mut capabilities = serde_json::Map::new();
     let mut ready_capabilities: Vec<&'static str> = Vec::new();
+    let mut ready_organ_capabilities: Vec<&'static str> = Vec::new();
     for capability in ToolCapability::ALL {
         let status = capability_status_json(
             capability,
@@ -1108,10 +1109,11 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
             &slots,
             &entries,
         );
-        if status["ready"].as_bool() == Some(true)
-            && organ_tool_for_capability(capability).is_some()
-        {
+        if status["ready"].as_bool() == Some(true) {
             ready_capabilities.push(capability.as_str());
+            if organ_tool_for_capability(capability).is_some() {
+                ready_organ_capabilities.push(capability.as_str());
+            }
         }
         capabilities.insert(capability.as_str().to_string(), status);
     }
@@ -1132,12 +1134,26 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
         .filter(|slot| slot.state == SlotState::Running)
         .count();
     let tools: Vec<&str> = visible_tools(policy).iter().map(|spec| spec.name).collect();
-    let next_step = if !policy.expose_organ_tools {
-        "organ tools are hidden (mcp.expose_organ_tools=false); enable both MCP gates in config.toml for strixd_embed / strixd_rerank"
-    } else if ready_capabilities.is_empty() {
-        "no inference capability is loaded; send a request through the matching route or inspect GET /api/v1/slots"
+    let ready_text = if ready_capabilities.is_empty() {
+        "none".to_string()
     } else {
-        "call a listed tool; use strixd_slots_list / strixd_memory_status for details"
+        ready_capabilities.join(", ")
+    };
+    let ready_organ_text = if ready_organ_capabilities.is_empty() {
+        "none".to_string()
+    } else {
+        ready_organ_capabilities.join(", ")
+    };
+    let next_step: String = if !policy.expose_organ_tools {
+        "organ tools are hidden (mcp.expose_organ_tools=false); enable both MCP gates in config.toml for strixd_embed / strixd_rerank".to_string()
+    } else if !ready_organ_capabilities.is_empty() {
+        "call a listed tool; use strixd_slots_list / strixd_memory_status for details".to_string()
+    } else if ready_capabilities.is_empty() {
+        "no inference capability is loaded; send a request through the matching route or inspect GET /api/v1/slots".to_string()
+    } else {
+        format!(
+            "no MCP organ tool (strixd_embed/strixd_rerank) is ready; loaded gateway capabilities: {ready_text}; call their HTTP routes directly or load an embedding/rerank route"
+        )
     };
     let structured = json!({
         "mcp": {
@@ -1149,6 +1165,8 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
             "bind_loopback": crate::is_loopback_bind(&state.bind),
         },
         "capabilities": capabilities,
+        "ready_capabilities": ready_capabilities,
+        "ready_organ_capabilities": ready_organ_capabilities,
         "routes": route_rows,
         "routes_truncated": truncated,
         "slot_counts": {
@@ -1159,13 +1177,8 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
         "degraded": degraded,
         "next_step": next_step,
     });
-    let ready_text = if ready_capabilities.is_empty() {
-        "none".to_string()
-    } else {
-        ready_capabilities.join(", ")
-    };
     let summary = format!(
-        "MCP enabled; ready inference capabilities: {ready_text}; routes: {}{}; tools: {}",
+        "MCP enabled; ready inference capabilities: {ready_text}; ready MCP organ capabilities: {ready_organ_text}; routes: {}{}; tools: {}",
         route_rows.len(),
         if truncated { "+" } else { "" },
         tools.join(", ")

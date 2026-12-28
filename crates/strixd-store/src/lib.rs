@@ -3662,6 +3662,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_0011_preserves_usage_events_sequence_high_water_mark() {
+        let dir = s42_temp_dir("usage-sequence");
+        let path = dir.join("strixd.db");
+        make_v3_database(&path).await;
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .expect("v10 fixture pool");
+            for ts in [1_700_000_001_000_i64, 1_700_000_002_000, 1_700_000_003_000] {
+                sqlx::query(
+                    "INSERT INTO usage_events (ts_ms, engine, endpoint, stream, outcome, tokens_source) \
+                     VALUES (?, 'llama-cpp', 'chat-completions', 0, 'ok', 'unknown')",
+                )
+                .bind(ts)
+                .execute(&pool)
+                .await
+                .expect("pre-migration usage row");
+            }
+            let max_before: i64 = sqlx::query_scalar("SELECT MAX(id) FROM usage_events")
+                .fetch_one(&pool)
+                .await
+                .expect("max id before prune");
+            assert_eq!(max_before, 3);
+            // Retention pruning empties the ledger while AUTOINCREMENT
+            // keeps its high-water mark in sqlite_sequence.
+            sqlx::query("DELETE FROM usage_events")
+                .execute(&pool)
+                .await
+                .expect("prune all rows");
+            let seq_before: i64 =
+                sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'usage_events'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("sequence before migration");
+            assert_eq!(seq_before, 3);
+            pool.close().await;
+        }
+
+        let store = Store::connect(&path).await.expect("migrate to v11");
+        let row = store
+            .insert_usage_event(&sample_usage(1_700_000_100_000, "post-migration"))
+            .await
+            .expect("insert after migration");
+        assert_eq!(
+            row.id, 4,
+            "AUTOINCREMENT high-water mark must survive the table rebuild"
+        );
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn usage_events_accept_widened_modality_endpoint_labels() {
         let store = Store::connect_memory().await.expect("memory store");
         for (index, endpoint) in [

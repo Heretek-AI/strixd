@@ -44,10 +44,13 @@ used by clients.
    `413 request_too_large`.
 4. **Decision contract (`strixd.decision.v1`).** Both Decision endpoints
    validate requests on every call (`model`, `input`, classify `labels`,
-   optional `output_schema`/`response_format`, `stream=false`). Upstream
-   `2xx` responses must be JSON objects satisfying any declared schema
-   (bounded supported keyword subset) and the default documented result
-   shapes; violations return a structured `502
+   optional `output_schema`/`response_format`, `stream=false` or null).
+   Upstream `2xx` responses must be JSON objects. When no schema is
+   declared, the default documented result shapes apply; when
+   `output_schema` and/or `response_format.json_schema` is declared, the
+   response must validate against each declared schema (bounded supported
+   keyword subset), with label membership still checked for any
+   recognized result field present. Violations return a structured `502
    invalid_decision_response`. Upstream `4xx`/`5xx` responses remain
    verbatim. The full contract lives in
    `docs/DECISION_CONTRACT.md` and

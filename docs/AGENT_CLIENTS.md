@@ -121,7 +121,7 @@ curl -sS http://127.0.0.1:8080/v1/audio/speech \
 
 curl -sS http://127.0.0.1:8080/v1/audio/transcriptions \
   -H "Authorization: Bearer $STRIXD_API_KEY" \
-  -F 'model=asr-model' -F 'file=@speech.wav'
+  --form-string 'model=asr-model' -F 'file=@speech.wav'
 
 curl -sS http://127.0.0.1:8080/v1/images/generations \
   -H "Authorization: Bearer $STRIXD_API_KEY" \

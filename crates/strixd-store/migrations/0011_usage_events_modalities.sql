@@ -2,7 +2,14 @@
 -- gateway endpoints added by #252 (TTS, ASR, translations, image
 -- generation/edits, and Decision). SQLite cannot ALTER a CHECK
 -- constraint, so rebuild the table, copy every existing row, and
--- recreate the indexes.
+-- recreate the indexes. SQLite drops the old table's sqlite_sequence
+-- row on DROP TABLE, so capture the AUTOINCREMENT high-water mark and
+-- restore it after the rename (an empty ledger after retention pruning
+-- must never reuse previously issued ids).
+
+CREATE TEMP TABLE usage_events_old_seq (seq INTEGER NOT NULL);
+INSERT INTO usage_events_old_seq (seq)
+SELECT seq FROM sqlite_sequence WHERE name = 'usage_events';
 
 CREATE TABLE usage_events_new (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,6 +64,19 @@ FROM usage_events;
 
 DROP TABLE usage_events;
 ALTER TABLE usage_events_new RENAME TO usage_events;
+
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'usage_events', seq
+FROM usage_events_old_seq
+WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'usage_events');
+
+UPDATE sqlite_sequence
+SET seq = (SELECT seq FROM usage_events_old_seq)
+WHERE name = 'usage_events'
+  AND EXISTS (SELECT 1 FROM usage_events_old_seq)
+  AND seq < (SELECT seq FROM usage_events_old_seq);
+
+DROP TABLE usage_events_old_seq;
 
 CREATE INDEX IF NOT EXISTS idx_usage_events_ts ON usage_events (ts_ms);
 CREATE INDEX IF NOT EXISTS idx_usage_events_route ON usage_events (route_alias);
