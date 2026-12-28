@@ -80,7 +80,7 @@ fn has_owner_marker(pid: u32, record: &SlotRecord) -> bool {
 }
 
 fn arg_basename(arg: &str) -> Option<&str> {
-    Path::new(arg).file_name().and_then(|name| name.to_str())
+    Path::new(arg).file_name().and_then(std::ffi::OsStr::to_str)
 }
 
 fn verify_cmdline(record: &SlotRecord, pid: u32) -> Option<VerifiedOrphan> {

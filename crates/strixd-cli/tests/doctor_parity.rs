@@ -48,21 +48,6 @@ fn apply_isolated_env(command: &mut tokio::process::Command, root: &std::path::P
         .env("RUST_LOG", "warn");
 }
 
-fn apply_isolated_env_std(command: &mut std::process::Command, root: &std::path::Path) {
-    command
-        .env_remove("CONFIGURATION_DIRECTORY")
-        .env_remove("STATE_DIRECTORY")
-        .env_remove("STRIXD_API_KEYS")
-        .env_remove("STRIXD_UI_TOKEN")
-        .env("HOME", root.join("home"))
-        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-        .env("XDG_DATA_HOME", root.join("xdg-data"))
-        .env("XDG_STATE_HOME", root.join("xdg-state"))
-        .env("STATE_DIRECTORY", root.join("state"))
-        .env("CONFIGURATION_DIRECTORY", root.join("config"))
-        .env("RUST_LOG", "warn");
-}
-
 fn check_ids(report: &Value) -> Vec<String> {
     report["checks"]
         .as_array()
@@ -153,10 +138,10 @@ async fn cli_doctor_json_and_api_doctor_checks_have_parity() {
     assert_eq!(api_response.status().as_u16(), 200);
     let api: Value = api_response.json().await.expect("api doctor json");
 
-    let mut cli_command = std::process::Command::new(env!("CARGO_BIN_EXE_strixd"));
+    let mut cli_command = tokio::process::Command::new(env!("CARGO_BIN_EXE_strixd"));
     cli_command.arg("doctor").arg("--json");
-    apply_isolated_env_std(&mut cli_command, &root);
-    let output = cli_command.output().expect("run cli doctor");
+    apply_isolated_env(&mut cli_command, &root);
+    let output = cli_command.output().await.expect("run cli doctor");
     assert!(
         output.status.success(),
         "cli doctor failed: {}",
