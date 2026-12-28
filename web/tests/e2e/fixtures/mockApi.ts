@@ -370,6 +370,95 @@ function segIs(ctx: MockRouteCtx, resource: string, length: number): boolean {
   return ctx.seg[2] === resource && ctx.seg.length === length;
 }
 
+function gateReportBaseError(
+  runnerId: string,
+  version: string,
+  sha256: string,
+  result: string,
+): string | null {
+  if (runnerId.length === 0 || /\s/.test(runnerId)) {
+    return "runner_id must be non-empty without whitespace";
+  }
+  if (version.length === 0 || /\s/.test(version)) {
+    return "version must be non-empty without whitespace";
+  }
+  if (!/^[0-9a-f]{64}$/.test(sha256)) {
+    return "sha256 must be 64 lowercase hex characters";
+  }
+  if (result !== "pass" && result !== "fail") {
+    return 'result must be "pass" or "fail"';
+  }
+  return null;
+}
+
+function gateReportEvidenceError(body: Record<string, unknown>): string | null {
+  for (const field of ["outcome", "lane", "device"] as const) {
+    if (body[field] !== undefined && typeof body[field] !== "string") {
+      return `${field} must be a string when present`;
+    }
+  }
+  for (const field of ["workload", "correctness"] as const) {
+    if (body[field] !== undefined && !isRecord(body[field])) {
+      return `${field} must be an object when present`;
+    }
+  }
+  const digest = body.runner_image_digest;
+  if (digest !== undefined && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) {
+    return "runner_image_digest must be 64 lowercase hex characters";
+  }
+  return null;
+}
+
+function gateReportValidationError(body: Record<string, unknown>): string | null {
+  const baseError = gateReportBaseError(
+    strField(body, "runner_id") ?? "",
+    strField(body, "version") ?? "",
+    strField(body, "sha256") ?? "",
+    strField(body, "result") ?? "",
+  );
+  return baseError ?? gateReportEvidenceError(body);
+}
+
+function buildGateReportDocument(body: Record<string, unknown>): GateReport {
+  const document: GateReport = {
+    schema: "strixd.verified-gate.v1",
+    runner_id: strField(body, "runner_id") ?? "",
+    result: (strField(body, "result") ?? "fail") as GateReport["result"],
+    sha256: strField(body, "sha256") ?? "",
+    version: strField(body, "version") ?? "",
+    evaluated_at: "2026-01-01T00:00:00+00:00",
+  };
+  const url = strField(body, "url");
+  if (url !== null) {
+    document.url = url;
+  }
+  if (isRecord(body.hardware)) {
+    document.hardware = body.hardware;
+  }
+  if (isRecord(body.metrics)) {
+    document.metrics = body.metrics;
+  }
+  if (typeof body.outcome === "string") {
+    document.outcome = body.outcome as GateReport["outcome"];
+  }
+  if (typeof body.lane === "string") {
+    document.lane = body.lane;
+  }
+  if (typeof body.device === "string") {
+    document.device = body.device;
+  }
+  if (isRecord(body.workload)) {
+    document.workload = body.workload;
+  }
+  if (isRecord(body.correctness)) {
+    document.correctness = body.correctness as unknown as GateReport["correctness"];
+  }
+  if (typeof body.runner_image_digest === "string") {
+    document.runner_image_digest = body.runner_image_digest;
+  }
+  return document;
+}
+
 export async function installMockApi(
   page: Page,
   overrides: MockApiOverrides = {},
@@ -771,37 +860,7 @@ export async function installMockApi(
     }
     const body = ctx.body ?? {};
     handle.gateReportRequests.push(body);
-    const runnerId = strField(body, "runner_id") ?? "";
-    const version = strField(body, "version") ?? "";
-    const sha256 = strField(body, "sha256") ?? "";
-    const result = strField(body, "result") ?? "";
-    const url = strField(body, "url");
-    let validationError: string | null = null;
-    if (runnerId.length === 0 || /\s/.test(runnerId)) {
-      validationError = "runner_id must be non-empty without whitespace";
-    } else if (version.length === 0 || /\s/.test(version)) {
-      validationError = "version must be non-empty without whitespace";
-    } else if (!/^[0-9a-f]{64}$/.test(sha256)) {
-      validationError = "sha256 must be 64 lowercase hex characters";
-    } else if (result !== "pass" && result !== "fail") {
-      validationError = 'result must be "pass" or "fail"';
-    } else if (body.outcome !== undefined && typeof body.outcome !== "string") {
-      validationError = "outcome must be a string when present";
-    } else if (body.lane !== undefined && typeof body.lane !== "string") {
-      validationError = "lane must be a string when present";
-    } else if (body.device !== undefined && typeof body.device !== "string") {
-      validationError = "device must be a string when present";
-    } else if (body.workload !== undefined && !isRecord(body.workload)) {
-      validationError = "workload must be an object when present";
-    } else if (body.correctness !== undefined && !isRecord(body.correctness)) {
-      validationError = "correctness must be an object when present";
-    } else if (
-      body.runner_image_digest !== undefined &&
-      (typeof body.runner_image_digest !== "string" ||
-        !/^[0-9a-f]{64}$/.test(body.runner_image_digest))
-    ) {
-      validationError = "runner_image_digest must be 64 lowercase hex characters";
-    }
+    const validationError = gateReportValidationError(body);
     if (validationError !== null) {
       await fulfillJson(
         ctx.route,
@@ -821,30 +880,7 @@ export async function installMockApi(
       await fulfillJson(ctx.route, overrides.gateReport);
       return true;
     }
-    const document: GateReport = {
-      schema: "strixd.verified-gate.v1",
-      runner_id: runnerId,
-      result: result as GateReport["result"],
-      sha256,
-      version,
-      evaluated_at: "2026-01-01T00:00:00+00:00",
-      ...(url !== null ? { url } : {}),
-      ...(isRecord(body.hardware) ? { hardware: body.hardware } : {}),
-      ...(isRecord(body.metrics) ? { metrics: body.metrics } : {}),
-      ...(typeof body.outcome === "string"
-        ? { outcome: body.outcome as GateReport["outcome"] }
-        : {}),
-      ...(typeof body.lane === "string" ? { lane: body.lane } : {}),
-      ...(typeof body.device === "string" ? { device: body.device } : {}),
-      ...(isRecord(body.workload) ? { workload: body.workload } : {}),
-      ...(isRecord(body.correctness)
-        ? { correctness: body.correctness as unknown as GateReport["correctness"] }
-        : {}),
-      ...(typeof body.runner_image_digest === "string"
-        ? { runner_image_digest: body.runner_image_digest }
-        : {}),
-    };
-    await fulfillJson(ctx.route, document);
+    await fulfillJson(ctx.route, buildGateReportDocument(body));
     return true;
   };
 

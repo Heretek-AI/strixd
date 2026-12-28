@@ -92,17 +92,18 @@ function isLowercaseSha256(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
+function isGateOutcome(value: string): value is GateOutcome {
+  return (GATE_OUTCOMES as readonly string[]).includes(value);
+}
+
 function validateEvidenceShapes(input: GateValidationInput, errors: string[]): void {
-  if (
-    input.outcome !== undefined &&
-    !(GATE_OUTCOMES as readonly string[]).includes(input.outcome)
-  ) {
+  if (input.outcome !== undefined && !isGateOutcome(input.outcome)) {
     errors.push(`Outcome must be one of ${GATE_OUTCOMES.join("|")}.`);
   }
-  if (input.lane !== undefined && input.lane.trim().length === 0) {
+  if (input.lane?.trim().length === 0) {
     errors.push("Lane must be non-empty when present.");
   }
-  if (input.device !== undefined && input.device.trim().length === 0) {
+  if (input.device?.trim().length === 0) {
     errors.push("Device must be non-empty when present.");
   }
   if (input.workload !== undefined && !isPlainObject(input.workload)) {
@@ -116,23 +117,46 @@ function validateEvidenceShapes(input: GateValidationInput, errors: string[]): v
   }
 }
 
-function validatePassEvidence(input: GateValidationInput, errors: string[]): void {
-  if (input.outcome === undefined) {
+function validatePassOutcome(outcome: string | undefined, errors: string[]): void {
+  if (outcome === undefined) {
     errors.push('Outcome is required for pass gate reports and must be "ok".');
-  } else if (
-    (GATE_OUTCOMES as readonly string[]).includes(input.outcome) &&
-    input.outcome !== "ok"
-  ) {
+    return;
+  }
+  if (isGateOutcome(outcome) && outcome !== "ok") {
     errors.push('Pass gate reports require outcome "ok".');
   }
-  if (input.runner_image_digest === undefined) {
+}
+
+function validatePassDigest(input: GateValidationInput, errors: string[]): void {
+  const digest = input.runner_image_digest;
+  if (digest === undefined) {
     errors.push("runner_image_digest is required for pass gate reports.");
-  } else if (
-    isLowercaseSha256(input.runner_image_digest) &&
-    input.runner_image_digest !== input.sha256
-  ) {
+    return;
+  }
+  if (isLowercaseSha256(digest) && digest !== input.sha256) {
     errors.push("runner_image_digest must equal sha256 for pass gate reports.");
   }
+}
+
+function validatePassCorrectness(correctness: unknown, errors: string[]): void {
+  if (!isPlainObject(correctness)) {
+    return;
+  }
+  const { prompt, passed, budget_tokens: budgetTokens } = correctness;
+  if (typeof prompt !== "string" || prompt.trim().length === 0) {
+    errors.push("Correctness prompt must be non-empty for pass gate reports.");
+  }
+  if (passed !== true) {
+    errors.push("Correctness passed must be true for pass gate reports.");
+  }
+  if (typeof budgetTokens !== "number" || !Number.isInteger(budgetTokens) || budgetTokens <= 0) {
+    errors.push("Correctness budget_tokens must be a positive integer for pass gate reports.");
+  }
+}
+
+function validatePassEvidence(input: GateValidationInput, errors: string[]): void {
+  validatePassOutcome(input.outcome, errors);
+  validatePassDigest(input, errors);
   if (input.lane === undefined) {
     errors.push("Lane is required for pass gate reports.");
   }
@@ -144,17 +168,8 @@ function validatePassEvidence(input: GateValidationInput, errors: string[]): voi
   }
   if (input.correctness === undefined) {
     errors.push("Correctness block is required for pass gate reports.");
-  } else if (isPlainObject(input.correctness)) {
-    const { prompt, passed, budget_tokens: budgetTokens } = input.correctness;
-    if (typeof prompt !== "string" || prompt.trim().length === 0) {
-      errors.push("Correctness prompt must be non-empty for pass gate reports.");
-    }
-    if (passed !== true) {
-      errors.push("Correctness passed must be true for pass gate reports.");
-    }
-    if (typeof budgetTokens !== "number" || !Number.isInteger(budgetTokens) || budgetTokens <= 0) {
-      errors.push("Correctness budget_tokens must be a positive integer for pass gate reports.");
-    }
+  } else {
+    validatePassCorrectness(input.correctness, errors);
   }
 }
 

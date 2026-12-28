@@ -382,19 +382,21 @@ describe("validateGateReportPayload", () => {
       url: valid.url,
       result: "fail",
     };
-    expect(validateGateReportPayload({ ...failPayload, sha256: "A".repeat(64) }).length).toBe(1);
-    expect(validateGateReportPayload({ ...failPayload, sha256: "abc" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...failPayload, sha256: "g".repeat(64) }).length).toBe(1);
+    expect(validateGateReportPayload({ ...failPayload, sha256: "A".repeat(64) })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...failPayload, sha256: "abc" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...failPayload, sha256: "g".repeat(64) })).toHaveLength(1);
   });
 
   test("rejects bad urls, results, and whitespace ids", () => {
-    expect(validateGateReportPayload({ ...valid, url: "http://example.com/x.deb" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, url: "https:///x.deb" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, url: "https://exa mple.com/x" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, result: "passed" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, runner_id: "has space" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, runner_id: "" }).length).toBe(1);
-    expect(validateGateReportPayload({ ...valid, version: "1 2" }).length).toBe(1);
+    expect(validateGateReportPayload({ ...valid, url: "http://example.com/x.deb" })).toHaveLength(
+      1,
+    );
+    expect(validateGateReportPayload({ ...valid, url: "https:///x.deb" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, url: "https://exa mple.com/x" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, result: "passed" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, runner_id: "has space" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, runner_id: "" })).toHaveLength(1);
+    expect(validateGateReportPayload({ ...valid, version: "1 2" })).toHaveLength(1);
   });
 });
 

@@ -158,7 +158,7 @@ describe("BenchmarksView gate-report export (#259)", () => {
       // Pass without evidence is refused client-side before any POST.
       await submitExportForm(view.container);
       await settle();
-      expect(posted.length).toBe(0);
+      expect(posted).toHaveLength(0);
       expect(view.container.textContent).toContain("Lane is required");
 
       setFieldValue(fieldByLabel(view.container, "Gate lane"), "rocm-gfx1151");
@@ -181,7 +181,7 @@ describe("BenchmarksView gate-report export (#259)", () => {
 
       await submitExportForm(view.container);
       await settle();
-      expect(posted.length).toBe(1);
+      expect(posted).toHaveLength(1);
       const payload = posted[0] ?? {};
       expect(payload.result).toBe("pass");
       expect(payload.outcome).toBe("ok");

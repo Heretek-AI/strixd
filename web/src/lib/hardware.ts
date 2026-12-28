@@ -90,12 +90,10 @@ export function shellHardware(report: DoctorReport | undefined): ShellHardware {
   const gfx = gfxToken(checkText(checkById(report, "amd_gpu_card")));
   const arch = gfx === null ? null : (GFX_ARCH[gfx] ?? null);
   const npu = npuState(report);
-  const headerLabel =
-    card === null
-      ? "Hardware unknown"
-      : gfx === null || gfx === card
-        ? `AMD ${card}`
-        : `AMD ${card} ${gfx}`;
+  let headerLabel = "Hardware unknown";
+  if (card !== null) {
+    headerLabel = gfx === null || gfx === card ? `AMD ${card}` : `AMD ${card} ${gfx}`;
+  }
   return {
     card,
     gfx,
