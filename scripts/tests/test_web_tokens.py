@@ -10,6 +10,7 @@ definitions. Views/App must use the semantic tokens
 
 from __future__ import annotations
 
+import colorsys
 import re
 import unittest
 from pathlib import Path
@@ -68,6 +69,65 @@ class WebTokenGateTests(unittest.TestCase):
             "--radius-lg:",
         ):
             self.assertIn(token, css)
+
+
+def _hsl_token(css: str, token: str) -> tuple[float, float, float]:
+    match = re.search(
+        rf"{re.escape(token)}\s*:\s*hsl\(\s*([0-9.]+)\s+([0-9.]+)%\s+([0-9.]+)%\s*\)",
+        css,
+    )
+    if match is None:
+        raise AssertionError(f"missing hsl token {token}")
+    return tuple(float(part) for part in match.groups())  # type: ignore[return-value]
+
+
+def _relative_luminance(hsl: tuple[float, float, float]) -> float:
+    hue, saturation, lightness = hsl
+    red, green, blue = colorsys.hls_to_rgb(hue / 360.0, lightness / 100.0, saturation / 100.0)
+
+    def linear(channel: float) -> float:
+        if channel <= 0.03928:
+            return channel / 12.92
+        return ((channel + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+
+
+def _contrast_ratio(first: tuple[float, float, float], second: tuple[float, float, float]) -> float:
+    light, dark = sorted((_relative_luminance(first), _relative_luminance(second)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+class WebTokenContrastTests(unittest.TestCase):
+    """WCAG AA normal-text contrast gate for foreground tokens (#256)."""
+
+    def test_text_tokens_meet_wcag_aa_on_panel_surfaces(self) -> None:
+        css = (SRC / "index.css").read_text(encoding="utf-8")
+        surfaces = ["--color-bg", "--color-surface", "--color-raised"]
+        text_tokens = [
+            "--color-fg",
+            "--color-fg-2",
+            "--color-fg-3",
+            "--color-mute",
+            "--color-faint",
+            "--color-blood",
+            "--color-info",
+            "--color-info-strong",
+            "--color-ok",
+            "--color-warn",
+            "--color-warn-fg",
+            "--color-err",
+            "--color-err-2",
+            "--color-err-3",
+        ]
+        failures: list[str] = []
+        for token in text_tokens:
+            foreground = _hsl_token(css, token)
+            for surface in surfaces:
+                ratio = _contrast_ratio(foreground, _hsl_token(css, surface))
+                if ratio < 4.5:
+                    failures.append(f"{token} on {surface}: {ratio:.2f}:1")
+        self.assertEqual([], failures, "\n".join(failures))
 
 
 if __name__ == "__main__":

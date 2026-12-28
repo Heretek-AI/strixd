@@ -30,7 +30,7 @@ export function Button({
       type={type}
       disabled={disabled || pending}
       aria-busy={pending || undefined}
-      className={`rounded-sm px-3 py-1.5 disabled:opacity-50 ${VARIANT_CLASSES[variant]} ${className ?? ""}`}
+      className={`min-h-11 rounded-sm px-3 py-1.5 disabled:opacity-50 ${VARIANT_CLASSES[variant]} ${className ?? ""}`}
       {...rest}
     >
       {children}
