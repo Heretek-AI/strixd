@@ -179,10 +179,12 @@ pub(crate) async fn handle_messages(
         Ok(applied) => applied,
         Err(failure) => return anthropic_failure(&failure),
     };
-    let target = match state.backend.ensure_loaded(&model).await {
-        Ok(target) => target,
+    let selected = match state.ensure_target_for_model(&model).await {
+        Ok(selected) => selected,
         Err(error) => return anthropic_backend_unavailable(&error),
     };
+    let target = selected.target;
+    let selected_assignment = selected.assignment_name;
     // MB-05 liveness gate (same sticky device_lost / wedged
     // semantics as the OpenAI proxy, Anthropic envelopes).
     if state.liveness.is_device_lost(&target.slot_id) {
@@ -194,7 +196,9 @@ pub(crate) async fn handle_messages(
     // S-30/MB-05: per-Slot fair bounded admission (mirrors the
     // OpenAI handler); eviction protection is marked BEFORE the
     // wait so the Slot cannot be evicted mid-wait.
-    let mut guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
+    let mut guard =
+        crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &selected_assignment)
+            .await;
     let client =
         crate::admission_client(actor.as_ref().map(|axum::extract::Extension(actor)| actor));
     let deadline = state.request_deadline(&headers, dispatch_started);
@@ -206,7 +210,9 @@ pub(crate) async fn handle_messages(
         }
     };
     if !guard.marked {
-        guard = crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &model).await;
+        guard =
+            crate::SlotGuard::acquire(std::sync::Arc::clone(&state.backend), &selected_assignment)
+                .await;
         if !guard.marked {
             return crate::admission_rejection_response(
                 crate::AdmissionRejection::AdmissionTimeout,
@@ -233,6 +239,7 @@ pub(crate) async fn handle_messages(
         &state,
         &target,
         &model,
+        Some(&selected_assignment),
         crate::usage::Endpoint::Messages,
         stream,
     )
@@ -246,7 +253,7 @@ pub(crate) async fn handle_messages(
     ));
     let mut recorder = crate::OutcomeRecorder::new(
         std::sync::Arc::clone(&state.backend),
-        model.clone(),
+        selected_assignment,
         dispatch_started,
         std::sync::Arc::clone(&state.metrics),
     );
@@ -329,7 +336,7 @@ pub(crate) async fn handle_count_tokens(
     if let Err(failure) = validate_messages_controls(&parsed, &capability, true) {
         return anthropic_failure(&failure);
     }
-    let target = match state.backend.loaded_target(&model).await {
+    let target = match state.loaded_target_for_model(&model).await {
         Ok(Some(target)) => target,
         Ok(None) => return count_tokens_unsupported(&model),
         Err(error) => return anthropic_backend_unavailable(&error),

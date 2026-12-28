@@ -89,6 +89,8 @@ async fn tuned_state_with(
         vec![Route {
             alias: "test-model".to_string(),
             assignment_name: "test-assign".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }],
         recipes,
@@ -118,6 +120,8 @@ async fn tuned_state_with(
         vec![Route {
             alias: "test-model".to_string(),
             assignment_name: "test-assign".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }],
         Vec::new(),

@@ -6901,7 +6901,7 @@ Verification commands (LXC 156):
 - Usage ledger migration `0011_usage_events_modalities.sql` widens the
   endpoint CHECK with `audio-speech`, `audio-transcriptions`,
   `audio-translations`, `images-generations`, `images-edits`, `systemone`,
-  and `classify` (schema version 11; `SCHEMA_FLOOR` updated). `/api/v1/connect`
+  and `classify` (schema version 11 at that migration; 12 after #281 migration 0012; `SCHEMA_FLOOR` updated). `/api/v1/connect`
   adds the seven endpoint fields (`audio_speech`, `audio_transcriptions`,
   `audio_translations`, `images_generations`, `images_edits`, `systemone`,
   `classify`) and per-modality snippets.

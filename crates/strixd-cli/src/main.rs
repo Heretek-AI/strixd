@@ -230,13 +230,38 @@ enum RoutesCommand {
         /// Stable API model alias.
         #[arg(long)]
         alias: String,
-        /// Recipe id the alias maps to (repeatable).
+        /// Recipe id the alias maps to (repeatable; ordered failover
+        /// chain, primary first).
         #[arg(long = "recipe", required = true)]
         recipes: Vec<String>,
         /// Tune id bound to the implicit Assignment (S-26/S-27);
         /// omitted defaults to the recipe's derived tune when present.
         #[arg(long = "tune-ref")]
         tune_ref: Option<String>,
+    },
+    /// Update a runtime `Route`'s recipe chain or Assignment binding
+    /// (`PUT /api/v1/routes/{alias}`).
+    Update {
+        /// Stable API model alias to update.
+        #[arg(long)]
+        alias: String,
+        /// Replacement ordered recipe chain (repeatable). Mutually
+        /// exclusive with --assignment-name.
+        #[arg(long = "recipe")]
+        recipes: Vec<String>,
+        /// Bind the Route to an existing Assignment instead of recipes.
+        #[arg(long = "assignment-name")]
+        assignment_name: Option<String>,
+        /// Tune id bound to the implicit primary Assignment when
+        /// updating with --recipe.
+        #[arg(long = "tune-ref")]
+        tune_ref: Option<String>,
+    },
+    /// Delete a runtime `Route` (and clean up its owned Assignments).
+    Delete {
+        /// Stable API model alias to delete.
+        #[arg(long)]
+        alias: String,
     },
 }
 
@@ -1308,17 +1333,27 @@ async fn persisted_routes(store: &Store) -> Vec<Route> {
     let mut routes = Vec::new();
     for record in records {
         let parsed = match &record.assignment_name {
-            Some(assignment_name) => {
-                let route = Route {
-                    alias: record.alias.clone(),
-                    assignment_name: assignment_name.clone(),
-                    legacy_recipe_ids_json: record.legacy_recipe_ids_json.clone(),
-                };
-                match route.validate() {
-                    Ok(()) => Ok(route),
-                    Err(error) => Err(error.to_string()),
+            Some(assignment_name) => match record
+                .fallback_assignment_names_json
+                .as_deref()
+                .map(serde_json::from_str::<Vec<String>>)
+                .transpose()
+            {
+                Ok(fallback_assignment_names) => {
+                    let route = Route {
+                        alias: record.alias.clone(),
+                        assignment_name: assignment_name.clone(),
+                        fallback_assignment_names: fallback_assignment_names.unwrap_or_default(),
+                        owns_assignments: record.owns_assignments,
+                        legacy_recipe_ids_json: record.legacy_recipe_ids_json.clone(),
+                    };
+                    route
+                        .validate()
+                        .map(|()| route)
+                        .map_err(|error| error.to_string())
                 }
-            }
+                Err(error) => Err(format!("invalid fallback_assignment_names_json: {error}")),
+            },
             None => {
                 Err("legacy route row was not backfilled (assignment_name is NULL)".to_string())
             }
@@ -1571,6 +1606,13 @@ async fn run_serve(options: ServeOptions) -> Result<()> {
         .await
         .map_err(|error| {
             anyhow::anyhow!("assignment backfill failed (refusing to serve): {error}")
+        })?;
+    // Issue #281 boot migration: legacy recipe_ids tails become
+    // executable ordered failover chains before routes load.
+    strixd_gateway::backfill_route_chains(&store)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("route chain backfill failed (refusing to serve): {error}")
         })?;
     // A configured catalog path must load: silently serving an
     // empty catalog would hide an operator misconfiguration.
@@ -2737,22 +2779,7 @@ async fn run_client_command(api_url: &str, token: Option<&str>, command: Command
         }
         Command::Routes { command } => {
             let api = ApiClient::new(api_url, resolve_token(token));
-            match command {
-                RoutesCommand::List => {
-                    print_json(&api.get_json("/api/v1/routes").await?)?;
-                }
-                RoutesCommand::Create {
-                    alias,
-                    recipes,
-                    tune_ref,
-                } => {
-                    let mut body = json!({ "alias": alias, "recipe_ids": recipes });
-                    if let Some(tune_ref) = tune_ref {
-                        body["tune_ref"] = json!(tune_ref);
-                    }
-                    print_json(&api.post_json("/api/v1/routes", &body).await?)?;
-                }
-            }
+            run_routes_command(&api, command).await?;
         }
         Command::Bench {
             alias,
@@ -2823,6 +2850,57 @@ async fn run_usage_command(
         print_json(&rollup)?;
     } else {
         print_usage_summary(&rollup);
+    }
+    Ok(())
+}
+
+/// `strixd routes` (issue #281): list/create/update/delete against a
+/// running gateway. Update is a full `PUT` replacement; delete cleans
+/// route-owned Assignments server-side.
+async fn run_routes_command(api: &ApiClient, command: RoutesCommand) -> Result<()> {
+    match command {
+        RoutesCommand::List => {
+            print_json(&api.get_json("/api/v1/routes").await?)?;
+        }
+        RoutesCommand::Create {
+            alias,
+            recipes,
+            tune_ref,
+        } => {
+            let mut body = json!({ "alias": alias, "recipe_ids": recipes });
+            if let Some(tune_ref) = tune_ref {
+                body["tune_ref"] = json!(tune_ref);
+            }
+            print_json(&api.post_json("/api/v1/routes", &body).await?)?;
+        }
+        RoutesCommand::Update {
+            alias,
+            recipes,
+            assignment_name,
+            tune_ref,
+        } => {
+            if recipes.is_empty() && assignment_name.is_none() {
+                bail!("routes update needs --recipe (repeatable) or --assignment-name");
+            }
+            if !recipes.is_empty() && assignment_name.is_some() {
+                bail!("--recipe and --assignment-name are mutually exclusive");
+            }
+            let mut body = json!({});
+            if !recipes.is_empty() {
+                body["recipe_ids"] = json!(recipes);
+                if let Some(tune_ref) = tune_ref {
+                    body["tune_ref"] = json!(tune_ref);
+                }
+            } else if let Some(assignment_name) = assignment_name {
+                body["assignment_name"] = json!(assignment_name);
+            }
+            let path = format!("/api/v1/routes/{alias}");
+            print_json(&api.put_json(&path, &body).await?)?;
+        }
+        RoutesCommand::Delete { alias } => {
+            let path = format!("/api/v1/routes/{alias}");
+            print_json(&api.delete_json(&path).await?)?;
+        }
     }
     Ok(())
 }
@@ -3444,6 +3522,8 @@ mod tests {
                     alias: "persisted-model".to_string(),
                     recipe_ids_json: r#"["recipes/test"]"#.to_string(),
                     assignment_name: Some("persisted-model".to_string()),
+                    fallback_assignment_names_json: None,
+                    owns_assignments: false,
                     legacy_recipe_ids_json: None,
                     created_at: 1_700_000_000_000,
                     updated_at: 1_700_000_000_000,
@@ -3476,6 +3556,8 @@ mod tests {
             vec![Route {
                 alias: "persisted-model".to_string(),
                 assignment_name: "persisted-model".to_string(),
+                fallback_assignment_names: Vec::new(),
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
             }]
         );
@@ -4068,6 +4150,63 @@ mod tests {
             Command::Tunes {
                 command: TunesCommand::Restore { id }
             } if id == "tune-a"
+        ));
+    }
+
+    #[test]
+    fn routes_update_and_delete_subcommands_parse() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from([
+            "strixd",
+            "routes",
+            "update",
+            "--alias",
+            "failover-demo",
+            "--recipe",
+            "recipes/a",
+            "--recipe",
+            "recipes/b",
+        ])
+        .expect("routes update parses");
+        assert!(matches!(
+            cli.command,
+            Command::Routes {
+                command: RoutesCommand::Update {
+                    ref alias,
+                    ref recipes,
+                    assignment_name: None,
+                    ..
+                }
+            } if alias == "failover-demo"
+                && recipes == &["recipes/a".to_string(), "recipes/b".to_string()]
+        ));
+        let cli = Cli::try_parse_from([
+            "strixd",
+            "routes",
+            "update",
+            "--alias",
+            "failover-demo",
+            "--assignment-name",
+            "shared",
+        ])
+        .expect("routes update assignment parses");
+        assert!(matches!(
+            cli.command,
+            Command::Routes {
+                command: RoutesCommand::Update {
+                    assignment_name: Some(ref name),
+                    ref recipes,
+                    ..
+                }
+            } if name == "shared" && recipes.is_empty()
+        ));
+        let cli = Cli::try_parse_from(["strixd", "routes", "delete", "--alias", "failover-demo"])
+            .expect("routes delete parses");
+        assert!(matches!(
+            cli.command,
+            Command::Routes {
+                command: RoutesCommand::Delete { ref alias }
+            } if alias == "failover-demo"
         ));
     }
 

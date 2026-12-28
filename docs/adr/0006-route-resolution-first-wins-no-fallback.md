@@ -1,7 +1,7 @@
 # Route resolution: exactly one Assignment, no fallback
 
-Status: Accepted (2026-12-23, owner decision recorded in the
-Phase 0 hygiene pass of the Hal0-program remediation)
+Status: Superseded by ADR-0009 (2026-12-28, issue #281 failover and
+Route lifecycle remediation)
 Amends: ADR-0005
 Supersedes: —
 
