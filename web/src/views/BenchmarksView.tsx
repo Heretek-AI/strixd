@@ -13,7 +13,13 @@ import {
   streamTelemetry,
   type TelemetrySnapshot,
 } from "../api";
-import { summarizeBenchmark, validateGateReportPayload } from "../lib/benchmark";
+import {
+  GATE_OUTCOMES,
+  type GateCorrectness,
+  type GateOutcome,
+  summarizeBenchmark,
+  validateGateReportPayload,
+} from "../lib/benchmark";
 import { enqueueDeferredDelete, removeFromQueryList } from "../lib/deferredDelete";
 import { downloadText } from "../lib/download";
 import { errorMessage } from "../lib/errors";
@@ -829,6 +835,82 @@ function gateMetricsProvenance(
   };
 }
 
+interface GateEvidenceDraft {
+  outcome: GateOutcome | "";
+  lane: string;
+  device: string;
+  workloadText: string;
+  correctnessPrompt: string;
+  correctnessPassed: boolean;
+  correctnessBudget: string;
+  runnerImageDigest: string;
+}
+
+interface GateEvidencePayload {
+  outcome?: GateOutcome;
+  lane?: string;
+  device?: string;
+  workload?: Record<string, unknown>;
+  correctness?: GateCorrectness;
+  runner_image_digest?: string;
+}
+
+function parseGateWorkload(
+  text: string,
+): { ok: true; workload?: Record<string, unknown> } | { ok: false; error: string } {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return { ok: true };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return { ok: true, workload: parsed as Record<string, unknown> };
+    }
+  } catch {
+    // fall through to the validation error below
+  }
+  return { ok: false, error: "Workload must be a JSON object." };
+}
+
+function gateEvidenceFromDraft(
+  draft: GateEvidenceDraft,
+): { ok: true; evidence: GateEvidencePayload } | { ok: false; error: string } {
+  const parsedWorkload = parseGateWorkload(draft.workloadText);
+  if (!parsedWorkload.ok) {
+    return parsedWorkload;
+  }
+  const evidence: GateEvidencePayload = {};
+  if (draft.outcome !== "") {
+    evidence.outcome = draft.outcome;
+  }
+  const lane = draft.lane.trim();
+  if (lane.length > 0) {
+    evidence.lane = lane;
+  }
+  const device = draft.device.trim();
+  if (device.length > 0) {
+    evidence.device = device;
+  }
+  if (parsedWorkload.workload !== undefined) {
+    evidence.workload = parsedWorkload.workload;
+  }
+  const digest = draft.runnerImageDigest.trim();
+  if (digest.length > 0) {
+    evidence.runner_image_digest = digest;
+  }
+  const prompt = draft.correctnessPrompt.trim();
+  const budgetText = draft.correctnessBudget.trim();
+  if (prompt.length > 0 || budgetText.length > 0 || draft.correctnessPassed) {
+    evidence.correctness = {
+      prompt,
+      passed: draft.correctnessPassed,
+      budget_tokens: budgetText.length === 0 ? 0 : Number(budgetText),
+    };
+  }
+  return { ok: true, evidence };
+}
+
 function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }) {
   const runnersQuery = useQuery({ queryKey: ["runners", "gate"], queryFn: () => getRunners() });
   const [gateRunnerId, setGateRunnerId] = useState("");
@@ -837,6 +919,14 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
   const [gateError, setGateError] = useState<string | null>(null);
   const [gateReport, setGateReport] = useState<GateReport | null>(null);
   const [gateSubmitting, setGateSubmitting] = useState(false);
+  const [gateOutcome, setGateOutcome] = useState<GateOutcome | "">("ok");
+  const [gateLane, setGateLane] = useState("");
+  const [gateDevice, setGateDevice] = useState("");
+  const [gateWorkloadText, setGateWorkloadText] = useState("");
+  const [gateCorrectnessPrompt, setGateCorrectnessPrompt] = useState("");
+  const [gateCorrectnessPassed, setGateCorrectnessPassed] = useState(false);
+  const [gateCorrectnessBudget, setGateCorrectnessBudget] = useState("");
+  const [gateDigest, setGateDigest] = useState("");
 
   const gateOptions: GateRunnerOption[] =
     runnersQuery.data === undefined ? [] : gateRunnerOptions(runnersQuery.data);
@@ -847,6 +937,10 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
     }
   }, [gateRunnerId, firstGateRunnerId]);
   const selectedGateRunner = gateOptions.find((option) => option.id === gateRunnerId) ?? null;
+  const selectedGateSha = selectedGateRunner?.sha256 ?? "";
+  useEffect(() => {
+    setGateDigest(selectedGateSha);
+  }, [selectedGateSha]);
 
   async function onExportGateReport(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -856,12 +950,27 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
       setGateErrors(["Select a Runner with a populated nightly release."]);
       return;
     }
+    const evidenceResult = gateEvidenceFromDraft({
+      outcome: gateOutcome,
+      lane: gateLane,
+      device: gateDevice,
+      workloadText: gateWorkloadText,
+      correctnessPrompt: gateCorrectnessPrompt,
+      correctnessPassed: gateCorrectnessPassed,
+      correctnessBudget: gateCorrectnessBudget,
+      runnerImageDigest: gateDigest,
+    });
+    if (!evidenceResult.ok) {
+      setGateErrors([evidenceResult.error]);
+      return;
+    }
     const candidate = {
       runner_id: selectedGateRunner.id,
       version: selectedGateRunner.version,
       sha256: selectedGateRunner.sha256,
       url: selectedGateRunner.url,
       result: gateResult,
+      ...evidenceResult.evidence,
     };
     const errors = validateGateReportPayload(candidate);
     if (errors.length > 0) {
@@ -880,8 +989,16 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
         runner_id: candidate.runner_id,
         version: candidate.version,
         sha256: candidate.sha256,
-        url: candidate.url,
+        ...(candidate.url !== undefined ? { url: candidate.url } : {}),
         result: gateResult,
+        ...(candidate.outcome !== undefined ? { outcome: candidate.outcome } : {}),
+        ...(candidate.lane !== undefined ? { lane: candidate.lane } : {}),
+        ...(candidate.device !== undefined ? { device: candidate.device } : {}),
+        ...(candidate.workload !== undefined ? { workload: candidate.workload } : {}),
+        ...(candidate.correctness !== undefined ? { correctness: candidate.correctness } : {}),
+        ...(candidate.runner_image_digest !== undefined
+          ? { runner_image_digest: candidate.runner_image_digest }
+          : {}),
         metrics: provenance.metrics,
         engine: provenance.engine,
       });
@@ -911,7 +1028,8 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
           Runners with a populated nightly release (version and SHA-256) are listed, and
           version/SHA-256/URL are filled read-only from that nightly entry. Only export Pass for
           gate-verified runs: the promotion workflow refuses anything whose SHA-256, version, or URL
-          does not equal the current nightly entry.
+          does not equal the current nightly entry, and requires the S-38 outcome, lane, device,
+          workload, correctness, and runner image digest evidence for a Pass report.
         </p>
         <GateRunnersStatus
           pending={runnersQuery.isPending}
@@ -979,6 +1097,94 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
               value={selectedGateRunner?.sha256 ?? "—"}
               className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 font-mono text-xs break-all text-fg-3"
             />
+          </label>
+          <label className="block text-sm">
+            <span className="text-mute">Outcome (S-38)</span>
+            <select
+              aria-label="Gate outcome"
+              value={gateOutcome}
+              onChange={(event) => setGateOutcome(event.target.value as GateOutcome | "")}
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+            >
+              <option value="">Select outcome…</option>
+              {GATE_OUTCOMES.map((outcome) => (
+                <option key={outcome} value={outcome}>
+                  {outcome}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-sm">
+            <span className="text-mute">Lane</span>
+            <input
+              aria-label="Gate lane"
+              value={gateLane}
+              onInput={(event) => setGateLane(event.currentTarget.value)}
+              placeholder="rocm-gfx1151"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="text-mute">Device</span>
+            <input
+              aria-label="Gate device"
+              value={gateDevice}
+              onInput={(event) => setGateDevice(event.currentTarget.value)}
+              placeholder="card0"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="text-mute">Runner image digest</span>
+            <input
+              aria-label="Runner image digest"
+              value={gateDigest}
+              onInput={(event) => setGateDigest(event.currentTarget.value)}
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 font-mono text-xs break-all text-fg"
+            />
+          </label>
+          <label className="block text-sm md:col-span-2">
+            <span className="text-mute">Workload (JSON object)</span>
+            <textarea
+              aria-label="Gate workload JSON"
+              value={gateWorkloadText}
+              onInput={(event) => setGateWorkloadText(event.currentTarget.value)}
+              rows={2}
+              placeholder='{"kind":"chat","prompt_tokens":128,"gen_tokens":64}'
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 font-mono text-xs text-fg"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="text-mute">Correctness prompt</span>
+            <input
+              aria-label="Correctness prompt"
+              value={gateCorrectnessPrompt}
+              onInput={(event) => setGateCorrectnessPrompt(event.currentTarget.value)}
+              placeholder="2+2?"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="text-mute">Correctness budget tokens</span>
+            <input
+              aria-label="Correctness budget tokens"
+              type="number"
+              min={1}
+              value={gateCorrectnessBudget}
+              onInput={(event) => setGateCorrectnessBudget(event.currentTarget.value)}
+              placeholder="64"
+              className="mt-1 w-full rounded-md border border-line-strong bg-bg px-3 py-2 text-fg"
+            />
+          </label>
+          <label className="flex min-h-11 items-center gap-2 text-sm text-fg-3 md:col-span-2">
+            <input
+              type="checkbox"
+              aria-label="Correctness passed"
+              checked={gateCorrectnessPassed}
+              onChange={(event) => setGateCorrectnessPassed(event.target.checked)}
+              className="accent-blood"
+            />
+            <span>Correctness probe passed</span>
           </label>
         </div>
         <GateFormFeedback

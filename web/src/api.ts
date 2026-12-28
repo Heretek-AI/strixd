@@ -17,6 +17,7 @@
 // - Error envelope `{error:{message,type,code}}`: `api_error` in api.rs.
 
 import { notifyUnauthorized } from "./lib/authEvents";
+import type { GateCorrectness, GateOutcome } from "./lib/benchmark";
 import { type ApiError, apiErrorFromEnvelope, networkApiError } from "./lib/errors";
 import { isRecord, SseDeltaParser } from "./lib/sse";
 import { storedToken } from "./lib/token";
@@ -490,6 +491,12 @@ export interface GateReport {
   hardware?: Record<string, unknown>;
   evaluated_at: string;
   metrics?: Record<string, unknown>;
+  outcome?: GateOutcome;
+  lane?: string;
+  device?: string;
+  workload?: Record<string, unknown>;
+  correctness?: GateCorrectness;
+  runner_image_digest?: string;
 }
 
 interface CreateBenchmarkInput {
@@ -514,6 +521,12 @@ interface GateReportRequest {
   hardware?: Record<string, unknown>;
   metrics?: Record<string, unknown>;
   engine?: string;
+  outcome?: GateOutcome;
+  lane?: string;
+  device?: string;
+  workload?: Record<string, unknown>;
+  correctness?: GateCorrectness;
+  runner_image_digest?: string;
 }
 
 /// Same-origin guard for API paths: every gateway request goes to a
