@@ -183,7 +183,7 @@ export function App() {
           </div>
           <NavList label="Primary" currentView={route.view} className="mt-5 flex flex-col gap-1" />
           <div className="mt-auto border-t border-line pt-4">
-            <p className="font-mono text-[10px] tracking-[0.1em] text-mute uppercase whitespace-nowrap">
+            <p className="font-mono text-[10px] leading-snug tracking-[0.1em] text-mute uppercase">
               {hardware.footerLabel}
             </p>
           </div>

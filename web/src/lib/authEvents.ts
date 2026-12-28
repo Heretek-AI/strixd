@@ -32,6 +32,15 @@ export function notifyUnauthorized(): void {
   notify(unauthorizedListeners);
 }
 
+/// Emits the auth-gate event only while `credentialRevision` is
+/// still the active token revision. A delayed 401 from a request
+/// started under a superseded token must not reject the new session.
+export function notifyUnauthorizedIfCurrent(credentialRevision: number): void {
+  if (credentialRevision === tokenRevision) {
+    notifyUnauthorized();
+  }
+}
+
 export function subscribeTokenChange(listener: Listener): () => void {
   return subscribe(tokenChangeListeners, listener);
 }

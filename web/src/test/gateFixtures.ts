@@ -33,6 +33,7 @@ const gateRunnersResponse = smokeRunnersManifest({
 
 export function benchmarkGateFetch(
   onGateReport: (body: Record<string, unknown>) => Response,
+  runners: ReturnType<typeof smokeRunnersManifest> = gateRunnersResponse,
 ): typeof fetch {
   return (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
@@ -44,7 +45,7 @@ export function benchmarkGateFetch(
       return jsonResponse(gateRoutesResponse);
     }
     if (url.includes("/api/v1/runners")) {
-      return jsonResponse(gateRunnersResponse);
+      return jsonResponse(runners);
     }
     return jsonResponse([]);
   }) as unknown as typeof fetch;

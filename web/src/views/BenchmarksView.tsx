@@ -931,6 +931,7 @@ function GateReportPanel({ lastMetrics }: { lastMetrics: LastRunMetrics | null }
   const selectedGateSha = selectedGateRunner?.sha256 ?? "";
   useEffect(() => {
     setGateDigest(selectedGateSha);
+    setGateCorrectnessPassed(false);
   }, [selectedGateSha]);
 
   async function onExportGateReport(event: FormEvent<HTMLFormElement>) {

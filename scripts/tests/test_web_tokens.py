@@ -58,6 +58,7 @@ class WebTokenGateTests(unittest.TestCase):
             "--color-surface:",
             "--color-raised:",
             "--color-line:",
+            "--color-control-border:",
             "--color-fg:",
             "--color-mute:",
             "--color-info:",
@@ -128,6 +129,26 @@ class WebTokenContrastTests(unittest.TestCase):
                 if ratio < 4.5:
                     failures.append(f"{token} on {surface}: {ratio:.2f}:1")
         self.assertEqual([], failures, "\n".join(failures))
+
+    def test_control_border_meets_non_text_contrast_on_panels(self) -> None:
+        css = (SRC / "index.css").read_text(encoding="utf-8")
+        surfaces = ["--color-bg", "--color-surface", "--color-raised"]
+        border = _hsl_token(css, "--color-control-border")
+        failures: list[str] = []
+        for surface in surfaces:
+            ratio = _contrast_ratio(border, _hsl_token(css, surface))
+            if ratio < 3.0:
+                failures.append(f"--color-control-border on {surface}: {ratio:.2f}:1")
+        self.assertEqual([], failures, "\n".join(failures))
+
+    def test_checkbox_uses_control_border_and_forced_colors_fallback(self) -> None:
+        css = (SRC / "index.css").read_text(encoding="utf-8")
+        checkbox_rule = css[css.index('input[type="checkbox"] {') :]
+        checkbox_rule = checkbox_rule[: checkbox_rule.index("}")]
+        self.assertIn("var(--color-control-border)", checkbox_rule)
+        forced = css[css.index("@media (forced-colors: active)") :]
+        self.assertIn("appearance: auto;", forced)
+        self.assertIn("background: none;", forced)
 
 
 if __name__ == "__main__":

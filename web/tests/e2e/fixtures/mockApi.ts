@@ -358,17 +358,23 @@ function gateReportBaseError(
 
 function gateReportEvidenceError(body: Record<string, unknown>): string | null {
   for (const field of ["outcome", "lane", "device"] as const) {
-    if (body[field] !== undefined && typeof body[field] !== "string") {
+    const value = body[field];
+    if (value !== undefined && value !== null && typeof value !== "string") {
       return `${field} must be a string when present`;
     }
   }
   for (const field of ["workload", "correctness"] as const) {
-    if (body[field] !== undefined && !isRecord(body[field])) {
+    const value = body[field];
+    if (value !== undefined && value !== null && !isRecord(value)) {
       return `${field} must be an object when present`;
     }
   }
   const digest = body.runner_image_digest;
-  if (digest !== undefined && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) {
+  if (
+    digest !== undefined &&
+    digest !== null &&
+    (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))
+  ) {
     return "runner_image_digest must be 64 lowercase hex characters";
   }
   return null;

@@ -62,3 +62,28 @@ test("every visible interactive target is at least 44x44 across all views", asyn
     expect(undersized, `${label} undersized targets`).toEqual([]);
   }
 });
+
+test("checkboxes restore native appearance and keep 44px targets in forced-colors", async ({
+  page,
+}) => {
+  await page.emulateMedia({ forcedColors: "active" });
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+  await openNavView(page, "Logs");
+  const checkbox = page.getByRole("checkbox", { name: "Wrap", exact: true });
+  await expect(checkbox).toBeVisible();
+  const state = await checkbox.evaluate((element) => {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return { appearance: style.appearance, width: rect.width, height: rect.height };
+  });
+  expect(state.appearance).not.toBe("none");
+  expect(state.width).toBeGreaterThanOrEqual(44);
+  expect(state.height).toBeGreaterThanOrEqual(44);
+  await checkbox.uncheck();
+  const unchecked = await checkbox.screenshot();
+  await checkbox.check();
+  expect(await checkbox.isChecked()).toBe(true);
+  const checked = await checkbox.screenshot();
+  expect(unchecked.equals(checked)).toBe(false);
+});

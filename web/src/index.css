@@ -44,6 +44,9 @@
   /* Hairline iron rules */
   --color-line: hsl(18 10% 17%);
   --color-line-strong: hsl(18 10% 25%);
+  /* Custom controls must keep >=3:1 non-text contrast on void,
+     surface, and raised panels (WCAG 2.2 1.4.11). */
+  --color-control-border: hsl(30 8% 44%);
 
   /* Parchment-bone ink */
   --color-fg: hsl(36 24% 86%);
@@ -148,11 +151,23 @@ input[type="checkbox"] {
   cursor: pointer;
   background:
     linear-gradient(var(--color-bg), var(--color-bg)) center / 14px 14px no-repeat,
-    linear-gradient(var(--color-line-strong), var(--color-line-strong)) center / 16px 16px no-repeat;
+    linear-gradient(var(--color-control-border), var(--color-control-border)) center / 16px 16px
+    no-repeat;
 }
 
 input[type="checkbox"]:checked {
   background: linear-gradient(var(--color-blood), var(--color-blood)) center / 16px 16px no-repeat;
+}
+
+/* Forced-colors mode strips background gradients, which are the only
+   unchecked/checked indicators above. Restore native appearance so
+   the OS draws the checkbox state while keeping the 44px target. */
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    appearance: auto;
+    -webkit-appearance: auto;
+    background: none;
+  }
 }
 
 ::selection {

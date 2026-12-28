@@ -283,4 +283,51 @@ describe("installMockApi honesty fixtures (#258)", () => {
     expect(invalid.state.fulfilled?.status).toBe(400);
     expect(invalid.state.fulfilled?.body).toContain("sha256");
   });
+
+  test("gate-report treats null optional evidence as omitted", async () => {
+    const { page } = await installFake();
+    const sha = "a".repeat(64);
+    const payload = {
+      runner_id: "runner-smoke",
+      version: "1.0.0-smoke",
+      sha256: sha,
+      result: "fail",
+      outcome: null,
+      lane: null,
+      device: null,
+      workload: null,
+      correctness: null,
+      runner_image_digest: null,
+    };
+    const { route, state } = fakeRoute(`${BASE}/api/v1/benchmarks/gate-report`, "POST", payload);
+    await page.handlerFor("**/api/v1/**")(route);
+    expect(state.fulfilled?.status).toBe(200);
+    const body = JSON.parse(state.fulfilled?.body ?? "{}") as Record<string, unknown>;
+    expect(body.schema).toBe("strixd.verified-gate.v1");
+    expect(body.result).toBe("fail");
+    for (const key of [
+      "outcome",
+      "lane",
+      "device",
+      "workload",
+      "correctness",
+      "runner_image_digest",
+    ]) {
+      expect(key in body, `${key} omitted`).toBe(false);
+    }
+
+    for (const [field, value, expected] of [
+      ["outcome", 7, "outcome must be a string when present"],
+      ["workload", "nope", "workload must be an object when present"],
+      ["runner_image_digest", 7, "runner_image_digest must be 64 lowercase hex characters"],
+    ] as const) {
+      const invalid = fakeRoute(`${BASE}/api/v1/benchmarks/gate-report`, "POST", {
+        ...payload,
+        [field]: value,
+      });
+      await page.handlerFor("**/api/v1/**")(invalid.route);
+      expect(invalid.state.fulfilled?.status).toBe(400);
+      expect(invalid.state.fulfilled?.body).toContain(expected);
+    }
+  });
 });

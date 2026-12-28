@@ -63,7 +63,7 @@
         },
         "requests_served": 0,
         "requests_failed": 0,
-        "last_ttft_ms": null,
+        "last_ttft_ms": 42.5,
         "device_lost": false,
         "wedged": false
       }
@@ -318,7 +318,7 @@
     "schema": "",
     "id": "",
     "name": "",
-    "engine": null,
+    "engine": "llama-cpp",
     "context_length": 0,
     "launch": {
       "extra_args": [""],
@@ -337,7 +337,7 @@
       "schema": "",
       "id": "",
       "name": "",
-      "engine": null,
+      "engine": "llama-cpp",
       "context_length": 0,
       "launch": {
         "extra_args": [""],
@@ -354,7 +354,7 @@
       "schema": "",
       "id": "",
       "name": "",
-      "engine": null,
+      "engine": "llama-cpp",
       "context_length": 0,
       "launch": {
         "extra_args": [""],

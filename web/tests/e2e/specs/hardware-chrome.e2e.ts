@@ -23,10 +23,23 @@ async function openHardwareShell(page: Page) {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
   await expect(page.getByText("Doctor checks pass")).toBeVisible();
-  return page.evaluate(() => ({
-    aside: document.querySelector("aside")?.textContent ?? "",
-    header: document.querySelector("header")?.textContent ?? "",
-  }));
+  return page.evaluate(() => {
+    const aside = document.querySelector("aside");
+    const footer = aside?.querySelector(":scope > div:last-child > p");
+    const asideRect = aside?.getBoundingClientRect();
+    const footerRect = footer?.getBoundingClientRect();
+    return {
+      aside: aside?.textContent ?? "",
+      header: document.querySelector("header")?.textContent ?? "",
+      footerFits:
+        footer !== null &&
+        footer !== undefined &&
+        asideRect !== undefined &&
+        footerRect !== undefined &&
+        footer.scrollWidth <= footer.clientWidth &&
+        footerRect.right <= asideRect.right + 0.5,
+    };
+  });
 }
 
 // #257: the shell chrome must reflect Doctor hardware facts, not a
@@ -41,6 +54,7 @@ mockTest({
   const text = await openHardwareShell(page);
   expect(text.aside).toContain("card0 · gfx1151 · RDNA 3.5 · XDNA 2");
   expect(text.header).toContain("AMD card0 gfx1151 · Inference Control Plane");
+  expect(text.footerFits).toBe(true);
 });
 
 mockTest({
@@ -53,6 +67,7 @@ mockTest({
   const text = await openHardwareShell(page);
   expect(text.aside).toContain("card1 · gfx1150 · RDNA 3.5 · NPU absent");
   expect(text.header).toContain("AMD card1 gfx1150 · Inference Control Plane");
+  expect(text.footerFits).toBe(true);
   expect(text.aside).not.toContain("gfx1151");
   expect(text.aside).not.toContain("XDNA");
   expect(text.header).not.toContain("gfx1151");

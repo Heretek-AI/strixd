@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { getDoctor, streamTelemetry } from "../api";
+import { getDoctor, runEmbedding, streamChatCompletion, streamTelemetry } from "../api";
 import { jsonResponse } from "../test/fixtures";
 import { isolateTestStorageAndFetch } from "../test/helpers";
 import {
@@ -17,6 +17,21 @@ function unauthorizedFetch(): typeof fetch {
       { error: { message: "token required", type: "auth", code: "unauthorized" } },
       401,
     )) as unknown as typeof fetch;
+}
+
+function deferredFetch(): { fetchImpl: typeof fetch; resolveAll: (make: () => Response) => void } {
+  const resolvers: Array<(response: Response) => void> = [];
+  return {
+    fetchImpl: (() =>
+      new Promise<Response>((resolve) => {
+        resolvers.push(resolve);
+      })) as unknown as typeof fetch,
+    resolveAll: (make) => {
+      for (const resolve of resolvers.splice(0)) {
+        resolve(make());
+      }
+    },
+  };
 }
 
 describe("authEvents signals", () => {
@@ -58,6 +73,59 @@ describe("authEvents signals", () => {
       await expect(streamTelemetry(new AbortController().signal, () => {})).rejects.toThrow(
         "Telemetry request failed (401)",
       );
+      expect(unauthorized).toBe(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("a delayed 401 from a superseded credential does not notify the gate", async () => {
+    let unauthorized = 0;
+    const unsubscribe = subscribeUnauthorized(() => {
+      unauthorized += 1;
+    });
+    const deferred = deferredFetch();
+    globalThis.fetch = deferred.fetchImpl;
+    saveToken("old-token");
+    const doctor = getDoctor();
+    const chat = streamChatCompletion(
+      { model: "m", messages: [{ role: "user", content: "hi" }] },
+      { onDelta: () => {} },
+    );
+    const telemetry = streamTelemetry(new AbortController().signal, () => {});
+    const embedding = runEmbedding({ model: "m", input: "hi" });
+    saveToken("new-token");
+    deferred.resolveAll(() =>
+      jsonResponse(
+        { error: { message: "token required", type: "auth", code: "unauthorized" } },
+        401,
+      ),
+    );
+    try {
+      await expect(doctor).rejects.toThrow("token required");
+      await expect(chat).rejects.toThrow("token required");
+      await expect(telemetry).rejects.toThrow("Telemetry request failed (401)");
+      await expect(embedding).rejects.toThrow("token required");
+      expect(unauthorized).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("a 401 on an active-credential chat request notifies the gate", async () => {
+    let unauthorized = 0;
+    const unsubscribe = subscribeUnauthorized(() => {
+      unauthorized += 1;
+    });
+    saveToken("active-token");
+    globalThis.fetch = unauthorizedFetch();
+    try {
+      await expect(
+        streamChatCompletion(
+          { model: "m", messages: [{ role: "user", content: "hi" }] },
+          { onDelta: () => {} },
+        ),
+      ).rejects.toThrow("token required");
       expect(unauthorized).toBe(1);
     } finally {
       unsubscribe();

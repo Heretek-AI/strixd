@@ -143,6 +143,49 @@ describe("shapes.json", () => {
     expect(typeof gate.runner_image_digest).toBe("string");
   });
 
+  test("Tune, Slot, and Connect fixtures match live wire representations", () => {
+    const tune = realBodies.TuneDocument as Record<string, unknown>;
+    expect(tune.engine).toBe("llama-cpp");
+    const snapshot = realBodies.TuneSnapshot as {
+      active: Record<string, unknown>;
+      default: Record<string, unknown>;
+    };
+    expect(snapshot.active.engine).toBe("llama-cpp");
+    expect(snapshot.default.engine).toBe("llama-cpp");
+
+    const slot = (realBodies.SlotsListResponse as { slots: Array<Record<string, unknown>> })
+      .slots[0];
+    expect(typeof slot.last_ttft_ms).toBe("number");
+    expect(
+      (shapes.SlotsListResponse as { slots: Array<Record<string, unknown>> }).slots[0].last_ttft_ms,
+    ).toBe(42.5);
+    const omitted = { ...slot };
+    delete omitted.last_ttft_ms;
+    expect(JSON.stringify(omitted)).not.toContain("last_ttft_ms");
+
+    const expectedPaths: Record<string, string> = {
+      models: "/v1/models",
+      chat_completions: "/v1/chat/completions",
+      responses: "/v1/responses",
+      messages: "/v1/messages",
+      embeddings: "/v1/embeddings",
+      rerank: "/v1/rerank",
+      audio_speech: "/v1/audio/speech",
+      audio_transcriptions: "/v1/audio/transcriptions",
+      audio_translations: "/v1/audio/translations",
+      images_generations: "/v1/images/generations",
+      images_edits: "/v1/images/edits",
+      systemone: "/v1/systemone",
+      classify: "/v1/classify",
+    };
+    const connect = realBodies.ConnectResponse as {
+      endpoints: Record<string, string>;
+      routes: Array<{ endpoints: Record<string, string> }>;
+    };
+    expect(connect.endpoints).toEqual(expectedPaths);
+    expect(connect.routes[0]?.endpoints).toEqual(expectedPaths);
+  });
+
   test("planted wrapped-vs-bare drift fails the diff", () => {
     const drifted = structuredClone(shapes) as typeof shapes;
     // SlotsListResponse unwrapped to its bare slots array.
