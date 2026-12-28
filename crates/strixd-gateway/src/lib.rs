@@ -82,8 +82,8 @@ use strixd_core::{
     SlotBreakerState, SlotTombstone, StrixdConfig, TierStore, Tune, TuneOverrides, TuneResolver,
 };
 use strixd_runtime::{
-    BeginLoad, DEFAULT_SLOT_PRIORITY, FitAssessment, LaunchComponents, LiveFootprint,
-    PendingUnloadEvent, PendingUnloadSchedule, RuntimeError, SlotScheduler,
+    BeginLoad, DEFAULT_SLOT_PRIORITY, Downloader, FitAssessment, LaunchComponents, LiveFootprint,
+    PendingUnloadEvent, PendingUnloadSchedule, RunnerRegistryClient, RuntimeError, SlotScheduler,
 };
 use strixd_store::{AssignmentRecord, SlotRecord, Store, TuneRecord};
 use thiserror::Error;
@@ -4891,10 +4891,17 @@ pub struct GatewayState {
     /// `config.tier_store`. Kept separate from `config` so the
     /// S-28 changeset base stays the config as loaded from disk.
     effective_tier_store: TierStore,
+    /// Optional injected downloader for the management download
+    /// route (test seam only; `None` builds the production
+    /// public-HTTPS downloader with DNS/redirect guards on demand).
+    downloader: Option<Downloader>,
     config_path: Option<PathBuf>,
     sysfs_roots: SysfsRoots,
     telemetry_interval: Duration,
     runners_url: Option<String>,
+    /// Optional injected `runners.json` client (test seam only;
+    /// `None` builds the production public-HTTPS registry client).
+    runner_registry_client: Option<RunnerRegistryClient>,
     origin_policy: OriginPolicy,
     /// Per-Slot admission registry (S-30/MB-05), shared across
     /// clones so permits/accounting are process-global per Slot.
@@ -5035,10 +5042,12 @@ impl GatewayState {
             config: Arc::new(std::sync::RwLock::new(StrixdConfig::default())),
             mcp_runtime: Arc::new(mcp::McpRuntime::default()),
             effective_tier_store: StrixdConfig::default().tier_store,
+            downloader: None,
             config_path: None,
             sysfs_roots: SysfsRoots::default(),
             telemetry_interval: crate::api::DEFAULT_TELEMETRY_INTERVAL,
             runners_url: None,
+            runner_registry_client: None,
             origin_policy: OriginPolicy::default(),
             admission: Arc::new(SlotAdmission::new()),
             admission_timeout: ADMISSION_WAIT_TIMEOUT,
@@ -5099,10 +5108,12 @@ impl GatewayState {
             config: Arc::clone(&self.config),
             mcp_runtime: Arc::clone(&self.mcp_runtime),
             effective_tier_store: self.effective_tier_store.clone(),
+            downloader: self.downloader.clone(),
             config_path: self.config_path.clone(),
             sysfs_roots: self.sysfs_roots.clone(),
             telemetry_interval: self.telemetry_interval,
             runners_url: self.runners_url.clone(),
+            runner_registry_client: self.runner_registry_client.clone(),
             origin_policy: self.origin_policy.clone(),
             admission: Arc::clone(&self.admission),
             admission_timeout: self.admission_timeout,
@@ -5434,6 +5445,16 @@ impl GatewayState {
         self
     }
 
+    /// Injects a specific downloader for `POST /api/v1/downloads`
+    /// (test seam: tests inject an explicit loopback-mock downloader
+    /// instead of weakening the production default; production
+    /// leaves this unset so the public-HTTPS SSRF policy applies).
+    #[must_use]
+    pub fn with_downloader(mut self, downloader: Downloader) -> Self {
+        self.downloader = Some(downloader);
+        self
+    }
+
     /// Sets the on-disk config file path for the S-28
     /// `PUT /api/v1/config` write seam (`None` keeps PUT
     /// answering `503 config_not_configured`; preview still
@@ -5474,6 +5495,15 @@ impl GatewayState {
     #[must_use]
     pub fn with_runners_url(mut self, url: Option<String>) -> Self {
         self.runners_url = url.filter(|url| !url.trim().is_empty());
+        self
+    }
+
+    /// Injects a specific registry client for `GET /api/v1/runners`
+    /// (test seam: tests inject an explicit loopback-mock client
+    /// instead of weakening the production public-HTTPS policy).
+    #[must_use]
+    pub fn with_runner_registry_client(mut self, client: RunnerRegistryClient) -> Self {
+        self.runner_registry_client = Some(client);
         self
     }
 

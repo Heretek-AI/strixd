@@ -19,6 +19,7 @@ use strixd_core::{
     SlotBreakerState, SlotState, SlotTombstone, StrixdConfig, TierStore,
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
+use strixd_runtime::{Downloader, RunnerRegistryClient};
 use strixd_store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -964,7 +965,10 @@ async fn runners_unconfigured_503_and_engine_channel_filters() {
         Arc::new(UnavailableBackend),
         Vec::new(),
     )
-    .with_runners_url(Some(url));
+    .with_runners_url(Some(url))
+    .with_runner_registry_client(RunnerRegistryClient::with_client_unchecked(
+        reqwest::Client::new(),
+    ));
     let (base, handle) = spawn_gateway(state).await;
     let runner_ids = |body: &Value| -> Vec<String> {
         body["runners"]
@@ -1034,7 +1038,10 @@ async fn runners_default_channel_verified_from_config() {
         Vec::new(),
     )
     .with_config(config)
-    .with_runners_url(Some(url));
+    .with_runners_url(Some(url))
+    .with_runner_registry_client(RunnerRegistryClient::with_client_unchecked(
+        reqwest::Client::new(),
+    ));
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
     let runner_ids = |body: &Value| -> Vec<String> {
@@ -1288,7 +1295,10 @@ async fn downloads_503_without_store_and_kickoff_completes_with_store() {
     };
     let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend))
         .await
-        .with_config(config);
+        .with_config(config)
+        .with_downloader(Downloader::with_allow_loopback_for_tests(
+            reqwest::Client::new(),
+        ));
     let (base, handle) = spawn_gateway(state).await;
     let source = format!("http://127.0.0.1:{}/model.gguf", mock.addr.port());
     let response = client
@@ -1365,6 +1375,71 @@ async fn downloads_503_without_store_and_kickoff_completes_with_store() {
 }
 
 #[tokio::test]
+async fn download_create_rejects_non_public_sources_without_requesting_them() {
+    let payload = b"must-not-be-fetched".to_vec();
+    let mock_payload = payload.clone();
+    let mock = spawn_mock(FnResponder::new(
+        move |_request: &Captured, _parsed: &Value| {
+            (200_u16, "application/octet-stream", mock_payload.clone())
+        },
+    ))
+    .await;
+    let root = TempRoot::new("downloads-ssrf");
+    let model_dir = root.path.join("models");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        },
+        ..StrixdConfig::default()
+    };
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend))
+        .await
+        .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let loopback_source = format!("http://127.0.0.1:{}/model.gguf", mock.addr.port());
+    let https_loopback = format!("https://127.0.0.1:{}/model.gguf", mock.addr.port());
+    for source in [
+        loopback_source.as_str(),
+        https_loopback.as_str(),
+        "https://10.0.0.1/model.gguf",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/model.gguf",
+        "https://localhost/model.gguf",
+    ] {
+        let response = client
+            .post(format!("{base}/api/v1/downloads"))
+            .json(&json!({ "source": source }))
+            .send()
+            .await
+            .expect("post download");
+        let status = response.status().as_u16();
+        let body: Value = response.json().await.expect("json body");
+        assert_eq!(status, 400, "source {source} body: {body}");
+        assert_eq!(body["error"]["details"]["fields"][0]["loc"][0], "source");
+    }
+    let (list_status, list) = get_json(&client, &format!("{base}/api/v1/downloads")).await;
+    assert_eq!(list_status, 200);
+    assert_eq!(list, json!([]), "rejected sources must not insert rows");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        mock.captured().is_empty(),
+        "rejected source must never be requested: {:?}",
+        mock.captured()
+    );
+    if model_dir.exists() {
+        assert_eq!(
+            std::fs::read_dir(&model_dir).expect("model dir").count(),
+            0,
+            "rejected download must not create .part or destination"
+        );
+    }
+    handle.abort();
+    mock.stop();
+}
+
+#[tokio::test]
 async fn download_create_rejects_insufficient_space_with_507_before_inserting_row() {
     const HUGE: u64 = 1 << 50;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
@@ -1423,7 +1498,10 @@ async fn download_create_rejects_insufficient_space_with_507_before_inserting_ro
     };
     let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend))
         .await
-        .with_config(config);
+        .with_config(config)
+        .with_downloader(Downloader::with_allow_loopback_for_tests(
+            reqwest::Client::new(),
+        ));
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();
     let source = format!("http://127.0.0.1:{}/big.gguf", addr.port());

@@ -1,21 +1,25 @@
 //! `Runner` registry client: fetches `runners.json`, selects a
 //! `RunnerRelease` by `Engine`/`Channel`, and verifies artifact
-//! `SHA-256` digests. URL validation and the redirect policy are
-//! shared with the `Tier Store` downloader (`https://` anywhere,
-//! loopback `http://` only, never a downgrade redirect).
+//! `SHA-256` digests. URL validation, DNS policy, and the redirect
+//! policy are shared with the `Tier Store` downloader (public
+//! `https://` only, never a downgrade redirect).
 
 use std::path::Path;
 
 use strixd_core::budget::{UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_READ_IDLE};
 use strixd_core::{Channel, Engine, RunnerEntry, RunnerManifest, RunnerRelease};
 
-use crate::downloader::{redirect_policy, sha256_hex, validate_download_url};
+use crate::downloader::{
+    public_only_resolver, redirect_policy, sha256_hex, validate_download_url,
+    validate_download_url_for_tests,
+};
 use crate::error::RuntimeError;
 
 /// Client for the `strixd.runners.v1` registry manifest.
 #[derive(Debug, Clone)]
 pub struct RunnerRegistryClient {
     client: reqwest::Client,
+    allow_loopback_for_tests: bool,
 }
 
 impl Default for RunnerRegistryClient {
@@ -35,8 +39,14 @@ impl RunnerRegistryClient {
     ///
     /// Returns [`RuntimeError::Http`] when the builder cannot build.
     pub fn new(builder: reqwest::ClientBuilder) -> Result<Self, RuntimeError> {
-        let client = builder.redirect(redirect_policy()).build()?;
-        Ok(Self { client })
+        let client = builder
+            .dns_resolver(public_only_resolver())
+            .redirect(redirect_policy())
+            .build()?;
+        Ok(Self {
+            client,
+            allow_loopback_for_tests: false,
+        })
     }
 
     /// Creates a client from an already-built client WITHOUT any
@@ -44,13 +54,16 @@ impl RunnerRegistryClient {
     /// must use [`Self::new`] or [`Self::with_default_client`]).
     #[must_use]
     pub const fn with_client_unchecked(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            allow_loopback_for_tests: true,
+        }
     }
 
     /// Creates a client mirroring the downloader policy: the
     /// shared upstream connect/read-idle budgets
-    /// (`strixd_core::budget`, S-06) and the shared no-downgrade
-    /// redirect policy.
+    /// (`strixd_core::budget`, S-06), the public-only DNS resolver,
+    /// and the shared no-downgrade redirect policy.
     ///
     /// # Errors
     ///
@@ -59,9 +72,13 @@ impl RunnerRegistryClient {
         let client = reqwest::Client::builder()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .read_timeout(UPSTREAM_READ_IDLE)
+            .dns_resolver(public_only_resolver())
             .redirect(redirect_policy())
             .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            allow_loopback_for_tests: false,
+        })
     }
 
     /// Fetches and parses the manifest at `url`.
@@ -73,7 +90,11 @@ impl RunnerRegistryClient {
     /// or status failures, and [`RuntimeError::InvalidManifest`]
     /// when the body does not parse as `strixd.runners.v1`.
     pub async fn fetch_manifest(&self, url: &str) -> Result<RunnerManifest, RuntimeError> {
-        let parsed = validate_download_url(url)?;
+        let parsed = if self.allow_loopback_for_tests {
+            validate_download_url_for_tests(url)?
+        } else {
+            validate_download_url(url)?
+        };
         let response = self.client.get(parsed).send().await?.error_for_status()?;
         let text = response.text().await?;
         RunnerManifest::from_json(&text)
@@ -641,6 +662,21 @@ mod tests {
             .expect_err("invalid manifest body must fail");
         assert!(
             matches!(error, RuntimeError::InvalidManifest(_)),
+            "got {error:?}"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_rejects_loopback_under_production_policy() {
+        let client = RunnerRegistryClient::new(reqwest::Client::builder()).expect("client");
+        let (url, handle) = serve_once(manifest_json()).await;
+        let error = client
+            .fetch_manifest(&url)
+            .await
+            .expect_err("loopback manifest URL must be rejected in production");
+        assert!(
+            matches!(error, RuntimeError::InvalidUrl(_)),
             "got {error:?}"
         );
         handle.abort();

@@ -6951,3 +6951,56 @@ Verification commands (LXC 156):
   `pattern: "^\\S+$"`) to `schemas/tune.schema.json` inside the
   `additionalProperties: false` launch object, and add it to
   `TUNE_LAUNCH_KEYS` + validation in `scripts/validate-recipes.py`.
+
+## T03-27/T03-28 (#248, #249) — downloader resume identity and SSRF hardening
+
+- **Resume fail-closed (#248).** A `.part` prefix is reused only when
+  the sidecar URL matches AND the sidecar carries a strong validator
+  (`ETag` — weak `W/` tags skipped — or `Last-Modified`, sent as
+  `If-Range`) or the caller supplied `expected_sha256` (which gates
+  finalization). URL-only identity without either is truncated and the
+  download restarts from byte zero instead of appending a stale prefix.
+  `resumable_prefix_len` mirrors the same rule so gateway disk preflight
+  subtracts only genuinely resumable bytes. A `206` whose response
+  validator disagrees with the stored identity discards the prefix and
+  restarts once; a `206` omitting validators keeps the stored ones. A
+  SHA-256 mismatch on a resumed prefix deletes the rejected `.part` and
+  retries once from byte zero (remaining mismatches fail cleanly as
+  `Sha256Mismatch`, `.part` removed). P1 disk preflight and per-chunk
+  progress/store accounting are unchanged.
+- **SSRF hardening (#249).** Production downloads are public-`https`
+  only: `validate_download_url` rejects loopback, private, shared/CGNAT,
+  link-local/metadata, documentation/benchmarking, multicast, reserved,
+  and unspecified IPv4/IPv6 hosts (including IPv4-mapped and
+  link-local IPv6) plus `localhost` names. Production clients install
+  a `PublicOnlyResolver` that fails closed when DNS returns any
+  non-public address, and `redirect_policy()` validates every hop with
+  the same host/scheme rules and blocks `https`→`http` downgrades.
+  `RunnerRegistryClient::new`/`with_default_client` share the resolver
+  and redirect policy; `fetch_manifest` uses the production validator
+  (loopback only via the documented test-only `with_client_unchecked`
+  seam). Loopback mock tests use explicit
+  `Downloader::with_allow_loopback_for_tests` /
+  `with_space_probe_for_tests` constructors; the gateway download route
+  validates `source` with the resolved downloader before inserting a
+  row and returns `400 source` without contacting the target, and
+  `GatewayState::with_downloader` is the injection seam used by API
+  tests instead of weakening the production default. The
+  `GET /api/v1/runners` route uses the shared strict registry client
+  in production with `GatewayState::with_runner_registry_client` as its
+  explicit loopback-mock test seam.
+- **Tests.** `url_only_sidecar_without_sha_restarts_instead_of_concatenating`,
+  `validator_resume_sends_if_range_and_reuses_prefix`,
+  `validator_mismatch_on_changed_content_restarts_from_zero`,
+  `resumed_prefix_sha_mismatch_restarts_from_zero_and_succeeds`,
+  `resumed_prefix_wrong_sha_fails_cleanly_after_one_restart`,
+  `production_url_validation_rejects_non_public_hosts`,
+  `production_default_client_rejects_loopback_download`,
+  `redirect_policy_blocks_private_and_downgrade_targets`,
+  `redirect_to_loopback_target_is_not_followed_by_strict_policy`,
+  `redirect_to_private_or_metadata_targets_is_stopped`,
+  `public_only_resolver_rejects_non_public_dns_answers`,
+  `resumable_prefix_len_requires_matching_meta_identity`, registry
+  `fetch_manifest_rejects_loopback_under_production_policy`, and gateway
+  `download_create_rejects_non_public_sources_without_requesting_them` /
+  injected-downloader loopback completion.
