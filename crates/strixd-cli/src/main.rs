@@ -2463,23 +2463,49 @@ fn machine_fingerprint() -> Value {
     )
 }
 
-/// Writes `strixd.install-report.v1` (S-46): versions + the full
-/// doctor diagnosis (which already names failed checks such as
-/// missing `/dev/kfd`) to the well-known path beside the DB.
-/// The payload is doctor output only — no env values, tokens,
-/// or key material — and the parent dir is created as needed.
-/// Write failures surface as errors (postinstall is fail-soft
-/// and ignores them; interactive doctor callers see them).
-fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
-    let Some(db_path) = data_db_path() else {
-        anyhow::bail!(
-            "cannot resolve data directory for install report              (STATE_DIRECTORY, XDG_DATA_HOME and HOME are unset)"
-        );
-    };
-    let path = install_report_path(&db_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = 0o400_000;
+
+/// Temp file guard for the atomic install-report write.
+struct InstallReportTemp {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for InstallReportTemp {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+fn reject_symlink_install_report_path(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to write install report through symlink: {}",
+                path.display()
+            );
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            anyhow::bail!(
+                "refusing to replace non-regular install report path: {}",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            anyhow::bail!(
+                "cannot inspect install report path {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn render_install_report(report: &strixd_sysfs::DoctorReport) -> Result<String> {
     let payload = serde_json::json!({
         "schema": "strixd.install-report.v1",
         "generated_at": strixd_core::now_rfc3339_utc(),
@@ -2495,7 +2521,135 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
     if text.contains("Bearer ") || text.contains("STRIXD_API_KEYS") {
         anyhow::bail!("install report refused: payload contains secret-shaped content");
     }
-    std::fs::write(&path, text)?;
+    Ok(text)
+}
+
+fn create_install_report_temp(parent: &Path, file_name: &str) -> Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.tmp.{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(O_NOFOLLOW);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "cannot set install report temp mode {}: {error}",
+                                candidate.display()
+                            )
+                        })?;
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "cannot create install report temp file {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "could not allocate a unique install report temp file in {}",
+        parent.display()
+    ))
+}
+
+fn publish_install_report_text(path: &Path, parent: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    let file_name = path.file_name().map_or_else(
+        || "install-report.json".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let (temp_path, mut file) = create_install_report_temp(parent, &file_name)?;
+    let mut guard = InstallReportTemp {
+        path: temp_path.clone(),
+        armed: true,
+    };
+    file.write_all(text.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot write install report temp file {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    file.flush().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot flush install report temp file {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    file.sync_all().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot sync install report temp file {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    drop(file);
+    std::fs::rename(&temp_path, path).map_err(|error| {
+        anyhow::anyhow!("cannot publish install report {}: {error}", path.display())
+    })?;
+    guard.armed = false;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Writes the report text atomically beside `path` without following
+/// a symlink at the final component (issue #266): an existing symlink
+/// is refused fail-closed, a legitimate regular report is atomically
+/// replaced via same-dir temp + rename, and a symlink raced in before
+/// the rename is replaced itself rather than followed.
+fn write_install_report_file(path: &Path, report: &strixd_sysfs::DoctorReport) -> Result<()> {
+    reject_symlink_install_report_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    strixd_core::fs_perms::create_dir_all_with_mode(parent, strixd_core::fs_perms::STATE_DIR_MODE)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "failed to create install report directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    let text = render_install_report(report)?;
+    publish_install_report_text(path, parent, &text)
+}
+
+/// Writes `strixd.install-report.v1` (S-46): versions + the full
+/// doctor diagnosis (which already names failed checks such as
+/// missing `/dev/kfd`) to the well-known path beside the DB.
+/// The payload is doctor output only — no env values, tokens,
+/// or key material — and the parent dir is created as needed.
+/// Write failures surface as errors (postinstall is fail-soft
+/// and ignores them; interactive doctor callers see them).
+fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
+    let Some(db_path) = data_db_path() else {
+        anyhow::bail!(
+            "cannot resolve data directory for install report              (STATE_DIRECTORY, XDG_DATA_HOME and HOME are unset)"
+        );
+    };
+    let path = install_report_path(&db_path);
+    write_install_report_file(&path, report)?;
     // stderr, not stdout: `doctor --json --write-report` must
     // keep stdout a single parseable JSON document.
     eprintln!("wrote install report {}", path.display());
@@ -3110,6 +3264,107 @@ mod tests {
             !text.contains("STRIXD_API_KEYS"),
             "no env key material: {text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_install_report_refuses_symlinks_without_touching_victim() {
+        use std::os::unix::fs::symlink;
+        let dir = unique_temp_dir("report-symlink");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let victim = dir.join("victim");
+        let original = "ORIGINAL VICTIM CONTENT\n";
+        std::fs::write(&victim, original).expect("write victim");
+        let link = state.join("install-report.json");
+        symlink(&victim, &link).expect("plant report symlink");
+        let report = DoctorReport {
+            checks: Vec::new(),
+            ok: true,
+            amd_card: None,
+        };
+        let error = write_install_report_file(&link, &report)
+            .expect_err("symlink report path must fail closed");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            original,
+            "victim must be unchanged"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("stat symlink")
+                .file_type()
+                .is_symlink(),
+            "symlink must remain in place when refused"
+        );
+
+        // Dangling symlink is refused too and its nonexistent target
+        // must not be created.
+        let missing = dir.join("missing-victim");
+        let dangling = state.join("dangling-report.json");
+        symlink(&missing, &dangling).expect("plant dangling symlink");
+        let error = write_install_report_file(&dangling, &report)
+            .expect_err("dangling symlink must fail closed");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert!(!missing.exists(), "dangling target must not be created");
+
+        let dir_target = state.join("report-as-dir");
+        std::fs::create_dir(&dir_target).expect("target dir");
+        let error = write_install_report_file(&dir_target, &report)
+            .expect_err("non-regular target must be refused");
+        assert!(error.to_string().contains("non-regular"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_install_report_replaces_legitimate_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("report-replace");
+        let state = dir.join("nested").join("state");
+        let path = state.join("install-report.json");
+        let report = DoctorReport {
+            checks: Vec::new(),
+            ok: true,
+            amd_card: None,
+        };
+        write_install_report_file(&path, &report).expect("first write");
+        let first: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read report"))
+                .expect("report JSON");
+        assert_eq!(first["schema"], json!("strixd.install-report.v1"));
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("stat report")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&state)
+                .expect("stat report dir")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+
+        std::fs::write(&path, "{\"old\":true}\n").expect("seed old report");
+        write_install_report_file(&path, &report).expect("replace existing report");
+        let replaced: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read replaced"))
+                .expect("replaced JSON");
+        assert_eq!(replaced["schema"], json!("strixd.install-report.v1"));
+        let leftovers: Vec<String> = std::fs::read_dir(&state)
+            .expect("read state dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
