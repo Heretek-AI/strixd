@@ -3,17 +3,28 @@
 //! Downloads stream into a `.part` sibling of the destination and are
 //! atomically renamed onto it once complete, so a partially written
 //! destination file is never visible. An existing `.part` file resumes
-//! via an HTTP `Range` request; progress is reported on a channel and,
-//! when a [`Store`] draft is supplied, persisted to the `downloads`
-//! table (state `downloading`, then `complete` or `failed` — a row is
-//! never left claiming progress that did not happen). Before streaming,
-//! the destination filesystem's free space is checked against the
-//! remaining bytes (total minus any resumable prefix); unknown-length
-//! streams are checked per chunk. Local write failures prune the
-//! unusable `.part` fail-closed and persist the bytes actually left on
-//! disk.
+//! via an HTTP `Range` request only when its identity sidecar matches
+//! the URL and carries either a strong validator (`ETag`/`Last-Modified`
+//! sent as `If-Range`) or the caller supplied a `SHA-256` that gates
+//! finalization; URL-only identity without either is never trusted and
+//! restarts from byte zero. Progress is reported on a channel and, when
+//! a [`Store`] draft is supplied, persisted to the `downloads` table
+//! (state `downloading`, then `complete` or `failed` — a row is never
+//! left claiming progress that did not happen). Before streaming, the
+//! destination filesystem's free space is checked against the remaining
+//! bytes (total minus any resumable prefix); unknown-length streams are
+//! checked per chunk. Local write failures prune the unusable `.part`
+//! fail-closed and persist the bytes actually left on disk.
+//!
+//! Production downloads are public-HTTPS only: loopback, private,
+//! link-local/metadata, and reserved IP hosts (including IPv6 mapped
+//! and link-local forms), `localhost` names, and cleartext URLs are
+//! rejected; production clients also enforce a public-only DNS resolver
+//! and per-hop redirect validation with no `https` → `http` downgrade.
+//! Loopback mock servers require the explicit test-only constructors.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -73,14 +84,17 @@ pub fn ensure_disk_space(available_bytes: u64, required_bytes: u64) -> Result<()
 
 /// Length of a resumable `.part` prefix for `url`: the file must be a
 /// regular file (never a symlink) with a matching identity sidecar
-/// (`<part>.meta`), mirroring [`load_resume_identity`]. Unknown or
+/// (`<part>.meta`) that carries either a strong response validator
+/// (`ETag`/`Last-Modified` for `If-Range`) or a caller-supplied
+/// `expected_sha256` that will verify the final bytes, mirroring
+/// [`load_resume_identity`]. Unknown, URL-only-without-SHA, or
 /// mismatched prefixes count as zero because a download would truncate
 /// and restart from byte zero.
 #[must_use]
-pub fn resumable_prefix_len(part: &Path, url: &str) -> u64 {
+pub fn resumable_prefix_len(part: &Path, url: &str, expected_sha256: Option<&str>) -> u64 {
     match std::fs::symlink_metadata(part) {
         Ok(metadata) if metadata.is_file() => match meta_load(part) {
-            Some(meta) if meta.url == url => metadata.len(),
+            Some(meta) if meta.url == url && meta.can_resume(expected_sha256) => metadata.len(),
             _ => 0,
         },
         _ => 0,
@@ -177,12 +191,148 @@ impl SpaceProbe {
     }
 }
 
-/// HTTP downloader with an injectable [`reqwest::Client`] (tests inject
-/// a plain client pointed at a loopback mock server).
+/// URL policy applied to both the initial download URL and every
+/// redirect hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadPolicy {
+    /// Production: `https://` only, with a globally routable host.
+    PublicHttpsOnly,
+    /// Explicit test seam: loopback mock servers only (`127.0.0.1`,
+    /// `::1`, `localhost`) over `http`/`https`.
+    LoopbackMock,
+}
+
+/// DNS resolver installed on production clients: resolves through the
+/// system resolver and rejects any answer containing a non-public
+/// address, so loopback/private/link-local/metadata targets and DNS
+/// rebinding fail closed at connect time.
+#[derive(Debug, Default)]
+pub(crate) struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_localhost_name(&host) {
+                return Err(dns_rejected(format!("refusing local hostname {host}")));
+            }
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| dns_rejected(format!("DNS lookup failed for {host}: {error}")))?;
+            let mut checked = Vec::new();
+            for addr in addrs {
+                if !is_public_ip(addr.ip()) {
+                    return Err(dns_rejected(format!(
+                        "DNS for {host} resolved to non-public address {}",
+                        addr.ip()
+                    )));
+                }
+                checked.push(addr);
+            }
+            if checked.is_empty() {
+                return Err(dns_rejected(format!(
+                    "DNS for {host} returned no addresses"
+                )));
+            }
+            Ok(Box::new(checked.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+type DnsBoxError = Box<dyn std::error::Error + Send + Sync>;
+
+fn dns_rejected(detail: String) -> DnsBoxError {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        detail,
+    ))
+}
+
+/// The shared production DNS policy (used by the downloader and the
+/// runner registry clients).
+pub(crate) fn public_only_resolver() -> Arc<PublicOnlyResolver> {
+    Arc::new(PublicOnlyResolver)
+}
+
+/// HTTP downloader with an injectable [`reqwest::Client`]. Production
+/// callers use [`Downloader::with_default_client`] (which installs the
+/// public-only DNS resolver and redirect policy); the injected-client
+/// constructors are explicit test seams.
 #[derive(Debug, Clone)]
 pub struct Downloader {
     client: reqwest::Client,
     space: SpaceProbe,
+    policy: DownloadPolicy,
+}
+
+/// Mutable resume/restart state for one download attempt.
+struct AttemptState {
+    downloaded: u64,
+    resume_meta: Option<PartMeta>,
+    resumed_prefix: bool,
+    restarted: bool,
+    sha_restart_attempted: bool,
+}
+
+impl AttemptState {
+    fn reset_from_zero(&mut self) {
+        self.restarted = true;
+        self.downloaded = 0;
+        self.resume_meta = None;
+        self.resumed_prefix = false;
+    }
+
+    fn reset_after_sha_mismatch(&mut self) {
+        self.sha_restart_attempted = true;
+        self.reset_from_zero();
+    }
+}
+
+enum FinalizeOutcome {
+    Published,
+    RetryFromZero,
+}
+
+/// Grouped finalization inputs so the retry decision stays free of
+/// separate positional argument lists.
+struct AttemptFinalizer<'a> {
+    part: &'a Path,
+    dest: &'a Path,
+    expected: Option<&'a str>,
+    downloaded: u64,
+    total: Option<u64>,
+    progress: &'a UnboundedSender<DownloadProgress>,
+    store: Option<&'a Store>,
+    record: &'a mut Option<DownloadRecord>,
+}
+
+impl AttemptFinalizer<'_> {
+    async fn finalize(self, retry_on_mismatch: bool) -> Result<FinalizeOutcome, RuntimeError> {
+        match finalize_part(
+            self.part,
+            self.dest,
+            self.expected,
+            self.downloaded,
+            self.total,
+            self.progress,
+            self.store,
+            self.record,
+        )
+        .await
+        {
+            Ok(_) => Ok(FinalizeOutcome::Published),
+            Err(RuntimeError::Sha256Mismatch { .. }) if retry_on_mismatch => {
+                // `finalize_part` removed the rejected `.part`; restart
+                // once from byte zero instead of failing on a poisoned
+                // resumed prefix.
+                persist_state(self.store, self.record, 0, None, "downloading")
+                    .await
+                    .into_result()?;
+                Ok(FinalizeOutcome::RetryFromZero)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl Default for Downloader {
@@ -194,27 +344,22 @@ impl Default for Downloader {
     }
 }
 
-/// Redirect policy: follow at most 10 redirects, and only to targets
-/// that pass the scheme/host rules — `https` anywhere, or `http` only
-/// on loopback hosts — AND never downgrade: once any previous hop used
-/// `https`, every subsequent target must also be `https`. The target
-/// decision is taken from the parsed URL (`host_str()` brackets IPv6
-/// hosts, hence `[::1]` in the loopback check).
+/// Production redirect policy: follow at most 10 redirects, validating
+/// every hop with the production URL policy (public `https://` only,
+/// rejecting loopback/private/link-local/metadata/reserved hosts and
+/// localhost names) and never downgrading `https` to `http`.
 pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+    redirect_policy_for(DownloadPolicy::PublicHttpsOnly)
+}
+
+fn redirect_policy_for(policy: DownloadPolicy) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         // Reqwest pushes the initial URL onto `previous` before the
         // first check, so `len() > 10` allows exactly 10 follows.
         if attempt.previous().len() > 10 {
             return attempt.error("too many redirects");
         }
-        let url = attempt.url();
-        let loopback = url.host_str().is_some_and(is_loopback_host);
-        let was_https = attempt
-            .previous()
-            .iter()
-            .any(|prev| prev.scheme() == "https");
-        let allowed = url.scheme() == "https" || (url.scheme() == "http" && loopback && !was_https);
-        if allowed {
+        if redirect_target_allowed(attempt.url(), attempt.previous(), policy) {
             attempt.follow()
         } else {
             attempt.stop()
@@ -222,18 +367,37 @@ pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// Whether one redirect target is allowed under `policy`: the target
+/// itself must pass the URL/host policy, and a previous `https` hop
+/// forbids any cleartext downgrade.
+fn redirect_target_allowed(
+    url: &reqwest::Url,
+    previous: &[reqwest::Url],
+    policy: DownloadPolicy,
+) -> bool {
+    let was_https = previous.iter().any(|prev| prev.scheme() == "https");
+    if was_https && url.scheme() != "https" {
+        return false;
+    }
+    url_allowed(url, policy)
+}
+
 impl Downloader {
-    /// Creates a downloader around an injected client.
+    /// Creates a downloader around an injected client under the
+    /// production URL policy (public `https://` only). Injected clients
+    /// do not carry the production DNS/redirect guards; production
+    /// callers must use [`Self::with_default_client`].
     #[must_use]
     pub const fn new(client: reqwest::Client) -> Self {
         Self {
             client,
             space: SpaceProbe::system(),
+            policy: DownloadPolicy::PublicHttpsOnly,
         }
     }
 
     /// Creates a downloader around an injected client and free-space
-    /// probe (deterministic disk-preflight tests).
+    /// probe under the production URL policy.
     #[must_use]
     pub fn with_space_probe<F>(client: reqwest::Client, probe: F) -> Self
     where
@@ -242,7 +406,44 @@ impl Downloader {
         Self {
             client,
             space: SpaceProbe::with_fn(probe),
+            policy: DownloadPolicy::PublicHttpsOnly,
         }
+    }
+
+    /// Test-only seam: wraps an injected client with the loopback-mock
+    /// URL policy so loopback tests do not weaken the production
+    /// policy. Never use for production downloads.
+    #[must_use]
+    pub const fn with_allow_loopback_for_tests(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            space: SpaceProbe::system(),
+            policy: DownloadPolicy::LoopbackMock,
+        }
+    }
+
+    /// Test-only seam: loopback-mock URL policy with an injectable
+    /// free-space probe.
+    #[must_use]
+    pub fn with_space_probe_for_tests<F>(client: reqwest::Client, probe: F) -> Self
+    where
+        F: Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    {
+        Self {
+            client,
+            space: SpaceProbe::with_fn(probe),
+            policy: DownloadPolicy::LoopbackMock,
+        }
+    }
+
+    /// Validates `url` under this downloader's URL policy (production
+    /// rejects cleartext, localhost names, and non-public IP hosts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidUrl`] when disallowed.
+    pub fn validate_url(&self, url: &str) -> Result<(), RuntimeError> {
+        validate_download_url_with_policy(url, self.policy).map(|_| ())
     }
 
     /// Free bytes available on the filesystem containing `path`.
@@ -266,7 +467,7 @@ impl Downloader {
     /// Returns [`RuntimeError::InvalidUrl`] for a disallowed URL and
     /// [`RuntimeError::Http`] when the probe request fails.
     pub async fn probe_total_bytes(&self, url: &str) -> Result<Option<u64>, RuntimeError> {
-        let parsed = validate_download_url(url)?;
+        let parsed = validate_download_url_with_policy(url, self.policy)?;
         if let Ok(response) = self.client.head(parsed.clone()).send().await
             && response.status().is_success()
             && let Some(length) = response.content_length()
@@ -296,13 +497,13 @@ impl Downloader {
         Ok(None)
     }
 
-    /// Creates a downloader with a default client: a 10-second connect
-    /// timeout, a 30-second read (idle) timeout so a trickling stream
-    /// cannot hang forever, no total request timeout (a multi-gigabyte
-    /// stream must not be cut off by an overall deadline), and a
-    /// redirect policy that only follows `https://` targets — or, from
-    /// a loopback start, loopback `http://` targets — so a redirect
-    /// can never downgrade to cleartext or reach a non-loopback host.
+    /// Creates a downloader with the production client: a 10-second
+    /// connect timeout, a 30-second read (idle) timeout so a trickling
+    /// stream cannot hang forever, no total request timeout (a
+    /// multi-gigabyte stream must not be cut off by an overall
+    /// deadline), a public-only DNS resolver, and a redirect policy
+    /// that validates every hop (public `https://` only, no downgrade,
+    /// no loopback/private/link-local/metadata target).
     ///
     /// # Errors
     ///
@@ -313,26 +514,32 @@ impl Downloader {
         let client = reqwest::Client::builder()
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .read_timeout(UPSTREAM_READ_IDLE)
+            .dns_resolver(public_only_resolver())
             .redirect(redirect_policy())
             .build()?;
         Ok(Self {
             client,
             space: SpaceProbe::system(),
+            policy: DownloadPolicy::PublicHttpsOnly,
         })
     }
 
     /// Downloads `url` to `dest`, resuming from an existing `.part`
     /// sibling when present.
     ///
-    /// * Resume: if the `.part` file holds `n > 0` bytes, a
-    ///   `Range: bytes=n-` header is sent. A `206` response appends; a
-    ///   `200` response (server ignored the range) truncates and
-    ///   restarts; a `416` response finalizes the `.part` file when it
-    ///   is provably complete (matching `SHA-256`, or a `Content-Range`
-    ///   total equal to the local size) and otherwise restarts once.
-    /// * Only `https://` URLs are fetched, plus `http://` to loopback
-    ///   hosts (`127.0.0.1`, `::1`, `localhost`) so tests can run a
-    ///   local mock server. Anything else is [`RuntimeError::InvalidUrl`].
+    /// * Resume: a prefix is reused only when the identity sidecar
+    ///   matches the URL and carries a strong validator (`ETag` sent as
+    ///   `If-Range`, or `Last-Modified`) or `expected_sha256` is
+    ///   supplied; otherwise the prefix is truncated and the download
+    ///   restarts from byte zero. A resumed `Range: bytes=n-` `206`
+    ///   response appends (a validator that changed on a `206` restarts
+    ///   once from zero); a `200` response truncates and restarts; a
+    ///   `416` response finalizes only when the local bytes match the
+    ///   expected `SHA-256`, otherwise restarts once.
+    /// * Only public `https://` URLs are fetched by the production
+    ///   policy; loopback/private/link-local/metadata/reserved IP hosts,
+    ///   `localhost` names, and cleartext are [`RuntimeError::InvalidUrl`].
+    ///   Test-only constructors explicitly enable loopback mocks.
     /// * Before streaming, the destination filesystem must have free
     ///   space for `total - resumed_prefix` bytes
     ///   ([`RuntimeError::InsufficientDisk`] otherwise); when the total
@@ -341,8 +548,10 @@ impl Downloader {
     ///   identity sidecar and records the bytes still on disk (zero),
     ///   while transport errors keep the valid prefix for resume.
     /// * When `expected_sha256` is `Some`, the `.part` file is hashed
-    ///   after streaming; a mismatch deletes the `.part` file and
-    ///   returns [`RuntimeError::Sha256Mismatch`].
+    ///   after streaming; a mismatch on a resumed prefix deletes the
+    ///   `.part` and retries once from byte zero, and any remaining
+    ///   mismatch deletes the `.part` and returns
+    ///   [`RuntimeError::Sha256Mismatch`].
     /// * On success the `.part` file is atomically renamed onto `dest`
     ///   (same filesystem) and `dest` is returned.
     /// * When `store` is `Some((store, draft))`, the draft row is
@@ -428,86 +637,77 @@ impl Downloader {
         store: Option<&Store>,
         record: &mut Option<DownloadRecord>,
     ) -> Result<PathBuf, RuntimeError> {
-        let parsed = validate_download_url(url)?;
+        let parsed = validate_download_url_with_policy(url, self.policy)?;
         let expected = normalize_expected_sha256(expected_sha256, url)?;
         if let (Some(rec), Some(exp)) = (record.as_mut(), expected.as_deref()) {
             rec.sha256 = Some(exp.to_string());
         }
-        let mut downloaded = existing_part_len(part).await?;
-        let mut resume_meta = load_resume_identity(part, url, &mut downloaded).await?;
-        if let Some(rec) = record.as_mut() {
-            rec.downloaded_bytes = i64::try_from(downloaded).unwrap_or(i64::MAX);
-        }
-        persist_state(store, record, downloaded, None, "downloading")
-            .await
-            .into_result()?;
-        let total: Option<u64>;
-        let mut restarted = false;
+        let mut state = prepare_attempt(part, url, expected.as_deref(), store, record).await?;
+        let expected = expected.as_deref();
         loop {
             let request = build_download_request(
                 &self.client,
                 &parsed,
                 url,
-                downloaded,
-                restarted,
-                resume_meta.as_ref(),
+                state.downloaded,
+                state.restarted,
+                state.resume_meta.as_ref(),
             )?;
             let response = request.send().await?;
             let status = response.status();
-
             if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
                 if handle_range_not_satisfiable(
-                    response,
-                    part,
-                    dest,
-                    downloaded,
-                    expected.as_deref(),
-                    restarted,
-                    progress,
-                    store,
-                    record,
+                    response, part, dest, &mut state, expected, progress, store, record,
                 )
                 .await?
                 {
                     return Ok(dest.to_path_buf());
                 }
-                restarted = true;
-                downloaded = 0;
                 continue;
             }
-
             let append = status == reqwest::StatusCode::PARTIAL_CONTENT;
             if status != reqwest::StatusCode::OK && !append {
                 return Err(http_status_error(response));
             }
+            if append
+                && state
+                    .resume_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.conflicts_with_response(&response))
+            {
+                reset_after_changed_response(part, url, &mut state).await?;
+                continue;
+            }
             // Validate the 206 slice BEFORE writing a single byte.
             let mut expected_slice: Option<u64> = None;
             let mut restarted_part_bytes = 0_u64;
+            let total: Option<u64>;
             if append {
-                let (slice_total, slice_len) = validate_partial_slice(&response, url, downloaded)?;
+                let (slice_total, slice_len) =
+                    validate_partial_slice(&response, url, state.downloaded)?;
                 total = Some(slice_total);
                 expected_slice = Some(slice_len);
             } else {
                 restarted_part_bytes = existing_part_allocated_bytes(part).await;
-                downloaded = 0;
+                state.downloaded = 0;
                 total = response.content_length();
+                state.resumed_prefix = false;
             }
             if let Err((error, on_disk)) = self
-                .preflight_response_space(dest, part, total, downloaded, restarted_part_bytes)
+                .preflight_response_space(dest, part, total, state.downloaded, restarted_part_bytes)
                 .await
             {
                 persist_state(store, record, on_disk, total, "failed").await;
                 return Err(error);
             }
-            // Persist response identity for future resumes (a 200 to a
-            // resume request restarts from zero via stream truncation).
-            resume_meta = persist_response_identity(part, url, &response);
-            let before = downloaded;
-            downloaded = stream_response(
+            state.resume_meta =
+                persist_response_identity(part, url, &response, state.resume_meta.as_ref());
+            let before = state.downloaded;
+            state.downloaded = stream_response(
                 response,
                 part,
                 append,
-                downloaded,
+                state.downloaded,
                 total,
                 progress,
                 store,
@@ -516,21 +716,25 @@ impl Downloader {
             )
             .await?;
             let slice_gate = expected_slice.map(|slice_len| (before, slice_len));
-            validate_streamed_length(part, url, slice_gate, downloaded, total, record).await?;
-            break;
+            validate_streamed_length(part, url, slice_gate, state.downloaded, total, record)
+                .await?;
+            let outcome = AttemptFinalizer {
+                part,
+                dest,
+                expected,
+                downloaded: state.downloaded,
+                total,
+                progress,
+                store,
+                record,
+            }
+            .finalize(state.resumed_prefix && !state.sha_restart_attempted)
+            .await?;
+            match outcome {
+                FinalizeOutcome::Published => return Ok(dest.to_path_buf()),
+                FinalizeOutcome::RetryFromZero => state.reset_after_sha_mismatch(),
+            }
         }
-        finalize_part(
-            part,
-            dest,
-            expected.as_deref(),
-            downloaded,
-            total,
-            progress,
-            store,
-            record,
-        )
-        .await?;
-        Ok(dest.to_path_buf())
     }
 
     /// Disk-space preflight for one response before any byte is
@@ -569,6 +773,33 @@ impl Downloader {
         }
         Ok(())
     }
+}
+
+/// Loads the resumable prefix identity, persists the initial
+/// `downloading` row state, and returns the mutable attempt state.
+async fn prepare_attempt(
+    part: &Path,
+    url: &str,
+    expected: Option<&str>,
+    store: Option<&Store>,
+    record: &mut Option<DownloadRecord>,
+) -> Result<AttemptState, RuntimeError> {
+    let mut downloaded = existing_part_len(part).await?;
+    let resume_meta = load_resume_identity(part, url, expected, &mut downloaded).await?;
+    let state = AttemptState {
+        downloaded,
+        resume_meta,
+        resumed_prefix: downloaded > 0,
+        restarted: false,
+        sha_restart_attempted: false,
+    };
+    if let Some(rec) = record.as_mut() {
+        rec.downloaded_bytes = i64::try_from(state.downloaded).unwrap_or(i64::MAX);
+    }
+    persist_state(store, record, state.downloaded, None, "downloading")
+        .await
+        .into_result()?;
+    Ok(state)
 }
 
 /// Post-stream gates: a `206` slice must match its declared length
@@ -652,13 +883,11 @@ fn build_download_request(
         let value = reqwest::header::HeaderValue::from_str(&range)
             .map_err(|_| RuntimeError::InvalidUrl(url.to_string()))?;
         request = request.header(reqwest::header::RANGE, value);
-        if let Some(meta) = resume_meta {
-            let validator = meta.etag.as_ref().or(meta.last_modified.as_ref());
-            if let Some(validator) = validator
-                && let Ok(header) = reqwest::header::HeaderValue::from_str(validator)
-            {
-                request = request.header(reqwest::header::IF_RANGE, header);
-            }
+        if let Some(meta) = resume_meta
+            && let Some(validator) = meta.if_range_validator()
+            && let Ok(header) = reqwest::header::HeaderValue::from_str(validator)
+        {
+            request = request.header(reqwest::header::IF_RANGE, header);
         }
     }
     Ok(request)
@@ -699,13 +928,24 @@ async fn check_streamed_slice(
 
 /// Persists the response validators (`ETag`/`Last-Modified`, when
 /// sent) beside `.part` for future `If-Range` resumes; returns the
-/// stored identity on success.
+/// stored identity on success. A `206` response keeps previously
+/// stored validators when the server omits them, so a later resume
+/// still has its `If-Range` validator.
 fn persist_response_identity(
     part: &Path,
     url: &str,
     response: &reqwest::Response,
+    previous: Option<&PartMeta>,
 ) -> Option<PartMeta> {
-    let (etag, last_modified) = response_validators(response);
+    let (response_etag, response_last_modified) = response_validators(response);
+    let (etag, last_modified) = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        (
+            response_etag.or_else(|| previous.and_then(|meta| meta.etag.clone())),
+            response_last_modified.or_else(|| previous.and_then(|meta| meta.last_modified.clone())),
+        )
+    } else {
+        (response_etag, response_last_modified)
+    };
     let meta = PartMeta {
         url: url.to_string(),
         etag,
@@ -714,20 +954,23 @@ fn persist_response_identity(
     meta_store(part, &meta).ok().map(|()| meta)
 }
 
-/// Loads the resume identity for an existing `.part` prefix: only a
-/// sidecar whose URL matches may be appended to (validators then go
-/// out as `If-Range`, or the expected `SHA-256` gates finalize).
-/// Unknown identity truncates the prefix and restarts clean.
+/// Loads the resume identity for an existing `.part` prefix: a sidecar
+/// may be appended to only when its URL matches AND it carries either
+/// a strong validator (`ETag`/`Last-Modified` sent as `If-Range`) or
+/// the caller supplied an expected `SHA-256` that will verify the
+/// final bytes. A URL-only sidecar without SHA is not trusted across
+/// restarts: the prefix is truncated and the download restarts clean.
 async fn load_resume_identity(
     part: &Path,
     url: &str,
+    expected_sha256: Option<&str>,
     downloaded: &mut u64,
 ) -> Result<Option<PartMeta>, RuntimeError> {
     if *downloaded == 0 {
         return Ok(None);
     }
     match meta_load(part) {
-        Some(meta) if meta.url == url => Ok(Some(meta)),
+        Some(meta) if meta.url == url && meta.can_resume(expected_sha256) => Ok(Some(meta)),
         _ => {
             truncate_part(part).await?;
             meta_remove(part);
@@ -747,13 +990,13 @@ async fn handle_range_not_satisfiable(
     response: reqwest::Response,
     part: &Path,
     dest: &Path,
-    downloaded: u64,
+    state: &mut AttemptState,
     expected: Option<&str>,
-    restarted: bool,
     progress: &UnboundedSender<DownloadProgress>,
     store: Option<&Store>,
     record: &mut Option<DownloadRecord>,
 ) -> Result<bool, RuntimeError> {
+    let downloaded = state.downloaded;
     let complete = downloaded > 0
         && matches!(expected, Some(exp) if sha256_hex(part).await.is_ok_and(|actual| actual.eq_ignore_ascii_case(exp)));
     if complete {
@@ -770,7 +1013,7 @@ async fn handle_range_not_satisfiable(
         .await?;
         return Ok(true);
     }
-    if restarted {
+    if state.restarted {
         return Err(http_status_error(response));
     }
     truncate_part(part).await?;
@@ -782,7 +1025,27 @@ async fn handle_range_not_satisfiable(
     persist_state(store, record, 0, None, "downloading")
         .await
         .into_result()?;
+    state.reset_from_zero();
     Ok(false)
+}
+
+/// Discards a `.part` prefix when a resumed `206` disagrees with the
+/// stored validator; a second conflicting response fails closed.
+async fn reset_after_changed_response(
+    part: &Path,
+    url: &str,
+    state: &mut AttemptState,
+) -> Result<(), RuntimeError> {
+    if state.restarted {
+        return Err(RuntimeError::InvalidPartialContent {
+            url: url.to_string(),
+            detail: "206 response validator changed after restart".to_string(),
+        });
+    }
+    truncate_part(part).await?;
+    meta_remove(part);
+    state.reset_from_zero();
+    Ok(())
 }
 
 /// Inserts (or, for a reused draft id, updates) the download row in
@@ -1159,6 +1422,58 @@ struct PartMeta {
     last_modified: Option<String>,
 }
 
+impl PartMeta {
+    /// Validator to send as `If-Range`: a strong `ETag` (weak `W/`
+    /// tags are skipped) or `Last-Modified`, when non-empty.
+    fn if_range_validator(&self) -> Option<&str> {
+        if let Some(etag) = self.etag.as_deref() {
+            let trimmed = etag.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/") {
+                return Some(trimmed);
+            }
+        }
+        self.last_modified
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether this sidecar may authorize resuming the `.part` prefix:
+    /// a strong response validator or a caller `SHA-256` that gates
+    /// finalization. URL-only identity without either is never trusted.
+    fn can_resume(&self, expected_sha256: Option<&str>) -> bool {
+        self.if_range_validator().is_some()
+            || expected_sha256.is_some_and(|value| !value.trim().is_empty())
+    }
+
+    /// Whether a `206` response carries a different validator than the
+    /// stored identity (a server ignoring `If-Range` on changed content).
+    fn conflicts_with_response(&self, response: &reqwest::Response) -> bool {
+        let (response_etag, response_last_modified) = response_validators(response);
+        if let (Some(stored), Some(actual)) = (
+            self.etag.as_deref().map(str::trim).filter(|etag| {
+                !etag.is_empty() && !etag.starts_with("W/") && !etag.starts_with("w/")
+            }),
+            response_etag.as_deref().map(str::trim),
+        ) && !stored.eq_ignore_ascii_case(actual)
+        {
+            return true;
+        }
+        if let (Some(stored), Some(actual)) = (
+            self.last_modified
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+            response_last_modified.as_deref().map(str::trim),
+        ) && self.if_range_validator() == Some(stored)
+            && !stored.eq_ignore_ascii_case(actual)
+        {
+            return true;
+        }
+        false
+    }
+}
+
 fn meta_load(part: &Path) -> Option<PartMeta> {
     let raw = std::fs::read_to_string(meta_path(part)).ok()?;
     let mut url = None;
@@ -1221,9 +1536,11 @@ fn response_validators(response: &reqwest::Response) -> (Option<String>, Option<
     )
 }
 
-/// Validates a download URL: `https://` with a non-empty host (mirroring
-/// the `strixd-core` HTTPS check), or `http://` only for the loopback
-/// hosts `127.0.0.1`, `::1`, and `localhost` (mock test servers).
+/// Validates a production download URL: `https://` only with a
+/// non-empty public host. Loopback/private/link-local/metadata/reserved
+/// IP literals (including IPv6 mapped/link-local) and `localhost` names
+/// are rejected; DNS names are additionally checked against the
+/// public-only resolver at connect time.
 ///
 /// The decision is taken ONLY from the parsed [`reqwest::Url`] (WHATWG
 /// semantics: `\` is a path delimiter for special schemes, so manual
@@ -1231,6 +1548,19 @@ fn response_validators(response: &reqwest::Response) -> (Option<String>, Option<
 /// e.g. `http://127.0.0.2\@127.0.0.1/…`). Backslashes and userinfo are
 /// rejected outright, and the parsed host/scheme are re-checked.
 pub(crate) fn validate_download_url(url: &str) -> Result<reqwest::Url, RuntimeError> {
+    validate_download_url_with_policy(url, DownloadPolicy::PublicHttpsOnly)
+}
+
+/// Explicit test-seam variant used only by test-only clients that talk
+/// to loopback mock servers.
+pub(crate) fn validate_download_url_for_tests(url: &str) -> Result<reqwest::Url, RuntimeError> {
+    validate_download_url_with_policy(url, DownloadPolicy::LoopbackMock)
+}
+
+fn validate_download_url_with_policy(
+    url: &str,
+    policy: DownloadPolicy,
+) -> Result<reqwest::Url, RuntimeError> {
     let invalid = || RuntimeError::InvalidUrl(url.to_string());
     if url.is_empty()
         || url.contains('\\')
@@ -1255,21 +1585,123 @@ pub(crate) fn validate_download_url(url: &str) -> Result<reqwest::Url, RuntimeEr
     if host.is_empty() {
         return Err(invalid());
     }
-    let loopback = is_loopback_host(host);
-    let allowed = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
-    if !allowed {
+    if !url_allowed(&parsed, policy) {
         return Err(invalid());
     }
     Ok(parsed)
 }
 
-/// Whether `host` (in `url`-crate `host_str()` form, where IPv6 hosts
-/// keep their brackets, e.g. `[::1]`) names a loopback host.
-fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "::1" | "[::1]" | "localhost"
-    )
+/// Whether an already-parsed URL satisfies `policy` (scheme + host
+/// literal/name only; DNS answers are enforced by the production
+/// resolver at connect time).
+fn url_allowed(url: &reqwest::Url, policy: DownloadPolicy) -> bool {
+    if url.username() != "" || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match policy {
+            DownloadPolicy::PublicHttpsOnly => url.scheme() == "https" && is_public_ip(ip),
+            DownloadPolicy::LoopbackMock => {
+                matches!(url.scheme(), "http" | "https") && is_loopback_mock_ip(ip)
+            }
+        };
+    }
+    match policy {
+        DownloadPolicy::PublicHttpsOnly => url.scheme() == "https" && !is_localhost_name(host),
+        DownloadPolicy::LoopbackMock => {
+            matches!(url.scheme(), "http" | "https") && host.eq_ignore_ascii_case("localhost")
+        }
+    }
+}
+
+fn is_loopback_mock_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST,
+    }
+}
+
+/// Whether `host` names localhost (case-insensitive, optional trailing
+/// dot, or a `.localhost` subdomain).
+fn is_localhost_name(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "localhost"
+        || normalized == "localhost.localdomain"
+        || normalized == "ip6-localhost"
+        || normalized == "ip6-loopback"
+        || normalized.ends_with(".localhost")
+}
+
+/// Whether `ip` is a globally routable unicast address (loopback,
+/// private, shared/CGNAT, link-local/metadata, documentation,
+/// benchmarking, multicast, reserved, and unspecified ranges are all
+/// rejected).
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (b & 0xc0) == 64)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    if segments[..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    // Only global unicast (`2000::/3`) is routable on the public
+    // internet; this also rejects `fc00::/7` unique-local,
+    // `fe80::/10` link-local, site-local, multicast, NAT64, and
+    // unspecified/loopback ranges.
+    if (segments[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Documentation `2001:db8::/32`.
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return false;
+    }
+    // Special-purpose `2001::/23` (Teredo, ORCHID, benchmarking, etc.).
+    if segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0 {
+        return false;
+    }
+    // 6to4 `2002::/16` can embed private IPv4 addresses.
+    if segments[0] == 0x2002 {
+        return false;
+    }
+    // Documentation `3fff::/20`.
+    if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0 {
+        return false;
+    }
+    true
 }
 
 fn normalize_expected_sha256(
@@ -1625,11 +2057,16 @@ mod tests {
         ShortBody,
         /// Always redirects to a non-allowlisted loopback host.
         RedirectAway,
+        /// Serves `ETag` on every response and honors `Range` only when
+        /// `If-Range` equals that tag; otherwise answers `200` with the
+        /// full representation.
+        HonorIfRange(&'static str),
     }
 
     struct MockServer {
         url: String,
         seen_ranges: Arc<Mutex<Vec<Option<String>>>>,
+        seen_if_ranges: Arc<Mutex<Vec<Option<String>>>>,
         handle: tokio::task::JoinHandle<()>,
     }
 
@@ -1641,18 +2078,26 @@ mod tests {
         fn ranges(&self) -> Vec<Option<String>> {
             self.seen_ranges.lock().expect("ranges lock").clone()
         }
+
+        fn if_ranges(&self) -> Vec<Option<String>> {
+            self.seen_if_ranges.lock().expect("if-range lock").clone()
+        }
     }
 
-    fn parse_range_header(request: &str) -> Option<String> {
+    fn parse_header(request: &str, wanted: &str) -> Option<String> {
         for line in request.lines() {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
-            if name.trim().eq_ignore_ascii_case("range") {
+            if name.trim().eq_ignore_ascii_case(wanted) {
                 return Some(value.trim().to_string());
             }
         }
         None
+    }
+
+    fn parse_range_header(request: &str) -> Option<String> {
+        parse_header(request, "range")
     }
 
     fn parse_range_start(value: &str) -> Option<usize> {
@@ -1662,7 +2107,12 @@ mod tests {
             .and_then(|start| start.trim().parse().ok())
     }
 
-    fn build_response(content: &[u8], mode: RangeMode, range: Option<&str>) -> Vec<u8> {
+    fn build_response(
+        content: &[u8],
+        mode: RangeMode,
+        range: Option<&str>,
+        if_range: Option<&str>,
+    ) -> Vec<u8> {
         if mode == RangeMode::WrongSlice {
             let mut head = format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
@@ -1692,6 +2142,36 @@ mod tests {
             return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_string()
                 .into_bytes();
+        }
+        if let RangeMode::HonorIfRange(etag) = mode {
+            let honors_range = range.is_some() && if_range == Some(etag);
+            if honors_range && let Some(start) = range.and_then(parse_range_start) {
+                if start >= content.len() {
+                    return format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nETag: {etag}\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        content.len()
+                    )
+                    .into_bytes();
+                }
+                let body = &content[start..];
+                let mut head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    start,
+                    content.len() - 1,
+                    content.len()
+                )
+                .into_bytes();
+                head.extend_from_slice(body);
+                return head;
+            }
+            let mut head = format!(
+                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                content.len()
+            )
+            .into_bytes();
+            head.extend_from_slice(content);
+            return head;
         }
         if mode == RangeMode::Honor
             && let Some(start) = range.and_then(parse_range_start)
@@ -1728,7 +2208,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
         let addr = listener.local_addr().expect("mock addr");
         let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_if_ranges: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_loop = seen.clone();
+        let seen_if_ranges_loop = seen_if_ranges.clone();
         let content = Arc::new(content);
         let handle = tokio::spawn(async move {
             loop {
@@ -1736,6 +2218,7 @@ mod tests {
                     break;
                 };
                 let seen_conn = seen_loop.clone();
+                let seen_if_ranges_conn = seen_if_ranges_loop.clone();
                 let content_conn = content.clone();
                 tokio::spawn(async move {
                     let mut request: Vec<u8> = Vec::new();
@@ -1753,9 +2236,16 @@ mod tests {
                             }
                         }
                     }
-                    let range = parse_range_header(&String::from_utf8_lossy(&request));
+                    let text = String::from_utf8_lossy(&request);
+                    let range = parse_range_header(&text);
+                    let if_range = parse_header(&text, "if-range");
                     seen_conn.lock().expect("ranges lock").push(range.clone());
-                    let response = build_response(&content_conn, mode, range.as_deref());
+                    seen_if_ranges_conn
+                        .lock()
+                        .expect("if-range lock")
+                        .push(if_range.clone());
+                    let response =
+                        build_response(&content_conn, mode, range.as_deref(), if_range.as_deref());
                     let _ = socket.write_all(&response).await;
                     let _ = socket.flush().await;
                 });
@@ -1764,6 +2254,7 @@ mod tests {
         MockServer {
             url: format!("http://{addr}/model.gguf"),
             seen_ranges: seen,
+            seen_if_ranges,
             handle,
         }
     }
@@ -1785,14 +2276,24 @@ mod tests {
     }
 
     fn seed_part_with_identity(dest: &Path, bytes: &[u8], url: &str) {
+        seed_part_with_validators(dest, bytes, url, None, None);
+    }
+
+    fn seed_part_with_validators(
+        dest: &Path,
+        bytes: &[u8],
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) {
         let part = part_path(dest);
         std::fs::write(&part, bytes).expect("seed part");
         meta_store(
             &part,
             &PartMeta {
                 url: url.to_string(),
-                etag: None,
-                last_modified: None,
+                etag: etag.map(str::to_string),
+                last_modified: last_modified.map(str::to_string),
             },
         )
         .expect("seed part identity");
@@ -1805,7 +2306,7 @@ mod tests {
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
         let store = Store::connect_memory().await.expect("memory store");
         let (sender, mut receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let result = downloader
             .download(
                 &server.url,
@@ -1868,7 +2369,7 @@ mod tests {
         assert!(dest.ends_with("gufo%2Fqwen4-35b-a3b/model.gguf"));
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let result = downloader
             .download(&server.url, &dest, Some(sha256_of(CONTENT)), sender, None)
             .await
@@ -1891,7 +2392,7 @@ mod tests {
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
         seed_part_with_identity(&dest, &CONTENT[..prefix_len], &server.url);
         let (sender, mut receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         downloader
             .download(&server.url, &dest, Some(sha256_of(CONTENT)), sender, None)
             .await
@@ -1919,7 +2420,7 @@ mod tests {
         // No identity sidecar: unknown prefix is discarded (restart).
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Ignore).await;
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         downloader
             .download(&server.url, &dest, Some(sha256_of(CONTENT)), sender, None)
             .await
@@ -1941,7 +2442,7 @@ mod tests {
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
         seed_part_with_identity(&dest, CONTENT, &server.url);
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         downloader
             .download(&server.url, &dest, Some(sha256_of(CONTENT)), sender, None)
             .await
@@ -1963,7 +2464,7 @@ mod tests {
         let store = Store::connect_memory().await.expect("memory store");
         let wrong_sha = sha256_of(b"different payload");
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let error = downloader
             .download(
                 &server.url,
@@ -2011,7 +2512,7 @@ mod tests {
         let root = temp_root("badurl");
         std::fs::create_dir_all(&root).expect("root");
         let dest = root.join("model.gguf");
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         for url in [
             "ftp://127.0.0.1/model.gguf",
             "https://",
@@ -2041,10 +2542,10 @@ mod tests {
             std::fs::metadata(part_path(&dest)).is_err(),
             "no .part may be created for invalid URLs"
         );
-        // A syntactically valid loopback http URL is accepted by the
-        // validator (request then fails to connect or completes).
-        assert!(validate_download_url("http://127.0.0.1:9/model.gguf").is_ok());
-        assert!(validate_download_url("http://[::1]:9/model.gguf").is_ok());
+        // Production URL validation rejects loopback and cleartext;
+        // a public HTTPS URL is accepted.
+        assert!(validate_download_url("http://127.0.0.1:9/model.gguf").is_err());
+        assert!(validate_download_url("http://[::1]:9/model.gguf").is_err());
         assert!(validate_download_url("https://huggingface.co/x").is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2068,10 +2569,10 @@ mod tests {
         let root = temp_root("wrongslice");
         let dest = resolved_dest(&root);
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::WrongSlice).await;
-        seed_part_with_identity(&dest, &CONTENT[..10], &server.url);
+        seed_part_with_validators(&dest, &CONTENT[..10], &server.url, Some("\"v1\""), None);
         let store = Store::connect_memory().await.expect("memory store");
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let error = downloader
             .download(
                 &server.url,
@@ -2105,9 +2606,9 @@ mod tests {
         let root = temp_root("shortbody");
         let dest = resolved_dest(&root);
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::ShortBody).await;
-        seed_part_with_identity(&dest, &CONTENT[..10], &server.url);
+        seed_part_with_validators(&dest, &CONTENT[..10], &server.url, Some("\"v1\""), None);
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let error = downloader
             .download(&server.url, &dest, None, sender, None)
             .await
@@ -2158,7 +2659,7 @@ mod tests {
         server.stop();
         let server = spawn_mock(CONTENT[..16].to_vec(), RangeMode::Honor).await;
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let finished = downloader
             .download(&server.url, &dest, None, sender, None)
             .await
@@ -2196,9 +2697,15 @@ mod tests {
             let _ = socket.write_all(&body).await;
             let _ = socket.flush().await;
         });
-        seed_part_with_identity(&dest, &CONTENT[..10], &format!("http://{addr}/model.gguf"));
+        seed_part_with_validators(
+            &dest,
+            &CONTENT[..10],
+            &format!("http://{addr}/model.gguf"),
+            Some("\"v1\""),
+            None,
+        );
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let error = downloader
             .download(
                 &format!("http://{addr}/model.gguf"),
@@ -2227,7 +2734,13 @@ mod tests {
         let dest = resolved_dest(&root);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        seed_part_with_identity(&dest, &CONTENT[..10], &format!("http://{addr}/model.gguf"));
+        seed_part_with_validators(
+            &dest,
+            &CONTENT[..10],
+            &format!("http://{addr}/model.gguf"),
+            Some("\"v1\""),
+            None,
+        );
         let body = CONTENT.to_vec();
         let handle = tokio::spawn(async move {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -2249,7 +2762,7 @@ mod tests {
             let _ = socket.flush().await;
         });
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let error = downloader
             .download(
                 &format!("http://{addr}/model.gguf"),
@@ -2274,7 +2787,7 @@ mod tests {
         let root = temp_root("busy");
         let dest = resolved_dest(&root);
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let (sender, _receiver) = unbounded_channel();
         let (sender2, _receiver2) = unbounded_channel();
         let first = downloader.clone();
@@ -2311,7 +2824,7 @@ mod tests {
         std::fs::write(part_path(&dest), &CONTENT[..10]).expect("seed no-identity part");
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
         let (sender, _receiver) = unbounded_channel();
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         downloader
             .download(&server.url, &dest, None, sender, None)
             .await
@@ -2431,19 +2944,61 @@ mod tests {
         let dest = resolved_dest(&root);
         let part = part_path(&dest);
         std::fs::write(&part, &CONTENT[..10]).expect("seed part");
+        let url = "https://example.com/a";
+        let expected = sha256_of(CONTENT);
         // No sidecar: prefix cannot be trusted as resumable.
-        assert_eq!(resumable_prefix_len(&part, "https://example.com/a"), 0);
+        assert_eq!(resumable_prefix_len(&part, url, None), 0);
         meta_store(
             &part,
             &PartMeta {
-                url: "https://example.com/a".to_string(),
+                url: url.to_string(),
                 etag: None,
                 last_modified: None,
             },
         )
         .expect("write meta");
-        assert_eq!(resumable_prefix_len(&part, "https://example.com/a"), 10);
-        assert_eq!(resumable_prefix_len(&part, "https://example.com/b"), 0);
+        // URL-only identity without a caller SHA-256 is not resumable.
+        assert_eq!(resumable_prefix_len(&part, url, None), 0);
+        // With a caller SHA-256 the final digest gates the resumed bytes.
+        assert_eq!(resumable_prefix_len(&part, url, Some(&expected)), 10);
+        assert_eq!(
+            resumable_prefix_len(&part, "https://example.com/b", Some(&expected)),
+            0
+        );
+        // Strong ETag or Last-Modified validators allow resume without SHA.
+        meta_store(
+            &part,
+            &PartMeta {
+                url: url.to_string(),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            },
+        )
+        .expect("write etag meta");
+        assert_eq!(resumable_prefix_len(&part, url, None), 10);
+        meta_store(
+            &part,
+            &PartMeta {
+                url: url.to_string(),
+                etag: None,
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            },
+        )
+        .expect("write last-modified meta");
+        assert_eq!(resumable_prefix_len(&part, url, None), 10);
+        // A weak ETag alone is not a strong If-Range validator; caller
+        // SHA-256 still authorizes resume.
+        meta_store(
+            &part,
+            &PartMeta {
+                url: url.to_string(),
+                etag: Some("W/\"v1\"".to_string()),
+                last_modified: None,
+            },
+        )
+        .expect("write weak etag meta");
+        assert_eq!(resumable_prefix_len(&part, url, None), 0);
+        assert_eq!(resumable_prefix_len(&part, url, Some(&expected)), 10);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2453,7 +3008,7 @@ mod tests {
         let dest = resolved_dest(&root);
         let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
         let store = Store::connect_memory().await.expect("memory store");
-        let downloader = Downloader::with_space_probe(reqwest::Client::new(), |_| Ok(10));
+        let downloader = Downloader::with_space_probe_for_tests(reqwest::Client::new(), |_| Ok(10));
         let (sender, _receiver) = unbounded_channel();
         let error = downloader
             .download(
@@ -2509,10 +3064,18 @@ mod tests {
         let total = u64::try_from(CONTENT.len()).expect("len fits");
         let remaining = total - u64::try_from(prefix_len).expect("len fits");
         // One byte short of remaining: rejected, keeping the prefix.
-        seed_part_with_identity(&dest, &CONTENT[..prefix_len], &server.url);
+        seed_part_with_validators(
+            &dest,
+            &CONTENT[..prefix_len],
+            &server.url,
+            Some("\"v1\""),
+            None,
+        );
         let store = Store::connect_memory().await.expect("memory store");
         let short_downloader =
-            Downloader::with_space_probe(reqwest::Client::new(), move |_| Ok(remaining - 1));
+            Downloader::with_space_probe_for_tests(reqwest::Client::new(), move |_| {
+                Ok(remaining - 1)
+            });
         let (sender, _receiver) = unbounded_channel();
         let error = short_downloader
             .download(
@@ -2550,7 +3113,7 @@ mod tests {
         );
         // Exactly the remaining bytes: accepted and resumed.
         let exact_downloader =
-            Downloader::with_space_probe(reqwest::Client::new(), move |_| Ok(remaining));
+            Downloader::with_space_probe_for_tests(reqwest::Client::new(), move |_| Ok(remaining));
         let (sender, _receiver) = unbounded_channel();
         let finished = exact_downloader
             .download(&server.url, &dest, None, sender, None)
@@ -2708,7 +3271,7 @@ mod tests {
         });
         let url = format!("http://{addr}/model.gguf");
         let store = Store::connect_memory().await.expect("memory store");
-        let downloader = Downloader::with_space_probe(reqwest::Client::new(), |_| Ok(0));
+        let downloader = Downloader::with_space_probe_for_tests(reqwest::Client::new(), |_| Ok(0));
         let (sender, _receiver) = unbounded_channel();
         let error = downloader
             .download(
@@ -2780,7 +3343,7 @@ mod tests {
             }
             methods
         });
-        let downloader = Downloader::new(reqwest::Client::new());
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
         let total = downloader
             .probe_total_bytes(&format!("http://{addr}/big.gguf"))
             .await
@@ -2788,5 +3351,429 @@ mod tests {
         assert_eq!(total, Some(2 * 1024 * 1024));
         let methods = handle.await.expect("join");
         assert_eq!(methods, vec!["HEAD".to_string(), "GET".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn url_only_sidecar_without_sha_restarts_instead_of_concatenating() {
+        let root = temp_root("url-only-resume");
+        let dest = resolved_dest(&root);
+        let new_content = b"NEW_CONTENT_0123456789_abcdefghijklmnopqrstuvwxyz".to_vec();
+        let stale_prefix = b"STALEOLD!!".to_vec();
+        let server = spawn_mock(new_content.clone(), RangeMode::Honor).await;
+        seed_part_with_identity(&dest, &stale_prefix, &server.url);
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
+        let finished = downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await
+            .expect("complete");
+        let on_disk = std::fs::read(&finished).expect("read dest");
+        let ranges = server.ranges();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            on_disk, new_content,
+            "stale prefix must not be concatenated"
+        );
+        assert_eq!(
+            ranges,
+            vec![None::<String>],
+            "URL-only identity without SHA must not resume"
+        );
+    }
+
+    #[test]
+    fn production_url_validation_rejects_non_public_hosts() {
+        for url in [
+            "https://127.0.0.1/x",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/model.gguf",
+            "https://[::1]/model.gguf",
+            "https://[::ffff:127.0.0.1]/model.gguf",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://2130706433/model.gguf",
+            "https://0x7f000001/model.gguf",
+            "https://[fe80::1]/model.gguf",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[2001:db8::1]/model.gguf",
+            "https://198.18.0.1/model.gguf",
+            "https://localhost/model.gguf",
+            "https://foo.localhost/model.gguf",
+            "http://127.0.0.1:8080/api/v1/health",
+            "http://localhost:18200/secret.gguf",
+            "https://192.168.1.10/model.gguf",
+            "https://172.16.0.1/model.gguf",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://0.0.0.0/model.gguf",
+            "https://224.0.0.1/model.gguf",
+            "https://255.255.255.255/model.gguf",
+        ] {
+            assert!(
+                validate_download_url(url).is_err(),
+                "production validation must reject {url}"
+            );
+        }
+        for url in [
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+            "https://8.8.8.8/model.gguf",
+            "https://[2606:4700:4700::1111]/model.gguf",
+        ] {
+            assert!(
+                validate_download_url(url).is_ok(),
+                "production validation must accept public HTTPS {url}"
+            );
+        }
+        let hf = hf_resolve_url("hf://owner/repo/model.gguf").expect("hf url");
+        assert!(
+            validate_download_url(&hf).is_ok(),
+            "resolved Hugging Face HTTPS URL must validate: {hf}"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_default_client_rejects_loopback_download() {
+        let root = temp_root("prod-loopback");
+        let dest = resolved_dest(&root);
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::with_default_client().expect("default client");
+        let error = downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await
+            .expect_err("production client must reject loopback");
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            matches!(error, RuntimeError::InvalidUrl(_)),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validator_resume_sends_if_range_and_reuses_prefix() {
+        let root = temp_root("validator-resume");
+        let dest = resolved_dest(&root);
+        let content = b"resume validator payload 0123456789 abcdefghijklmnop".to_vec();
+        let server = spawn_mock(content.clone(), RangeMode::HonorIfRange("\"v1\"")).await;
+        seed_part_with_validators(&dest, &content[..10], &server.url, Some("\"v1\""), None);
+        let (sender, mut receiver) = unbounded_channel();
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
+        downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await
+            .expect("validator-backed resume");
+        assert_eq!(std::fs::read(&dest).expect("dest bytes"), content);
+        assert_eq!(server.ranges(), vec![Some("bytes=10-".to_string())]);
+        assert_eq!(
+            server.if_ranges(),
+            vec![Some("\"v1\"".to_string())],
+            "resume must send the stored validator as If-Range"
+        );
+        let updates = drain(&mut receiver);
+        assert_eq!(
+            updates.last().expect("last update").downloaded,
+            u64::try_from(content.len()).expect("len fits")
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn validator_mismatch_on_changed_content_restarts_from_zero() {
+        let root = temp_root("validator-changed");
+        let dest = resolved_dest(&root);
+        let stale_prefix = b"STALEOLD!!".to_vec();
+        let new_content = b"NEW_CONTENT_0123456789_abcdefghijklmnopqrstuvwxyz".to_vec();
+        let server = spawn_mock(new_content.clone(), RangeMode::HonorIfRange("\"v2\"")).await;
+        seed_part_with_validators(&dest, &stale_prefix, &server.url, Some("\"v1\""), None);
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
+        let finished = downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await
+            .expect("If-Range mismatch must restart cleanly");
+        assert_eq!(std::fs::read(&finished).expect("dest bytes"), new_content);
+        assert_eq!(server.ranges(), vec![Some("bytes=10-".to_string())]);
+        assert_eq!(server.if_ranges(), vec![Some("\"v1\"".to_string())]);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resumed_prefix_sha_mismatch_restarts_from_zero_and_succeeds() {
+        let root = temp_root("resumed-sha-restart");
+        let dest = resolved_dest(&root);
+        let stale_prefix = b"STALEOLD!!".to_vec();
+        let new_content = b"NEW_CONTENT_0123456789_abcdefghijklmnopqrstuvwxyz".to_vec();
+        let server = spawn_mock(new_content.clone(), RangeMode::Honor).await;
+        // URL-only sidecar: the caller SHA-256 authorizes one resume
+        // attempt, whose final digest catches the stale prefix and
+        // triggers a clean full restart.
+        seed_part_with_identity(&dest, &stale_prefix, &server.url);
+        let store = Store::connect_memory().await.expect("memory store");
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
+        let expected = sha256_of(&new_content);
+        let finished = downloader
+            .download(
+                &server.url,
+                &dest,
+                Some(expected),
+                sender,
+                Some((&store, draft("dl-resume-sha", &server.url, &dest, None))),
+            )
+            .await
+            .expect("changed content restarts cleanly");
+        assert_eq!(std::fs::read(&finished).expect("dest bytes"), new_content);
+        assert_eq!(
+            server.ranges(),
+            vec![Some("bytes=10-".to_string()), None],
+            "first attempt resumes, mismatch restarts from byte zero"
+        );
+        let row = store
+            .get_download("dl-resume-sha")
+            .await
+            .expect("get row")
+            .expect("row present");
+        assert_eq!(row.state, "complete");
+        assert_eq!(
+            row.downloaded_bytes,
+            i64::try_from(new_content.len()).expect("len fits")
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resumed_prefix_wrong_sha_fails_cleanly_after_one_restart() {
+        let root = temp_root("resumed-wrong-sha");
+        let dest = resolved_dest(&root);
+        let stale_prefix = b"STALEOLD!!".to_vec();
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        seed_part_with_identity(&dest, &stale_prefix, &server.url);
+        let wrong_sha = sha256_of(b"different payload");
+        let (sender, _receiver) = unbounded_channel();
+        let downloader = Downloader::with_allow_loopback_for_tests(reqwest::Client::new());
+        let error = downloader
+            .download(&server.url, &dest, Some(wrong_sha.clone()), sender, None)
+            .await
+            .expect_err("wrong SHA must still fail");
+        assert!(
+            matches!(
+                &error,
+                RuntimeError::Sha256Mismatch { expected, actual }
+                    if expected == &wrong_sha && actual == &sha256_of(CONTENT)
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            server.ranges(),
+            vec![Some("bytes=10-".to_string()), None],
+            "only one clean retry is attempted"
+        );
+        assert!(std::fs::metadata(&dest).is_err(), "dest must not appear");
+        assert!(
+            std::fs::metadata(part_path(&dest)).is_err(),
+            ".part removed"
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redirect_policy_blocks_private_and_downgrade_targets() {
+        let secure_origin = reqwest::Url::parse("https://huggingface.co/model.gguf").expect("url");
+        let plain_origin = reqwest::Url::parse("http://127.0.0.1:19000/model.gguf").expect("url");
+        let localhost_origin =
+            reqwest::Url::parse("https://127.0.0.1:19000/model.gguf").expect("url");
+        let cases = [
+            (
+                "https://huggingface.co/redirected",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                true,
+            ),
+            (
+                "https://10.0.0.1/secret",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                false,
+            ),
+            (
+                "https://169.254.169.254/latest/meta-data/",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                false,
+            ),
+            (
+                "https://[::1]/secret",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                false,
+            ),
+            (
+                "https://[::ffff:127.0.0.1]/secret",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                false,
+            ),
+            (
+                "https://localhost/secret",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                false,
+            ),
+            (
+                "http://huggingface.co/secret",
+                vec![secure_origin.clone()],
+                DownloadPolicy::PublicHttpsOnly,
+                false,
+            ),
+            (
+                "http://127.0.0.1:19000/secret",
+                vec![plain_origin.clone()],
+                DownloadPolicy::LoopbackMock,
+                true,
+            ),
+            (
+                "http://127.0.0.1:19000/secret",
+                vec![localhost_origin],
+                DownloadPolicy::LoopbackMock,
+                false,
+            ),
+            (
+                "http://127.0.0.2:19000/secret",
+                vec![plain_origin],
+                DownloadPolicy::LoopbackMock,
+                false,
+            ),
+        ];
+        for (target, previous, policy, expected) in cases {
+            let url = reqwest::Url::parse(target).expect("target url");
+            assert_eq!(
+                redirect_target_allowed(&url, &previous, policy),
+                expected,
+                "target {target} under {policy:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_to_loopback_target_is_not_followed_by_strict_policy() {
+        let root = temp_root("redirect-blocked");
+        let dest = resolved_dest(&root);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let client = reqwest::Client::builder()
+            .redirect(redirect_policy())
+            .build()
+            .expect("strict redirect client");
+        let downloader = Downloader::with_allow_loopback_for_tests(client);
+        let (sender, _receiver) = unbounded_channel();
+        let url = format!("http://{addr}/redirect");
+        let error = downloader
+            .download(&url, &dest, None, sender, None)
+            .await
+            .expect_err("redirect to loopback target must be blocked");
+        assert!(
+            error.to_string().contains("unexpected HTTP status 302"),
+            "strict redirect policy must stop the hop: {error:?}"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                target_listener.accept()
+            )
+            .await
+            .is_err(),
+            "blocked redirect target must not receive a connection"
+        );
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_or_metadata_targets_is_stopped() {
+        let root = temp_root("redirect-private");
+        let dest = resolved_dest(&root);
+        for raw_target in [
+            "https://10.0.0.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/secret",
+        ] {
+            let target = raw_target.to_string();
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let addr = listener.local_addr().expect("mock addr");
+            let handle = tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buffer = [0_u8; 2048];
+                    let _ = socket.read(&mut buffer).await;
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            });
+            let client = reqwest::Client::builder()
+                .redirect(redirect_policy())
+                .build()
+                .expect("strict redirect client");
+            let downloader = Downloader::with_allow_loopback_for_tests(client);
+            let (sender, _receiver) = unbounded_channel();
+            let url = format!("http://{addr}/redirect");
+            let error = downloader
+                .download(&url, &dest, None, sender, None)
+                .await
+                .expect_err("non-public redirect target must be stopped");
+            assert!(
+                error.to_string().contains("unexpected HTTP status 302"),
+                "target {raw_target}: redirect must be stopped before connecting: {error:?}"
+            );
+            handle.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn public_only_resolver_rejects_non_public_dns_answers() {
+        use reqwest::dns::Resolve as _;
+
+        let resolver = PublicOnlyResolver;
+        let localhost: reqwest::dns::Name = "localhost".parse().expect("name");
+        assert!(
+            resolver.resolve(localhost).await.is_err(),
+            "resolver must reject loopback DNS answers"
+        );
+        let private: reqwest::dns::Name = "10.0.0.1".parse().expect("name");
+        assert!(
+            resolver.resolve(private).await.is_err(),
+            "resolver must reject private literal addresses"
+        );
+        let public: reqwest::dns::Name = "8.8.8.8".parse().expect("name");
+        let addrs: Vec<_> = resolver
+            .resolve(public)
+            .await
+            .expect("public address")
+            .collect();
+        assert_ne!(addrs.len(), 0, "public literal must resolve");
+        assert!(
+            addrs
+                .into_iter()
+                .all(|addr| addr.ip().to_string() == "8.8.8.8")
+        );
     }
 }

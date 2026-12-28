@@ -2556,15 +2556,19 @@ async fn list_runners(
             "runners_not_configured",
         );
     };
-    let client = match RunnerRegistryClient::with_default_client() {
-        Ok(client) => client,
-        Err(error) => {
-            return api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &redact_log_line(&format!("runners client unavailable: {error}")),
-                "server_error",
-                "runners_unavailable",
-            );
+    let client = if let Some(client) = state.runner_registry_client.clone() {
+        client
+    } else {
+        match RunnerRegistryClient::with_default_client() {
+            Ok(client) => client,
+            Err(error) => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &redact_log_line(&format!("runners client unavailable: {error}")),
+                    "server_error",
+                    "runners_unavailable",
+                );
+            }
         }
     };
     let mut manifest = match client.fetch_manifest(&url).await {
@@ -4857,6 +4861,17 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     } else {
         request.source.clone()
     };
+    let Ok(downloader) = downloader_for(&state) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to build downloader client",
+            "server_error",
+            "downloader_client_failed",
+        );
+    };
+    if downloader.validate_url(&download_url).is_err() {
+        return bad_request_field("source", "source must be an https URL with a public host");
+    }
     let manager = TierStoreManager::new(state.effective_tier_store.clone());
     // Explicit dest_path resolves LITERALLY (`model.gguf@v2` stays
     // `model.gguf@v2`); source-name parsing (incl. `@revision`
@@ -4905,7 +4920,9 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
             return bad_request_body("invalid download destination");
         }
     };
-    if let Err(response) = preflight_download_space(&dest, &download_url).await {
+    if let Err(response) =
+        preflight_download_space(&downloader, &dest, &download_url, request.sha256.as_deref()).await
+    {
         return response;
     }
     let stamp = now_ms();
@@ -4931,8 +4948,15 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     let sha256 = request.sha256.clone();
     let response_record = draft.clone();
     tokio::spawn(async move {
-        if let Err(message) =
-            download_to_tier(&store, draft.clone(), download_url, dest, sha256).await
+        if let Err(message) = download_to_tier(
+            &store,
+            draft.clone(),
+            downloader,
+            download_url,
+            dest,
+            sha256,
+        )
+        .await
         {
             // Settle preflight failures (e.g. DestinationBusy) on the
             // draft row — EXCEPT PublishPersistFailed, where bytes
@@ -4950,25 +4974,39 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
     created_json(redacted_download_json(&response_record))
 }
 
+/// Resolves the downloader for the management download route: the
+/// injected test downloader when present, otherwise the production
+/// default client (public-HTTPS + public-only DNS + per-hop redirect
+/// validation).
+fn downloader_for(state: &GatewayState) -> Result<Downloader, RuntimeError> {
+    match state.downloader.clone() {
+        Some(downloader) => Ok(downloader),
+        None => Downloader::with_default_client(),
+    }
+}
+
 /// Disk-space preflight for `POST /api/v1/downloads`: probe the
 /// upstream size without streaming the body, subtract any resumable
-/// `.part` prefix, and reject with `507 insufficient_storage` before
+/// `.part` prefix (under the same validator/SHA resume rules as the
+/// downloader), and reject with `507 insufficient_storage` before
 /// a pending row is inserted or any byte is written when free space on
 /// the destination `Tier Store` filesystem cannot cover the remaining
 /// bytes. When the upstream reports no size (or cannot be probed) the
 /// runtime downloader enforces the same check as soon as the response
 /// headers arrive (and per chunk for unknown-length streams).
-async fn preflight_download_space(dest: &std::path::Path, url: &str) -> Result<(), Response> {
-    // Client construction and probe failures are surfaced by the
-    // spawned downloader on the row, matching prior behavior.
-    let Ok(downloader) = Downloader::with_default_client() else {
-        return Ok(());
-    };
+async fn preflight_download_space(
+    downloader: &Downloader,
+    dest: &std::path::Path,
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), Response> {
+    // Probe failures are surfaced by the spawned downloader on the
+    // row, matching prior behavior.
     let Ok(Some(total_bytes)) = downloader.probe_total_bytes(url).await else {
         return Ok(());
     };
     let part = part_path(dest);
-    let resume_from = resumable_prefix_len(&part, url);
+    let resume_from = resumable_prefix_len(&part, url, expected_sha256);
     let required_bytes = required_download_bytes(total_bytes, resume_from);
     if required_bytes == 0 {
         return Ok(());
@@ -5001,21 +5039,11 @@ fn storage_check_failed() -> Response {
 async fn download_to_tier(
     store: &Store,
     draft: DownloadRecord,
+    downloader: Downloader,
     url: String,
     dest: PathBuf,
     sha256: Option<String>,
 ) -> Result<(), String> {
-    let downloader = match Downloader::with_default_client() {
-        Ok(downloader) => downloader,
-        Err(error) => {
-            if let Ok(Some(mut record)) = store.get_download(&draft.id).await {
-                record.state = "failed".to_string();
-                record.updated_at = now_ms();
-                let _ = store.update_download(&record).await;
-            }
-            return Err(error.to_string());
-        }
-    };
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     downloader
         .download(&url, &dest, sha256, progress_tx, Some((store, draft)))
