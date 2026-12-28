@@ -60,7 +60,12 @@
           "parked": false,
           "retry_after_secs": null,
           "last_failure_ms": 0
-        }
+        },
+        "requests_served": 0,
+        "requests_failed": 0,
+        "last_ttft_ms": null,
+        "device_lost": false,
+        "wedged": false
       }
     ],
     "tombstones": [
@@ -94,7 +99,8 @@
       "min_host_ram_gib": 0,
       "context_assumption": 0,
       "source": "",
-      "measured_on": ""
+      "measured_on": "",
+      "kv_mib_per_1k_tokens": 0
     },
     "artifacts": [
       {
@@ -104,13 +110,34 @@
         "revision": "",
         "sha256": ""
       }
-    ]
+    ],
+    "overlays": [
+      {
+        "tier": "",
+        "source": "",
+        "revision": "",
+        "sha256": ""
+      }
+    ],
+    "drafter": {
+      "tier": "",
+      "source": "",
+      "revision": "",
+      "sha256": ""
+    },
+    "vision": {
+      "tier": "",
+      "source": "",
+      "revision": "",
+      "sha256": ""
+    }
   },
   "Route": {
     "alias": "",
     "assignment_name": "",
     "recipe_id": "",
-    "legacy_recipe_ids_json": ""
+    "legacy_recipe_ids_json": "",
+    "recipe_ids": [""]
   },
   "RunnerManifest": {
     "schema": "",
@@ -132,6 +159,30 @@
         "channels": {
           "nightly": null,
           "verified": null
+        },
+        "supports": {
+          "draft_kinds": [""],
+          "min_build": 0,
+          "accel": "",
+          "prompt_cache": {
+            "modes": [""],
+            "identity_scoped": false,
+            "capabilities": {
+              "continuation": false,
+              "persistent_encoding": false,
+              "shared_restore": false
+            },
+            "components": [
+              {
+                "id": 0,
+                "layout_version": 0,
+                "kind": "",
+                "row_bytes": 0,
+                "rows_per_chunk": 0,
+                "state_bytes": 0
+              }
+            ]
+          }
         }
       }
     ]
@@ -145,6 +196,30 @@
     "channels": {
       "nightly": null,
       "verified": null
+    },
+    "supports": {
+      "draft_kinds": [""],
+      "min_build": 0,
+      "accel": "",
+      "prompt_cache": {
+        "modes": [""],
+        "identity_scoped": false,
+        "capabilities": {
+          "continuation": false,
+          "persistent_encoding": false,
+          "shared_restore": false
+        },
+        "components": [
+          {
+            "id": 0,
+            "layout_version": 0,
+            "kind": "",
+            "row_bytes": 0,
+            "rows_per_chunk": 0,
+            "state_bytes": 0
+          }
+        ]
+      }
     }
   },
   "DownloadRecord": {
@@ -171,7 +246,17 @@
     "peak_vram_bytes": null,
     "created_at": 0,
     "notes": null,
-    "report_json": null
+    "report_json": null,
+    "outcome": "",
+    "heuristic": false,
+    "workload_json": null,
+    "host_json": null,
+    "engine_digest": null,
+    "engine_build": null,
+    "lane": null,
+    "device": null,
+    "argv_hash": null,
+    "cell_key": null
   },
   "ApiKeyRecord": {
     "id": "",
@@ -190,7 +275,17 @@
     "url": "",
     "hardware": {},
     "evaluated_at": "",
-    "metrics": {}
+    "metrics": {},
+    "outcome": "",
+    "lane": "",
+    "device": "",
+    "workload": {},
+    "correctness": {
+      "prompt": "",
+      "passed": false,
+      "budget_tokens": 0
+    },
+    "runner_image_digest": ""
   },
   "UsageRollup": {
     "sample_count": 0,
@@ -227,10 +322,13 @@
     "context_length": 0,
     "launch": {
       "extra_args": [""],
-      "sentinel": false
+      "sentinel": false,
+      "runner_configuration": ""
     },
     "vision": false,
     "speculation": false,
+    "speculation_mode": "",
+    "kv_cache_quant": "",
     "enable_thinking": false
   },
   "TuneSnapshot": {
@@ -243,16 +341,218 @@
       "context_length": 0,
       "launch": {
         "extra_args": [""],
-        "sentinel": false
+        "sentinel": false,
+        "runner_configuration": ""
       },
       "vision": false,
       "speculation": false,
+      "speculation_mode": "",
+      "kv_cache_quant": "",
       "enable_thinking": false
     },
-    "default": null,
+    "default": {
+      "schema": "",
+      "id": "",
+      "name": "",
+      "engine": null,
+      "context_length": 0,
+      "launch": {
+        "extra_args": [""],
+        "sentinel": false,
+        "runner_configuration": ""
+      },
+      "vision": false,
+      "speculation": false,
+      "speculation_mode": "",
+      "kv_cache_quant": "",
+      "enable_thinking": false
+    },
     "edited": false,
     "default_updated": false,
     "seed_stamp": "",
     "quarantined": null
+  },
+  "AuthStatus": {
+    "bind_loopback": false,
+    "auth_required": false,
+    "presented_tier": ""
+  },
+  "MemoryStatus": {
+    "configured_max_bytes": 0,
+    "configured_reserve_bytes": 0,
+    "configured_allocatable_bytes": 0,
+    "live_pool_bytes": null,
+    "effective_allocatable_bytes": 0,
+    "estimated_used_bytes": 0,
+    "live_used_bytes": null,
+    "live_total_bytes": null,
+    "host_ram_gib": null,
+    "headroom_bytes": 0,
+    "outstanding_promised_bytes": null,
+    "host_guard": {
+      "gpu_usable_free_bytes": null,
+      "order9_free_bytes": null,
+      "reserve_bytes": 0,
+      "buddy_margin_bytes": 0,
+      "gpu_usable_after_reserve_bytes": null,
+      "contiguous_after_margin_bytes": null,
+      "ok": null
+    }
+  },
+  "RecipeFit": {
+    "recipe_id": "",
+    "verdict": "",
+    "reason": "",
+    "need_bytes": 0,
+    "free_bytes": null,
+    "allocatable_bytes": 0,
+    "memory_source": "",
+    "measured_on": null,
+    "context_assumption": null,
+    "kv_mib_per_1k_tokens": null,
+    "context_advisory": {
+      "reason": "",
+      "over_envelope": false
+    },
+    "demand_bytes": null,
+    "session_fit": {
+      "sessions": 0,
+      "session_bytes": 0,
+      "demand_bytes": 0,
+      "capacity_bytes": 0,
+      "kind": "",
+      "full_sessions": 0,
+      "cap_bytes": 0
+    }
+  },
+  "ConnectResponse": {
+    "base_url": "",
+    "endpoints": {
+      "models": "",
+      "chat_completions": "",
+      "responses": "",
+      "messages": "",
+      "embeddings": "",
+      "rerank": "",
+      "audio_speech": "",
+      "audio_transcriptions": "",
+      "audio_translations": "",
+      "images_generations": "",
+      "images_edits": "",
+      "systemone": "",
+      "classify": ""
+    },
+    "routes": [
+      {
+        "alias": "",
+        "assignment_name": "",
+        "recipe_id": null,
+        "engine": null,
+        "task": null,
+        "openai_base_url": "",
+        "anthropic_base_url": "",
+        "endpoints": {
+          "models": "",
+          "chat_completions": "",
+          "responses": "",
+          "messages": "",
+          "embeddings": "",
+          "rerank": "",
+          "audio_speech": "",
+          "audio_transcriptions": "",
+          "audio_translations": "",
+          "images_generations": "",
+          "images_edits": "",
+          "systemone": "",
+          "classify": ""
+        },
+        "snippets": [
+          {
+            "id": "",
+            "label": "",
+            "language": "",
+            "text": ""
+          }
+        ]
+      }
+    ]
+  },
+  "SettingsStatus": {
+    "config_path": null,
+    "config_readable": false,
+    "running_port": 0,
+    "configured_port": null,
+    "restart_required": false,
+    "secrets": {
+      "ui_token_set": false,
+      "api_key_set": false
+    },
+    "auth": {
+      "bind_loopback": false,
+      "auth_required": false
+    }
+  },
+  "StartupModelsResponse": {
+    "models": [
+      {
+        "model": "",
+        "primary": false
+      }
+    ],
+    "outcomes": [
+      {
+        "model": "",
+        "primary": false,
+        "status": "",
+        "error": null
+      }
+    ]
+  },
+  "StartupModelsUpdateResponse": {
+    "models": [
+      {
+        "model": "",
+        "primary": false
+      }
+    ],
+    "requires_restart": false
+  },
+  "LocalModelScan": {
+    "scan_roots": [
+      {
+        "path": "",
+        "exists": false
+      }
+    ],
+    "entries": [
+      {
+        "name": "",
+        "path": "",
+        "role": "",
+        "size_bytes": 0,
+        "shard_total": null,
+        "shards_present": null,
+        "actionable": false,
+        "reason": null,
+        "companions": [
+          {
+            "name": "",
+            "path": "",
+            "role": "",
+            "size_bytes": 0,
+            "shard_total": null,
+            "shards_present": null,
+            "actionable": false,
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "errors": [
+      {
+        "path": "",
+        "message": ""
+      }
+    ]
   }
 }

@@ -47,7 +47,7 @@ const connectPayload = {
       alias: "smoke-route",
       assignment_name: "smoke-route",
       recipe_id: "recipe-smoke",
-      engine: "llama.cpp",
+      engine: "llama-cpp",
       task: "llm",
       openai_base_url: "http://localhost/v1",
       anthropic_base_url: "http://localhost",

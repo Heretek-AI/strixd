@@ -93,7 +93,7 @@ function statusDotClass(report: DoctorReport | undefined, isError: boolean): str
 /// authenticate `/v1/*` but get 403 on every management route, so
 /// they must stay behind the gate with scope guidance instead of
 /// unlocking an all-403 shell (#254).
-export function authAdmitsManagement(status: AuthStatus | undefined): boolean {
+function authAdmitsManagement(status: AuthStatus | undefined): boolean {
   if (status === undefined) {
     return false;
   }

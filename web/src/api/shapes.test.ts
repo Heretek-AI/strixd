@@ -7,6 +7,9 @@ const shapes = JSON.parse(readFileSync(join(import.meta.dir, "shapes.json"), "ut
   string,
   unknown
 >;
+const realBodies = JSON.parse(
+  readFileSync(join(import.meta.dir, "real-bodies.json"), "utf8"),
+) as Record<string, unknown>;
 
 type ShapeNode = unknown;
 
@@ -79,9 +82,65 @@ export function diffShape(expected: ShapeNode, actual: ShapeNode, path = ""): st
   return drifts;
 }
 
+function topLevelInterfaceFields(body: string): string[] {
+  const fields: string[] = [];
+  let depth = 0;
+  for (const line of body.split("\n")) {
+    if (depth === 0) {
+      const field = /^\s+(\w+)\??:/.exec(line);
+      if (field !== null) {
+        fields.push(field[1]);
+      }
+    }
+    for (const char of line) {
+      if (char === "{") {
+        depth += 1;
+      } else if (char === "}") {
+        depth -= 1;
+      }
+    }
+  }
+  return fields;
+}
+
 describe("shapes.json", () => {
-  test("committed shapes are self-consistent", () => {
-    expect(diffShape(shapes, structuredClone(shapes))).toEqual([]);
+  test("committed shapes match the real-body contract fixtures at every nested path", () => {
+    expect(Object.keys(realBodies).sort()).toEqual(Object.keys(shapes).sort());
+    for (const [root, body] of Object.entries(realBodies)) {
+      expect(diffShape(shapes[root], body), `root ${root}`).toEqual([]);
+    }
+  });
+
+  test("planted nested leaf drift fails against the real fixture", () => {
+    const drifted = structuredClone(shapes) as typeof shapes;
+    const slots = (drifted.SlotsListResponse as { slots: Array<Record<string, unknown>> }).slots;
+    slots[0].pinned = "yes";
+    const drifts = diffShape(drifted.SlotsListResponse, realBodies.SlotsListResponse);
+    expect(drifts.join("\n")).toContain(".slots[0].pinned");
+  });
+
+  test("nested contract fields are present with the live wire types", () => {
+    const recipe = shapes.Recipe as Record<string, unknown>;
+    expect(typeof recipe.task).toBe("string");
+    const supports = (
+      shapes.RunnerEntry as { supports?: { accel?: unknown; draft_kinds?: unknown } }
+    ).supports;
+    expect(supports).toBeDefined();
+    expect(typeof supports?.accel).toBe("string");
+    expect(Array.isArray(supports?.draft_kinds)).toBe(true);
+    const tune = shapes.TuneDocument as Record<string, unknown>;
+    expect(typeof tune.speculation_mode).toBe("string");
+    expect(typeof tune.kv_cache_quant).toBe("string");
+    const memory = shapes.MemoryStatus as { host_guard?: unknown };
+    expect(memory.host_guard).toBeDefined();
+    const fit = shapes.RecipeFit as { session_fit?: unknown };
+    expect(fit.session_fit).toBeDefined();
+    const benchmark = shapes.BenchmarkRecord as Record<string, unknown>;
+    expect(typeof benchmark.outcome).toBe("string");
+    expect(typeof benchmark.heuristic).toBe("boolean");
+    const gate = shapes.GateReport as { correctness?: unknown; runner_image_digest?: unknown };
+    expect(gate.correctness).toBeDefined();
+    expect(typeof gate.runner_image_digest).toBe("string");
   });
 
   test("planted wrapped-vs-bare drift fails the diff", () => {
@@ -105,7 +164,7 @@ describe("shapes.json", () => {
     const apiText = readFileSync(join(ROOT, "web/src/api.ts"), "utf8");
     const interfaces = new Map<string, string[]>();
     for (const match of apiText.matchAll(/(?:export\s+)?interface\s+(\w+)\s*\{([\s\S]*?)\n\}/g)) {
-      const fields = [...match[2].matchAll(/^\s+(\w+)\??:/gm)].map((f) => f[1]);
+      const fields = topLevelInterfaceFields(match[2]);
       interfaces.set(match[1], fields);
     }
     for (const [root, shape] of Object.entries(shapes)) {

@@ -1,0 +1,553 @@
+{
+  "ErrorEnvelope": {
+    "error": {
+      "message": "token required",
+      "type": "auth_error",
+      "code": "unauthorized"
+    }
+  },
+  "DoctorReport": {
+    "checks": [
+      {
+        "name": "AMD card",
+        "id": "amd_gpu_card",
+        "status": "pass",
+        "severity": "ok",
+        "confidence": "high",
+        "detail": "found AMD card card0 (vendor 0x1002, gfx1151)",
+        "evidence": [""],
+        "next_steps": [
+          {
+            "id": "install-amdgpu",
+            "label": "Install amdgpu",
+            "command": null,
+            "stdin": ""
+          }
+        ],
+        "fixable": false
+      }
+    ],
+    "ok": false,
+    "amd_card": null
+  },
+  "TelemetrySnapshot": {
+    "gpu_busy_percent": null,
+    "vram_used_bytes": null,
+    "gtt_used_bytes": null,
+    "edge_temp_millicelsius": null,
+    "vram_total_bytes": null,
+    "gtt_total_bytes": null,
+    "junction_temp_millicelsius": null,
+    "sclk_mhz": null
+  },
+  "SlotsListResponse": {
+    "slots": [
+      {
+        "id": "slot-smoke-1",
+        "recipe_id": "recipes/embed",
+        "engine": "llama-cpp",
+        "state": "running",
+        "pinned": false,
+        "estimated_ram_bytes": 8589934592,
+        "pid": 4242,
+        "last_used_at_unix_ms": 1767225600000,
+        "stalled": false,
+        "users": null,
+        "failure_reason": null,
+        "breaker": {
+          "slot_id": "slot-smoke-1",
+          "failures": 1,
+          "parked": false,
+          "retry_after_secs": null,
+          "last_failure_ms": 1767225600000
+        },
+        "requests_served": 3,
+        "requests_failed": 0,
+        "last_ttft_ms": null,
+        "device_lost": false,
+        "wedged": false
+      }
+    ],
+    "tombstones": [
+      {
+        "slot_id": "slot-dead-1",
+        "recipe_id": "recipes/embed",
+        "pid": 4242,
+        "last_error": "child exited: exit status: 1",
+        "died_at_ms": 1767225700000,
+        "exit_code": 1,
+        "exit_signal": 0,
+        "exit_status": "exit status: 1",
+        "flap_count": 2
+      }
+    ]
+  },
+  "SlotLogs": {
+    "slot_id": "slot-smoke-1",
+    "lines": ["boot ok", "ready"]
+  },
+  "Recipe": {
+    "schema": "strixd.recipe.v2",
+    "id": "recipes/embed",
+    "name": "Embed Recipe",
+    "engine": "llama-cpp",
+    "task": "embedding",
+    "revision": "main",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "memory": {
+      "estimated_ram_gib": 8.0,
+      "min_host_ram_gib": 32,
+      "context_assumption": 32768,
+      "source": "measured",
+      "measured_on": "2026-12-01",
+      "kv_mib_per_1k_tokens": 64
+    },
+    "artifacts": [
+      {
+        "kind": "weights",
+        "tier": "model_dir",
+        "source": "https://example.invalid/model.gguf",
+        "revision": "main",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "overlays": [
+      {
+        "tier": "model_dir",
+        "source": "https://example.invalid/overlay.bin",
+        "revision": "main",
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ],
+    "drafter": {
+      "tier": "model_dir",
+      "source": "https://example.invalid/drafter.bin",
+      "revision": "main",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "vision": {
+      "tier": "model_dir",
+      "source": "https://example.invalid/vision.bin",
+      "revision": "main",
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  "Route": {
+    "alias": "smoke-route",
+    "assignment_name": "smoke-route",
+    "recipe_id": "recipes/a",
+    "legacy_recipe_ids_json": "[\"recipes/a\"]",
+    "recipe_ids": ["recipes/a", "recipes/b"]
+  },
+  "RunnerManifest": {
+    "schema": "strixd.runners.v1",
+    "rocm_base": {
+      "target": "gfx1151",
+      "source_index": "https://nightly.repo.amd.com/rocm/core/tarball/",
+      "channels": {
+        "nightly": null,
+        "verified": null
+      }
+    },
+    "runners": [
+      {
+        "id": "llama-cpp-rocm-gfx1151",
+        "engine": "llama-cpp",
+        "upstream_repo": "ggml-org/llama.cpp",
+        "configuration": "rocm-gfx1151",
+        "recipe_dir": "runners/llama-cpp",
+        "channels": {
+          "nightly": null,
+          "verified": null
+        },
+        "supports": {
+          "draft_kinds": ["dflash", "speculative"],
+          "min_build": 1000,
+          "accel": "accel0",
+          "prompt_cache": {
+            "modes": ["ram", "disk"],
+            "identity_scoped": true,
+            "capabilities": {
+              "continuation": true,
+              "persistent_encoding": true,
+              "shared_restore": false
+            },
+            "components": [
+              {
+                "id": 1,
+                "layout_version": 1,
+                "kind": "append_rows",
+                "row_bytes": 64,
+                "rows_per_chunk": 32,
+                "state_bytes": 0
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "RunnerEntry": {
+    "id": "llama-cpp-rocm-gfx1151",
+    "engine": "llama-cpp",
+    "upstream_repo": "ggml-org/llama.cpp",
+    "configuration": "rocm-gfx1151",
+    "recipe_dir": "runners/llama-cpp",
+    "channels": {
+      "nightly": null,
+      "verified": null
+    },
+    "supports": {
+      "draft_kinds": ["dflash", "speculative"],
+      "min_build": 1000,
+      "accel": "accel0",
+      "prompt_cache": {
+        "modes": ["ram", "disk"],
+        "identity_scoped": true,
+        "capabilities": {
+          "continuation": true,
+          "persistent_encoding": true,
+          "shared_restore": false
+        },
+        "components": [
+          {
+            "id": 1,
+            "layout_version": 1,
+            "kind": "append_rows",
+            "row_bytes": 64,
+            "rows_per_chunk": 32,
+            "state_bytes": 0
+          }
+        ]
+      }
+    }
+  },
+  "DownloadRecord": {
+    "id": "dl-smoke-1",
+    "recipe_id": null,
+    "source": "https://example.invalid/model.gguf",
+    "dest_path": "model.gguf",
+    "total_bytes": null,
+    "downloaded_bytes": 1073741824,
+    "sha256": null,
+    "state": "complete",
+    "created_at": 1767225600000,
+    "updated_at": 1767225700000
+  },
+  "BenchmarkRecord": {
+    "id": "benchmark-smoke-1",
+    "recipe_id": null,
+    "route": null,
+    "engine": "llama-cpp",
+    "ttft_ms": null,
+    "prefill_tok_s": null,
+    "decode_tok_s": null,
+    "peak_gtt_bytes": null,
+    "peak_vram_bytes": null,
+    "created_at": 1767225600000,
+    "notes": null,
+    "report_json": null,
+    "outcome": "ok",
+    "heuristic": false,
+    "workload_json": null,
+    "host_json": null,
+    "engine_digest": null,
+    "engine_build": null,
+    "lane": null,
+    "device": null,
+    "argv_hash": null,
+    "cell_key": null
+  },
+  "ApiKeyRecord": {
+    "id": "key-smoke-1",
+    "label": "smoke key",
+    "scopes": "inference",
+    "fingerprint": "0123abcd",
+    "disabled": false,
+    "created_at_unix_ms": null
+  },
+  "GateReport": {
+    "schema": "strixd.verified-gate.v1",
+    "runner_id": "llama-cpp-rocm-gfx1151",
+    "result": "pass",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "v1.2.0",
+    "url": "https://example.invalid/runner.deb",
+    "hardware": {},
+    "evaluated_at": "2026-12-28T00:00:00+00:00",
+    "metrics": {},
+    "outcome": "ok",
+    "lane": "rocm-gfx1151",
+    "device": "card0",
+    "workload": {},
+    "correctness": {
+      "prompt": "2+2?",
+      "passed": true,
+      "budget_tokens": 64
+    },
+    "runner_image_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "UsageRollup": {
+    "sample_count": 12,
+    "ok_count": 10,
+    "error_count": 1,
+    "cancelled_count": 1,
+    "prompt_tokens": 1100,
+    "completion_tokens": 300,
+    "total_tokens": 1400,
+    "upstream_count": 10,
+    "unknown_count": 2,
+    "avg_ttft_ms": null,
+    "avg_duration_ms": null,
+    "tokens_source": "upstream",
+    "buckets": [
+      {
+        "bucket_start_ms": 1767225600000,
+        "sample_count": 12,
+        "prompt_tokens": 1100,
+        "completion_tokens": 300,
+        "total_tokens": 1400,
+        "upstream_count": 10,
+        "unknown_count": 2,
+        "avg_duration_ms": null
+      }
+    ],
+    "bucket_ms": 3600000
+  },
+  "TuneDocument": {
+    "schema": "strixd.tune.v1",
+    "id": "smoke-tune",
+    "name": "Smoke Tune",
+    "engine": null,
+    "context_length": 32768,
+    "launch": {
+      "extra_args": ["--flash-attn"],
+      "sentinel": false,
+      "runner_configuration": "rocm-gfx1151-npu"
+    },
+    "vision": false,
+    "speculation": true,
+    "speculation_mode": "dflash2",
+    "kv_cache_quant": "q8",
+    "enable_thinking": false
+  },
+  "TuneSnapshot": {
+    "id": "smoke-tune",
+    "active": {
+      "schema": "strixd.tune.v1",
+      "id": "smoke-tune",
+      "name": "Smoke Tune",
+      "engine": null,
+      "context_length": 32768,
+      "launch": {
+        "extra_args": ["--flash-attn"],
+        "sentinel": false,
+        "runner_configuration": "rocm-gfx1151-npu"
+      },
+      "vision": false,
+      "speculation": true,
+      "speculation_mode": "dflash2",
+      "kv_cache_quant": "q8",
+      "enable_thinking": false
+    },
+    "default": {
+      "schema": "strixd.tune.v1",
+      "id": "smoke-tune",
+      "name": "Smoke Tune",
+      "engine": null,
+      "context_length": 32768,
+      "launch": {
+        "extra_args": ["--flash-attn"],
+        "sentinel": false,
+        "runner_configuration": "rocm-gfx1151-npu"
+      },
+      "vision": false,
+      "speculation": true,
+      "speculation_mode": "dflash2",
+      "kv_cache_quant": "q8",
+      "enable_thinking": false
+    },
+    "edited": true,
+    "default_updated": false,
+    "seed_stamp": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "quarantined": null
+  },
+  "AuthStatus": {
+    "bind_loopback": false,
+    "auth_required": true,
+    "presented_tier": "ui_token"
+  },
+  "MemoryStatus": {
+    "configured_max_bytes": 118111600640,
+    "configured_reserve_bytes": 8589934592,
+    "configured_allocatable_bytes": 109521666048,
+    "live_pool_bytes": null,
+    "effective_allocatable_bytes": 103079215104,
+    "estimated_used_bytes": 8589934592,
+    "live_used_bytes": null,
+    "live_total_bytes": null,
+    "host_ram_gib": null,
+    "headroom_bytes": 0,
+    "outstanding_promised_bytes": null,
+    "host_guard": {
+      "gpu_usable_free_bytes": null,
+      "order9_free_bytes": null,
+      "reserve_bytes": 4294967296,
+      "buddy_margin_bytes": 536870912,
+      "gpu_usable_after_reserve_bytes": null,
+      "contiguous_after_margin_bytes": null,
+      "ok": null
+    }
+  },
+  "RecipeFit": {
+    "recipe_id": "recipes/embed",
+    "verdict": "fits",
+    "reason": "fits within the current memory budget",
+    "need_bytes": 8589934592,
+    "free_bytes": null,
+    "allocatable_bytes": 103079215104,
+    "memory_source": "measured",
+    "measured_on": null,
+    "context_assumption": null,
+    "kv_mib_per_1k_tokens": null,
+    "context_advisory": {
+      "reason": "within the context envelope",
+      "over_envelope": false
+    },
+    "demand_bytes": null,
+    "session_fit": {
+      "sessions": 4,
+      "session_bytes": 8589934592,
+      "demand_bytes": 2147483648,
+      "capacity_bytes": 103079215104,
+      "kind": "shared",
+      "full_sessions": 2,
+      "cap_bytes": 4294967296
+    }
+  },
+  "ConnectResponse": {
+    "base_url": "http://127.0.0.1:8080",
+    "endpoints": {
+      "models": "/v1/models",
+      "chat_completions": "/v1/chat_completions",
+      "responses": "/v1/responses",
+      "messages": "/v1/messages",
+      "embeddings": "/v1/embeddings",
+      "rerank": "/v1/rerank",
+      "audio_speech": "/v1/audio_speech",
+      "audio_transcriptions": "/v1/audio_transcriptions",
+      "audio_translations": "/v1/audio_translations",
+      "images_generations": "/v1/images_generations",
+      "images_edits": "/v1/images_edits",
+      "systemone": "/v1/systemone",
+      "classify": "/v1/classify"
+    },
+    "routes": [
+      {
+        "alias": "smoke-route",
+        "assignment_name": "smoke-route",
+        "recipe_id": null,
+        "engine": null,
+        "task": null,
+        "openai_base_url": "http://127.0.0.1:8080/v1",
+        "anthropic_base_url": "http://127.0.0.1:8080",
+        "endpoints": {
+          "models": "/v1/models",
+          "chat_completions": "/v1/chat_completions",
+          "responses": "/v1/responses",
+          "messages": "/v1/messages",
+          "embeddings": "/v1/embeddings",
+          "rerank": "/v1/rerank",
+          "audio_speech": "/v1/audio_speech",
+          "audio_transcriptions": "/v1/audio_transcriptions",
+          "audio_translations": "/v1/audio_translations",
+          "images_generations": "/v1/images_generations",
+          "images_edits": "/v1/images_edits",
+          "systemone": "/v1/systemone",
+          "classify": "/v1/classify"
+        },
+        "snippets": [
+          {
+            "id": "curl",
+            "label": "curl",
+            "language": "bash",
+            "text": "curl http://127.0.0.1:8080/v1/embeddings"
+          }
+        ]
+      }
+    ]
+  },
+  "SettingsStatus": {
+    "config_path": null,
+    "config_readable": true,
+    "running_port": 8080,
+    "configured_port": null,
+    "restart_required": true,
+    "secrets": {
+      "ui_token_set": true,
+      "api_key_set": true
+    },
+    "auth": {
+      "bind_loopback": false,
+      "auth_required": true
+    }
+  },
+  "StartupModelsResponse": {
+    "models": [
+      {
+        "model": "smoke-route",
+        "primary": true
+      }
+    ],
+    "outcomes": [
+      {
+        "model": "smoke-route",
+        "primary": true,
+        "status": "loaded",
+        "error": null
+      }
+    ]
+  },
+  "StartupModelsUpdateResponse": {
+    "models": [
+      {
+        "model": "smoke-route",
+        "primary": true
+      }
+    ],
+    "requires_restart": true
+  },
+  "LocalModelScan": {
+    "scan_roots": [
+      {
+        "path": "/models",
+        "exists": true
+      }
+    ],
+    "entries": [
+      {
+        "name": "model.gguf",
+        "path": "/models/model.gguf",
+        "role": "weights",
+        "size_bytes": 1073741824,
+        "shard_total": null,
+        "shards_present": null,
+        "actionable": true,
+        "reason": null,
+        "companions": [
+          {
+            "name": "tokenizer.json",
+            "path": "/models/tokenizer.json",
+            "role": "tokenizer",
+            "size_bytes": 2048,
+            "shard_total": null,
+            "shards_present": null,
+            "actionable": true,
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "errors": []
+  }
+}

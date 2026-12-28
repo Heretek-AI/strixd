@@ -35,7 +35,7 @@ interface FulfillOptions {
   body?: string;
 }
 
-function fakeRoute(url: string, method = "GET") {
+function fakeRoute(url: string, method = "GET", postBody?: unknown) {
   const state: { fulfilled: FulfillOptions | null; fellBack: boolean } = {
     fulfilled: null,
     fellBack: false,
@@ -45,7 +45,10 @@ function fakeRoute(url: string, method = "GET") {
       url: () => url,
       method: () => method,
       postDataJSON: () => {
-        throw new Error("no JSON body");
+        if (postBody === undefined) {
+          throw new Error("no JSON body");
+        }
+        return postBody;
       },
     }),
     fulfill: async (options: FulfillOptions) => {
@@ -191,5 +194,93 @@ describe("failRoute injected-failure registration", () => {
     const failingPage = new FakePage();
     await failRoute(failingPage as unknown as Page, "**/v1/models", { status: 500 });
     expect(handle.injectedFailurePatterns).toEqual([]);
+  });
+});
+
+describe("installMockApi honesty fixtures (#258)", () => {
+  test("serves the real shipped favicon SVG instead of a fake 204", async () => {
+    const { page } = await installFake();
+    const { route, state } = fakeRoute(`${BASE}/favicon.svg`);
+    await page.handlerFor("**/favicon.svg")(route);
+    expect(state.fulfilled?.status).toBe(200);
+    expect(state.fulfilled?.contentType).toBe("image/svg+xml");
+    expect(state.fulfilled?.body).toContain("<svg");
+  });
+
+  test("answers /api/v1/events with the S-41 SSE epoch frame", async () => {
+    const { page, handle } = await installFake();
+    const { route, state } = fakeRoute(`${BASE}/api/v1/events`);
+    await page.handlerFor("**/api/v1/**")(route);
+    expect(handle.unmocked).toEqual([]);
+    expect(state.fulfilled?.status).toBe(200);
+    expect(state.fulfilled?.contentType).toBe("text/event-stream");
+    expect(state.fulfilled?.body).toContain("event: epoch");
+    expect(state.fulfilled?.body).toContain(": keep-alive");
+  });
+
+  test("invokes the embeddings and rerank stubs with live-shaped responses", async () => {
+    const { page, handle } = await installFake();
+    const embedding = fakeRoute(`${BASE}/v1/embeddings`, "POST", {
+      model: "smoke-route",
+      input: "hello",
+    });
+    await page.handlerFor("**/v1/embeddings")(embedding.route);
+    expect(handle.unmocked).toEqual([]);
+    expect(embedding.state.fulfilled?.status).toBe(200);
+    expect(JSON.parse(embedding.state.fulfilled?.body ?? "{}")).toMatchObject({
+      object: "list",
+      model: "smoke-route",
+      data: [{ object: "embedding", index: 0 }],
+    });
+
+    const rerank = fakeRoute(`${BASE}/v1/rerank`, "POST", {
+      model: "smoke-route",
+      query: "which?",
+      documents: ["first", "second"],
+    });
+    await page.handlerFor("**/v1/rerank")(rerank.route);
+    expect(handle.unmocked).toEqual([]);
+    expect(rerank.state.fulfilled?.status).toBe(200);
+    const rerankBody = JSON.parse(rerank.state.fulfilled?.body ?? "{}") as {
+      results?: Array<{ index: number; document: string }>;
+    };
+    expect(rerankBody.results?.map((item) => item.document)).toEqual(["first", "second"]);
+  });
+
+  test("gate-report echoes posted evidence instead of returning a canned pass", async () => {
+    const { page, handle } = await installFake();
+    const sha = "a".repeat(64);
+    const payload = {
+      runner_id: "runner-smoke",
+      version: "1.0.0-smoke",
+      sha256: sha,
+      result: "pass",
+      outcome: "ok",
+      lane: "rocm-gfx1151",
+      device: "card0",
+      workload: { kind: "chat" },
+      correctness: { prompt: "2+2?", passed: true, budget_tokens: 64 },
+      runner_image_digest: sha,
+    };
+    const { route, state } = fakeRoute(`${BASE}/api/v1/benchmarks/gate-report`, "POST", payload);
+    await page.handlerFor("**/api/v1/**")(route);
+    expect(handle.unmocked).toEqual([]);
+    expect(state.fulfilled?.status).toBe(200);
+    const body = JSON.parse(state.fulfilled?.body ?? "{}") as Record<string, unknown>;
+    expect(body.schema).toBe("strixd.verified-gate.v1");
+    expect(body.result).toBe("pass");
+    expect(body.outcome).toBe("ok");
+    expect(body.lane).toBe("rocm-gfx1151");
+    expect(body.correctness).toEqual(payload.correctness);
+    expect(body.runner_image_digest).toBe(sha);
+    expect(handle.gateReportRequests).toEqual([payload]);
+
+    const invalid = fakeRoute(`${BASE}/api/v1/benchmarks/gate-report`, "POST", {
+      ...payload,
+      sha256: "not-a-sha",
+    });
+    await page.handlerFor("**/api/v1/**")(invalid.route);
+    expect(invalid.state.fulfilled?.status).toBe(400);
+    expect(invalid.state.fulfilled?.body).toContain("sha256");
   });
 });

@@ -639,7 +639,7 @@ test("benchmark delete uses the shared confirmation as its final step", async ({
   await page
     .getByRole("button", { name: "Delete benchmark benchmark-smoke-1?", exact: true })
     .click();
-  await expect(page.getByText(/Deleted benchmark llama\.cpp run/)).toBeVisible();
+  await expect(page.getByText(/Deleted benchmark llama-cpp run/)).toBeVisible();
   expect(mockApi.deletedBenchmarkIds).toEqual([]);
 
   await page.getByRole("button", { name: /Dismiss notification/ }).click();
@@ -717,7 +717,7 @@ mockTest({ slotLogLines: longLogLines() })(
       {
         id: "slot-smoke-1",
         recipe_id: "recipe-smoke",
-        engine: "llama.cpp",
+        engine: "llama-cpp",
         state: "running",
         pinned: false,
         estimated_ram_bytes: 8 * 1024 ** 3,

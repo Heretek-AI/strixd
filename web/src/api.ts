@@ -92,6 +92,8 @@ export interface RecipeFit {
   allocatable_bytes: number;
   memory_source?: "measured" | "vendor" | "estimated";
   measured_on?: string | null;
+  context_assumption?: number | null;
+  kv_mib_per_1k_tokens?: number | null;
   context_advisory: { reason: string; over_envelope: boolean } | null;
   /// MB-08: demand-mapped KV bytes derived from context_assumption (null without).
   demand_bytes?: number | null;
@@ -328,15 +330,20 @@ export interface UsageBucket {
 // the document the resolver currently serves (the operator
 // edit when one applies); `default` is the shipped catalog
 // document (`null` only for a persisted orphan row).
+type SpeculationMode = "off" | "auto" | "dspark" | "dflash2" | "mtp";
+type KvCacheQuant = "f16" | "q8" | "k8v4" | "k4v8" | "q4";
+
 export interface TuneDocument {
   schema: string;
   id: string;
   name: string;
   engine?: string | null;
   context_length: number;
-  launch: { extra_args: string[]; sentinel: boolean };
+  launch: { extra_args: string[]; sentinel: boolean; runner_configuration?: string };
   vision: boolean;
   speculation: boolean;
+  speculation_mode?: SpeculationMode;
+  kv_cache_quant?: KvCacheQuant;
   enable_thinking: boolean;
 }
 
@@ -370,8 +377,16 @@ interface RecipeMemory {
   estimated_ram_gib: number;
   min_host_ram_gib: number;
   context_assumption?: number;
+  kv_mib_per_1k_tokens?: number;
   source?: "measured" | "vendor" | "estimated";
   measured_on?: string;
+}
+
+interface RecipeComponent {
+  tier?: string;
+  source: string;
+  revision?: string;
+  sha256?: string;
 }
 
 type RecipeTask = "llm" | "embedding" | "rerank" | "tts" | "asr" | "image" | "decision";
@@ -387,12 +402,16 @@ export interface Recipe {
   sha256?: string;
   memory: RecipeMemory;
   artifacts: RecipeArtifact[];
+  overlays?: RecipeComponent[];
+  drafter?: RecipeComponent;
+  vision?: RecipeComponent;
 }
 
 interface Route {
   alias: string;
   assignment_name: string;
   recipe_id?: string;
+  recipe_ids?: string[];
   legacy_recipe_ids_json?: string;
 }
 
@@ -413,12 +432,38 @@ interface RunnerChannels {
   verified: RunnerRelease | null;
 }
 
+interface RunnerPromptCacheCapabilities {
+  modes: string[];
+  identity_scoped: boolean;
+  capabilities: {
+    continuation: boolean;
+    persistent_encoding: boolean;
+    shared_restore: boolean;
+  };
+  components?: {
+    id: number;
+    layout_version: number;
+    kind: "append_rows" | "private_state";
+    row_bytes: number;
+    rows_per_chunk: number;
+    state_bytes: number;
+  }[];
+}
+
+interface RunnerSupports {
+  draft_kinds: string[];
+  min_build?: number;
+  accel?: string;
+  prompt_cache?: RunnerPromptCacheCapabilities;
+}
+
 export interface RunnerEntry {
   id: string;
   engine: string;
   upstream_repo: string;
   configuration: string;
   recipe_dir: string;
+  supports?: RunnerSupports;
   channels: RunnerChannels;
 }
 
@@ -452,6 +497,8 @@ export interface DownloadRecord {
 // in `crates/strixd-gateway/src/api.rs` (`benchmark_json`); nullable
 // store columns are `null` on the wire.
 
+type BenchmarkOutcome = "ok" | "failed" | "oom" | "hang" | "skipped-contended" | "unknown";
+
 export interface BenchmarkRecord {
   id: string;
   recipe_id: string | null;
@@ -465,6 +512,16 @@ export interface BenchmarkRecord {
   created_at: number;
   notes: string | null;
   report_json: string | null;
+  outcome: BenchmarkOutcome;
+  heuristic: boolean;
+  workload_json: string | null;
+  host_json: string | null;
+  engine_digest: string | null;
+  engine_build: string | null;
+  lane: string | null;
+  device: string | null;
+  argv_hash: string | null;
+  cell_key: string | null;
 }
 
 /// Store-backed API key row (`key_json` in api.rs, list shape:

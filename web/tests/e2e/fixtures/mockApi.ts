@@ -90,7 +90,7 @@ const defaultSlots: Slot[] = [
   {
     id: "slot-smoke-1",
     recipe_id: "recipe-smoke",
-    engine: "llama.cpp",
+    engine: "llama-cpp",
     state: "running",
     pinned: false,
     estimated_ram_bytes: 8 * 1024 ** 3,
@@ -104,7 +104,7 @@ const defaultRecipes: Recipe[] = [
     schema: "strixd.recipe.v2",
     id: "recipe-smoke",
     name: "Smoke Recipe",
-    engine: "llama.cpp",
+    engine: "llama-cpp",
     task: "llm",
     memory: { estimated_ram_gib: 8, min_host_ram_gib: 16 },
     artifacts: [{ kind: "weights", tier: "model_dir", source: "smoke-weights.gguf" }],
@@ -121,10 +121,11 @@ const defaultRunners: RunnersManifest = {
   runners: [
     {
       id: "runner-smoke",
-      engine: "llama.cpp",
+      engine: "llama-cpp",
       upstream_repo: "smoke/upstream",
       configuration: "smoke config",
       recipe_dir: "recipes/smoke",
+      supports: { draft_kinds: [], accel: "accel0" },
       channels: {
         nightly: { version: "1.0.0-smoke", url: "https://example.invalid/runner-smoke" },
         verified: null,
@@ -137,7 +138,7 @@ const defaultBenchmark: BenchmarkRecord = {
   id: "benchmark-smoke-1",
   recipe_id: "recipe-smoke",
   route: SMOKE_ROUTE_ALIAS,
-  engine: "llama.cpp",
+  engine: "llama-cpp",
   ttft_ms: 42,
   prefill_tok_s: 10,
   decode_tok_s: 20,
@@ -146,6 +147,16 @@ const defaultBenchmark: BenchmarkRecord = {
   created_at: FIXED_TS,
   notes: "smoke benchmark",
   report_json: null,
+  outcome: "ok",
+  heuristic: false,
+  workload_json: '{"kind":"chat"}',
+  host_json: '{"kernel":"smoke"}',
+  engine_digest: "0".repeat(64),
+  engine_build: "b1234",
+  lane: "rocm-gfx1151",
+  device: "card0",
+  argv_hash: null,
+  cell_key: "smoke-cell",
 };
 
 const defaultKey: ApiKeyRecord = {
@@ -157,14 +168,11 @@ const defaultKey: ApiKeyRecord = {
   created_at_unix_ms: FIXED_TS,
 };
 
-const defaultGateReport: GateReport = {
-  schema: "strixd.verified-gate.v1",
-  runner_id: "runner-smoke",
-  result: "pass",
-  sha256: "0".repeat(64),
-  version: "1.0.0-smoke",
-  evaluated_at: "2026-01-01T00:00:00Z",
-};
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" fill="#0b0908"/>
+  <path d="M16 5l2.6 7.2 7.4.4-5.8 4.6 2 7.3L16 20.4 9.8 24.5l2-7.3L6 12.6l7.4-.4L16 5z" fill="#d12b33"/>
+  <circle cx="16" cy="14.5" r="2.4" fill="#e9e3d8"/>
+</svg>`;
 
 const defaultUsage: UsageRollup = {
   sample_count: 12,
@@ -213,6 +221,8 @@ const smokeTuneDocument: TuneDocument = {
   launch: { extra_args: [], sentinel: false },
   vision: false,
   speculation: false,
+  speculation_mode: "dflash2",
+  kv_cache_quant: "q8",
   enable_thinking: false,
 };
 
@@ -292,6 +302,8 @@ export interface MockApiHandle {
   readonly deletedBenchmarkIds: string[];
   /// API key ids passed to DELETE /api/v1/keys/<id> (W2-10).
   readonly deletedKeyIds: string[];
+  /// POST /api/v1/benchmarks/gate-report request bodies (echo/evidence checks).
+  readonly gateReportRequests: Record<string, unknown>[];
   /// Replace the Slots returned by later GET /api/v1/slots calls,
   /// like the real gateway converging to a new Slot list (specs use
   /// this to drive empty -> repopulated transitions across polls).
@@ -369,6 +381,7 @@ export async function installMockApi(
     createdDownloadSources: [],
     deletedBenchmarkIds: [],
     deletedKeyIds: [],
+    gateReportRequests: [],
     injectedFailurePatterns: [],
     // Assigned below, once slotsState exists.
     setSlots: () => undefined,
@@ -388,10 +401,10 @@ export async function installMockApi(
   const benchmarksState: BenchmarkRecord[] = [...(overrides.benchmarks ?? [defaultBenchmark])];
   const keysState: ApiKeyRecord[] = [...(overrides.keys ?? [defaultKey])];
 
-  // The built app references no favicon; answer 204 so a browser
-  // favicon probe can never surface as a guard-tripping console 404.
-  await page.route("**/favicon.ico", async (route) => {
-    await route.fulfill({ status: 204, body: "" });
+  // Serve the real shipped favicon (web/public/favicon.svg, linked
+  // from index.html) instead of the old fake 204.
+  await page.route("**/favicon.svg", async (route) => {
+    await route.fulfill({ status: 200, contentType: "image/svg+xml", body: FAVICON_SVG });
   });
 
   // Unmatched `/v1/**` fallback, registered BEFORE the specific
@@ -515,6 +528,16 @@ export async function installMockApi(
     if (ms !== undefined) {
       await new Promise((resolve) => setTimeout(resolve, ms));
     }
+  };
+
+  const handleEvents: MockRouteHandler = async (ctx) => {
+    if (ctx.path === "/api/v1/events" && ctx.method === "GET") {
+      // S-41 single-bus SSE surface: initial epoch frame + keep-alive.
+      const body = 'event: epoch\ndata: {"epoch":"smoke-epoch"}\n\n: keep-alive\n\n';
+      await ctx.route.fulfill({ status: 200, contentType: "text/event-stream", body });
+      return true;
+    }
+    return false;
   };
 
   const handleTelemetry: MockRouteHandler = async (ctx) => {
@@ -742,9 +765,91 @@ export async function installMockApi(
     return false;
   };
 
+  const handleGateReport: MockRouteHandler = async (ctx) => {
+    if (ctx.path !== "/api/v1/benchmarks/gate-report" || ctx.method !== "POST") {
+      return false;
+    }
+    const body = ctx.body ?? {};
+    handle.gateReportRequests.push(body);
+    const runnerId = strField(body, "runner_id") ?? "";
+    const version = strField(body, "version") ?? "";
+    const sha256 = strField(body, "sha256") ?? "";
+    const result = strField(body, "result") ?? "";
+    const url = strField(body, "url");
+    let validationError: string | null = null;
+    if (runnerId.length === 0 || /\s/.test(runnerId)) {
+      validationError = "runner_id must be non-empty without whitespace";
+    } else if (version.length === 0 || /\s/.test(version)) {
+      validationError = "version must be non-empty without whitespace";
+    } else if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      validationError = "sha256 must be 64 lowercase hex characters";
+    } else if (result !== "pass" && result !== "fail") {
+      validationError = 'result must be "pass" or "fail"';
+    } else if (body.outcome !== undefined && typeof body.outcome !== "string") {
+      validationError = "outcome must be a string when present";
+    } else if (body.lane !== undefined && typeof body.lane !== "string") {
+      validationError = "lane must be a string when present";
+    } else if (body.device !== undefined && typeof body.device !== "string") {
+      validationError = "device must be a string when present";
+    } else if (body.workload !== undefined && !isRecord(body.workload)) {
+      validationError = "workload must be an object when present";
+    } else if (body.correctness !== undefined && !isRecord(body.correctness)) {
+      validationError = "correctness must be an object when present";
+    } else if (
+      body.runner_image_digest !== undefined &&
+      (typeof body.runner_image_digest !== "string" ||
+        !/^[0-9a-f]{64}$/.test(body.runner_image_digest))
+    ) {
+      validationError = "runner_image_digest must be 64 lowercase hex characters";
+    }
+    if (validationError !== null) {
+      await fulfillJson(
+        ctx.route,
+        {
+          error: {
+            message: validationError,
+            type: "invalid_request_error",
+            code: "invalid_request",
+            details: { fields: [{ loc: [], msg: validationError, type: "validation_error" }] },
+          },
+        },
+        400,
+      );
+      return true;
+    }
+    if (overrides.gateReport !== undefined) {
+      await fulfillJson(ctx.route, overrides.gateReport);
+      return true;
+    }
+    const document: GateReport = {
+      schema: "strixd.verified-gate.v1",
+      runner_id: runnerId,
+      result: result as GateReport["result"],
+      sha256,
+      version,
+      evaluated_at: "2026-01-01T00:00:00+00:00",
+      ...(url !== null ? { url } : {}),
+      ...(isRecord(body.hardware) ? { hardware: body.hardware } : {}),
+      ...(isRecord(body.metrics) ? { metrics: body.metrics } : {}),
+      ...(typeof body.outcome === "string"
+        ? { outcome: body.outcome as GateReport["outcome"] }
+        : {}),
+      ...(typeof body.lane === "string" ? { lane: body.lane } : {}),
+      ...(typeof body.device === "string" ? { device: body.device } : {}),
+      ...(isRecord(body.workload) ? { workload: body.workload } : {}),
+      ...(isRecord(body.correctness)
+        ? { correctness: body.correctness as unknown as GateReport["correctness"] }
+        : {}),
+      ...(typeof body.runner_image_digest === "string"
+        ? { runner_image_digest: body.runner_image_digest }
+        : {}),
+    };
+    await fulfillJson(ctx.route, document);
+    return true;
+  };
+
   const handleBenchmarks: MockRouteHandler = async (ctx) => {
-    if (ctx.path === "/api/v1/benchmarks/gate-report" && ctx.method === "POST") {
-      await fulfillJson(ctx.route, overrides.gateReport ?? defaultGateReport);
+    if (await handleGateReport(ctx)) {
       return true;
     }
     if (ctx.path === "/api/v1/benchmarks" && ctx.method === "GET") {
@@ -1047,6 +1152,7 @@ export async function installMockApi(
     handleSettingsStatus,
     handleConnect,
     handleRecipeFit,
+    handleEvents,
     handleTelemetry,
     handleUsage,
     handleTunes,

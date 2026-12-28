@@ -7,7 +7,7 @@ import type { DoctorReport } from "../api";
 /// the `npu_readiness` check's `accel=` fact. Unknown/absent data
 /// falls back to explicit unknown labels — never Strix Halo,
 /// gfx1151, RDNA 3.5, or XDNA 2 by default.
-export interface ShellHardware {
+interface ShellHardware {
   card: string | null;
   gfx: string | null;
   arch: string | null;
