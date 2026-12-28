@@ -149,11 +149,15 @@
       "type": "object"
     },
     "RecipeTask": {
-      "description": "Inference modality / serving task for a `Recipe`.\n\nDefaults to `Llm` when omitted in `strixd.recipe.v2` so all\nexisting text/chat recipes remain backward compatible.",
+      "description": "Inference modality / serving task for a `Recipe`.\n\nThe canonical wire names cover all seven required modalities:\n`llm`, `embedding`, `rerank`, `tts`, `asr`, `decision`, and `image`.\nDefaults to `Llm` when omitted in `strixd.recipe.v2` so all\nexisting text/chat recipes remain backward compatible.",
       "enum": [
         "llm",
         "embedding",
-        "rerank"
+        "rerank",
+        "tts",
+        "asr",
+        "decision",
+        "image"
       ],
       "type": "string"
     }

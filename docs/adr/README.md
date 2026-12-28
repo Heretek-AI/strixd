@@ -19,11 +19,12 @@ anti-pattern this avoids).
 | ADR-0005 | Assignment and Tune ownership | Accepted |
 | ADR-0006 | Route resolution: exactly one Assignment, no fallback | Accepted |
 | ADR-0007 | Tune edits live beside the shipped values | Accepted |
+| ADR-0008 | Seven-modality gateway endpoints and the `strixd.decision.v1` contract | Accepted |
 
 Numbering gaps are possible and permanent: ADR numbers are
 **never reused**, and a skipped number stays skipped (add a
 row noting the gap rather than renumbering). Next free
-number: **0008**.
+number: **0009**.
 
 ## Rules
 

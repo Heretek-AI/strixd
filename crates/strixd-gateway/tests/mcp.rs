@@ -734,6 +734,49 @@ async fn mcp_unloaded_capability_hints_never_call_upstream() {
 }
 
 #[tokio::test]
+async fn mcp_status_separates_gateway_readiness_from_organ_tool_readiness() {
+    let backend = Arc::new(
+        MockBackend::empty()
+            .with_recipes(vec![recipe("recipes/tts", RecipeTask::Tts)])
+            .with_assignments(vec![assignment("tts-assignment", "recipes/tts")])
+            .with_slots(vec![running_slot("slot-tts", "recipes/tts")]),
+    );
+    let state = GatewayState::new(
+        vec![route("tts-alias", "tts-assignment")],
+        Vec::new(),
+        None,
+        "127.0.0.1:8080".parse().expect("bind"),
+        backend,
+    )
+    .expect("state")
+    .with_config(config_with_mcp(true, true));
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let status = call_tool(&client, &base, "strixd_status", json!({})).await;
+    let structured = &status["structuredContent"];
+    assert_eq!(structured["capabilities"]["tts"]["ready"], true);
+    assert_eq!(structured["capabilities"]["tts"]["exposed_as_tool"], false);
+    assert_eq!(structured["capabilities"]["embedding"]["ready"], false);
+    assert_eq!(structured["ready_capabilities"], json!(["tts"]));
+    assert_eq!(structured["ready_organ_capabilities"], json!([]));
+    let next_step = structured["next_step"].as_str().expect("next_step");
+    assert!(next_step.contains("no MCP organ tool"), "{next_step}");
+    assert!(next_step.contains("tts"), "{next_step}");
+    assert!(
+        !next_step.contains("no inference capability is loaded"),
+        "{next_step}"
+    );
+    let text = status["content"][0]["text"].as_str().expect("summary");
+    assert!(text.contains("ready inference capabilities: tts"), "{text}");
+    assert!(
+        text.contains("ready MCP organ capabilities: none"),
+        "{text}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn mcp_rest_projections_preserve_shapes_and_wire_status_hints() {
     let backend = Arc::new(
         MockBackend::empty()

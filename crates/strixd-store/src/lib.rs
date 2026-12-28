@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    10
+    11
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -267,7 +267,10 @@ pub struct UsageRecord {
     pub recipe_id: Option<String>,
     pub engine: String,
     pub slot_id: Option<String>,
-    /// `chat-completions` | `messages` | `responses`.
+    /// Closed gateway endpoint label (`chat-completions`, `messages`,
+    /// `responses`, `embeddings`, `rerank`, `audio-speech`,
+    /// `audio-transcriptions`, `audio-translations`,
+    /// `images-generations`, `images-edits`, `systemone`, `classify`).
     pub endpoint: String,
     pub stream: bool,
     /// `ok` | `error` | `cancelled`.
@@ -2582,9 +2585,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0010 (usage_events companion endpoints) is the
+        // Migration 0011 (usage_events 7-modality endpoints) is the
         // latest embedded migration.
-        assert_eq!(schema_version(), 10);
+        assert_eq!(schema_version(), 11);
     }
 
     fn sample_tune(id: &str, stamp: &str, edited: bool) -> TuneRecord {
@@ -3655,6 +3658,96 @@ mod tests {
                 .await
                 .expect("list by route"),
             vec![first]
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_0011_preserves_usage_events_sequence_high_water_mark() {
+        let dir = s42_temp_dir("usage-sequence");
+        let path = dir.join("strixd.db");
+        make_v3_database(&path).await;
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .expect("v10 fixture pool");
+            for ts in [1_700_000_001_000_i64, 1_700_000_002_000, 1_700_000_003_000] {
+                sqlx::query(
+                    "INSERT INTO usage_events (ts_ms, engine, endpoint, stream, outcome, tokens_source) \
+                     VALUES (?, 'llama-cpp', 'chat-completions', 0, 'ok', 'unknown')",
+                )
+                .bind(ts)
+                .execute(&pool)
+                .await
+                .expect("pre-migration usage row");
+            }
+            let max_before: i64 = sqlx::query_scalar("SELECT MAX(id) FROM usage_events")
+                .fetch_one(&pool)
+                .await
+                .expect("max id before prune");
+            assert_eq!(max_before, 3);
+            // Retention pruning empties the ledger while AUTOINCREMENT
+            // keeps its high-water mark in sqlite_sequence.
+            sqlx::query("DELETE FROM usage_events")
+                .execute(&pool)
+                .await
+                .expect("prune all rows");
+            let seq_before: i64 =
+                sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'usage_events'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("sequence before migration");
+            assert_eq!(seq_before, 3);
+            pool.close().await;
+        }
+
+        let store = Store::connect(&path).await.expect("migrate to v11");
+        let row = store
+            .insert_usage_event(&sample_usage(1_700_000_100_000, "post-migration"))
+            .await
+            .expect("insert after migration");
+        assert_eq!(
+            row.id, 4,
+            "AUTOINCREMENT high-water mark must survive the table rebuild"
+        );
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usage_events_accept_widened_modality_endpoint_labels() {
+        let store = Store::connect_memory().await.expect("memory store");
+        for (index, endpoint) in [
+            "audio-speech",
+            "audio-transcriptions",
+            "audio-translations",
+            "images-generations",
+            "images-edits",
+            "systemone",
+            "classify",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = i64::try_from(index).expect("test index fits i64");
+            let mut row = sample_usage(1_700_000_000_000 + offset, "modality");
+            row.endpoint = endpoint.to_string();
+            let persisted = store
+                .insert_usage_event(&row)
+                .await
+                .unwrap_or_else(|error| panic!("{endpoint} must be accepted: {error}"));
+            assert_eq!(persisted.endpoint, endpoint);
+        }
+        let mut bogus = sample_usage(1_700_000_100_000, "bogus");
+        bogus.endpoint = "not-an-endpoint".to_string();
+        assert!(
+            store.insert_usage_event(&bogus).await.is_err(),
+            "unknown endpoint labels stay rejected by the CHECK constraint"
         );
     }
 

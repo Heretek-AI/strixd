@@ -1,6 +1,6 @@
 # strixd
 
-Linux-native Rust AI inference control plane, OpenAI/Anthropic `/v1/*` gateway, and embedded TypeScript WebUI for AMD Strix Halo (`gfx1151`).
+Linux-native Rust AI inference control plane, OpenAI/Anthropic `/v1/*` 7-modality gateway (LLM, Embedding, Rerank, TTS, ASR, Decision, Image), and embedded TypeScript WebUI for AMD Strix Halo (`gfx1151`).
 
 ## Client guidance
 

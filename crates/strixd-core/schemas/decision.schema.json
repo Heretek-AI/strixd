@@ -1,0 +1,275 @@
+{
+  "$defs": {
+    "ClassifyRequest": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/DecisionRequest"
+        },
+        {
+          "description": "Classify requires a non-null, non-empty labels array.",
+          "properties": {
+            "labels": {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "labels"
+          ]
+        }
+      ],
+      "description": "Request body for POST /v1/classify. labels is required and non-null; null is not accepted for Classify labels."
+    },
+    "ClassifyResponse": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "anyOf": [
+            {
+              "required": [
+                "label"
+              ]
+            },
+            {
+              "required": [
+                "scores"
+              ]
+            }
+          ],
+          "description": "Wrapper response: every recognized wrapper field present (label, score, scores) is validated; extra fields are allowed.",
+          "properties": {
+            "label": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "score": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "scores": {
+              "additionalProperties": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "minProperties": 1,
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "additionalProperties": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "description": "Flat label-to-score map. Runtime interprets an all-numeric object as this shape before wrapper union checks, so labels literally named label or scores work here.",
+          "minProperties": 1,
+          "type": "object"
+        }
+      ],
+      "description": "Default response shape when no output_schema or response_format.json_schema is declared. Either a label/score wrapper (validating every recognized wrapper field present, including both label and scores together), a scores map wrapper, or a flat label-to-score map. Labels must be members of the request labels."
+    },
+    "DecisionMessage": {
+      "additionalProperties": true,
+      "properties": {
+        "content": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "developer",
+            "tool"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ],
+      "type": "object"
+    },
+    "DecisionRequest": {
+      "additionalProperties": true,
+      "description": "Common strixd.decision.v1 request contract shared by POST /v1/systemone and POST /v1/classify. Endpoint/model-specific fields are forwarded unchanged; null is accepted for stream, output_schema, response_format, and SystemOne labels (treated as absent).",
+      "properties": {
+        "input": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/DecisionMessage"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "description": "Non-empty string, non-empty array of non-empty strings, or non-empty array of role/content messages; mixed string/message arrays are rejected."
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Non-empty unique labels. Required and non-null for /v1/classify; optional for /v1/systemone, where null is treated as absent."
+        },
+        "model": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "output_schema": {
+          "description": "Optional JSON Schema object constraining the upstream JSON object response; null is treated as absent. Supported keywords: type, properties, required, additionalProperties, items, enum, const, anyOf, allOf, minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, minItems, maxItems, minLength, maxLength, minProperties, maxProperties, uniqueItems, nullable, description, title, default, examples, example.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "response_format": {
+          "description": "Optional OpenAI-compatible response_format: {type: json_object} or {type: json_schema, json_schema: {name, schema}}; null is treated as absent.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "stream": {
+          "description": "Decision endpoints return one JSON decision; stream may be omitted, null, or false; stream=true is rejected.",
+          "enum": [
+            false,
+            null
+          ],
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "input"
+      ],
+      "type": "object"
+    },
+    "SystemOneRequest": {
+      "$ref": "#/$defs/DecisionRequest",
+      "description": "Request body for POST /v1/systemone. labels may be omitted or null."
+    },
+    "SystemOneResponse": {
+      "additionalProperties": true,
+      "anyOf": [
+        {
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "required": [
+            "answer"
+          ]
+        },
+        {
+          "required": [
+            "choice"
+          ]
+        },
+        {
+          "required": [
+            "label"
+          ]
+        },
+        {
+          "required": [
+            "score"
+          ]
+        },
+        {
+          "required": [
+            "scores"
+          ]
+        },
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "output"
+          ]
+        },
+        {
+          "required": [
+            "text"
+          ]
+        }
+      ],
+      "description": "Default response shape when no output_schema or response_format.json_schema is declared. Must be a JSON object carrying one of the documented decision result fields.",
+      "properties": {
+        "answer": {},
+        "choice": {},
+        "decision": {},
+        "label": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "output": {},
+        "result": {},
+        "score": {
+          "type": "number"
+        },
+        "scores": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "minProperties": 1,
+          "type": "object"
+        },
+        "text": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "strixd.decision.v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Documented Decision modality contract for POST /v1/systemone and POST /v1/classify. The gateway validates requests and upstream success responses fail-closed; upstream 4xx/5xx errors pass through verbatim.",
+  "title": "strixd.decision.v1 Decision contract"
+}

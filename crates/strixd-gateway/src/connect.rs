@@ -3,10 +3,10 @@
 //! `Route`/`Assignment`/`Recipe` catalog.
 //!
 //! One pure generator serves both the API and unit tests: every
-//! capability (`llm`/`embedding`/`rerank`) maps to explicit
-//! method/path/body templates so the UI never hand-copies endpoint
-//! strings. Secrets are never embedded: snippets reference the
-//! `STRIXD_API_KEY` environment variable only.
+//! capability (`llm`/`embedding`/`rerank`/`tts`/`asr`/`decision`/
+//! `image`) maps to explicit method/path/body templates so the UI
+//! never hand-copies endpoint strings. Secrets are never embedded:
+//! snippets reference the `STRIXD_API_KEY` environment variable only.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -33,6 +33,13 @@ pub struct ConnectEndpoints {
     pub messages: String,
     pub embeddings: String,
     pub rerank: String,
+    pub audio_speech: String,
+    pub audio_transcriptions: String,
+    pub audio_translations: String,
+    pub images_generations: String,
+    pub images_edits: String,
+    pub systemone: String,
+    pub classify: String,
 }
 
 impl ConnectEndpoints {
@@ -45,6 +52,13 @@ impl ConnectEndpoints {
             messages: "/v1/messages".to_string(),
             embeddings: "/v1/embeddings".to_string(),
             rerank: "/v1/rerank".to_string(),
+            audio_speech: "/v1/audio/speech".to_string(),
+            audio_transcriptions: "/v1/audio/transcriptions".to_string(),
+            audio_translations: "/v1/audio/translations".to_string(),
+            images_generations: "/v1/images/generations".to_string(),
+            images_edits: "/v1/images/edits".to_string(),
+            systemone: "/v1/systemone".to_string(),
+            classify: "/v1/classify".to_string(),
         }
     }
 }
@@ -247,6 +261,70 @@ fn rerank_snippets(base: &str, model: &str) -> Vec<Snippet> {
     vec![snippet("curl", "curl", "bash", curl)]
 }
 
+fn tts_snippets(base: &str, model: &str) -> Vec<Snippet> {
+    let body = json!({
+        "model": model,
+        "input": "Hello from strixd",
+        "voice": "alloy",
+        "response_format": "wav",
+    });
+    let curl_url = shell_single_quote(&format!("{base}/v1/audio/speech"));
+    let curl = format!(
+        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {} --output speech.wav",
+        json_literal(&body)
+    );
+    vec![snippet("curl", "curl", "bash", curl)]
+}
+
+fn asr_snippets(base: &str, model: &str) -> Vec<Snippet> {
+    let curl_url = shell_single_quote(&format!("{base}/v1/audio/transcriptions"));
+    let model_field = shell_single_quote(&format!("model={model}"));
+    let curl = format!(
+        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  --form-string {model_field} \\\n  -F 'file=@speech.wav'"
+    );
+    vec![snippet("curl", "curl", "bash", curl)]
+}
+
+fn decision_snippets(base: &str, model: &str) -> Vec<Snippet> {
+    let systemone_body = json!({
+        "model": model,
+        "input": "Should this request be routed to the local model?",
+        "labels": ["local", "remote"],
+    });
+    let classify_body = json!({
+        "model": model,
+        "input": "Route this support ticket",
+        "labels": ["billing", "support"],
+    });
+    let systemone_url = shell_single_quote(&format!("{base}/v1/systemone"));
+    let classify_url = shell_single_quote(&format!("{base}/v1/classify"));
+    let systemone = format!(
+        "curl -sS {systemone_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        json_literal(&systemone_body)
+    );
+    let classify = format!(
+        "curl -sS {classify_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        json_literal(&classify_body)
+    );
+    vec![
+        snippet("curl", "curl", "bash", systemone),
+        snippet("curl_classify", "curl classify", "bash", classify),
+    ]
+}
+
+fn image_snippets(base: &str, model: &str) -> Vec<Snippet> {
+    let body = json!({
+        "model": model,
+        "prompt": "A cat sitting on a windowsill",
+    });
+    let curl_url = shell_single_quote(&format!("{base}/v1/images/generations"));
+    let curl = format!(
+        "curl -sS {curl_url} \\\n  -H \"Authorization: Bearer $STRIXD_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d {}",
+        json_literal(&body)
+    );
+    vec![snippet("curl", "curl", "bash", curl)]
+}
+
 /// Builds the connect response for the current catalog. Every route
 /// stays present even when its assignment/recipe cannot be resolved:
 /// unresolved rows keep a generic task and only the curl snippet.
@@ -281,6 +359,10 @@ pub fn build_connect(
                     RecipeTask::Llm => llm_snippets(&base, &route.alias),
                     RecipeTask::Embedding => embedding_snippets(&base, &route.alias),
                     RecipeTask::Rerank => rerank_snippets(&base, &route.alias),
+                    RecipeTask::Tts => tts_snippets(&base, &route.alias),
+                    RecipeTask::Asr => asr_snippets(&base, &route.alias),
+                    RecipeTask::Decision => decision_snippets(&base, &route.alias),
+                    RecipeTask::Image => image_snippets(&base, &route.alias),
                 },
                 None => llm_snippets(&base, &route.alias)
                     .into_iter()
@@ -484,6 +566,24 @@ mod tests {
             "{}",
             route.snippets[3].text
         );
+    }
+
+    #[test]
+    fn asr_snippet_uses_form_string_for_model_and_preserves_at_prefix() {
+        let value = build_connect(
+            bind(),
+            None,
+            &[route("@asr-alias")],
+            &[assignment("@asr-alias", "recipes/asr")],
+            &[recipe("recipes/asr", RecipeTask::Asr)],
+        );
+        let snippet = value.routes[0].snippets[0].text.as_str();
+        assert!(
+            snippet.contains("--form-string 'model=@asr-alias'"),
+            "{snippet}"
+        );
+        assert!(snippet.contains("-F 'file=@speech.wav'"), "{snippet}");
+        assert!(!snippet.contains("-F 'model="), "{snippet}");
     }
 
     #[test]

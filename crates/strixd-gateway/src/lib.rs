@@ -58,6 +58,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
@@ -94,10 +95,12 @@ pub mod anthropic;
 pub mod api;
 pub mod authz;
 pub mod connect;
+mod decision;
 mod liveness;
 pub mod loop_guard;
 pub mod mcp;
 mod metrics;
+mod multipart;
 mod observability;
 pub mod origin;
 pub mod preflight;
@@ -5560,6 +5563,100 @@ fn invalid_request_body(error: &dyn std::fmt::Display) -> Response {
     )
 }
 
+fn read_proxy_body(
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Result<axum::body::Bytes, Response> {
+    match body {
+        Ok(bytes) => Ok(bytes),
+        Err(rejection) => {
+            let status = rejection.status();
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                Err(openai_error(
+                    status,
+                    "request body exceeds 32 MiB limit",
+                    "invalid_request_error",
+                    "request_too_large",
+                ))
+            } else {
+                Err(openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid request body",
+                    "invalid_request_error",
+                    "invalid_request",
+                ))
+            }
+        }
+    }
+}
+
+struct ParsedProxyRequest {
+    model: String,
+    stream: bool,
+    parsed_body: Option<Value>,
+}
+
+fn parse_multipart_request(
+    headers: &HeaderMap,
+    raw: &axum::body::Bytes,
+) -> Result<ParsedProxyRequest, Response> {
+    if raw.len() > MAX_PROXY_BODY_BYTES {
+        return Err(openai_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds 32 MiB limit",
+            "invalid_request_error",
+            "request_too_large",
+        ));
+    }
+    let meta = multipart::parse_multipart_meta(headers, raw).map_err(|error| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid multipart request: {error}"),
+            "invalid_request_error",
+            "invalid_request",
+        )
+    })?;
+    Ok(ParsedProxyRequest {
+        model: meta.model,
+        stream: meta.stream,
+        parsed_body: None,
+    })
+}
+
+fn is_multipart_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        })
+}
+
+fn parse_proxy_request(
+    path: &str,
+    headers: &HeaderMap,
+    raw: &axum::body::Bytes,
+) -> Result<ParsedProxyRequest, Response> {
+    match path {
+        "/v1/audio/transcriptions" | "/v1/audio/translations" => {
+            parse_multipart_request(headers, raw)
+        }
+        "/v1/images/edits" if is_multipart_content_type(headers) => {
+            parse_multipart_request(headers, raw)
+        }
+        _ => {
+            let (model, stream, parsed_body) = parse_proxy_body(raw)?;
+            Ok(ParsedProxyRequest {
+                model,
+                stream,
+                parsed_body: Some(parsed_body),
+            })
+        }
+    }
+}
+
 /// Extracts `model`/`stream` from a raw JSON request body WITHOUT
 /// re-serializing it: the bytes forwarded upstream are the client's
 /// exact bytes (key order, number precision, duplicates intact).
@@ -5660,84 +5757,133 @@ fn admission_client(actor: Option<&ActorInfo>) -> String {
     client_identity::for_actor(actor)
 }
 
-async fn proxy_completion(
-    State(state): State<GatewayState>,
+async fn proxy_route_body(
+    state: GatewayState,
     actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, BytesRejection>,
+    path: &str,
 ) -> Response {
+    let body = match read_proxy_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     proxy_with_model(
         &state,
         &headers,
         body,
-        "/v1/chat/completions",
+        path,
         actor.as_ref().map(|Extension(actor)| actor),
     )
     .await
+}
+
+async fn proxy_completion(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/chat/completions").await
 }
 
 async fn proxy_responses(
     State(state): State<GatewayState>,
     actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Response {
-    proxy_with_model(
-        &state,
-        &headers,
-        body,
-        "/v1/responses",
-        actor.as_ref().map(|Extension(actor)| actor),
-    )
-    .await
+    proxy_route_body(state, actor, headers, body, "/v1/responses").await
 }
 
 async fn proxy_embeddings(
     State(state): State<GatewayState>,
     actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Response {
-    proxy_with_model(
-        &state,
-        &headers,
-        body,
-        "/v1/embeddings",
-        actor.as_ref().map(|Extension(actor)| actor),
-    )
-    .await
+    proxy_route_body(state, actor, headers, body, "/v1/embeddings").await
 }
 
 async fn proxy_rerank(
     State(state): State<GatewayState>,
     actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Response {
-    proxy_with_model(
-        &state,
-        &headers,
-        body,
-        "/v1/rerank",
-        actor.as_ref().map(|Extension(actor)| actor),
-    )
-    .await
+    proxy_route_body(state, actor, headers, body, "/v1/rerank").await
 }
 
 async fn proxy_rerank_v2(
     State(state): State<GatewayState>,
     actor: Option<Extension<ActorInfo>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Response {
-    proxy_with_model(
-        &state,
-        &headers,
-        body,
-        "/v2/rerank",
-        actor.as_ref().map(|Extension(actor)| actor),
-    )
-    .await
+    proxy_route_body(state, actor, headers, body, "/v2/rerank").await
+}
+
+async fn proxy_audio_speech(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/audio/speech").await
+}
+
+async fn proxy_audio_transcriptions(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/audio/transcriptions").await
+}
+
+async fn proxy_audio_translations(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/audio/translations").await
+}
+
+async fn proxy_images_generations(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/images/generations").await
+}
+
+async fn proxy_images_edits(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/images/edits").await
+}
+
+async fn proxy_systemone(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/systemone").await
+}
+
+async fn proxy_classify(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<ActorInfo>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Response {
+    proxy_route_body(state, actor, headers, body, "/v1/classify").await
 }
 
 /// Request-scoped eviction protection: marks the target Slot in-use
@@ -5923,10 +6069,14 @@ pub(crate) async fn proxy_with_model(
     actor: Option<&ActorInfo>,
 ) -> Response {
     let dispatch_started = Instant::now();
-    let (model, stream, parsed_body) = match parse_proxy_body(&body) {
-        Ok(meta) => meta,
+    let parsed_request = match parse_proxy_request(path, headers, &body) {
+        Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    let model = parsed_request.model;
+    let stream = parsed_request.stream;
+    let parsed_is_json = parsed_request.parsed_body.is_some();
+    let parsed_body = parsed_request.parsed_body.unwrap_or(Value::Null);
     if !state.resolve_model(&model) {
         // S-34: requests rejected here never reach the worker, so
         // log their decision at this boundary (exactly one line
@@ -5934,6 +6084,21 @@ pub(crate) async fn proxy_with_model(
         log_route_decision(&model, None, None, "unresolved: unknown model");
         return model_not_found(&model);
     }
+    let decision_spec = match path {
+        "/v1/systemone" => {
+            match decision::validate_request(decision::DecisionRoute::SystemOne, &parsed_body) {
+                Ok(spec) => Some(spec),
+                Err(failure) => return preflight_failure_response(&failure),
+            }
+        }
+        "/v1/classify" => {
+            match decision::validate_request(decision::DecisionRoute::Classify, &parsed_body) {
+                Ok(spec) => Some(spec),
+                Err(failure) => return preflight_failure_response(&failure),
+            }
+        }
+        _ => None,
+    };
     let identifiers = state.model_identifiers(&model).await;
     let capability =
         strixd_core::reasoning::capability_for_identifiers(identifiers.iter().map(String::as_str));
@@ -5946,6 +6111,10 @@ pub(crate) async fn proxy_with_model(
             "/v1/embeddings" => preflight::validate_embeddings_request(&parsed_body).map(|()| None),
             "/v1/rerank" | "/v2/rerank" => {
                 preflight::validate_rerank_request(&parsed_body).map(|()| None)
+            }
+            "/v1/audio/speech" => preflight::validate_tts_request(&parsed_body).map(|()| None),
+            "/v1/images/generations" | "/v1/images/edits" if parsed_is_json => {
+                preflight::validate_image_generation_request(&parsed_body).map(|()| None)
             }
             _ => Ok(None),
         };
@@ -6075,10 +6244,17 @@ pub(crate) async fn proxy_with_model(
         .as_secs_f64()
         * 1000.0;
     let endpoint = match path {
-        "/v1/responses" => usage::ENDPOINT_RESPONSES,
-        "/v1/embeddings" => usage::ENDPOINT_EMBEDDINGS,
-        "/v1/rerank" | "/v2/rerank" => usage::ENDPOINT_RERANK,
-        _ => usage::ENDPOINT_CHAT_COMPLETIONS,
+        "/v1/responses" => usage::Endpoint::Responses,
+        "/v1/embeddings" => usage::Endpoint::Embeddings,
+        "/v1/rerank" | "/v2/rerank" => usage::Endpoint::Rerank,
+        "/v1/audio/speech" => usage::Endpoint::AudioSpeech,
+        "/v1/audio/transcriptions" => usage::Endpoint::AudioTranscriptions,
+        "/v1/audio/translations" => usage::Endpoint::AudioTranslations,
+        "/v1/images/generations" => usage::Endpoint::ImageGenerations,
+        "/v1/images/edits" => usage::Endpoint::ImageEdits,
+        "/v1/systemone" => usage::Endpoint::SystemOne,
+        "/v1/classify" => usage::Endpoint::Classify,
+        _ => usage::Endpoint::ChatCompletions,
     };
     let usage_ctx = usage::UsageContext::resolve(state, &target, &model, endpoint, stream).await;
     let request_id = headers
@@ -6114,6 +6290,7 @@ pub(crate) async fn proxy_with_model(
             admission_permit,
             progress,
             outcome: recorder,
+            decision: decision_spec,
         },
     )
     .await;
@@ -6144,6 +6321,9 @@ struct DispatchGuards {
     /// request start. Dropping (stream end/error/cancel) records
     /// the outcome exactly once via `finished` take-semantics.
     outcome: OutcomeRecorder,
+    /// `strixd.decision.v1` response contract for Decision routes;
+    /// validated on successful buffered JSON before returning.
+    decision: Option<decision::DecisionSpec>,
 }
 
 struct OutcomeRecorder {
@@ -6210,7 +6390,7 @@ impl OutcomeRecorder {
                     capture.saw_item = true;
                     if capture.stream {
                         capture.tap.note_chunk(chunk);
-                    } else if capture.ctx.endpoint == usage::ENDPOINT_MESSAGES {
+                    } else if capture.ctx.endpoint == usage::Endpoint::Messages {
                         // Anthropic non-stream bodies stream through
                         // the guard wrapper as whole documents:
                         // parse the chunk directly.
@@ -6238,12 +6418,12 @@ impl OutcomeRecorder {
             if !bytes.is_empty() {
                 let value = serde_json::from_slice::<serde_json::Value>(bytes)
                     .unwrap_or(serde_json::Value::Null);
-                if capture.ctx.endpoint == usage::ENDPOINT_MESSAGES {
+                if capture.ctx.endpoint == usage::Endpoint::Messages {
                     let extracted = usage::extract_anthropic_usage(&value);
                     if extracted.has_any() {
                         capture.tap.merge_anthropic(extracted);
                     }
-                } else if capture.ctx.endpoint == usage::ENDPOINT_RESPONSES {
+                } else if capture.ctx.endpoint == usage::Endpoint::Responses {
                     // Responses API naming is Anthropic-shaped
                     // (`input_tokens`/`output_tokens`).
                     let extracted = usage::extract_anthropic_usage(&value);
@@ -6395,6 +6575,7 @@ async fn proxy_to_upstream_guarded(
     // drop (releasing the slot mark and the admission permit)
     // when the stream finishes, errors, or is cancelled.
     let mut guards = guards;
+    let decision_spec = guards.decision.take();
     if let Some(capture) = &mut guards.outcome.usage {
         capture.http_status = Some(i64::from(parts.status.as_u16()));
     }
@@ -6409,6 +6590,26 @@ async fn proxy_to_upstream_guarded(
         let bytes = axum::body::to_bytes(body, usize::MAX).await;
         match bytes {
             Ok(bytes) => {
+                if parts.status.is_success()
+                    && let Some(spec) = &decision_spec
+                    && let Err(reason) = decision::validate_response_bytes(spec, &bytes)
+                {
+                    outcome.saw_error = true;
+                    if let Some(capture) = &mut outcome.usage {
+                        capture.http_status = Some(i64::from(StatusCode::BAD_GATEWAY.as_u16()));
+                    }
+                    outcome.finish_async(true);
+                    let reason: String = reason.chars().take(240).collect();
+                    return openai_error_with_param(
+                        StatusCode::BAD_GATEWAY,
+                        &format!(
+                            "upstream decision response violated strixd.decision.v1: {reason}"
+                        ),
+                        "server_error",
+                        preflight::ErrorCode::InvalidDecisionResponse.as_str(),
+                        None,
+                    );
+                }
                 outcome.note_nonstream_body(&bytes);
                 outcome.finish_async(true);
                 return Response::from_parts(parts, Body::from(bytes));
@@ -7018,6 +7219,13 @@ pub fn build_router_with_state(state: &GatewayState) -> Router {
         .route("/v1/embeddings", post(proxy_embeddings))
         .route("/v1/rerank", post(proxy_rerank))
         .route("/v2/rerank", post(proxy_rerank_v2))
+        .route("/v1/audio/speech", post(proxy_audio_speech))
+        .route("/v1/audio/transcriptions", post(proxy_audio_transcriptions))
+        .route("/v1/audio/translations", post(proxy_audio_translations))
+        .route("/v1/images/generations", post(proxy_images_generations))
+        .route("/v1/images/edits", post(proxy_images_edits))
+        .route("/v1/systemone", post(proxy_systemone))
+        .route("/v1/classify", post(proxy_classify))
         .route("/v1/messages", post(anthropic::handle_messages))
         .route(
             "/v1/messages/count_tokens",

@@ -32,7 +32,7 @@
 //!   are ever exposed or accepted.
 
 // Adapted from MBufo (dardeaw/MBufo commit 235c2736e5a3eb2a1a9e14245f09733e7db81d3b, MIT).
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::{Mutex, RwLock};
 
@@ -46,14 +46,16 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 use strixd_core::redact_log_line;
-use strixd_core::{
-    Assignment, McpConfig, Recipe, RecipeTask, Slot, SlotState, ToolCapability, ToolDefaultsEntry,
-    resolve_tool_params,
-};
+use strixd_core::{McpConfig, SlotState, ToolCapability, ToolDefaultsEntry, resolve_tool_params};
 
 use crate::{GatewayState, api};
 
+mod capability;
 mod tools;
+use capability::{
+    Candidate, build_candidates, capability_status_json, endpoint_for_capability,
+    organ_tool_for_capability, slot_ready, task_for_capability,
+};
 pub use tools::tool_route_bindings;
 use tools::{
     ToolHandler, check_operator_args, spec_visible, tool_specs, validate_schema, visible_names,
@@ -861,58 +863,6 @@ async fn rest_projection(
     }
 }
 
-#[derive(Debug, Clone)]
-struct Candidate {
-    alias: String,
-    assignment_name: String,
-    recipe_id: String,
-    task: RecipeTask,
-}
-
-fn build_candidates(
-    routes: &[strixd_core::Route],
-    assignments: &[Assignment],
-    recipes: &[Recipe],
-) -> Vec<Candidate> {
-    let mut out = Vec::new();
-    for route in routes {
-        let Some(assignment) = assignments
-            .iter()
-            .find(|assignment| assignment.name == route.assignment_name)
-        else {
-            continue;
-        };
-        let Some(recipe) = recipes
-            .iter()
-            .find(|recipe| recipe.id == assignment.recipe_id)
-        else {
-            continue;
-        };
-        out.push(Candidate {
-            alias: route.alias.clone(),
-            assignment_name: assignment.name.clone(),
-            recipe_id: recipe.id.clone(),
-            task: recipe.task,
-        });
-    }
-    out.sort_by(|left, right| left.assignment_name.cmp(&right.assignment_name));
-    out
-}
-
-fn task_for_capability(capability: ToolCapability) -> RecipeTask {
-    match capability {
-        ToolCapability::Llm => RecipeTask::Llm,
-        ToolCapability::Embedding => RecipeTask::Embedding,
-        ToolCapability::Rerank => RecipeTask::Rerank,
-    }
-}
-
-fn slot_ready(slots: &[Slot], recipe_id: &str) -> bool {
-    slots
-        .iter()
-        .any(|slot| slot.recipe_id == recipe_id && slot.state == SlotState::Running)
-}
-
 #[allow(clippy::too_many_lines)]
 async fn organ_call(
     state: &GatewayState,
@@ -921,6 +871,15 @@ async fn organ_call(
     arguments: &Value,
     actor: Option<&crate::authz::ActorInfo>,
 ) -> Result<ToolResult, ToolError> {
+    if organ_tool_for_capability(capability).is_none() {
+        return Err(ToolError::capability_unavailable(
+            format!(
+                "no MCP organ tool is exposed for capability '{}'",
+                capability.as_str()
+            ),
+            format!("call POST {} directly", endpoint_for_capability(capability)),
+        ));
+    }
     let task = task_for_capability(capability);
     let routes = state.routes_snapshot();
     let assignments = state.backend.list_assignments().await.map_err(|error| {
@@ -1027,7 +986,11 @@ async fn organ_call(
                 }
             }
         }
-        ToolCapability::Llm => {}
+        ToolCapability::Llm
+        | ToolCapability::Tts
+        | ToolCapability::Asr
+        | ToolCapability::Decision
+        | ToolCapability::Image => {}
     }
     for (key, value) in &effective {
         body.insert(
@@ -1081,7 +1044,11 @@ async fn organ_call(
             .get("results")
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
-        ToolCapability::Llm => 0,
+        ToolCapability::Llm
+        | ToolCapability::Tts
+        | ToolCapability::Asr
+        | ToolCapability::Decision
+        | ToolCapability::Image => 0,
     };
     let summary = match capability {
         ToolCapability::Embedding => {
@@ -1090,7 +1057,17 @@ async fn organ_call(
         ToolCapability::Rerank => {
             format!("rerank: {count} result(s) from model {}", selected.alias)
         }
-        ToolCapability::Llm => format!("llm: response from model {}", selected.alias),
+        ToolCapability::Llm
+        | ToolCapability::Tts
+        | ToolCapability::Asr
+        | ToolCapability::Decision
+        | ToolCapability::Image => {
+            format!(
+                "{}: response from model {}",
+                capability.as_str(),
+                selected.alias
+            )
+        }
     };
     let structured = json!({
         "model": selected.alias,
@@ -1099,66 +1076,6 @@ async fn organ_call(
         "response": parsed,
     });
     Ok(ToolResult::text(summary, structured))
-}
-
-fn capability_status_json(
-    capability: ToolCapability,
-    policy: McpPolicy,
-    routes: &[strixd_core::Route],
-    assignments: &[Assignment],
-    recipes: &[Recipe],
-    slots: &[Slot],
-    entries: &[ToolDefaultsEntry],
-) -> Value {
-    let candidates = build_candidates(routes, assignments, recipes);
-    let task = task_for_capability(capability);
-    let matching: Vec<Candidate> = candidates
-        .into_iter()
-        .filter(|candidate| candidate.task == task)
-        .collect();
-    let loaded: Vec<&Candidate> = matching
-        .iter()
-        .filter(|candidate| slot_ready(slots, &candidate.recipe_id))
-        .collect();
-    let selected = loaded.first().copied().or_else(|| matching.first());
-    let loaded_count = loaded.len();
-    let ready = loaded_count > 0;
-    let (effective, using_defaults) = selected.map_or_else(
-        || (BTreeMap::new(), true),
-        |candidate| resolve_tool_params(capability, &candidate.assignment_name, entries),
-    );
-    let exposed_as_tool = capability != ToolCapability::Llm && policy.expose_organ_tools;
-    let reason = if capability == ToolCapability::Llm {
-        Some("chat models are state-only and not exposed as MCP tools; use /v1/*".to_string())
-    } else if matching.is_empty() {
-        Some(format!(
-            "no route/assignment serves capability '{}'; bind a matching Recipe and Route",
-            capability.as_str()
-        ))
-    } else if !ready {
-        Some(
-            "model is not loaded; send a request to the capability route or load it, then retry"
-                .to_string(),
-        )
-    } else if !exposed_as_tool {
-        Some("mcp.expose_organ_tools is false; organ tools are hidden and callable only after enabling the gate".to_string())
-    } else {
-        None
-    };
-    json!({
-        "capability": capability.as_str(),
-        "exposed_as_tool": exposed_as_tool,
-        "available": !matching.is_empty(),
-        "ready": ready,
-        "loaded_count": loaded_count,
-        "selected": selected.map(|candidate| candidate.alias.clone()),
-        "selected_assignment": selected.map(|candidate| candidate.assignment_name.clone()),
-        "selected_unloaded": selected.is_some() && !ready,
-        "using_default_params": using_defaults,
-        "using_defaults": using_defaults,
-        "effective_params": effective,
-        "reason": reason,
-    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1181,6 +1098,7 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
     let slots = state.backend.list_slots().await;
     let mut capabilities = serde_json::Map::new();
     let mut ready_capabilities: Vec<&'static str> = Vec::new();
+    let mut ready_organ_capabilities: Vec<&'static str> = Vec::new();
     for capability in ToolCapability::ALL {
         let status = capability_status_json(
             capability,
@@ -1191,8 +1109,11 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
             &slots,
             &entries,
         );
-        if status["ready"].as_bool() == Some(true) && capability != ToolCapability::Llm {
+        if status["ready"].as_bool() == Some(true) {
             ready_capabilities.push(capability.as_str());
+            if organ_tool_for_capability(capability).is_some() {
+                ready_organ_capabilities.push(capability.as_str());
+            }
         }
         capabilities.insert(capability.as_str().to_string(), status);
     }
@@ -1213,12 +1134,26 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
         .filter(|slot| slot.state == SlotState::Running)
         .count();
     let tools: Vec<&str> = visible_tools(policy).iter().map(|spec| spec.name).collect();
-    let next_step = if !policy.expose_organ_tools {
-        "organ tools are hidden (mcp.expose_organ_tools=false); enable both MCP gates in config.toml for strixd_embed / strixd_rerank"
-    } else if ready_capabilities.is_empty() {
-        "no inference capability is loaded; send a request through the matching route or inspect GET /api/v1/slots"
+    let ready_text = if ready_capabilities.is_empty() {
+        "none".to_string()
     } else {
-        "call a listed tool; use strixd_slots_list / strixd_memory_status for details"
+        ready_capabilities.join(", ")
+    };
+    let ready_organ_text = if ready_organ_capabilities.is_empty() {
+        "none".to_string()
+    } else {
+        ready_organ_capabilities.join(", ")
+    };
+    let next_step: String = if !policy.expose_organ_tools {
+        "organ tools are hidden (mcp.expose_organ_tools=false); enable both MCP gates in config.toml for strixd_embed / strixd_rerank".to_string()
+    } else if !ready_organ_capabilities.is_empty() {
+        "call a listed tool; use strixd_slots_list / strixd_memory_status for details".to_string()
+    } else if ready_capabilities.is_empty() {
+        "no inference capability is loaded; send a request through the matching route or inspect GET /api/v1/slots".to_string()
+    } else {
+        format!(
+            "no MCP organ tool (strixd_embed/strixd_rerank) is ready; loaded gateway capabilities: {ready_text}; call their HTTP routes directly or load an embedding/rerank route"
+        )
     };
     let structured = json!({
         "mcp": {
@@ -1230,6 +1165,8 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
             "bind_loopback": crate::is_loopback_bind(&state.bind),
         },
         "capabilities": capabilities,
+        "ready_capabilities": ready_capabilities,
+        "ready_organ_capabilities": ready_organ_capabilities,
         "routes": route_rows,
         "routes_truncated": truncated,
         "slot_counts": {
@@ -1240,13 +1177,8 @@ async fn status_tool(state: &GatewayState) -> Result<ToolResult, ToolError> {
         "degraded": degraded,
         "next_step": next_step,
     });
-    let ready_text = if ready_capabilities.is_empty() {
-        "none".to_string()
-    } else {
-        ready_capabilities.join(", ")
-    };
     let summary = format!(
-        "MCP enabled; ready inference capabilities: {ready_text}; routes: {}{}; tools: {}",
+        "MCP enabled; ready inference capabilities: {ready_text}; ready MCP organ capabilities: {ready_organ_text}; routes: {}{}; tools: {}",
         route_rows.len(),
         if truncated { "+" } else { "" },
         tools.join(", ")

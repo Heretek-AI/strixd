@@ -6869,3 +6869,40 @@ Verification commands (LXC 156):
     `prefill_tps` 406.0/398.8 for targets 32/64).
   - Fairness/PP-ladder/decode thresholds remain report-only defaults; live
     LXC 156 calibration with a production model is still pending.
+
+## #252 — 7-modality gateway surface and `strixd.decision.v1`
+
+- Extended `RecipeTask` and `ToolCapability` to all seven canonical wire
+  names (`llm`, `embedding`, `rerank`, `tts`, `asr`, `decision`, `image`),
+  regenerated `crates/strixd-core/schemas/recipe.schema.json` (and pinned
+  its SHA-256 in `scripts/check-drift.py`), and updated tool-defaults/MCP
+  capability listing. gufo's `serve <modality>` subcommands align exactly
+  with these strings (`gufo serve tts|asr|image|decision` verified from the
+  installed binary's help strings); non-gufo per-task launch validation
+  remains #283.
+- Added first-class `Inference` routes for TTS (`/v1/audio/speech`), ASR
+  (`/v1/audio/transcriptions`, `/v1/audio/translations`), image
+  generation/edits (`/v1/images/generations`, `/v1/images/edits`), and
+  Decision (`/v1/systemone`, `/v1/classify`). Multipart ASR/image-edit
+  requests are parsed by a new bounded boundary parser that extracts
+  `model`/`stream` form fields while forwarding the original bytes and
+  `Content-Type`/`Accept` untouched; oversized bodies return structured
+  `413 request_too_large`.
+- Documented and enforced `strixd.decision.v1`
+  (`docs/DECISION_CONTRACT.md`,
+  `crates/strixd-core/schemas/decision.schema.json`): request contract
+  always validated; upstream `2xx` JSON responses validated against the
+  default result shapes or declared `output_schema` /
+  `response_format.json_schema` bounded keyword subset, returning
+  structured `502 invalid_decision_response` on violation.
+- Usage ledger migration `0011_usage_events_modalities.sql` widens the
+  endpoint CHECK with `audio-speech`, `audio-transcriptions`,
+  `audio-translations`, `images-generations`, `images-edits`, `systemone`,
+  and `classify` (schema version 11; `SCHEMA_FLOOR` updated). `/api/v1/connect`
+  adds the seven endpoint fields (`audio_speech`, `audio_transcriptions`,
+  `audio_translations`, `images_generations`, `images_edits`, `systemone`,
+  `classify`) and per-modality snippets.
+- Cross-repo seam for strixd-recipes: mirror the regenerated
+  `schemas/recipe.schema.json` and update
+  `scripts/validate-recipes.py` `VALID_TASKS` to include `tts`, `asr`,
+  `decision`, `image`.

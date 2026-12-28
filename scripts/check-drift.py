@@ -47,7 +47,7 @@ from pathlib import Path
 # the byte-identical mirror at schemas/recipe.schema.json.
 # Regenerate + update this pin in the same change window.
 PINNED_RECIPE_SCHEMA_SHA256 = (
-    "fab19dacc63cdf59d883b698491ff84eaeda84ea3d6f44f775011ec07a2c120a"
+    "a810f270dfed8640d4ef13ad3fb1d1ee38b2f1676e2bc1b4248a47add56c65d8"
 )
 
 # Canonical generated lineup envelope JSON Schema SHA-256 (S-59):
