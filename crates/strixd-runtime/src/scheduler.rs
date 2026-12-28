@@ -446,6 +446,20 @@ pub struct AdmissionPlan {
     pub shortfall_bytes: u64,
 }
 
+/// Retained-map capacity figures after S-32 live reconciliation:
+/// the allocatable ceiling capped by the live pool, used bytes
+/// raised to live usage, and live excess over slot estimates
+/// reported both inside `protected` and separately as
+/// `unattributed` so eviction/restore can carry the pressure
+/// across map mutations.
+#[derive(Debug, Clone, Copy)]
+struct LiveAdjustedCapacity {
+    allocatable: u64,
+    used: u64,
+    protected: u64,
+    unattributed: u64,
+}
+
 /// Internal snapshot of one admission evaluation (S-19): the single
 /// computation behind both [`SlotScheduler::plan_load`] and the
 /// `ensure_loaded` budget gate, so plan and gate can never drift.
@@ -460,6 +474,11 @@ struct AdmissionEvaluation {
     allocatable_bytes: u64,
     used_bytes: u64,
     protected_bytes: u64,
+    /// Live footprint usage above the retained `Slot` estimates at
+    /// evaluation time (S-32). Counted as protected and carried into
+    /// eviction/deferred-restore capacity checks so live pressure is
+    /// never silently dropped after the evaluation snapshot.
+    unattributed_bytes: u64,
     evictable_bytes: u64,
     evictable_lru: Vec<EvictionCandidate>,
     fits: bool,
@@ -1759,8 +1778,8 @@ impl SlotScheduler {
         allocatable_bytes: u64,
         exclude_slot_id: Option<&str>,
     ) -> AdmissionEvaluation {
-        let used_bytes = self.used_bytes_unpruned_excluding(exclude_slot_id);
-        let protected_bytes = self.protected_used_bytes_excluding(exclude_slot_id);
+        let estimate_used_bytes = self.used_bytes_unpruned_excluding(exclude_slot_id);
+        let estimate_protected_bytes = self.protected_used_bytes_excluding(exclude_slot_id);
         let evictable_lru = self.evictable_candidates_excluding(exclude_slot_id);
         let evictable_bytes = evictable_lru.iter().fold(0_u64, |total, candidate| {
             total.saturating_add(candidate.estimated_ram_bytes)
@@ -1770,42 +1789,73 @@ impl SlotScheduler {
         // usage beyond slot estimates as protected (unattributed
         // pressure cannot be evicted). Probe absent/empty-total
         // leaves every figure estimate-only (parity).
-        let (allocatable_bytes, used_bytes, protected_bytes) =
-            match self.live_footprint().filter(|fp| fp.total_bytes > 0) {
-                Some(fp) => {
-                    let allocatable = allocatable_bytes.min(fp.total_bytes);
-                    let capped_live_used = fp.used_bytes.min(allocatable);
-                    if capped_live_used > used_bytes {
-                        warn!(
-                            live_used_bytes = fp.used_bytes,
-                            estimated_used_bytes = used_bytes,
-                            allocatable_bytes = allocatable,
-                            "live footprint exceeds slot estimates; admission budget tightened"
-                        );
-                        (
-                            allocatable,
-                            capped_live_used,
-                            protected_bytes.saturating_add(capped_live_used - used_bytes),
-                        )
-                    } else {
-                        (allocatable, used_bytes, protected_bytes)
-                    }
-                }
-                None => (allocatable_bytes, used_bytes, protected_bytes),
-            };
+        let live = self.live_adjusted_capacity(
+            allocatable_bytes,
+            estimate_used_bytes,
+            estimate_protected_bytes,
+        );
         let effective_need_bytes = reserved_need_bytes.saturating_add(self.headroom_bytes);
-        let available_after_all_eviction = allocatable_bytes.saturating_sub(protected_bytes);
+        let available_after_all_eviction = live.allocatable.saturating_sub(live.protected);
         AdmissionEvaluation {
             need_bytes,
             headroom_bytes: self.headroom_bytes,
             effective_need_bytes,
-            allocatable_bytes,
-            used_bytes,
-            protected_bytes,
+            allocatable_bytes: live.allocatable,
+            used_bytes: live.used,
+            protected_bytes: live.protected,
+            unattributed_bytes: live.unattributed,
             evictable_bytes,
             evictable_lru,
             fits: effective_need_bytes <= available_after_all_eviction,
             shortfall_bytes: effective_need_bytes.saturating_sub(available_after_all_eviction),
+        }
+    }
+
+    /// Live-adjusted capacity accounting shared by admission
+    /// evaluation, eviction and deferred-victim restore (S-32):
+    /// caps the allocatable ceiling at the live total, raises used
+    /// bytes to live usage when it exceeds slot estimates, and
+    /// reports that excess as protected/unattributed pressure that
+    /// eviction can never reclaim.
+    fn live_adjusted_capacity(
+        &self,
+        allocatable_bytes: u64,
+        estimate_used_bytes: u64,
+        estimate_protected_bytes: u64,
+    ) -> LiveAdjustedCapacity {
+        match self.live_footprint().filter(|fp| fp.total_bytes > 0) {
+            Some(fp) => {
+                let allocatable = allocatable_bytes.min(fp.total_bytes);
+                let capped_live_used = fp.used_bytes.min(allocatable);
+                if capped_live_used > estimate_used_bytes {
+                    warn!(
+                        live_used_bytes = fp.used_bytes,
+                        estimated_used_bytes = estimate_used_bytes,
+                        allocatable_bytes = allocatable,
+                        "live footprint exceeds slot estimates; admission budget tightened"
+                    );
+                    let unattributed = capped_live_used - estimate_used_bytes;
+                    LiveAdjustedCapacity {
+                        allocatable,
+                        used: capped_live_used,
+                        protected: estimate_protected_bytes.saturating_add(unattributed),
+                        unattributed,
+                    }
+                } else {
+                    LiveAdjustedCapacity {
+                        allocatable,
+                        used: estimate_used_bytes,
+                        protected: estimate_protected_bytes,
+                        unattributed: 0,
+                    }
+                }
+            }
+            None => LiveAdjustedCapacity {
+                allocatable: allocatable_bytes,
+                used: estimate_used_bytes,
+                protected: estimate_protected_bytes,
+                unattributed: 0,
+            },
         }
     }
 
@@ -1885,6 +1935,9 @@ impl SlotScheduler {
         request.mode = mode;
         request.container_image = image;
         request.slot_name = sanitize_slot_name(slot_id);
+        request
+            .runner_configuration
+            .clone_from(&tune.launch.runner_configuration);
         request.components = components.clone();
         let command = adapter.build_command(&request)?;
         let provisional = Slot {
@@ -1933,11 +1986,23 @@ impl SlotScheduler {
         exclude_slot_id: Option<&str>,
     ) -> Result<Vec<LaunchSpec>, RuntimeError> {
         let mut evicted: Vec<LaunchSpec> = Vec::new();
-        while evaluation.effective_need_bytes
-            > evaluation
-                .allocatable_bytes
-                .saturating_sub(self.used_bytes_unpruned_excluding(exclude_slot_id))
-        {
+        loop {
+            // Mirror the admission evaluation's live-adjusted used
+            // accounting (S-32): current slot estimates plus the
+            // evaluation's unattributed live pressure. Victim
+            // releases count down the estimate component while the
+            // excess above estimates stays protected, so the loop
+            // stops at the same planned prefix `plan_load` reports.
+            let live_adjusted_used = self
+                .used_bytes_unpruned_excluding(exclude_slot_id)
+                .saturating_add(evaluation.unattributed_bytes);
+            if evaluation.effective_need_bytes
+                <= evaluation
+                    .allocatable_bytes
+                    .saturating_sub(live_adjusted_used)
+            {
+                break;
+            }
             let Some(index) = self.lru_victim_index_excluding(exclude_slot_id) else {
                 // Defensive exhaustion (unreachable when the
                 // preflight evaluation passed over the same map):
@@ -2038,6 +2103,16 @@ impl SlotScheduler {
             return;
         }
         let pending = std::mem::take(&mut self.deferred_evicted_victims);
+        // Live-adjusted capacity baseline (S-32): the deferred
+        // victim must fit under the live-tightened ceiling with
+        // unattributed live pressure still occupying budget. The
+        // unattributed excess is held fixed while victims spawn so
+        // sequential restores cannot erase pressure that the probe
+        // has not yet re-measured.
+        let estimate_used = self.used_bytes_unpruned_excluding(None);
+        let estimate_protected = self.protected_used_bytes_excluding(None);
+        let live =
+            self.live_adjusted_capacity(self.allocatable(), estimate_used, estimate_protected);
         let mut remaining = Vec::new();
         for victim in pending {
             if self
@@ -2058,11 +2133,10 @@ impl SlotScheduler {
                 );
                 continue;
             };
-            if self
+            let live_adjusted_used = self
                 .used_bytes_unpruned_excluding(None)
-                .saturating_add(need)
-                <= self.allocatable()
-            {
+                .saturating_add(live.unattributed);
+            if live_adjusted_used.saturating_add(need) <= live.allocatable {
                 self.spawn_launch(victim, None);
             } else {
                 remaining.push(victim);
@@ -4658,6 +4732,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args: Vec::new(),
                 sentinel: true,
+                runner_configuration: None,
             },
             ..tune()
         };
@@ -7502,6 +7577,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args: vec!["--flash-attn".to_string()],
                 sentinel: false,
+                runner_configuration: None,
             },
             ..ctx
         };
@@ -8791,6 +8867,124 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn live_pressure_admission_evicts_planned_victim() {
+        // T02-01 (#233): under live memory pressure (live used above
+        // the sum of slot estimates), plan_load names the LRU victim
+        // using live-adjusted usage; ensure_loaded must evict that
+        // same victim instead of skipping it via estimate-only usage
+        // and overcommitting the live-tightened ceiling.
+        let (port, server) = spawn_health_server().await;
+        let live = Arc::new(std::sync::Mutex::new(LiveFootprint {
+            used_bytes: 0,
+            total_bytes: 64 * GIB,
+        }));
+        let probe = Arc::clone(&live);
+        let mut scheduler = SlotScheduler::new(budget(64 * GIB), fake_factory())
+            .with_live_probe(Arc::new(move || Some(*probe.lock().expect("live"))));
+        load_ok(&mut scheduler, "a", 8.0, 1000, port).await;
+        *live.lock().expect("live") = LiveFootprint {
+            used_bytes: 50 * GIB,
+            total_bytes: 64 * GIB,
+        };
+        let plan = scheduler.plan_load(&recipe("b", 20.0)).expect("plan b");
+        assert!(plan.fits, "fixture plan should fit after evicting a");
+        assert_eq!(candidate_ids(&plan), ["a"], "plan names a as victim");
+        load_ok(&mut scheduler, "b", 20.0, 2000, port).await;
+        let ids = slot_ids(&mut scheduler);
+        unload_all(&mut scheduler).await;
+        server.abort();
+        assert_eq!(ids, ["b"], "planned eviction skipped; left {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn live_total_ceiling_evicts_planned_victim() {
+        // T02-01 (#233): when the live pool total is below the
+        // configured Memory Budget, the eviction loop must stop
+        // against the live-capped ceiling too, not the configured
+        // allocatable bytes.
+        let (port, server) = spawn_health_server().await;
+        let live = Arc::new(std::sync::Mutex::new(LiveFootprint {
+            used_bytes: 0,
+            total_bytes: 32 * GIB,
+        }));
+        let probe = Arc::clone(&live);
+        let mut scheduler = SlotScheduler::new(budget(64 * GIB), fake_factory())
+            .with_live_probe(Arc::new(move || Some(*probe.lock().expect("live"))));
+        load_ok(&mut scheduler, "a", 8.0, 1000, port).await;
+        *live.lock().expect("live") = LiveFootprint {
+            used_bytes: 20 * GIB,
+            total_bytes: 32 * GIB,
+        };
+        let plan = scheduler.plan_load(&recipe("b", 20.0)).expect("plan b");
+        assert!(plan.fits, "fixture plan should fit after evicting a");
+        assert_eq!(candidate_ids(&plan), ["a"], "plan names a as victim");
+        load_ok(&mut scheduler, "b", 20.0, 2000, port).await;
+        let ids = slot_ids(&mut scheduler);
+        unload_all(&mut scheduler).await;
+        server.abort();
+        assert_eq!(ids, ["b"], "live-capped eviction skipped; left {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn deferred_victim_restore_respects_live_pressure() {
+        // T02-01 (#233): deferred victims must not be restored over
+        // a live-tightened ceiling that slot estimates alone miss.
+        let (port, server) = spawn_health_server().await;
+        let live = Arc::new(std::sync::Mutex::new(LiveFootprint {
+            used_bytes: 0,
+            total_bytes: 64 * GIB,
+        }));
+        let probe = Arc::clone(&live);
+        let mut scheduler = SlotScheduler::new(budget(64 * GIB), fake_factory())
+            .with_live_probe(Arc::new(move || Some(*probe.lock().expect("live"))));
+        load_ok(&mut scheduler, "big", 20.0, 1000, port).await;
+        let index = scheduler
+            .slots
+            .iter()
+            .position(|managed| managed.slot.id == "big")
+            .expect("big loaded");
+        let big_spec = scheduler.victim_launch_spec(index);
+        assert!(scheduler.unload("big").await.expect("unload big"));
+        // 50 GiB unattributed live pressure leaves only 14 GiB free:
+        // the 20 GiB victim must stay deferred instead of restoring.
+        *live.lock().expect("live") = LiveFootprint {
+            used_bytes: 50 * GIB,
+            total_bytes: 64 * GIB,
+        };
+        scheduler.restore_evicted_victims(vec![big_spec]);
+        let slots = scheduler.list_slots();
+        assert!(
+            !slots.iter().any(|slot| slot.id == "big"),
+            "live pressure must keep victim deferred: {slots:?}"
+        );
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 1);
+        // Pressure easing to 40 GiB (24 GiB free) admits the restore.
+        *live.lock().expect("live") = LiveFootprint {
+            used_bytes: 40 * GIB,
+            total_bytes: 64 * GIB,
+        };
+        scheduler.try_restore_deferred_victims();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let slots = scheduler.list_slots();
+            if slots
+                .iter()
+                .any(|slot| slot.id == "big" && slot.state == SlotState::Running)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "deferred victim never restored: {slots:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(scheduler.deferred_evicted_victims.len(), 0);
+        unload_all(&mut scheduler).await;
+        server.abort();
+    }
+
     #[test]
     fn host_guard_refuses_loads_below_reserve_or_fragmented_blocks() {
         // 3 GiB usable free is below the default 4 GiB reserve.
@@ -9021,5 +9215,114 @@ mod tests {
         assert_eq!(recorded, vec![components]);
         unload_all(&mut scheduler).await;
         server.abort();
+    }
+
+    #[test]
+    fn tune_runner_configuration_selects_npu_passthrough_end_to_end() {
+        // W4-04/#234 end-to-end: Tune JSON/TOML -> TuneLaunch ->
+        // scheduler build_validated_launch -> LaunchRequest ->
+        // container argv. Only the exact NPU configuration opts into
+        // accel; other values and unset never do.
+        let production_factory: AdapterFactory = Arc::new(|engine| crate::adapter_for(engine));
+        let scheduler = SlotScheduler::new(budget(30 * GIB), production_factory);
+        let mut gufo_recipe = recipe("npu-model", 10.0);
+        gufo_recipe.engine = Engine::Gufo;
+        let build = |tune: &Tune, mode: ExecutionMode| {
+            scheduler
+                .build_validated_launch(
+                    "npu-slot",
+                    &gufo_recipe,
+                    tune,
+                    PathBuf::from("/tier/gufo/model.gguf"),
+                    &LaunchComponents::default(),
+                    "127.0.0.1".to_string(),
+                    8811,
+                    mode,
+                    (mode == ExecutionMode::Container)
+                        .then(|| "example.test/gufo-npu:1".to_string()),
+                    GIB,
+                    1000,
+                )
+                .expect("validated launch command")
+                .2
+        };
+
+        let json_tune = Tune::from_json(
+            r#"{
+                "schema": "strixd.tune.v1",
+                "id": "gufo-npu",
+                "name": "Gufo NPU",
+                "engine": "gufo",
+                "context_length": 32768,
+                "launch": {"runner_configuration": "rocm-gfx1151-npu"}
+            }"#,
+        )
+        .expect("JSON NPU tune parses");
+        let toml_tune = Tune::from_toml(
+            r#"
+schema = "strixd.tune.v1"
+id = "gufo-npu"
+name = "Gufo NPU"
+engine = "gufo"
+context_length = 32768
+
+[launch]
+runner_configuration = "rocm-gfx1151-npu"
+"#,
+        )
+        .expect("TOML NPU tune parses");
+        assert_eq!(json_tune, toml_tune);
+        for tune in [&json_tune, &toml_tune] {
+            let container = build(tune, ExecutionMode::Container);
+            assert_eq!(container.mode, ExecutionMode::Container);
+            assert!(
+                container
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--device=/dev/accel/accel0"),
+                "NPU tune must pass accel device: {:?}",
+                container.args
+            );
+            assert!(
+                container.args.iter().any(|arg| arg == "--device=/dev/kfd"),
+                "GPU devices stay passed: {:?}",
+                container.args
+            );
+            // Upstream Gufo v0.45.0 has no verified text-LLM NPU
+            // flag or activation env; do not invent one for native.
+            let native = build(tune, ExecutionMode::Native);
+            assert_eq!(native.mode, ExecutionMode::Native);
+            assert_eq!(native.program, "gufo");
+            assert!(
+                !native
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains("accel") || arg == "--npu"),
+                "native launch must not invent accel/NPU argv: {:?}",
+                native.args
+            );
+            assert!(
+                native.env.is_empty(),
+                "native launch must not invent unverified env: {:?}",
+                native.env
+            );
+        }
+
+        let unset = Tune::from_json(
+            r#"{"schema":"strixd.tune.v1","id":"gufo-plain","name":"Gufo","engine":"gufo","context_length":32768}"#,
+        )
+        .expect("unset tune parses");
+        let other = Tune::from_json(
+            r#"{"schema":"strixd.tune.v1","id":"gufo-gfx","name":"Gufo","engine":"gufo","context_length":32768,"launch":{"runner_configuration":"rocm-gfx1151"}}"#,
+        )
+        .expect("other-config tune parses");
+        for tune in [&unset, &other] {
+            let container = build(tune, ExecutionMode::Container);
+            assert!(
+                !container.args.iter().any(|arg| arg.contains("accel")),
+                "non-NPU configuration must not pass accel: {:?}",
+                container.args
+            );
+        }
     }
 }

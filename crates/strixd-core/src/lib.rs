@@ -1437,9 +1437,12 @@ fn validate_launch_extra_args(context: &str, extra_args: &[String]) -> Result<()
 }
 
 /// Launch flags handed to the `Engine` serving a launch under a
-/// `Tune` (`strixd.tune.v1`): `extra_args` plus a plain `bool`
-/// `sentinel` on the wire (default `false`), matching the sibling
-/// tune schema.
+/// `Tune` (`strixd.tune.v1`): `extra_args`, a plain `bool`
+/// `sentinel` on the wire (default `false`), plus an optional
+/// `runner_configuration` selection identity (additive W4-04:
+/// `"rocm-gfx1151-npu"` opts a container launch into NPU device
+/// passthrough). `runner_configuration` is omitted from serialized
+/// output when unset so existing Tune seed stamps stay unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TuneLaunch {
@@ -1447,6 +1450,16 @@ pub struct TuneLaunch {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub sentinel: bool,
+    /// Runner configuration identity (W4-04/#234): the explicit
+    /// opt-in surface for a configured `Runner` variant such as
+    /// `rocm-gfx1151-npu`. The scheduler forwards it to
+    /// `LaunchRequest.runner_configuration`; container launches
+    /// matching the NPU configuration pass `--device=/dev/accel/accel0`,
+    /// every other value or `None` never passes accel. This Tune
+    /// field is the operator selection surface (the runtime
+    /// registry's `select_release` helper remains catalog-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_configuration: Option<String>,
 }
 
 /// Typed speculative-decoding mode for a `Tune` (F-M3-07).
@@ -1635,6 +1648,14 @@ impl Tune {
         // S-07 save-time screen (shared with Tune overrides): tokens
         // after `--` pass.
         validate_launch_extra_args(&format!("tune {}", self.id), &self.launch.extra_args)?;
+        if let Some(configuration) = &self.launch.runner_configuration
+            && is_blank_or_whitespace(configuration)
+        {
+            return Err(validation(format!(
+                "tune {} launch.runner_configuration must be a non-empty string without whitespace",
+                self.id
+            )));
+        }
         Ok(())
     }
 
@@ -5312,6 +5333,19 @@ sentinel = false
             after_terminator.validate().is_ok(),
             "managed spelling after `--` must pass"
         );
+        // Runner configuration identity (W4-04/#234): non-empty and
+        // whitespace-free when present; any malformed value fails.
+        for configuration in ["", " ", "rocm gfx1151", "rocm-gfx1151\nnpu"] {
+            let mut bad = tune.clone();
+            bad.launch.runner_configuration = Some(configuration.to_string());
+            assert!(
+                bad.validate().is_err(),
+                "runner_configuration {configuration:?} must fail"
+            );
+        }
+        let mut configured = tune.clone();
+        configured.launch.runner_configuration = Some("rocm-gfx1151-npu".to_string());
+        assert!(configured.validate().is_ok());
         // Unknown fields rejected on both wire formats.
         let unknown_toml = r#"
 schema = "strixd.tune.v1"
@@ -5323,6 +5357,61 @@ bogus = 1
         assert!(Tune::from_toml(unknown_toml).is_err());
         let unknown_json = r#"{"schema":"strixd.tune.v1","id":"gufo-qwen3.8-27b","name":"x","context_length":1,"bogus":1}"#;
         assert!(serde_json::from_str::<Tune>(unknown_json).is_err());
+    }
+
+    #[test]
+    fn tune_launch_runner_configuration_json_toml_roundtrip() {
+        // W4-04/#234: launch.runner_configuration is additive and
+        // validates in both Tune wire formats; unset tunes stay
+        // byte-stable (field omitted from serialized JSON).
+        let json_raw = r#"{
+            "schema": "strixd.tune.v1",
+            "id": "gufo-npu",
+            "name": "Gufo NPU",
+            "engine": "gufo",
+            "context_length": 32768,
+            "launch": {
+                "extra_args": [],
+                "sentinel": false,
+                "runner_configuration": "rocm-gfx1151-npu"
+            }
+        }"#;
+        let from_json = Tune::from_json(json_raw).expect("json tune parses");
+        assert_eq!(
+            from_json.launch.runner_configuration.as_deref(),
+            Some("rocm-gfx1151-npu")
+        );
+        let toml_raw = r#"
+schema = "strixd.tune.v1"
+id = "gufo-npu"
+name = "Gufo NPU"
+engine = "gufo"
+context_length = 32768
+
+[launch]
+extra_args = []
+sentinel = false
+runner_configuration = "rocm-gfx1151-npu"
+"#;
+        let from_toml = Tune::from_toml(toml_raw).expect("toml tune parses");
+        assert_eq!(from_toml, from_json);
+        let json = serde_json::to_value(&from_json).expect("tune serializes");
+        assert_eq!(json["launch"]["runner_configuration"], "rocm-gfx1151-npu");
+        let toml_roundtrip = toml::to_string(&from_json).expect("tune serializes to TOML");
+        assert_eq!(
+            Tune::from_toml(&toml_roundtrip).expect("reserialized tune parses"),
+            from_json
+        );
+        let reparsed: Tune = serde_json::from_value(json).expect("reserialized tune parses");
+        assert_eq!(reparsed, from_json);
+
+        // Existing tunes (unset configuration) unchanged: omitted on
+        // the wire and equal to the default launch shape.
+        let base = sample_tune();
+        assert_eq!(base.launch.runner_configuration, None);
+        let base_json = serde_json::to_value(&base).expect("base tune serializes");
+        assert!(base_json["launch"].get("runner_configuration").is_none());
+        assert_eq!(TuneLaunch::default().runner_configuration, None);
     }
 
     #[test]
