@@ -21,26 +21,51 @@ describe("filterLogLines", () => {
   });
 });
 
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/// Mirrors the real gateway contract (#251): `?format=json` answers a
+/// finite snapshot, while the default route is an SSE stream. A client
+/// that parses the default stream as JSON fails instead of receiving a
+/// fabricated JSON body.
+function logsResponse(url: URL, lines: string[]): Response {
+  const slotId = /\/slots\/([^/]+)\/logs$/.exec(url.pathname)?.[1] ?? "";
+  if (url.searchParams.get("format") === "json") {
+    return jsonResponse({ slot_id: slotId, lines });
+  }
+  const body = lines
+    .map((line) => `data: ${JSON.stringify({ slot_id: slotId, line })}\n\n`)
+    .join("");
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
 function stubFetch(): void {
   globalThis.fetch = (async (input: unknown) => {
-    const url = String(input);
-    const payload = url.includes("/logs")
-      ? { slot_id: "slot-1", lines: ["alpha line", "beta line", "alpha again"] }
-      : {
-          slots: [
-            {
-              id: "slot-1",
-              recipe_id: "llama",
-              engine: "llama-cpp",
-              state: "running",
-              pinned: false,
-              estimated_ram_bytes: 1,
-              last_used_at_unix_ms: 0,
-            },
-          ],
-          tombstones: [],
-        };
-    return { ok: true, status: 200, json: async () => payload } as Response;
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname.includes("/logs")) {
+      return logsResponse(url, ["alpha line", "beta line", "alpha again"]);
+    }
+    return jsonResponse({
+      slots: [
+        {
+          id: "slot-1",
+          recipe_id: "llama",
+          engine: "llama-cpp",
+          state: "running",
+          pinned: false,
+          estimated_ram_bytes: 1,
+          last_used_at_unix_ms: 0,
+        },
+      ],
+      tombstones: [],
+    });
   }) as unknown as typeof fetch;
 }
 
@@ -123,23 +148,23 @@ describe("LogsView slot deep link (S-77)", () => {
 
   function stubTwoSlots(): void {
     globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      const slotParam = /slots\/([^/]+)\/logs/.exec(url)?.[1] ?? "";
-      const payload = url.includes("/logs")
-        ? { slot_id: slotParam, lines: [`log line for ${slotParam}`] }
-        : {
-            slots: ["slot-1", "slot-2"].map((id) => ({
-              id,
-              recipe_id: "llama",
-              engine: "llama-cpp",
-              state: "running",
-              pinned: false,
-              estimated_ram_bytes: 1,
-              last_used_at_unix_ms: 0,
-            })),
-            tombstones: [],
-          };
-      return { ok: true, status: 200, json: async () => payload } as Response;
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.includes("/logs")) {
+        const slotParam = /\/slots\/([^/]+)\/logs$/.exec(url.pathname)?.[1] ?? "";
+        return logsResponse(url, [`log line for ${decodeURIComponent(slotParam)}`]);
+      }
+      return jsonResponse({
+        slots: ["slot-1", "slot-2"].map((id) => ({
+          id,
+          recipe_id: "llama",
+          engine: "llama-cpp",
+          state: "running",
+          pinned: false,
+          estimated_ram_bytes: 1,
+          last_used_at_unix_ms: 0,
+        })),
+        tombstones: [],
+      });
     }) as unknown as typeof fetch;
   }
 

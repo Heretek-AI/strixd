@@ -369,6 +369,7 @@ interface MockRouteCtx {
   method: string;
   path: string;
   seg: string[];
+  query: URLSearchParams;
   body: Record<string, unknown> | null;
 }
 
@@ -652,16 +653,45 @@ export async function installMockApi(
       await fulfillJson(ctx.route, envelope);
       return true;
     }
-    if (segIs(ctx, "slots", 5) && ctx.seg[4] === "logs" && ctx.method === "GET") {
-      await delayMs(overrides.slotLogsDelayMs);
-      const logs: SlotLogsBody = {
-        slot_id: ctx.seg[3] ?? "",
-        lines: overrides.slotLogLines ?? ["smoke Slot log line"],
-      };
+    return false;
+  };
+
+  const handleSlotLogs: MockRouteHandler = async (ctx) => {
+    if (!(segIs(ctx, "slots", 5) && ctx.seg[4] === "logs" && ctx.method === "GET")) {
+      return false;
+    }
+    await delayMs(overrides.slotLogsDelayMs);
+    const slotId = ctx.seg[3] ?? "";
+    const lines = overrides.slotLogLines ?? ["smoke Slot log line"];
+    const format = ctx.query.get("format");
+    if (format === "json") {
+      // #251: finite snapshot mode actually requested by the WebUI.
+      const logs: SlotLogsBody = { slot_id: slotId, lines };
       await fulfillJson(ctx.route, logs);
       return true;
     }
-    return false;
+    if (format === null || format === "sse") {
+      // Default gateway contract: text/event-stream frames
+      // `data: {"slot_id":...,"line":...}`, never a JSON body.
+      const body =
+        lines.map((line) => `data: ${JSON.stringify({ slot_id: slotId, line })}\n\n`).join("") +
+        ": keep-alive\n\n";
+      await ctx.route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body,
+      });
+      return true;
+    }
+    await fulfillJson(
+      ctx.route,
+      errorEnvelope(
+        "unsupported logs format; use format=json for a snapshot or omit for SSE",
+        "invalid_format",
+      ),
+      400,
+    );
+    return true;
   };
 
   const handleSlotActions: MockRouteHandler = async (ctx) => {
@@ -1214,6 +1244,7 @@ export async function installMockApi(
     handleTunes,
     handleDoctor,
     handleSlotsList,
+    handleSlotLogs,
     handleSlotActions,
     handleRecipesRunners,
     handleRoutes,
@@ -1238,6 +1269,7 @@ export async function installMockApi(
       method: request.method(),
       path: url.pathname,
       seg: url.pathname.split("/").filter((part) => part.length > 0),
+      query: url.searchParams,
       body: bodyJson(request),
     };
     for (const handler of handlers) {
