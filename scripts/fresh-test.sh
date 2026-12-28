@@ -84,6 +84,7 @@ WATCHED_PATHS=(
   "/etc/systemd/system/strixd.service"
   "/usr/lib/systemd/system/strixd.service"
   "/usr/lib/systemd/user/strixd.service"
+  "/usr/lib/sysusers.d/strixd.conf"
   "/usr/bin/strixd"
   "/home/strixd"
   "/etc/apt/sources.list.d/strixd-nightly.list"

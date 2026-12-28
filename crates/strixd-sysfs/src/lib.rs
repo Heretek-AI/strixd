@@ -47,10 +47,20 @@ pub fn parse_sysfs_u64(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
 }
 
+/// Strips an ASCII case-insensitive `MHz` suffix from a clock token.
+fn strip_mhz_suffix(token: &str) -> Option<&str> {
+    let prefix_len = token.len().checked_sub(3)?;
+    let prefix = token.get(..prefix_len)?;
+    let suffix = token.get(prefix_len..)?;
+    suffix.eq_ignore_ascii_case("mhz").then_some(prefix)
+}
+
 /// Parse the active (`*`-marked) core clock, in `MHz`, from `pp_dpm_sclk` content.
 ///
-/// Lines look like `2000MHz *` (the `*` marks the active level). Returns
-/// `None` when no starred line exists or its clock token is not numeric.
+/// Lines look like `2000MHz *` (the `*` marks the active level); the kernel
+/// on Strix Halo also reports `Mhz` casing (`2: 2900Mhz *`), so the suffix is
+/// matched ASCII case-insensitively. Returns `None` when no starred line
+/// exists or its clock token is not numeric.
 #[must_use]
 pub fn parse_active_sclk_mhz(content: &str) -> Option<u64> {
     for line in content.lines() {
@@ -59,10 +69,7 @@ pub fn parse_active_sclk_mhz(content: &str) -> Option<u64> {
         }
         for token in line.split_whitespace() {
             let token = token.trim_matches('*');
-            if let Some(number) = token
-                .strip_suffix("MHz")
-                .or_else(|| token.strip_suffix("mhz"))
-            {
+            if let Some(number) = strip_mhz_suffix(token) {
                 return parse_sysfs_u64(number);
             }
         }
@@ -2408,6 +2415,19 @@ mod tests {
         assert_eq!(parse_active_sclk_mhz("2000MHz\n"), None);
         assert_eq!(parse_active_sclk_mhz("garbage *\n"), None);
         assert_eq!(parse_active_sclk_mhz(""), None);
+    }
+
+    #[test]
+    fn parses_active_sclk_suffix_case_insensitively() {
+        // Kernel `pp_dpm_sclk` on gfx1151 reports `Mhz` casing (#236).
+        assert_eq!(
+            parse_active_sclk_mhz("0: 2900Mhz\n1: 1100Mhz\n2: 2900Mhz *\n"),
+            Some(2900)
+        );
+        assert_eq!(parse_active_sclk_mhz("2: 1100MHZ *\n"), Some(1100));
+        assert_eq!(parse_active_sclk_mhz("2: 800mhz *\n"), Some(800));
+        assert_eq!(parse_active_sclk_mhz("2: 2900Mhz *\n"), Some(2900));
+        assert_eq!(parse_active_sclk_mhz("2: garbageMhz *\n"), None);
     }
 
     #[test]

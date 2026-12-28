@@ -22,6 +22,10 @@ fn populated_config() -> StrixdConfig {
     StrixdConfig {
         catalog_path: Some(PathBuf::from("/tmp/catalog.json")),
         container_image: Some("example/image:v1".to_string()),
+        container_images: BTreeMap::from([(
+            "gufo/rocm-gfx1151-npu".to_string(),
+            "example/gufo-npu:v1".to_string(),
+        )]),
         tier_store: TierStore {
             model_dir: PathBuf::from(".local/share/strixd/models"),
             nvme_tier_dir: Some(PathBuf::from("/nvme/models")),
@@ -56,7 +60,18 @@ fn field_table_covers_every_populated_leaf() {
     // table. A new StrixdConfig field without a table row —
     // or a stale row — fails here.
     let leaves = config_leaves(&serde_json::to_value(populated_config()).expect("serialize"));
-    let leaf_paths: BTreeSet<&str> = leaves.keys().map(String::as_str).collect();
+    let mut leaf_paths: BTreeSet<&str> = leaves
+        .keys()
+        .map(String::as_str)
+        .filter(|path| !path.starts_with("container_images."))
+        .collect();
+    let map_leaves = leaves
+        .keys()
+        .any(|path| path.starts_with("container_images."));
+    assert!(map_leaves, "map leaf coverage expected");
+    if map_leaves {
+        leaf_paths.insert("container_images");
+    }
     let table_paths: BTreeSet<&str> = SETTINGS_FIELDS.iter().map(|row| row.path).collect();
     assert_eq!(leaf_paths, table_paths);
     for row in SETTINGS_FIELDS {
@@ -223,6 +238,55 @@ fn deep_merge_replaces_arrays_wholesale() {
     let mut base = json!({ "items": [1, 2, 3], "nested": { "a": 1, "b": 2 } });
     deep_merge_json(&mut base, &json!({ "items": [9], "nested": { "b": 20 } }));
     assert_eq!(base, json!({ "items": [9], "nested": { "a": 1, "b": 20 } }));
+}
+
+#[test]
+fn container_images_map_patch_adds_removes_and_writes() {
+    let dir = unique_temp_dir("container-images");
+    let path = dir.join("config.toml");
+    fs::write(&path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed");
+    let store = ConfigStore::new(&path);
+    let current = store.load().expect("load seed");
+    let changeset = compute_changeset(
+        &current,
+        &json!({
+            "container_images": {
+                "gufo/rocm-gfx1151-npu": "ghcr.io/example/gufo-npu:1",
+                "llama-cpp": "ghcr.io/example/llama:1"
+            }
+        }),
+    )
+    .expect("map changeset");
+    assert_eq!(changeset.changes.len(), 2);
+    let written = store
+        .write_if_unchanged(&current, changeset.merged())
+        .expect("write map");
+    assert_eq!(
+        written.resolve_container_image(crate::Engine::Gufo, Some("rocm-gfx1151-npu")),
+        Some("ghcr.io/example/gufo-npu:1")
+    );
+    let reloaded = store.load().expect("reload");
+    assert_eq!(reloaded, *changeset.merged());
+    let removal = compute_changeset(
+        &reloaded,
+        &json!({ "container_images": { "llama-cpp": null } }),
+    )
+    .expect("removal changeset");
+    assert_eq!(removal.changes.len(), 1);
+    assert_eq!(removal.changes[0].kind, ChangeKind::Removed);
+    store
+        .write_if_unchanged(&reloaded, removal.merged())
+        .expect("write removal");
+    let final_cfg = store.load().expect("final load");
+    assert_eq!(
+        final_cfg.resolve_container_image(crate::Engine::LlamaCpp, None),
+        None
+    );
+    assert_eq!(
+        final_cfg.resolve_container_image(crate::Engine::Gufo, Some("rocm-gfx1151-npu")),
+        Some("ghcr.io/example/gufo-npu:1")
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

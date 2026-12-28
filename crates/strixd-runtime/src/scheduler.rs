@@ -82,6 +82,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strixd_core::budget::{WATCHDOG_PROBE_TIMEOUT, lifecycle_timeout_s};
@@ -96,7 +97,7 @@ use tracing::{info, warn};
 
 use crate::adapters::{EngineAdapter, LaunchComponents, LaunchRequest};
 use crate::error::RuntimeError;
-use crate::supervisor::{SlotLaunch, SlotSupervisor};
+use crate::supervisor::{SlotLaunch, SlotLogSnapshot, SlotSupervisor};
 
 /// Factory producing a fresh boxed `EngineAdapter` for an `Engine`.
 ///
@@ -240,6 +241,11 @@ struct ManagedSlot {
     /// Draining it (see `reconcile_pending`) installs the real
     /// supervisor even if the original `ensure_loaded` caller cancelled.
     completion: Option<tokio::sync::oneshot::Receiver<StartOutcome>>,
+    /// Cooperative startup cancellation flag handed to the starter's
+    /// `SlotLaunch` (#239): layout/shutdown paths latch it so a
+    /// pending starter kills/reaps its child instead of waiting out
+    /// the health budget.
+    startup_cancel: Option<Arc<AtomicBool>>,
     /// Command channel to a starter-owned supervisor (Some while
     /// the starter thread owns the Slot's whole lifecycle).
     control: Option<std::sync::mpsc::Sender<SlotControl>>,
@@ -315,9 +321,9 @@ enum SlotControl {
     Poll {
         ack: std::sync::mpsc::Sender<SlotPoll>,
     },
-    /// Snapshot the supervisor log ring; ack with the lines.
+    /// Snapshot the supervisor log ring; ack with lines + sequence head.
     Logs {
-        ack: std::sync::mpsc::Sender<Vec<String>>,
+        ack: std::sync::mpsc::Sender<SlotLogSnapshot>,
     },
 }
 
@@ -842,6 +848,49 @@ impl SlotScheduler {
     /// can start after the shutdown snapshot.
     pub fn begin_shutdown(&mut self) {
         self.shutting_down = true;
+    }
+
+    /// Whether any detached starter is still in flight.
+    #[must_use]
+    pub fn has_pending_loads(&self) -> bool {
+        self.slots.iter().any(|managed| managed.pending)
+    }
+
+    /// Requests cooperative cancellation of every in-flight starter
+    /// (#239): each starter's `start()` kills/reaps its child and
+    /// returns promptly instead of waiting out the health budget.
+    /// Returns how many pending loads were signalled.
+    pub fn cancel_pending_loads(&mut self) -> usize {
+        let mut signalled = 0;
+        for managed in &mut self.slots {
+            if !managed.pending {
+                continue;
+            }
+            if let Some(flag) = &managed.startup_cancel
+                && !flag.swap(true, Ordering::Relaxed)
+            {
+                signalled += 1;
+            }
+        }
+        signalled
+    }
+
+    /// Requests cooperative cancellation of one in-flight starter.
+    pub fn cancel_pending_load(&mut self, slot_id: &str) -> bool {
+        let Some(managed) = self
+            .slots
+            .iter_mut()
+            .find(|managed| managed.slot.id == slot_id)
+        else {
+            return false;
+        };
+        if !managed.pending {
+            return false;
+        }
+        managed
+            .startup_cancel
+            .as_ref()
+            .is_some_and(|flag| !flag.swap(true, Ordering::Relaxed))
     }
 
     /// Drains completed restored/rollback slots so the gateway can
@@ -2171,11 +2220,13 @@ impl SlotScheduler {
         // consumes its copy below.
         let probe_health_url = health_url.clone();
         let (state_tx, state_rx) = std::sync::mpsc::channel::<Slot>();
+        let startup_cancel = Arc::new(AtomicBool::new(false));
         let launch = SlotLaunch::new(provisional, command, health_url)
             .with_health(health_timeout, health_interval)
             .with_readiness(readiness_url)
             .with_sentinel(sentinel)
-            .with_state_tx(state_tx);
+            .with_state_tx(state_tx)
+            .with_cancel(Arc::clone(&startup_cancel));
         // The adapter (and thus the supervisor built from it) is
         // constructed INSIDE the starter thread below: trait objects
         // without Send/Sync bounds cannot cross threads at all. The
@@ -2197,6 +2248,7 @@ impl SlotScheduler {
             pending: true,
             deferred_unload: None,
             completion: Some(done_rx),
+            startup_cancel: Some(startup_cancel),
             control: Some(control_tx),
             users: 0,
             // The provisional Slot's `last_used_at_unix_ms` is the
@@ -2357,6 +2409,7 @@ impl SlotScheduler {
     ) -> Result<Slot, RuntimeError> {
         self.slots[index].completion = None;
         self.slots[index].pending = false;
+        self.slots[index].startup_cancel = None;
         let failed_tune = self.slots[index].tune.clone();
         let current_pinned = self.slots[index].slot.pinned;
         let mut rollback = self.slots[index].rollback.take();
@@ -3266,26 +3319,35 @@ impl SlotScheduler {
     /// an empty list. Returns `None` when no Slot has that id.
     #[must_use]
     pub fn logs_for(&self, slot_id: &str) -> Option<Vec<String>> {
+        self.log_snapshot_for(slot_id)
+            .map(|snapshot| snapshot.lines)
+    }
+
+    /// Monotonic log snapshot for `slot_id`, oldest first with the
+    /// ring's sequence head. Same ownership/channel rules as
+    /// [`Self::logs_for`]; still-starting slots yield an empty snapshot.
+    #[must_use]
+    pub fn log_snapshot_for(&self, slot_id: &str) -> Option<SlotLogSnapshot> {
         let managed = self
             .slots
             .iter()
             .find(|managed| managed.slot.id == slot_id)?;
         if managed.pending {
-            return Some(Vec::new());
+            return Some(SlotLogSnapshot::default());
         }
         if let Some(supervisor) = &managed.supervisor {
-            return Some(supervisor.log_lines());
+            return Some(supervisor.log_snapshot());
         }
         if let Some(control) = &managed.control {
-            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<Vec<String>>();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<SlotLogSnapshot>();
             if control.send(SlotControl::Logs { ack: ack_tx }).is_ok() {
-                let lines = ack_rx
+                let snapshot = ack_rx
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .unwrap_or_default();
-                return Some(lines);
+                return Some(snapshot);
             }
         }
-        Some(Vec::new())
+        Some(SlotLogSnapshot::default())
     }
 
     /// Finalizes any pending starts whose detached starter task has
@@ -3943,7 +4005,7 @@ async fn serve_slot_controls(
                 });
             }
             SlotControl::Logs { ack } => {
-                let _ = ack.send(supervisor.log_lines());
+                let _ = ack.send(supervisor.log_snapshot());
             }
         }
     }
@@ -5339,6 +5401,7 @@ mod tests {
             pending: true,
             deferred_unload: None,
             completion: None,
+            startup_cancel: None,
             control: None,
             users: 0,
             started_at_ms: 0,

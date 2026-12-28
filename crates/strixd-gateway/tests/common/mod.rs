@@ -20,6 +20,7 @@ use strixd_core::{
 use strixd_gateway::{GatewayState, SlotBackend, UpstreamTarget};
 use strixd_runtime::{
     AdapterFactory, EngineAdapter, LaunchCommand, LaunchRequest, ReadinessProbeKind, RuntimeError,
+    SlotLogSnapshot,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -701,6 +702,26 @@ impl SlotBackend for MockBackend {
                 return Err(strixd_gateway::GatewayError::SlotNotFound(slot_id));
             }
             Ok(logs)
+        })
+    }
+
+    fn slot_log_snapshot(
+        &self,
+        slot_id: &str,
+    ) -> BackendFuture<Result<SlotLogSnapshot, strixd_gateway::GatewayError>> {
+        let slots = Arc::clone(&self.slots);
+        let logs = self.logs.clone();
+        let slot_id = slot_id.to_string();
+        Box::pin(async move {
+            let slots = slots.lock().expect("slots lock");
+            if !slots.iter().any(|slot| slot.id == slot_id) {
+                return Err(strixd_gateway::GatewayError::SlotNotFound(slot_id));
+            }
+            let next_seq = u64::try_from(logs.len()).unwrap_or(u64::MAX);
+            Ok(SlotLogSnapshot {
+                lines: logs,
+                next_seq,
+            })
         })
     }
 

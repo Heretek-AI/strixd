@@ -46,8 +46,8 @@ use strixd_core::{
     Tune, now_rfc3339_utc,
 };
 use strixd_runtime::{
-    Downloader, RunnerRegistryClient, RuntimeError, TierStoreManager, ensure_disk_space,
-    hf_resolve_url, part_path, required_download_bytes, resumable_prefix_len,
+    Downloader, RunnerRegistryClient, RuntimeError, SlotLogSnapshot, TierStoreManager,
+    ensure_disk_space, hf_resolve_url, part_path, required_download_bytes, resumable_prefix_len,
 };
 use strixd_store::{
     ApiKeyRecord, AssignmentRecord, AuditRecord, BenchmarkRecord, DownloadRecord, RouteRecord,
@@ -1533,19 +1533,20 @@ pub(crate) async fn doctor(State(state): State<GatewayState>) -> Response {
     // Short synchronous filesystem reads (the same reads the CLI
     // `doctor` command performs); acceptable on a management
     // endpoint and kept off `spawn_blocking` for M9 simplicity.
+    // #237: the report is assembled by the shared CLI/API helper so
+    // CLI-appended checks (`schema_version`, `context_envelope`,
+    // `permissions`) surface identically over HTTP.
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default();
-    let roots = &state.sysfs_roots;
-    let report = strixd_sysfs::doctor(
-        &roots.sys,
-        &roots.dev,
-        &roots.opt,
-        &roots.proc_status,
-        &roots.group,
-        &path_dirs,
-        state.config_snapshot().tier_store.nvme_tier_dir.as_deref(),
-    );
+    let report = crate::doctor::assemble_doctor_report(crate::doctor::DoctorRequest {
+        roots: state.sysfs_roots.clone(),
+        config: state.config_snapshot(),
+        config_error: None,
+        paths: state.doctor_paths.clone(),
+        path_dirs,
+    })
+    .await;
     Json(report).into_response()
 }
 
@@ -2211,12 +2212,12 @@ async fn slot_logs(
             );
         }
     };
-    let first = match state.backend.slot_logs(&id).await {
-        Ok(lines) => lines,
+    let first = match fetch_log_snapshot(state.backend.as_ref(), &id).await {
+        Ok(first) => first,
         Err(error) => return backend_error(&error),
     };
     if snapshot {
-        return Json(log_snapshot_payload(&id, &first)).into_response();
+        return Json(log_snapshot_payload(&id, &first.lines)).into_response();
     }
     // S-40: same revocation registration as the telemetry stream.
     let (fingerprint, key_id) = match &actor {
@@ -2236,8 +2237,8 @@ async fn slot_logs(
     let initial = LogStreamState {
         backend: std::sync::Arc::clone(&state.backend),
         slot_id: id,
-        seen: first.len(),
-        pending: std::collections::VecDeque::from(first),
+        next_seq: first.next_seq,
+        pending: std::collections::VecDeque::from(first.lines),
         poll_interval: state.telemetry_interval,
         done: false,
         revoke_rx,
@@ -2262,10 +2263,32 @@ async fn slot_logs(
     })
 }
 
+/// Fetches the monotonic log snapshot, falling back to the legacy
+/// `slot_logs` method for backends that only implement it (mock/test
+/// backends): static lines get `next_seq = lines.len()`.
+async fn fetch_log_snapshot(
+    backend: &dyn crate::SlotBackend,
+    slot_id: &str,
+) -> Result<SlotLogSnapshot, GatewayError> {
+    match backend.slot_log_snapshot(slot_id).await {
+        Ok(snapshot) => Ok(snapshot),
+        Err(GatewayError::SlotNotFound(_)) => match backend.slot_logs(slot_id).await {
+            Ok(lines) => Ok(SlotLogSnapshot {
+                next_seq: u64::try_from(lines.len()).unwrap_or(u64::MAX),
+                lines,
+            }),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 struct LogStreamState {
     backend: std::sync::Arc<dyn crate::SlotBackend>,
     slot_id: String,
-    seen: usize,
+    /// Monotonic sequence number of the next log line to emit
+    /// (ring head tracking; survives ring wraps, #238).
+    next_seq: u64,
     pending: std::collections::VecDeque<String>,
     poll_interval: Duration,
     done: bool,
@@ -2334,15 +2357,26 @@ async fn pull_log_lines(
             state,
         ));
     }
-    if let Ok(lines) = state.backend.slot_logs(&state.slot_id).await {
-        if lines.len() > state.seen {
-            state.pending.extend(lines[state.seen..].iter().cloned());
-            state.seen = lines.len();
-            let line = state.pending.pop_front().expect("just extended");
-            return Some((
-                Ok(Bytes::from(log_line_payload(&state.slot_id, &line))),
-                state,
-            ));
+    if let Ok(snapshot) = fetch_log_snapshot(state.backend.as_ref(), &state.slot_id).await {
+        let base_seq = snapshot.base_seq();
+        if snapshot.next_seq < state.next_seq {
+            // Backend sequence rewind (e.g. a fresh log ring): re-read
+            // from its current head instead of stalling forever.
+            state.next_seq = base_seq;
+        }
+        let from_seq = state.next_seq.max(base_seq);
+        if from_seq < snapshot.next_seq {
+            let start = usize::try_from(from_seq.saturating_sub(base_seq)).unwrap_or(0);
+            if let Some(new_lines) = snapshot.lines.get(start..) {
+                state.pending.extend(new_lines.iter().cloned());
+            }
+            state.next_seq = snapshot.next_seq;
+            if let Some(line) = state.pending.pop_front() {
+                return Some((
+                    Ok(Bytes::from(log_line_payload(&state.slot_id, &line))),
+                    state,
+                ));
+            }
         }
         // No new lines (or ring trimmed): emit heartbeat comment,
         // waking immediately if the stream key was revoked.
@@ -5934,13 +5968,98 @@ fn mime_type_for(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteClaimGuard, Store, is_valid_https_url, tee_capture_body};
-    use crate::{GatewayState, UnavailableBackend};
+    use super::{
+        LogStreamState, RouteClaimGuard, Store, is_valid_https_url, pull_log_lines,
+        tee_capture_body,
+    };
+    use crate::{GatewayError, GatewayState, SlotBackend, UnavailableBackend, UpstreamTarget};
     use axum::body::{Body, Bytes};
-    use std::sync::Arc;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
     use strixd_core::Route;
     use strixd_core::format_rfc3339_utc;
+    use strixd_runtime::SlotLogSnapshot;
     use strixd_store::RouteRecord;
+
+    struct EvolvingLogBackend {
+        snapshot: Arc<Mutex<SlotLogSnapshot>>,
+    }
+
+    impl SlotBackend for EvolvingLogBackend {
+        fn ensure_loaded(
+            &self,
+            _alias: &str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<UpstreamTarget, GatewayError>> + Send>,
+        > {
+            Box::pin(async { Err(GatewayError::Backend("fixture".to_string())) })
+        }
+
+        fn touch(
+            &self,
+            _alias: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+
+        fn slot_log_snapshot(
+            &self,
+            slot_id: &str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<SlotLogSnapshot, GatewayError>> + Send>,
+        > {
+            let snapshot = Arc::clone(&self.snapshot);
+            let slot_id = slot_id.to_string();
+            Box::pin(async move {
+                if slot_id != "slot-1" {
+                    return Err(GatewayError::SlotNotFound(slot_id));
+                }
+                let snapshot = snapshot.lock().expect("snapshot lock").clone();
+                Ok(snapshot)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn log_stream_emits_new_lines_after_ring_wraps() {
+        // Regression (#238): a 500-line ring that trims L0 and appends
+        // L500 keeps length 500; the SSE stream must still emit L500.
+        let snapshot = Arc::new(Mutex::new(SlotLogSnapshot {
+            lines: (0..500)
+                .map(|index| format!("L{index}"))
+                .collect::<Vec<_>>(),
+            next_seq: 500,
+        }));
+        let state = LogStreamState {
+            backend: Arc::new(EvolvingLogBackend {
+                snapshot: Arc::clone(&snapshot),
+            }),
+            slot_id: "slot-1".to_string(),
+            next_seq: 500,
+            pending: VecDeque::new(),
+            poll_interval: Duration::from_millis(10),
+            done: false,
+            revoke_rx: None,
+            store: None,
+            key_id: None,
+            fingerprint: None,
+            error_count: 0,
+            last_check: Instant::now(),
+        };
+        {
+            let mut guard = snapshot.lock().expect("snapshot lock");
+            guard.lines.remove(0);
+            guard.lines.push("L500".to_string());
+            guard.next_seq = 501;
+        }
+        let (frame, _next) = pull_log_lines(state).await.expect("stream frame");
+        let frame = String::from_utf8_lossy(&frame.expect("frame bytes")).into_owned();
+        assert!(
+            frame.contains("L500"),
+            "T02-10: log stream froze after ring trim; payload={frame:?}"
+        );
+    }
 
     /// Review hardening (S-12): the audit tee-capture forwards
     /// every byte verbatim and never truncates/empties the

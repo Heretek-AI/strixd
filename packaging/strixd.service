@@ -13,15 +13,18 @@ Type=simple
 ExecStart=/usr/bin/strixd serve
 Restart=on-failure
 RestartSec=3
+# #239: every Engine child/helper stays in the service cgroup and
+# is killed with the unit, not left orphaned on stop/crash.
+KillMode=control-group
 
-# S-17 system service model: no static account is created. The
-# dynamic user/group pair is named "strixd" (User=/Group= name the
-# dynamic pair when DynamicUser=yes) and released on stop.
-# StateDirectory/ConfigurationDirectory create and own
-# /var/lib/strixd and /etc/strixd for the runtime user and export
+# #240 system service model: a static system account named
+# "strixd" (packaged via sysusers.d, with subuid/subgid ranges added
+# in postinstall) owns state/config and supports rootless
+# podman/docker container launches. StateDirectory/
+# ConfigurationDirectory create and own /var/lib/strixd and
+# /etc/strixd for the runtime user and export
 # $STATE_DIRECTORY / $CONFIGURATION_DIRECTORY, which strixd serve
-# honors ahead of the XDG/HOME user-mode paths (a DynamicUser
-# service has no usable HOME).
+# honors ahead of the XDG/HOME user-mode paths.
 #
 # Minimum systemd: 244 (see README). The man page annotates
 # $STATE_DIRECTORY / $CONFIGURATION_DIRECTORY "Added in version
@@ -34,7 +37,6 @@ RestartSec=3
 # StateDirectory=/ConfigurationDirectory=.
 User=strixd
 Group=strixd
-DynamicUser=yes
 StateDirectory=strixd
 ConfigurationDirectory=strixd
 # S-68: declared in strixd-sysfs PERMISSION_TABLE; `strixd doctor`
@@ -45,8 +47,15 @@ ConfigurationDirectoryMode=0750
 # Defense in depth for service-created paths; strixd itself also sets
 # explicit fail-closed modes independent of the ambient umask (#264).
 UMask=0027
+# Rootless container runtimes need a writable HOME and per-user
+# runtime dir; both live on writable state paths (ProtectHome=yes
+# still hides /home, ProtectSystem=strict keeps these writable).
+RuntimeDirectory=strixd
+RuntimeDirectoryMode=0700
 Environment=STATE_DIRECTORY=/var/lib/strixd
 Environment=CONFIGURATION_DIRECTORY=/etc/strixd
+Environment=HOME=/var/lib/strixd
+Environment=XDG_RUNTIME_DIR=/run/strixd
 
 # GPU device access: /dev/kfd and /dev/dri/renderD* are group
 # render/video (this is why PrivateDevices= is deliberately NOT
@@ -55,26 +64,25 @@ Environment=CONFIGURATION_DIRECTORY=/etc/strixd
 SupplementaryGroups=render video
 
 # Hardening (defense in depth, kept functional): the filesystem
-# is read-only except the state directory, /home is unreachable
-# (the default Tier Store model_dir resolves under
-# $STATE_DIRECTORY/models in system mode; an explicit model_dir
-# (or nvme_tier_dir outside /var/lib/strixd) must likewise live
-# under $STATE_DIRECTORY or be allow-listed via ReadWritePaths=,
-# or Tier Store writes fail read-only), and sockets are limited
-# to AF_UNIX/IP plus the loopback/LAN TCP the gateway binds.
+# is read-only except the state directory/runtime directory,
+# /home is unreachable (the default Tier Store model_dir resolves
+# under $STATE_DIRECTORY/models in system mode; an explicit
+# model_dir (or nvme_tier_dir outside /var/lib/strixd) must
+# likewise live under $STATE_DIRECTORY or be allow-listed via
+# ReadWritePaths=, or Tier Store writes fail read-only), and
+# sockets are limited to AF_UNIX/IP plus the loopback/LAN TCP the
+# gateway binds.
 #
-# LIMITATION: container execution mode (execution_mode="container",
-# rootless podman by default) is NOT supported under this
-# DynamicUser system service — the dynamic user has no
-# subuid/subgid ranges, no logind runtime dir/HOME, and
-# NoNewPrivileges blocks setuid newuidmap/newgidmap, so container
-# Slot loads fail at runtime even though the service is active.
-# Use native mode under the system service, or run user-mode
-# (`strixd serve` directly) for container launches.
+# Container execution mode (#240): rootless podman/docker needs
+# the setuid newuidmap/newgidmap helpers (uidmap package) with the
+# static user's /etc/subuid and /etc/subgid ranges, so
+# NoNewPrivileges must be off for container launches. Every other
+# sandbox directive above stays in force; native-only operators do
+# not lose filesystem/socket isolation.
+NoNewPrivileges=no
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]

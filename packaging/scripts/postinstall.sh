@@ -38,6 +38,26 @@ report_failure() {
   FAILED=1
 }
 
+# #240: static strixd service account + subuid/subgid ranges for
+# rootless container engines. Fail-soft and idempotent: sysusers
+# handles the account when available, useradd/groupadd are the
+# fallback, and usermod adds subordinate ranges when shadow-utils
+# is present (an existing range is left intact).
+if [ -f /usr/lib/sysusers.d/strixd.conf ] && command -v systemd-sysusers >/dev/null 2>&1; then
+  systemd-sysusers /usr/lib/sysusers.d/strixd.conf >/dev/null 2>&1 || true
+fi
+if ! getent group strixd >/dev/null 2>&1 && command -v groupadd >/dev/null 2>&1; then
+  groupadd --system strixd >/dev/null 2>&1 || true
+fi
+if ! getent passwd strixd >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1; then
+  useradd --system --gid strixd --home-dir /var/lib/strixd \
+    --shell /usr/sbin/nologin --no-create-home strixd >/dev/null 2>&1 || true
+fi
+if getent passwd strixd >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
+  usermod --add-subuids 100000-165535 --add-subgids 100000-165535 strixd \
+    >/dev/null 2>&1 || true
+fi
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   if ! systemctl daemon-reload; then
     report_failure "systemctl daemon-reload failed"

@@ -90,6 +90,7 @@ pub const SETTINGS_FIELDS: &[SettingField] = &[
     settings_field("execution_mode"),
     settings_field("catalog_path"),
     settings_field("container_image"),
+    settings_field("container_images"),
     settings_field("memory_budget.max_bytes"),
     settings_field("memory_budget.reserve_bytes"),
     settings_field("host_guard.reserve_bytes"),
@@ -268,6 +269,7 @@ fn deep_merge_json(base: &mut JsonValue, patch: &JsonValue) {
 fn owning_row<'a>(table: &'a [SettingField], path: &str) -> Option<&'a SettingField> {
     table.iter().find(|row| {
         row.path == path
+            || (row.path == "container_images" && path.starts_with("container_images."))
             || (matches!(row.owned_by, Owner::Other(_))
                 && (path.starts_with(&format!("{}.", row.path))
                     || row.path.starts_with(&format!("{path}."))))
@@ -357,7 +359,9 @@ fn classify_touched_leaves(
                 return Err(settings_invalid(leaf, "unknown settings field", None));
             }
         }
-        if touched[leaf].is_null() && !OPTIONAL_SETTING_PATHS.contains(&leaf.as_str()) {
+        let removable = OPTIONAL_SETTING_PATHS.contains(&leaf.as_str())
+            || leaf.starts_with("container_images.");
+        if touched[leaf].is_null() && !removable {
             return Err(settings_invalid(
                 leaf,
                 "null cannot clear a required settings field",
@@ -480,7 +484,10 @@ pub fn compute_changeset_with_table(
             }
             continue;
         }
-        let Some(row) = owning_row(table, leaf_path).filter(|row| row.path == leaf_path) else {
+        let Some(row) = owning_row(table, leaf_path).filter(|row| {
+            row.path == leaf_path
+                || (row.path == "container_images" && leaf_path.starts_with("container_images."))
+        }) else {
             return Err(settings_invalid(
                 leaf_path,
                 "settings field is not classified in the field table",
@@ -820,6 +827,9 @@ fn render_config(
     let after_map = config_leaves(&serde_json::to_value(&after_toml).unwrap_or(JsonValue::Null));
     let disk_map = config_leaves(&serde_json::to_value(disk_current).unwrap_or(JsonValue::Null));
     for field in SETTINGS_FIELDS {
+        if field.path == "container_images" {
+            continue;
+        }
         if disk_map.get(field.path) == after_map.get(field.path) {
             continue;
         }
@@ -828,6 +838,35 @@ fn render_config(
             .get(field.path)
             .and_then(|value| json_to_toml(value, field.path).ok());
         apply_leaf_to_table(document.as_table_mut(), &parts, new_value);
+    }
+    // Map leaves: render each `container_images.<key>` entry so
+    // per-engine/per-configuration images round-trip through the
+    // comment-preserving TOML writer.
+    let mut map_leaves: BTreeSet<&str> = BTreeSet::new();
+    map_leaves.extend(
+        disk_map
+            .keys()
+            .map(String::as_str)
+            .filter(|key| key.starts_with("container_images.")),
+    );
+    map_leaves.extend(
+        after_map
+            .keys()
+            .map(String::as_str)
+            .filter(|key| key.starts_with("container_images.")),
+    );
+    for leaf in map_leaves {
+        if disk_map.get(leaf) == after_map.get(leaf) {
+            continue;
+        }
+        let new_value = after_map
+            .get(leaf)
+            .and_then(|value| json_to_toml(value, leaf).ok());
+        apply_leaf_to_table(
+            document.as_table_mut(),
+            &["container_images", &leaf["container_images.".len()..]],
+            new_value,
+        );
     }
     Ok(document.to_string())
 }

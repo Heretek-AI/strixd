@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -606,14 +606,22 @@ pub struct StrixdConfig {
     /// fallback to an empty catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_path: Option<PathBuf>,
-    /// `OCI` image for `ExecutionMode::Container` `Slot` launches.
-    /// Required when `execution_mode = "container"`: `serve`
-    /// refuses to boot without it (fail-loud) instead of failing
-    /// every load per-Route. The `runners.json` manifest carries
-    /// no image field (`RunnerRelease` is version/url/sha256), so
-    /// the operator names the image here. Ignored in native mode.
+    /// Global fallback `OCI` image for `ExecutionMode::Container`
+    /// `Slot` launches. The `runners.json` manifest carries no image
+    /// field (`RunnerRelease` is version/url/sha256), so the operator
+    /// names the image here. Ignored in native mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_image: Option<String>,
+    /// Per-engine / per-runner-configuration `OCI` images for
+    /// `ExecutionMode::Container` launches. Keys are either an
+    /// engine name (`gufo`, `llama-cpp`, `libosmos`, `project-maya`,
+    /// `crucible-strix-halo`) or `"<engine>/<runner_configuration>"`
+    /// (e.g. `gufo/rocm-gfx1151-npu`). Resolution order in
+    /// [`Self::resolve_container_image`]: engine+configuration key,
+    /// engine key, then [`Self::container_image`] fallback. Empty in
+    /// native mode.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub container_images: BTreeMap<String, String>,
     #[serde(default = "default_memory_budget")]
     pub memory_budget: MemoryBudget,
     /// Host memory guard thresholds for load admission and
@@ -671,6 +679,7 @@ impl Default for StrixdConfig {
             execution_mode: ExecutionMode::Native,
             catalog_path: None,
             container_image: None,
+            container_images: BTreeMap::new(),
             memory_budget: default_memory_budget(),
             host_guard: host_guard::HostGuardPolicy::default(),
             tier_store: default_tier_store(),
@@ -896,20 +905,39 @@ impl StrixdConfig {
         if let Some(catalog_path) = &self.catalog_path {
             validate_tier_dir(catalog_path, "catalog_path")?;
         }
-        // Container mode without an image can only fail later,
-        // per-Route, with an adapter error — refuse the config at
-        // validation so boot fails loud (finding: CodeRabbit #93).
-        if self.execution_mode == ExecutionMode::Container {
-            let image_ok = self.container_image.as_deref().is_some_and(|image| {
-                !image.trim().is_empty() && !image.chars().any(char::is_whitespace)
-            });
-            if !image_ok {
-                return Err(validation(
-                    "execution_mode = \"container\" requires a non-empty container_image \
-                     (runners.json carries no image field; name the OCI image in config)"
-                        .to_string(),
-                ));
+        // Container image values/keys are validated whenever set so
+        // a bad image fails loud instead of at first launch. Container
+        // mode requires at least one image source (global fallback or
+        // per-engine map): refuse the config at validation so boot
+        // fails loud (finding: CodeRabbit #93, #240).
+        let image_value_ok =
+            |image: &str| !image.trim().is_empty() && !image.chars().any(char::is_whitespace);
+        if let Some(image) = &self.container_image
+            && !image_value_ok(image)
+        {
+            return Err(validation(
+                "container_image must be a non-empty OCI image reference without whitespace"
+                    .to_string(),
+            ));
+        }
+        for (key, image) in &self.container_images {
+            validate_container_image_key(key)?;
+            if !image_value_ok(image) {
+                return Err(validation(format!(
+                    "container_images[{key:?}] must be a non-empty OCI image reference without whitespace"
+                )));
             }
+        }
+        if self.execution_mode == ExecutionMode::Container
+            && self.container_image.is_none()
+            && self.container_images.is_empty()
+        {
+            return Err(validation(
+                "execution_mode = \"container\" requires a non-empty container_image \
+                 or container_images map (runners.json carries no image field; name the \
+                 OCI image(s) in config)"
+                    .to_string(),
+            ));
         }
         validate_tier_dir(&self.tier_store.model_dir, "tier_store.model_dir")?;
         if let Some(nvme_tier_dir) = &self.tier_store.nvme_tier_dir {
@@ -941,6 +969,74 @@ impl StrixdConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Resolves the container image for one launch (#240): most
+    /// specific match first — `"<engine>/<runner_configuration>"`,
+    /// then the engine-wide `"<engine>"` entry, then the global
+    /// [`Self::container_image`] fallback.
+    #[must_use]
+    pub fn resolve_container_image(
+        &self,
+        engine: Engine,
+        runner_configuration: Option<&str>,
+    ) -> Option<&str> {
+        resolve_container_image_from(
+            self.container_image.as_deref(),
+            &self.container_images,
+            engine,
+            runner_configuration,
+        )
+    }
+}
+
+/// Resolves one container image from the global fallback plus the
+/// per-engine/per-configuration map (#240): `"<engine>/<config>"`
+/// wins over `"<engine>"`, which wins over `global`.
+#[must_use]
+pub fn resolve_container_image_from<'a>(
+    global: Option<&'a str>,
+    images: &'a BTreeMap<String, String>,
+    engine: Engine,
+    runner_configuration: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(configuration) = runner_configuration
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let specific = format!("{}/{configuration}", engine.as_str());
+        if let Some(image) = images.get(&specific) {
+            return Some(image.as_str());
+        }
+    }
+    if let Some(image) = images.get(engine.as_str()) {
+        return Some(image.as_str());
+    }
+    global
+}
+
+fn validate_container_image_key(key: &str) -> Result<(), CoreError> {
+    let mut parts = key.split('/');
+    let engine = parts.next().unwrap_or_default();
+    let known_engine = matches!(
+        engine,
+        "libosmos" | "project-maya" | "gufo" | "crucible-strix-halo" | "llama-cpp"
+    );
+    if !known_engine {
+        return Err(validation(format!(
+            "container_images key {key:?} must start with a known engine name"
+        )));
+    }
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, _, _) => Ok(()),
+        (Some(configuration), None, _)
+            if !configuration.is_empty() && !configuration.chars().any(char::is_whitespace) =>
+        {
+            Ok(())
+        }
+        _ => Err(validation(format!(
+            "container_images key {key:?} must be \"<engine>\" or \"<engine>/<runner_configuration>\""
+        ))),
     }
 }
 
@@ -4014,6 +4110,49 @@ revision = "art/1.0"
         assert_eq!(
             cfg.tier_store.nvme_tier_dir,
             Some(PathBuf::from("/opt/strixd/nvme-tier"))
+        );
+    }
+
+    #[test]
+    fn config_parses_per_engine_container_images() {
+        let raw = VALID_CONFIG_TOML.replace(
+            "container_image = \"ghcr.io/example/strixd-runner:test\"\n",
+            "",
+        ) + "\n[container_images]\ngufo = \"ghcr.io/example/gufo:1\"\n\"gufo/rocm-gfx1151-npu\" = \"ghcr.io/example/gufo-npu:1\"\n\"llama-cpp\" = \"ghcr.io/example/llama:1\"\n";
+        let cfg = StrixdConfig::from_toml(&raw).expect("container_images map parses");
+        let value = serde_json::to_value(&cfg).expect("config serializes");
+        assert_eq!(value["container_images"]["gufo"], "ghcr.io/example/gufo:1");
+        assert_eq!(
+            value["container_images"]["gufo/rocm-gfx1151-npu"],
+            "ghcr.io/example/gufo-npu:1"
+        );
+        // Invalid image values and unknown engine keys are rejected.
+        let bad_value = raw.replace("ghcr.io/example/gufo:1", "bad image");
+        assert!(StrixdConfig::from_toml(&bad_value).is_err());
+        let bad_key = raw.replace("\"llama-cpp\" =", "\"not-an-engine\" =");
+        assert!(StrixdConfig::from_toml(&bad_key).is_err());
+        // Resolution precedence: engine/config > engine > global.
+        assert_eq!(
+            cfg.resolve_container_image(Engine::Gufo, Some("rocm-gfx1151-npu")),
+            Some("ghcr.io/example/gufo-npu:1")
+        );
+        assert_eq!(
+            cfg.resolve_container_image(Engine::Gufo, Some("rocm-gfx1151")),
+            Some("ghcr.io/example/gufo:1")
+        );
+        assert_eq!(
+            cfg.resolve_container_image(Engine::LlamaCpp, None),
+            Some("ghcr.io/example/llama:1")
+        );
+        assert_eq!(cfg.resolve_container_image(Engine::ProjectMaya, None), None);
+        let with_fallback = raw.replace(
+            "catalog_path = \"/opt/strixd/catalog.json\"\n",
+            "catalog_path = \"/opt/strixd/catalog.json\"\ncontainer_image = \"ghcr.io/example/fallback:1\"\n",
+        );
+        let cfg = StrixdConfig::from_toml(&with_fallback).expect("fallback config");
+        assert_eq!(
+            cfg.resolve_container_image(Engine::ProjectMaya, None),
+            Some("ghcr.io/example/fallback:1")
         );
     }
 

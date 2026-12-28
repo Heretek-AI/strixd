@@ -19,10 +19,10 @@ contents:
     dst: /usr/bin/strixd
     file_info:
       mode: 0755
-  # S-17: system service (was /usr/lib/systemd/user/). The unit
-  # uses DynamicUser= + StateDirectory/ConfigurationDirectory;
-  # the maintainer scripts below enable/start it on install, so
-  # no static account or sysusers fragment is needed.
+  # S-17/#240: system service (was /usr/lib/systemd/user/). The
+  # unit uses a static strixd account (sysusers.d fragment below)
+  # + StateDirectory/ConfigurationDirectory; the maintainer scripts
+  # below enable/start it and add subuid/subgid ranges on install.
   - src: ./packaging/strixd.service
     dst: /usr/lib/systemd/system/strixd.service
     file_info:
@@ -41,6 +41,12 @@ contents:
       mode: 0644
   - src: ./licenses/MBufo-MIT.txt
     dst: /usr/share/doc/strixd/licenses/MBufo-MIT.txt
+    file_info:
+      mode: 0644
+  # #240: static strixd service account materialized by sysusers
+  # (subuid/subgid ranges added in postinstall for rootless containers).
+  - src: ./packaging/sysusers.d/strixd.conf
+    dst: /usr/lib/sysusers.d/strixd.conf
     file_info:
       mode: 0644
 

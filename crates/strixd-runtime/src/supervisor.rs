@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,61 @@ use crate::error::RuntimeError;
 
 /// Maximum number of log lines retained per `Slot`.
 const LOG_RING_CAPACITY: usize = 500;
+
+/// Monotonic snapshot of one `Slot`'s retained log ring.
+///
+/// `lines` are oldest-first (at most [`LOG_RING_CAPACITY`] entries);
+/// `next_seq` is the monotonic sequence number of the next line to be
+/// appended (total lines ever pushed for this supervisor, never reset by
+/// ring-trim or clear). A reader holding `next_seq` can detect appends
+/// even after the ring length stops growing, and detect how far it fell
+/// behind when the ring wraps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotLogSnapshot {
+    /// Retained lines, oldest first.
+    pub lines: Vec<String>,
+    /// Monotonic sequence number of the next line to be appended.
+    pub next_seq: u64,
+}
+
+impl SlotLogSnapshot {
+    /// Sequence number of `lines[0]` (`next_seq - lines.len()`).
+    #[must_use]
+    pub fn base_seq(&self) -> u64 {
+        self.next_seq
+            .saturating_sub(u64::try_from(self.lines.len()).unwrap_or(u64::MAX))
+    }
+}
+
+/// Bounded log ring plus its monotonic append counter.
+#[derive(Debug, Default)]
+struct LogRing {
+    lines: VecDeque<String>,
+    next_seq: u64,
+}
+
+impl LogRing {
+    fn push_line(&mut self, line: String) {
+        self.lines.push_back(line);
+        self.next_seq = self.next_seq.saturating_add(1);
+        while self.lines.len() > LOG_RING_CAPACITY {
+            self.lines.pop_front();
+        }
+    }
+
+    fn clear_lines(&mut self) {
+        // Keep `next_seq`: a reader must observe new lines after a
+        // restart/clear as a gap rather than a rewind.
+        self.lines.clear();
+    }
+
+    fn snapshot(&self) -> SlotLogSnapshot {
+        SlotLogSnapshot {
+            lines: self.lines.iter().cloned().collect(),
+            next_seq: self.next_seq,
+        }
+    }
+}
 /// Poll interval while waiting for a signalled child to exit.
 /// Local poll cadence, not a lifecycle budget (S-06 boundary:
 /// `strixd_core::budget` owns the phase bounds, not poll ticks).
@@ -78,6 +134,10 @@ pub struct SlotLaunch {
     /// subscribes so a `Warming` snapshot is visible while the
     /// starter thread still owns this supervisor.
     pub state_tx: Option<std::sync::mpsc::Sender<Slot>>,
+    /// Cooperative startup cancellation (#239): when set and latched,
+    /// `start()` kills/reaps the spawned child and returns promptly
+    /// instead of waiting out the health/readiness/sentinel budget.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SlotLaunch {
@@ -96,6 +156,7 @@ impl SlotLaunch {
             sentinel: false,
             sentinel_timeout: DEFAULT_SENTINEL_TIMEOUT,
             state_tx: None,
+            cancel: None,
         }
     }
 
@@ -134,6 +195,19 @@ impl SlotLaunch {
         self.state_tx = Some(state_tx);
         self
     }
+
+    /// Installs a cooperative startup cancellation flag (#239).
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 /// Supervises one `Slot` child process.
@@ -146,7 +220,7 @@ pub struct SlotSupervisor {
     /// termination targets the container, not just the run client.
     container_name: Option<String>,
     container_runtime: Option<String>,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<LogRing>>,
     pump_tasks: Vec<JoinHandle<()>>,
     /// State-transition sink from the active launch (S-04).
     state_tx: Option<std::sync::mpsc::Sender<Slot>>,
@@ -177,7 +251,7 @@ impl SlotSupervisor {
             slot: None,
             container_name: None,
             container_runtime: None,
-            logs: Arc::new(Mutex::new(VecDeque::new())),
+            logs: Arc::new(Mutex::new(LogRing::default())),
             pump_tasks: Vec::new(),
             state_tx: None,
             last_exit: None,
@@ -205,7 +279,13 @@ impl SlotSupervisor {
     /// Snapshot of the retained log lines (oldest first).
     #[must_use]
     pub fn log_lines(&self) -> Vec<String> {
-        lock_logs(&self.logs).iter().cloned().collect()
+        self.log_snapshot().lines
+    }
+
+    /// Snapshot of the retained log ring with its monotonic sequence head.
+    #[must_use]
+    pub fn log_snapshot(&self) -> SlotLogSnapshot {
+        lock_logs(&self.logs).snapshot()
     }
 
     /// Whether the child is currently running. An unexpected exit
@@ -257,7 +337,7 @@ impl SlotSupervisor {
             ));
         }
         self.abort_pumps().await;
-        lock_logs(&self.logs).clear();
+        lock_logs(&self.logs).clear_lines();
 
         self.container_name
             .clone_from(&launch.command.container_name);
@@ -272,6 +352,12 @@ impl SlotSupervisor {
             })?;
         slot.pid = None;
         self.slot = Some(slot);
+        if launch.cancel_requested() {
+            self.set_state(SlotState::Failed, false);
+            return Err(RuntimeError::InvalidLaunch(
+                "slot startup cancelled before spawn".to_string(),
+            ));
+        }
 
         let mut command = build_spawn_command(&launch);
         let mut child = match command.spawn() {
@@ -297,6 +383,9 @@ impl SlotSupervisor {
 
         let started = Instant::now();
         loop {
+            if launch.cancel_requested() {
+                return Err(self.fail_cancelled().await);
+            }
             if let Some(status) = self.poll_child() {
                 let detail = format!(
                     "child pid {} exited ({status}) before health check passed for {}",
@@ -337,7 +426,10 @@ impl SlotSupervisor {
                     timeout_secs: launch.health_timeout.as_secs(),
                 });
             }
-            tokio::time::sleep(launch.health_interval).await;
+            tokio::select! {
+                () = wait_for_cancel(launch.cancel.clone()) => {}
+                () = tokio::time::sleep(launch.health_interval) => {}
+            }
         }
         // Layered readiness (S-04): the `Slot` is `Warming` while
         // the post-health probe (and opt-in sentinel) run; it may
@@ -370,6 +462,9 @@ impl SlotSupervisor {
         };
         self.set_state(SlotState::Warming, false);
         loop {
+            if launch.cancel_requested() {
+                return Err(self.fail_cancelled().await);
+            }
             if let Some(status) = self.poll_child() {
                 let detail = format!("child exited ({status}) during readiness probe");
                 return Err(self
@@ -399,7 +494,10 @@ impl SlotSupervisor {
                 .health_timeout
                 .checked_sub(started.elapsed())
                 .unwrap_or(Duration::ZERO);
-            tokio::time::sleep(launch.health_interval.min(remaining)).await;
+            tokio::select! {
+                () = wait_for_cancel(launch.cancel.clone()) => {}
+                () = tokio::time::sleep(launch.health_interval.min(remaining)) => {}
+            }
         }
     }
 
@@ -431,6 +529,9 @@ impl SlotSupervisor {
         if !launch.sentinel {
             return Ok(());
         }
+        if launch.cancel_requested() {
+            return Err(self.fail_cancelled().await);
+        }
         let base_source = launch
             .readiness_url
             .as_deref()
@@ -457,7 +558,14 @@ impl SlotSupervisor {
                 .send()
                 .await
         };
-        let outcome = tokio::time::timeout(budget, send).await;
+        let outcome = tokio::select! {
+            biased;
+            () = wait_for_cancel(launch.cancel.clone()) => None,
+            result = tokio::time::timeout(budget, send) => Some(result),
+        };
+        let Some(outcome) = outcome else {
+            return Err(self.fail_cancelled().await);
+        };
         let detail = match outcome {
             Ok(Ok(response)) if response.status().is_success() => match response.text().await {
                 Ok(text) if sentinel_coherent(&text) => return Ok(()),
@@ -471,6 +579,13 @@ impl SlotSupervisor {
         Err(self
             .fail_after_spawn(RuntimeError::SentinelFailed { detail })
             .await)
+    }
+
+    async fn fail_cancelled(&mut self) -> RuntimeError {
+        self.fail_after_spawn(RuntimeError::InvalidLaunch(
+            "slot startup cancelled".to_string(),
+        ))
+        .await
     }
 
     /// Post-spawn failure cleanup shared by the health, readiness,
@@ -736,6 +851,39 @@ impl SlotSupervisor {
     }
 }
 
+impl Drop for SlotSupervisor {
+    fn drop(&mut self) {
+        // #239: a dropped supervisor must not leave its Engine child
+        // running. `kill_on_drop(true)` already SIGKILLs the direct
+        // child; for native launches also signal the whole process
+        // group synchronously so grandchildren/helpers die too. For
+        // container launches, best-effort remove the named container
+        // before the run client is dropped.
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
+            return;
+        }
+        if let Some(name) = self.container_name.clone() {
+            if let Some(runtime) = self.container_runtime.clone() {
+                let mut command = new_std_command(&runtime);
+                apply_child_env_std(&mut command, None);
+                let _ = command
+                    .args(["rm", "-f", name.as_str()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return;
+        }
+        if let Some(pid) = child.id() {
+            let _ = kill_group_blocking(pid, "-KILL");
+        }
+    }
+}
+
 /// Parses an OpenAI-shaped model list defensively (S-04): returns
 /// the first entry's `id` (`""` when absent) iff `data` is a
 /// nonempty array. Garbage, non-JSON, wrong-shape, and empty-list
@@ -805,23 +953,31 @@ fn upstream_origin(url: &str) -> String {
     }
 }
 
-fn lock_logs(logs: &Arc<Mutex<VecDeque<String>>>) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+/// Resolves when `cancel` is latched; never resolves when `None`.
+async fn wait_for_cancel(cancel: Option<Arc<AtomicBool>>) {
+    match cancel {
+        Some(flag) => {
+            while !flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn lock_logs(logs: &Arc<Mutex<LogRing>>) -> std::sync::MutexGuard<'_, LogRing> {
     logs.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn spawn_pump<R>(reader: R, logs: Arc<Mutex<VecDeque<String>>>) -> JoinHandle<()>
+fn spawn_pump<R>(reader: R, logs: Arc<Mutex<LogRing>>) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let mut ring = lock_logs(&logs);
-            ring.push_back(line);
-            while ring.len() > LOG_RING_CAPACITY {
-                ring.pop_front();
-            }
+            lock_logs(&logs).push_line(line);
         }
     })
 }
@@ -856,13 +1012,107 @@ fn merged_runner_path(runner_bin_dir: &Path, inherited: Option<&OsStr>) -> OsStr
     merged
 }
 
+/// Fallback `PATH` when the daemon environment has none (tini/minimal
+/// service environments): engines still need coreutils and `/bin/sh`.
+const DEFAULT_CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Daemon environment keys explicitly forwarded to Engine and
+/// container-runtime children (#261). Everything else — including
+/// gateway bearer credentials (`STRIXD_API_KEYS`, `STRIXD_UI_TOKEN`)
+/// and unrelated host secrets — is withheld via `env_clear`.
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "ROCM_PATH",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "HSA_ENABLE_SDMA",
+    "HSA_XNACK",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "USER",
+];
+
+fn new_tokio_command(program: &str) -> Command {
+    Command::new(program)
+}
+
+fn new_std_command(program: &str) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
+fn child_path(runner_bin_dir: Option<&Path>) -> OsString {
+    let inherited = std::env::var_os("PATH").filter(|value| !value.is_empty());
+    match runner_bin_dir.filter(|dir| dir.is_dir()) {
+        Some(dir) => merged_runner_path(dir, inherited.as_deref().map(OsStr::new)),
+        None => inherited.unwrap_or_else(|| OsString::from(DEFAULT_CHILD_PATH)),
+    }
+}
+
+/// Minimal cleared environment for a child process: `PATH` (with the
+/// packaged runner bin directory prepended for native launches) plus
+/// the explicitly allowlisted runtime/ROCm variables observed in the
+/// daemon environment.
+fn minimal_child_env(runner_bin_dir: Option<&Path>) -> Vec<(OsString, OsString)> {
+    let mut env = vec![(OsString::from("PATH"), child_path(runner_bin_dir))];
+    for key in CHILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            env.push((OsString::from(key), value));
+        }
+    }
+    env
+}
+
+fn apply_child_env_tokio(
+    command: &mut Command,
+    runner_bin_dir: Option<&Path>,
+    extra: &[(String, String)],
+) {
+    command.env_clear();
+    command.envs(minimal_child_env(runner_bin_dir));
+    command.envs(
+        extra
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value))),
+    );
+}
+
+fn apply_child_env_std(command: &mut std::process::Command, runner_bin_dir: Option<&Path>) {
+    command.env_clear();
+    command.envs(minimal_child_env(runner_bin_dir));
+}
+
+fn kill_group_blocking(pid: u32, signal: &str) -> bool {
+    let group = format!("-{pid}");
+    let mut command = new_std_command("kill");
+    apply_child_env_std(&mut command, None);
+    command
+        .args([signal, "--", &group])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Builds the child `Command`, resolving packaged native runner binaries under
 /// `/opt/strixd/runners/<engine>/bin` and prepending that directory to `PATH`.
+/// The daemon environment is cleared first (#261); only the minimal runtime
+/// allowlist plus `launch.command.env` reach the child. The child runs in its
+/// own process group and is killed on drop (#239).
 fn build_spawn_command(launch: &SlotLaunch) -> Command {
+    let native = launch.command.mode == strixd_core::ExecutionMode::Native;
     let runner_bin_dir = std::path::PathBuf::from("/opt/strixd/runners")
         .join(launch.slot.engine.as_str())
         .join("bin");
-    let resolved_program = if launch.command.mode == strixd_core::ExecutionMode::Native
+    let resolved_program = if native
         && !launch.command.program.contains('/')
         && runner_bin_dir.join(&launch.command.program).is_file()
     {
@@ -873,26 +1123,29 @@ fn build_spawn_command(launch: &SlotLaunch) -> Command {
     } else {
         launch.command.program.clone()
     };
-    let mut command = Command::new(&resolved_program);
-    if launch.command.mode == strixd_core::ExecutionMode::Native && runner_bin_dir.is_dir() {
-        command.env(
-            "PATH",
-            merged_runner_path(&runner_bin_dir, std::env::var_os("PATH").as_deref()),
-        );
-    }
+    let mut command = new_tokio_command(&resolved_program);
+    let runner_env_dir = (native && runner_bin_dir.is_dir()).then_some(runner_bin_dir.as_path());
+    apply_child_env_tokio(&mut command, runner_env_dir, &launch.command.env);
+    // Identity marker for boot-time orphan reconciliation (#239).
+    command.env(
+        crate::reconcile::SLOT_OWNER_ENV,
+        format!("{}:{}", launch.slot.id, launch.slot.engine.as_str()),
+    );
     command
         .args(&launch.command.args)
-        .envs(launch.command.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(false);
+        .process_group(0)
+        .kill_on_drop(true);
     command
 }
 
 async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
     let verb = if signal == "-KILL" { "kill" } else { "stop" };
-    let run = Command::new(runtime)
+    let mut command = new_tokio_command(runtime);
+    apply_child_env_tokio(&mut command, None, &[]);
+    let run = command
         .args([verb, name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -903,12 +1156,27 @@ async fn container_terminate(runtime: &str, name: &str, signal: &str) -> bool {
         .is_ok_and(|result| result.is_ok_and(|status| status.success()))
 }
 
-/// Sends `signal` (e.g. `-TERM`) to `pid` via the `kill` program.
-/// Returns whether the program reported success. Bounded: a wedged
-/// `kill` binary must not hang shutdown paths forever.
-async fn send_signal(pid: u32, signal: &str) -> bool {
-    let run = Command::new("kill")
-        .args([signal, &pid.to_string()])
+/// Best-effort bounded removal of a named container via the runtime
+/// CLI (`podman|docker rm -f`), used by stale-slot orphan cleanup.
+pub(crate) async fn container_remove(runtime: &str, name: &str) -> bool {
+    let mut command = new_tokio_command(runtime);
+    apply_child_env_tokio(&mut command, None, &[]);
+    let run = command
+        .args(["rm", "-f", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    tokio::time::timeout(TERMINATE_CALL_TIMEOUT, run)
+        .await
+        .is_ok_and(|result| result.is_ok_and(|status| status.success()))
+}
+
+async fn send_signal_target(target: &str, signal: &str) -> bool {
+    let mut command = new_tokio_command("kill");
+    apply_child_env_tokio(&mut command, None, &[]);
+    let run = command
+        .args([signal, "--", target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -916,6 +1184,20 @@ async fn send_signal(pid: u32, signal: &str) -> bool {
     tokio::time::timeout(SIGNAL_CALL_TIMEOUT, run)
         .await
         .is_ok_and(|result| result.is_ok_and(|status| status.success()))
+}
+
+/// Sends `signal` (e.g. `-TERM`) to the native child's process group
+/// (the child is its own group leader, `process_group(0)`; #239) via
+/// the `kill` program. Returns whether the program reported success.
+/// Bounded: a wedged `kill` binary must not hang shutdown paths forever.
+pub(crate) async fn send_signal(pid: u32, signal: &str) -> bool {
+    send_signal_target(&format!("-{pid}"), signal).await
+}
+
+/// Sends `signal` to one PID directly (legacy non-group-leader
+/// orphans from older daemon builds).
+pub(crate) async fn send_signal_pid(pid: u32, signal: &str) -> bool {
+    send_signal_target(&pid.to_string(), signal).await
 }
 
 fn now_unix_ms() -> i64 {
@@ -927,521 +1209,4 @@ fn now_unix_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use strixd_core::{Engine, ExecutionMode};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    use crate::adapters::{LaunchCommand, llama_cpp_adapter};
-
-    fn slot() -> Slot {
-        Slot {
-            id: "slot-test".to_string(),
-            recipe_id: "test/model".to_string(),
-            engine: Engine::LlamaCpp,
-            state: SlotState::Pending,
-            pinned: false,
-            estimated_ram_bytes: 1024,
-            pid: None,
-            last_used_at_unix_ms: 1_700_000_000_000,
-            stalled: false,
-            requests_served: 0,
-            requests_failed: 0,
-            last_ttft_ms: None,
-            failure_reason: None,
-        }
-    }
-
-    fn command(program: &str, args: &[&str]) -> LaunchCommand {
-        LaunchCommand {
-            program: program.to_string(),
-            args: args.iter().map(|arg| (*arg).to_string()).collect(),
-            env: Vec::new(),
-            mode: ExecutionMode::Native,
-            container_image: None,
-            container_name: None,
-        }
-    }
-
-    async fn spawn_health_server() -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind health");
-        let addr = listener.local_addr().expect("health addr");
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut request = [0_u8; 1024];
-                    let _ = socket.read(&mut request).await;
-                    let _ = socket
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                    let _ = socket.flush().await;
-                });
-            }
-        });
-        (format!("http://{addr}/health"), handle)
-    }
-
-    fn closed_health_url() -> String {
-        // Port 1 on loopback refuses connections on any normal host;
-        // the supervisor must time out quickly and kill the child.
-        "http://127.0.0.1:1/health".to_string()
-    }
-
-    async fn pid_gone(pid: u32) -> bool {
-        for _ in 0..50 {
-            if std::fs::metadata(format!("/proc/{pid}")).is_err() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        false
-    }
-
-    #[tokio::test]
-    async fn lifecycle_start_captures_logs_and_stops_gracefully() {
-        let (health_url, server) = spawn_health_server().await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        // `yes` is a coreutils binary spawned by argv (no shell); it
-        // prints `y` lines until stopped, exercising the log pump.
-        let launch = SlotLaunch::new(slot(), command("yes", &[]), health_url)
-            .with_health(Duration::from_secs(5), Duration::from_millis(25));
-        supervisor
-            .start(launch)
-            .await
-            .expect("start yes under health");
-        assert_eq!(supervisor.state(), Some(SlotState::Running));
-        assert!(supervisor.is_running());
-        assert_eq!(supervisor.adapter().engine(), Engine::LlamaCpp);
-        let pid = supervisor
-            .slot()
-            .and_then(|s| s.pid)
-            .expect("child pid recorded");
-        assert!(
-            std::fs::metadata(format!("/proc/{pid}")).is_ok(),
-            "child alive"
-        );
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let lines = supervisor.log_lines();
-            if lines.iter().any(|line| line == "y") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "log pump never delivered a line");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        let started = Instant::now();
-        supervisor.stop().await.expect("stop");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "stop took {:?}",
-            started.elapsed()
-        );
-        assert_eq!(supervisor.state(), Some(SlotState::Stopped));
-        assert!(!supervisor.is_running());
-        assert!(pid_gone(pid).await, "child pid {pid} must be reaped");
-        // Stopping again is a no-op success.
-        supervisor.stop().await.expect("idempotent stop");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn sleep_child_reaches_running_via_sleep_argv() {
-        // `sleep 30` by argv (not a shell) held by the health server.
-        let (health_url, server) = spawn_health_server().await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = SlotLaunch::new(slot(), command("sleep", &["30"]), health_url)
-            .with_health(Duration::from_secs(5), Duration::from_millis(25));
-        supervisor.start(launch).await.expect("start sleep");
-        assert_eq!(supervisor.state(), Some(SlotState::Running));
-        assert!(supervisor.is_running());
-        supervisor.stop().await.expect("stop sleep");
-        assert_eq!(supervisor.state(), Some(SlotState::Stopped));
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn stop_with_drifted_state_forces_stopped_after_confirmed_exit() {
-        // S-06 forced path at the real call site: drift the record
-        // to Pending (illegal -> Stopping and -> Stopped) while the
-        // child is live; stop() must still terminate/reap the child
-        // and land on Stopped via the confirmed-cleanup force.
-        let (health_url, server) = spawn_health_server().await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = SlotLaunch::new(slot(), command("sleep", &["30"]), health_url)
-            .with_health(Duration::from_secs(5), Duration::from_millis(25));
-        supervisor.start(launch).await.expect("start sleep");
-        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
-        if let Some(record) = supervisor.slot.as_mut() {
-            record.state = SlotState::Pending;
-        }
-        supervisor
-            .stop()
-            .await
-            .expect("drifted stop still confirms");
-        assert_eq!(supervisor.state(), Some(SlotState::Stopped));
-        assert!(pid_gone(pid).await, "child pid {pid} must be reaped");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn health_failure_kills_child_and_marks_failed() {
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = SlotLaunch::new(slot(), command("sleep", &["30"]), closed_health_url())
-            .with_health(Duration::from_millis(300), Duration::from_millis(25));
-        let error = supervisor
-            .start(launch)
-            .await
-            .expect_err("closed health port must fail the launch");
-        assert!(
-            matches!(&error, RuntimeError::HealthTimeout { url, timeout_secs }
-                if url == &closed_health_url() && *timeout_secs == 0),
-            "got {error:?}"
-        );
-        assert_eq!(supervisor.state(), Some(SlotState::Failed));
-        assert!(!supervisor.is_running());
-        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
-        assert!(
-            pid_gone(pid).await,
-            "failed child pid {pid} must not be orphaned"
-        );
-    }
-
-    #[tokio::test]
-    async fn wait_health_reports_false_on_timeout() {
-        let (health_url, server) = spawn_health_server().await;
-        let supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        assert!(
-            supervisor
-                .wait_health(
-                    &health_url,
-                    Duration::from_secs(2),
-                    Duration::from_millis(25)
-                )
-                .await
-        );
-        assert!(
-            !supervisor
-                .wait_health(
-                    &closed_health_url(),
-                    Duration::from_millis(150),
-                    Duration::from_millis(25)
-                )
-                .await
-        );
-        server.abort();
-    }
-
-    /// Configurable fake upstream for layered readiness (S-04):
-    /// `/health` always 200, `/v1/models` serves `models_body`
-    /// after `models_delay`, chat completions serve `chat_body`.
-    struct FakeUpstreamConfig {
-        models_body: String,
-        models_delay: Duration,
-        chat_body: String,
-    }
-
-    async fn spawn_fake_upstream(
-        config: FakeUpstreamConfig,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind fake upstream");
-        let addr = listener.local_addr().expect("fake upstream addr");
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let models_body = config.models_body.clone();
-                let models_delay = config.models_delay;
-                let chat_body = config.chat_body.clone();
-                tokio::spawn(async move {
-                    let request = read_http_request(&mut socket).await;
-                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let (status, body) = if path.starts_with("/v1/models") {
-                        if !models_delay.is_zero() {
-                            tokio::time::sleep(models_delay).await;
-                        }
-                        ("200 OK", models_body)
-                    } else if path.starts_with("/v1/chat/completions") {
-                        ("200 OK", chat_body)
-                    } else {
-                        ("200 OK", "ok".to_string())
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.flush().await;
-                });
-            }
-        });
-        (format!("http://{addr}"), handle)
-    }
-
-    /// Reads one HTTP request (headers + `Content-Length` body)
-    /// with a bounded wait, returning what arrived.
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
-        let mut buffer: Vec<u8> = Vec::new();
-        let read_more = async {
-            let mut chunk = [0_u8; 1024];
-            loop {
-                match socket.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        buffer.extend_from_slice(&chunk[..count]);
-                        let text = String::from_utf8_lossy(&buffer);
-                        if let Some(header_end) = text.find("\r\n\r\n") {
-                            let content_length: usize = text[..header_end]
-                                .lines()
-                                .find_map(|line| {
-                                    let (name, value) = line.split_once(':')?;
-                                    name.eq_ignore_ascii_case("content-length")
-                                        .then(|| value.trim().parse().ok())
-                                        .flatten()
-                                })
-                                .unwrap_or(0);
-                            if buffer.len() >= header_end + 4 + content_length {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(2), read_more).await;
-        String::from_utf8_lossy(&buffer).to_string()
-    }
-
-    const MODELS_OK: &str = r#"{"object":"list","data":[{"id":"fixture-model","object":"model"}]}"#;
-    const CHAT_GARBAGE: &str = r#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#;
-    const CHAT_OK: &str =
-        r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"pong"}}]}"#;
-
-    fn readiness_launch(base: &str, timeout: Duration) -> SlotLaunch {
-        SlotLaunch::new(slot(), command("sleep", &["30"]), format!("{base}/health"))
-            .with_health(timeout, Duration::from_millis(25))
-            .with_readiness(Some(format!("{base}/v1/models")))
-            .with_sentinel_timeout(Duration::from_secs(2))
-    }
-
-    #[tokio::test]
-    async fn readiness_empty_models_fails_and_reaps_child() {
-        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
-            models_body: r#"{"object":"list","data":[]}"#.to_string(),
-            models_delay: Duration::ZERO,
-            chat_body: CHAT_OK.to_string(),
-        })
-        .await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = readiness_launch(&base, Duration::from_millis(700));
-        let error = supervisor
-            .start(launch)
-            .await
-            .expect_err("empty models list must fail readiness");
-        assert!(
-            matches!(&error, RuntimeError::ReadinessFailed { url, .. }
-                if url.ends_with("/v1/models")),
-            "got {error:?}"
-        );
-        assert_eq!(supervisor.state(), Some(SlotState::Failed));
-        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
-        assert!(pid_gone(pid).await, "readiness-failed child must be reaped");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn readiness_garbage_models_body_fails() {
-        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
-            models_body: "ok".to_string(),
-            models_delay: Duration::ZERO,
-            chat_body: CHAT_OK.to_string(),
-        })
-        .await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = readiness_launch(&base, Duration::from_millis(700));
-        let error = supervisor
-            .start(launch)
-            .await
-            .expect_err("garbage models body must fail readiness");
-        assert!(
-            matches!(&error, RuntimeError::ReadinessFailed { .. }),
-            "got {error:?}"
-        );
-        assert_eq!(supervisor.state(), Some(SlotState::Failed));
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn readiness_slow_but_correct_models_reach_running_via_warming() {
-        // Slow-but-correct within budget => Running, and the
-        // Warming transition is observable on the state sink
-        // between Starting and Running (S-04).
-        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
-            models_body: MODELS_OK.to_string(),
-            models_delay: Duration::from_millis(400),
-            chat_body: CHAT_OK.to_string(),
-        })
-        .await;
-        let (state_tx, state_rx) = std::sync::mpsc::channel::<Slot>();
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = readiness_launch(&base, Duration::from_secs(5)).with_state_tx(state_tx);
-        supervisor
-            .start(launch)
-            .await
-            .expect("slow models must pass");
-        assert_eq!(supervisor.state(), Some(SlotState::Running));
-        let mut states = Vec::new();
-        while let Ok(snapshot) = state_rx.try_recv() {
-            states.push(snapshot.state);
-        }
-        let warming = states.iter().position(|state| *state == SlotState::Warming);
-        let running = states.iter().position(|state| *state == SlotState::Running);
-        assert!(
-            warming.is_some_and(|index| running.is_some_and(|end| index < end)),
-            "expected Starting -> Warming -> Running, got {states:?}"
-        );
-        supervisor.stop().await.expect("stop");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn sentinel_on_garbage_completion_fails_distinct_and_reaps() {
-        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
-            models_body: MODELS_OK.to_string(),
-            models_delay: Duration::ZERO,
-            chat_body: CHAT_GARBAGE.to_string(),
-        })
-        .await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = readiness_launch(&base, Duration::from_secs(5)).with_sentinel(true);
-        let error = supervisor
-            .start(launch)
-            .await
-            .expect_err("garbage sentinel completion must fail");
-        assert!(
-            matches!(&error, RuntimeError::SentinelFailed { .. }),
-            "got {error:?} (must be distinct from ReadinessFailed)"
-        );
-        assert_eq!(supervisor.state(), Some(SlotState::Failed));
-        let pid = supervisor.slot().and_then(|s| s.pid).expect("pid recorded");
-        assert!(pid_gone(pid).await, "sentinel-failed child must be reaped");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn sentinel_off_garbage_would_be_completion_still_running() {
-        // Documented tradeoff (S-04): sentinel off (default) does
-        // not probe completions at all — the same garbage chat
-        // body is irrelevant and the slot runs.
-        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
-            models_body: MODELS_OK.to_string(),
-            models_delay: Duration::ZERO,
-            chat_body: CHAT_GARBAGE.to_string(),
-        })
-        .await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = readiness_launch(&base, Duration::from_secs(5));
-        supervisor
-            .start(launch)
-            .await
-            .expect("sentinel off must reach Running");
-        assert_eq!(supervisor.state(), Some(SlotState::Running));
-        supervisor.stop().await.expect("stop");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn sentinel_on_coherent_completion_reaches_running() {
-        let (base, server) = spawn_fake_upstream(FakeUpstreamConfig {
-            models_body: MODELS_OK.to_string(),
-            models_delay: Duration::ZERO,
-            chat_body: CHAT_OK.to_string(),
-        })
-        .await;
-        let mut supervisor = SlotSupervisor::new(Box::new(llama_cpp_adapter()));
-        let launch = readiness_launch(&base, Duration::from_secs(5)).with_sentinel(true);
-        supervisor
-            .start(launch)
-            .await
-            .expect("coherent sentinel must pass");
-        assert_eq!(supervisor.state(), Some(SlotState::Running));
-        supervisor.stop().await.expect("stop");
-        server.abort();
-    }
-
-    #[test]
-    fn models_and_sentinel_parsers_are_defensive() {
-        assert_eq!(models_first_id(MODELS_OK).as_deref(), Some("fixture-model"));
-        assert_eq!(models_first_id(r#"{"data":[{}]}"#).as_deref(), Some(""));
-        for body in [
-            "ok",
-            "",
-            "{}",
-            r#"{"data":[]}"#,
-            r#"{"data":{}}"#,
-            r#"[{"id":"x"}]"#,
-            "{not json",
-        ] {
-            assert_eq!(
-                models_first_id(body),
-                None,
-                "body {body:?} must not be ready"
-            );
-        }
-        assert!(sentinel_coherent(CHAT_OK));
-        assert!(sentinel_coherent(r#"{"choices":[{"text":"hi"}]}"#));
-        assert!(sentinel_coherent(
-            r#"{"choices":[{"message":{"content":[{"type":"text","text":"hi"}]}}]}"#
-        ));
-        for body in [
-            CHAT_GARBAGE,
-            r#"{"choices":[]}"#,
-            r#"{"choices":[{"message":{"content":"  "}}]}"#,
-            "not json",
-            "{}",
-        ] {
-            assert!(!sentinel_coherent(body), "body {body:?} must be incoherent");
-        }
-        assert_eq!(
-            upstream_origin("http://127.0.0.1:19000/v1/models"),
-            "http://127.0.0.1:19000"
-        );
-        assert_eq!(
-            upstream_origin("http://[::1]:8080/ready"),
-            "http://[::1]:8080"
-        );
-        assert_eq!(upstream_origin("http://127.0.0.1:1"), "http://127.0.0.1:1");
-    }
-
-    #[test]
-    fn merged_runner_path_prepends_runner_bin_and_preserves_inherited_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let runner_bin = Path::new("/opt/strixd/runners/gufo/bin");
-        assert_eq!(
-            merged_runner_path(runner_bin, None),
-            OsString::from("/opt/strixd/runners/gufo/bin")
-        );
-        assert_eq!(
-            merged_runner_path(runner_bin, Some(OsStr::new(""))),
-            OsString::from("/opt/strixd/runners/gufo/bin")
-        );
-        let inherited = OsStr::from_bytes(b"/usr/bin:/opt/\xffbin");
-        let merged = merged_runner_path(runner_bin, Some(inherited));
-        assert_eq!(
-            merged.as_os_str().as_bytes(),
-            b"/opt/strixd/runners/gufo/bin:/usr/bin:/opt/\xffbin"
-        );
-    }
-}
+mod tests;

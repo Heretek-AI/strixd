@@ -51,7 +51,7 @@
 //! [`api`]); the `OpenAI`/`Anthropic` client envelopes are
 //! unchanged.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,7 +83,8 @@ use strixd_core::{
 };
 use strixd_runtime::{
     BeginLoad, DEFAULT_SLOT_PRIORITY, Downloader, FitAssessment, LaunchComponents, LiveFootprint,
-    PendingUnloadEvent, PendingUnloadSchedule, RunnerRegistryClient, RuntimeError, SlotScheduler,
+    PendingUnloadEvent, PendingUnloadSchedule, RunnerRegistryClient, RuntimeError, SlotLogSnapshot,
+    SlotScheduler,
 };
 use strixd_store::{AssignmentRecord, SlotRecord, Store, TuneRecord};
 use thiserror::Error;
@@ -96,6 +97,7 @@ pub mod api;
 pub mod authz;
 pub mod connect;
 mod decision;
+pub mod doctor;
 mod liveness;
 pub mod loop_guard;
 pub mod mcp;
@@ -435,6 +437,20 @@ pub trait SlotBackend: Send + Sync {
         Box::pin(async move { Err(GatewayError::SlotNotFound(slot_id)) })
     }
 
+    /// Log ring snapshot retained for `slot_id` with its monotonic
+    /// sequence head (issue #238: SSE tailing must detect appends
+    /// after the fixed-size ring wraps). Default: `SlotNotFound`
+    /// (consistent with [`Self::slot_logs`]); backends that only
+    /// model static logs may leave this unimplemented only when
+    /// `slot_logs` is likewise unimplemented.
+    fn slot_log_snapshot(
+        &self,
+        slot_id: &str,
+    ) -> BackendFuture<Result<SlotLogSnapshot, GatewayError>> {
+        let slot_id = slot_id.to_string();
+        Box::pin(async move { Err(GatewayError::SlotNotFound(slot_id)) })
+    }
+
     /// All `Recipe`s this backend can load, sorted by id.
     /// Default: empty.
     fn recipes(&self) -> BackendFuture<Vec<Recipe>> {
@@ -656,9 +672,12 @@ pub struct SchedulerBackend {
     /// `GET /api/v1/runners` consumes the same configured default
     /// from `GatewayState` config when `?channel` is absent).
     default_channel: Channel,
-    /// Configured `OCI` image for container-mode launches
-    /// (`config.container_image`; boot-loud when missing).
+    /// Configured global fallback `OCI` image for container-mode
+    /// launches (`config.container_image`; boot-loud when missing).
     container_image: Option<String>,
+    /// Per-engine/per-configuration `OCI` image map
+    /// (`config.container_images`, #240), shared with the worker.
+    container_images: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     /// Shared SSE event bus (S-41): the worker publishes
     /// telemetry/tombstones; `GatewayState` adopts this Arc via
     /// `SlotBackend::event_bus` so subscribers and producers
@@ -791,7 +810,7 @@ enum BackendCommand {
     },
     SlotLogs {
         slot_id: String,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<String>, GatewayError>>,
+        reply: tokio::sync::oneshot::Sender<Result<SlotLogSnapshot, GatewayError>>,
     },
     AddRoute {
         route: Route,
@@ -1166,7 +1185,6 @@ impl SchedulerBackend {
     /// # Panics
     ///
     /// Panics when the worker thread cannot be spawned.
-    #[must_use]
     #[allow(clippy::too_many_arguments)] // Backend construction is already flat; see `with_mode`.
     pub fn with_tune_resolver(
         budget: strixd_core::MemoryBudget,
@@ -1219,6 +1237,8 @@ impl SchedulerBackend {
         let mut recipes_snapshot: Vec<Recipe> = recipes.values().cloned().collect();
         recipes_snapshot.sort_by(|left, right| left.id.cmp(&right.id));
         let container_image = image.clone();
+        let container_images = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
+        let worker_container_images = Arc::clone(&container_images);
         let handle = std::thread::Builder::new()
             .name("strixd-scheduler".to_string())
             .spawn(move || {
@@ -1266,6 +1286,7 @@ impl SchedulerBackend {
                         next_port: FIRST_SLOT_PORT,
                         mode,
                         image,
+                        container_images: worker_container_images,
                         store,
                         waiters: HashMap::new(),
                         health_timeout,
@@ -1285,6 +1306,7 @@ impl SchedulerBackend {
             mode,
             default_channel,
             container_image,
+            container_images,
             event_bus,
         }
     }
@@ -1302,10 +1324,29 @@ impl SchedulerBackend {
         self.default_channel
     }
 
-    /// Configured container image for container-mode launches.
+    /// Configured global fallback container image for container-mode
+    /// launches.
     #[must_use]
     pub fn container_image(&self) -> Option<&str> {
         self.container_image.as_deref()
+    }
+
+    /// Per-engine/per-configuration container image map (#240).
+    #[must_use]
+    pub fn container_images(&self) -> BTreeMap<String, String> {
+        self.container_images
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Installs the per-engine/per-configuration container image map
+    /// (#240); takes effect for subsequent loads.
+    pub fn set_container_images(&self, images: BTreeMap<String, String>) {
+        *self
+            .container_images
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = images;
     }
 
     /// Installs the shipped catalog tunes + load outcome at boot
@@ -1559,6 +1600,9 @@ struct SchedulerWorker {
     next_port: u16,
     mode: ExecutionMode,
     image: Option<String>,
+    /// Per-engine/per-configuration container image map (#240),
+    /// shared with the backend handle.
+    container_images: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     /// Best-effort `Slot` persistence sink (`None` = memory only).
     store: Option<Store>,
     /// In-flight `Ensure` waiters keyed by slot id (S-29).
@@ -2532,17 +2576,16 @@ impl SchedulerWorker {
             .map(|slot| slot.id.clone())
             .collect();
         for id in &ids {
-            // S-29: a still-pending starter is abandoned, not
-            // unload-waited — its Stop control cannot be served
-            // until spawn/health settles (bounded by the health
-            // budget, far beyond the shutdown ack budget). The
-            // drain deadline already gave it its bounded chance
-            // to settle; the starter thread keeps the child
-            // (Drop-timeout detach semantics).
+            // #239: pending starters are cancelled (their start()
+            // kills/reaps the child) and drained before this sweep;
+            // if one is somehow still pending after the drain
+            // deadline, request cancellation again and report it,
+            // never silently detach its child.
             if self.scheduler.load_pending(id) {
+                self.scheduler.cancel_pending_load(id);
                 warn!(
                     slot_id = %id,
-                    "slot load still pending at shutdown; abandoning starter"
+                    "slot load still pending at shutdown after cancellation; child kill requested"
                 );
                 continue;
             }
@@ -2642,14 +2685,12 @@ impl SchedulerWorker {
                 }
             }
         }
-        // Shutdown drain (S-29): settle in-flight starters
-        // within the lifecycle budget, then stop every loaded
-        // Slot so no Engine child outlives the backend. Starters
-        // still pending at the deadline are abandoned (waiters
-        // get a shutting-down error; starter threads keep their
-        // children — the same detach semantics as a Drop-side
-        // timeout).
+        // Shutdown drain (#239, supersedes S-29 detach): cancel
+        // in-flight starters so their `start()` kills/reaps any
+        // child, settle them within the lifecycle budget, then stop
+        // every loaded Slot so no Engine child outlives the backend.
         self.scheduler.begin_shutdown();
+        self.scheduler.cancel_pending_loads();
         self.drain_pending_for_shutdown().await;
         self.shutdown_all().await;
         if let Some(ack) = ack {
@@ -3182,7 +3223,7 @@ impl SchedulerWorker {
                 self.handle_unload_slot(slot_id, reply).await;
             }
             BackendCommand::SlotLogs { slot_id, reply } => {
-                let _ = reply.send(self.slot_logs_result(&slot_id));
+                let _ = reply.send(self.slot_log_snapshot_result(&slot_id));
             }
             BackendCommand::AddRoute { route } => {
                 self.routes.insert(route.alias.clone(), route);
@@ -3326,13 +3367,13 @@ impl SchedulerWorker {
         }))
     }
 
-    /// `logs_for` blocks briefly on the starter-thread control channel
-    /// (bounded `recv_timeout` inside the scheduler); the worker is
-    /// the dedicated scheduler thread, so this never stalls gateway
-    /// workers.
-    fn slot_logs_result(&self, slot_id: &str) -> Result<Vec<String>, GatewayError> {
-        match self.scheduler.logs_for(slot_id) {
-            Some(lines) => Ok(lines),
+    /// `log_snapshot_for` blocks briefly on the starter-thread control
+    /// channel (bounded `recv_timeout` inside the scheduler); the
+    /// worker is the dedicated scheduler thread, so this never stalls
+    /// gateway workers.
+    fn slot_log_snapshot_result(&self, slot_id: &str) -> Result<SlotLogSnapshot, GatewayError> {
+        match self.scheduler.log_snapshot_for(slot_id) {
+            Some(snapshot) => Ok(snapshot),
             None => Err(GatewayError::SlotNotFound(slot_id.to_string())),
         }
     }
@@ -3546,6 +3587,22 @@ impl SchedulerWorker {
         None
     }
 
+    /// Resolves the OCI image for one launch (#240): per-engine/
+    /// runner-configuration map, then per-engine, then global fallback.
+    fn container_image_for(&self, recipe: &Recipe, tune: &Tune) -> Option<String> {
+        let images = self
+            .container_images
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strixd_core::resolve_container_image_from(
+            self.image.as_deref(),
+            &images,
+            recipe.engine,
+            tune.launch.runner_configuration.as_deref(),
+        )
+        .map(str::to_string)
+    }
+
     async fn begin_ensure(
         &mut self,
         alias: &str,
@@ -3606,6 +3663,7 @@ impl SchedulerWorker {
         };
         // Synchronous portion only (S-29): gates, launch build,
         // eviction stops, pending registration + starter spawn.
+        let image = self.container_image_for(&recipe, &effective_tune.tune);
         let begin_result = self
             .scheduler
             .begin_load(
@@ -3616,7 +3674,7 @@ impl SchedulerWorker {
                 "127.0.0.1".to_string(),
                 port,
                 effective_mode,
-                self.image.clone(),
+                image,
                 now_ms,
                 self.health_timeout,
                 self.health_interval,
@@ -3839,23 +3897,22 @@ impl SchedulerWorker {
         }
     }
 
-    /// Shutdown drain for in-flight starters (S-29): polls
-    /// waiter completion until every pending load settles or
-    /// the one-unload lifecycle budget elapses (the same derived
-    /// bound the Drop ack wait builds on). Starters still
-    /// pending at the deadline are abandoned: their waiters get
-    /// a shutting-down error, and the starter threads keep
-    /// their children — the documented detach semantics of a
-    /// Drop-side timeout, never a wedged shutdown.
+    /// Shutdown drain for in-flight starters (#239): cancellation is
+    /// latched before entry so starters kill/reap their children
+    /// promptly; polls waiter completion and pending settlement until
+    /// no waiter and no pending load remains, bounded by the
+    /// one-unload lifecycle budget (the same derived bound the Drop
+    /// ack wait builds on). Only a genuinely stuck starter remains at
+    /// the deadline; waiters get a shutting-down error and the
+    /// scheduler's cancel latch stays set for a final kill attempt.
     async fn drain_pending_for_shutdown(&mut self) {
-        if self.waiters.is_empty() {
-            self.scheduler.reconcile_pending();
-            return;
-        }
         let deadline = std::time::Instant::now() + Duration::from_secs(lifecycle_timeout_s(0, 1));
         loop {
             self.resolve_settled_ensures().await;
-            if self.waiters.is_empty() || std::time::Instant::now() >= deadline {
+            self.scheduler.reconcile_pending();
+            if self.waiters.is_empty() && !self.scheduler.has_pending_loads()
+                || std::time::Instant::now() >= deadline
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3864,15 +3921,16 @@ impl SchedulerWorker {
             let abandoned: Vec<String> = self.waiters.keys().cloned().collect();
             warn!(
                 slot_ids = %abandoned.join(","),
-                "pending slot loads abandoned at shutdown drain deadline"
+                "pending slot loads did not settle by shutdown drain deadline"
             );
             let shutdown_result = Err(GatewayError::Backend("scheduler shutting down".to_string()));
             for (_, entry) in self.waiters.drain() {
                 reply_to_all(entry.replies, &shutdown_result);
             }
         }
-        // Apply any outcome parked during the drain; anything
-        // still pending after this is abandoned above.
+        // Re-request cancellation and apply any outcome parked during
+        // the drain; a stuck starter is reported by shutdown_all.
+        self.scheduler.cancel_pending_loads();
         self.scheduler.reconcile_pending();
     }
 }
@@ -4399,6 +4457,14 @@ impl SlotBackend for SchedulerBackend {
     }
 
     fn slot_logs(&self, slot_id: &str) -> BackendFuture<Result<Vec<String>, GatewayError>> {
+        let slice = self.slot_log_snapshot(slot_id);
+        Box::pin(async move { slice.await.map(|snapshot| snapshot.lines) })
+    }
+
+    fn slot_log_snapshot(
+        &self,
+        slot_id: &str,
+    ) -> BackendFuture<Result<SlotLogSnapshot, GatewayError>> {
         let sender = self.sender.clone();
         let slot_id = slot_id.to_string();
         Box::pin(async move {
@@ -4897,6 +4963,10 @@ pub struct GatewayState {
     downloader: Option<Downloader>,
     config_path: Option<PathBuf>,
     sysfs_roots: SysfsRoots,
+    /// Injectable paths for the CLI-appended doctor checks (#237);
+    /// defaults are the real host `/`, `/etc/passwd`,
+    /// `/run/systemd/dynamic-uid`, and env-derived store DB path.
+    doctor_paths: doctor::DoctorPaths,
     telemetry_interval: Duration,
     runners_url: Option<String>,
     /// Optional injected `runners.json` client (test seam only;
@@ -5045,6 +5115,7 @@ impl GatewayState {
             downloader: None,
             config_path: None,
             sysfs_roots: SysfsRoots::default(),
+            doctor_paths: doctor::DoctorPaths::default(),
             telemetry_interval: crate::api::DEFAULT_TELEMETRY_INTERVAL,
             runners_url: None,
             runner_registry_client: None,
@@ -5111,6 +5182,7 @@ impl GatewayState {
             downloader: self.downloader.clone(),
             config_path: self.config_path.clone(),
             sysfs_roots: self.sysfs_roots.clone(),
+            doctor_paths: self.doctor_paths.clone(),
             telemetry_interval: self.telemetry_interval,
             runners_url: self.runners_url.clone(),
             runner_registry_client: self.runner_registry_client.clone(),
@@ -5486,6 +5558,15 @@ impl GatewayState {
         } else {
             interval
         };
+        self
+    }
+
+    /// Sets injectable paths for the CLI-appended doctor checks
+    /// (`permissions` audit root/passwd/dynamic-uid and schema DB
+    /// override); builder for tests (#237).
+    #[must_use]
+    pub fn with_doctor_paths(mut self, paths: doctor::DoctorPaths) -> Self {
+        self.doctor_paths = paths;
         self
     }
 
