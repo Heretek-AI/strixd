@@ -107,7 +107,9 @@ pub struct LaunchRequest {
     /// additionally passes `--device=/dev/accel/accel0`. This is
     /// the operator's explicit opt-in surface — selection identity
     /// lives in the runner entry's `configuration`, never in
-    /// scheduler placement. `None` (default) never passes accel.
+    /// scheduler placement. The scheduler populates it from
+    /// `Tune.launch.runner_configuration`. `None` (default) never
+    /// passes accel.
     pub runner_configuration: Option<String>,
     /// Resolved `Recipe` components (drafter/vision/overlays) for
     /// this launch; empty when the recipe declares none.
@@ -1125,6 +1127,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args,
                 sentinel: false,
+                runner_configuration: None,
             },
             vision: false,
             speculation: false,
@@ -1846,6 +1849,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args: vec!["--flash-attn".to_string()],
                 sentinel: false,
+                runner_configuration: None,
             },
             ..tune(Vec::new())
         };
@@ -1854,6 +1858,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args: vec!["--speculative".to_string()],
                 sentinel: false,
+                runner_configuration: None,
             },
             ..tune(Vec::new())
         };

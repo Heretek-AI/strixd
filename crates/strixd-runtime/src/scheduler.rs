@@ -1935,6 +1935,9 @@ impl SlotScheduler {
         request.mode = mode;
         request.container_image = image;
         request.slot_name = sanitize_slot_name(slot_id);
+        request
+            .runner_configuration
+            .clone_from(&tune.launch.runner_configuration);
         request.components = components.clone();
         let command = adapter.build_command(&request)?;
         let provisional = Slot {
@@ -4729,6 +4732,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args: Vec::new(),
                 sentinel: true,
+                runner_configuration: None,
             },
             ..tune()
         };
@@ -7573,6 +7577,7 @@ mod tests {
             launch: TuneLaunch {
                 extra_args: vec!["--flash-attn".to_string()],
                 sentinel: false,
+                runner_configuration: None,
             },
             ..ctx
         };
@@ -9210,5 +9215,114 @@ mod tests {
         assert_eq!(recorded, vec![components]);
         unload_all(&mut scheduler).await;
         server.abort();
+    }
+
+    #[test]
+    fn tune_runner_configuration_selects_npu_passthrough_end_to_end() {
+        // W4-04/#234 end-to-end: Tune JSON/TOML -> TuneLaunch ->
+        // scheduler build_validated_launch -> LaunchRequest ->
+        // container argv. Only the exact NPU configuration opts into
+        // accel; other values and unset never do.
+        let production_factory: AdapterFactory = Arc::new(|engine| crate::adapter_for(engine));
+        let scheduler = SlotScheduler::new(budget(30 * GIB), production_factory);
+        let mut gufo_recipe = recipe("npu-model", 10.0);
+        gufo_recipe.engine = Engine::Gufo;
+        let build = |tune: &Tune, mode: ExecutionMode| {
+            scheduler
+                .build_validated_launch(
+                    "npu-slot",
+                    &gufo_recipe,
+                    tune,
+                    PathBuf::from("/tier/gufo/model.gguf"),
+                    &LaunchComponents::default(),
+                    "127.0.0.1".to_string(),
+                    8811,
+                    mode,
+                    (mode == ExecutionMode::Container)
+                        .then(|| "example.test/gufo-npu:1".to_string()),
+                    GIB,
+                    1000,
+                )
+                .expect("validated launch command")
+                .2
+        };
+
+        let json_tune = Tune::from_json(
+            r#"{
+                "schema": "strixd.tune.v1",
+                "id": "gufo-npu",
+                "name": "Gufo NPU",
+                "engine": "gufo",
+                "context_length": 32768,
+                "launch": {"runner_configuration": "rocm-gfx1151-npu"}
+            }"#,
+        )
+        .expect("JSON NPU tune parses");
+        let toml_tune = Tune::from_toml(
+            r#"
+schema = "strixd.tune.v1"
+id = "gufo-npu"
+name = "Gufo NPU"
+engine = "gufo"
+context_length = 32768
+
+[launch]
+runner_configuration = "rocm-gfx1151-npu"
+"#,
+        )
+        .expect("TOML NPU tune parses");
+        assert_eq!(json_tune, toml_tune);
+        for tune in [&json_tune, &toml_tune] {
+            let container = build(tune, ExecutionMode::Container);
+            assert_eq!(container.mode, ExecutionMode::Container);
+            assert!(
+                container
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--device=/dev/accel/accel0"),
+                "NPU tune must pass accel device: {:?}",
+                container.args
+            );
+            assert!(
+                container.args.iter().any(|arg| arg == "--device=/dev/kfd"),
+                "GPU devices stay passed: {:?}",
+                container.args
+            );
+            // Upstream Gufo v0.45.0 has no verified text-LLM NPU
+            // flag or activation env; do not invent one for native.
+            let native = build(tune, ExecutionMode::Native);
+            assert_eq!(native.mode, ExecutionMode::Native);
+            assert_eq!(native.program, "gufo");
+            assert!(
+                !native
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains("accel") || arg == "--npu"),
+                "native launch must not invent accel/NPU argv: {:?}",
+                native.args
+            );
+            assert!(
+                native.env.is_empty(),
+                "native launch must not invent unverified env: {:?}",
+                native.env
+            );
+        }
+
+        let unset = Tune::from_json(
+            r#"{"schema":"strixd.tune.v1","id":"gufo-plain","name":"Gufo","engine":"gufo","context_length":32768}"#,
+        )
+        .expect("unset tune parses");
+        let other = Tune::from_json(
+            r#"{"schema":"strixd.tune.v1","id":"gufo-gfx","name":"Gufo","engine":"gufo","context_length":32768,"launch":{"runner_configuration":"rocm-gfx1151"}}"#,
+        )
+        .expect("other-config tune parses");
+        for tune in [&unset, &other] {
+            let container = build(tune, ExecutionMode::Container);
+            assert!(
+                !container.args.iter().any(|arg| arg.contains("accel")),
+                "non-NPU configuration must not pass accel: {:?}",
+                container.args
+            );
+        }
     }
 }

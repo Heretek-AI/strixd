@@ -6520,9 +6520,12 @@ no load path, no supported claim.
   `--device=/dev/accel/accel0` iff it equals
   `NPU_RUNNER_CONFIGURATION` (`"rocm-gfx1151-npu"`). Native mode
   never mentions accel. Tests pin both directions incl. plain
-  Gufo GPU and unknown/empty values. Nothing plumbs the field
-  from the scheduler yet — explicit opt-in surface only, per
-  (a2) staging (W4-03 memo (iv): no scheduler device field).
+  Gufo GPU and unknown/empty values. Originally staged as an
+  explicit opt-in surface with no scheduler plumbing (a2 staging,
+  W4-03 memo (iv): no scheduler device field); #234 now plumbs it
+  from the additive `Tune.launch.runner_configuration` field through
+  `scheduler::build_validated_launch` to production launches (see
+  T02-04 note below).
 - **Upstream verification (W4-05)**: cloned `gufo-org/gufo`
   (HEAD `5aaa2fc`, 2026-12-25; pinned release `v0.45.0` =
   `3b440f2`). Activation mechanism exists and is spelled
@@ -6925,3 +6928,26 @@ Verification commands (LXC 156):
   (T02-01 probe), `live_total_ceiling_evicts_planned_victim`, and
   `deferred_victim_restore_respects_live_pressure` in
   `strixd-runtime::scheduler` tests.
+
+## T02-04 (#234) — Tune-selected runner configuration reaches launches
+
+- `TuneLaunch.runner_configuration: Option<String>` is additive
+  (`skip_serializing_if` omitted when unset, so existing tunes and seed
+  stamps are byte-unchanged), validated non-empty and whitespace-free
+  in `Tune::validate`; JSON/TOML round-trip covered by core tests.
+  `scheduler::build_validated_launch` forwards it to
+  `LaunchRequest.runner_configuration` (shared by new loads and
+  rollback/victim respawn), so container launches under a Tune with
+  exact `rocm-gfx1151-npu` pass `--device=/dev/accel/accel0`; any other
+  value or `None` does not.
+- Selection surface: the Tune field is the operator opt-in for the
+  Runner configuration identity; `RunnerRegistryClient::select_release`
+  remains catalog/registry-only (container_image stays config-owned)
+  and is not on the launch path. Native Gufo launches receive no
+  invented flag/env: upstream v0.45.0 has no verified text-LLM NPU
+  activation (`--npu` is declared only for ASR/TTS/embedding).
+- Sibling seam (strixd-recipes, not edited): add optional
+  `launch.runner_configuration` (`type: string`, `minLength: 1`,
+  `pattern: "^\\S+$"`) to `schemas/tune.schema.json` inside the
+  `additionalProperties: false` launch object, and add it to
+  `TUNE_LAUNCH_KEYS` + validation in `scripts/validate-recipes.py`.

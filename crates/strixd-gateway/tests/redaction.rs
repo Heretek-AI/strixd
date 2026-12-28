@@ -108,6 +108,7 @@ fn sample_effective_tune_with_secret_args() -> EffectiveTune {
                     "on".to_string(),
                 ],
                 sentinel: false,
+                runner_configuration: None,
             },
             vision: false,
             speculation: false,
