@@ -179,6 +179,16 @@ pub enum RuntimeError {
         /// Identifier of the missing `Slot`.
         slot_id: String,
     },
+    #[error(
+        "insufficient disk space: required {required_bytes} bytes, available {available_bytes} bytes"
+    )]
+    InsufficientDisk {
+        /// Remaining bytes needed for the download (after any resumable
+        /// `.part` prefix is accounted for).
+        required_bytes: u64,
+        /// Free bytes available on the destination filesystem.
+        available_bytes: u64,
+    },
     #[error("destination is already being downloaded: {path}")]
     DestinationBusy {
         /// The contested destination path.

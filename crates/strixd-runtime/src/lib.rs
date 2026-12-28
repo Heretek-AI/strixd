@@ -21,7 +21,10 @@ pub use adapters::{
     ResolvedOverlay, adapter_for, crucible_adapter, gufo_adapter, libosmos_adapter,
     llama_cpp_adapter, project_maya_adapter,
 };
-pub use downloader::{DownloadProgress, Downloader, hf_resolve_url};
+pub use downloader::{
+    DownloadProgress, Downloader, ensure_disk_space, hf_resolve_url, required_download_bytes,
+    resumable_prefix_len,
+};
 pub use error::RuntimeError;
 pub use registry::RunnerRegistryClient;
 pub use scheduler::{
