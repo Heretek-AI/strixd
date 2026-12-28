@@ -29,6 +29,7 @@ python3 scripts/check-pr-title.py 'feat(gateway): describe change'
 python3 scripts/ratchet-audit.py --check
 python3 scripts/bench-report.py render --check
 python3 scripts/check-drift.py --all --ci
+python3 scripts/check-modality-surface.py
 python3 -m unittest discover -s scripts/tests
 ```
 

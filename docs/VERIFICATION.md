@@ -22,6 +22,7 @@ environment variable (the env var *name* is passed, never the secret value).
 | `scripts/verify-live.py` | Live gate suites: `discovery`, `text`, `tools`, `cache`, `vision`, `draft`, `admin` | `strixd.live-gate.v1` |
 | `scripts/verify-openai-wire.py` | Agent wire contract: SSE frame invariants, tool-call delta assembly, multi-turn cache reuse, concurrent latency | `strixd.openai-wire.v1` |
 | `scripts/verify-conformance.py` | Generic HTTP conformance: discovery, chat, stream, tools, tool-choice, cache, responses, messages, embeddings, rerank + `--baseline` diff | `strixd.conformance.v1` |
+| `scripts/modality-probes.py` | Live route + `/api/v1/connect` surface probe for all seven modalities (route registration, not model quality) | `strixd.release-gate-report.v1` |
 | `scripts/serving-bench.py` | Multi-stream serving benchmark: concurrency sweeps, client/server TTFT/ITL, exactness hashes, speculative acceptance, privacy-safe JSON, atomic writes | `strixd.serving-benchmark.v1` |
 | `scripts/bench-probes.py` | `fairness`, `pp-ladder`, and `decode` probes | per-probe JSON / JSONL |
 | `scripts/golden-loop.py` | Sequential loop over targets on isolated loopback servers, forbidden-port guard, owned process-group cleanup, skip semantics, dry-run | `strixd.live-gate.v1` per target |
@@ -40,6 +41,81 @@ python3 scripts/check-gate-report.py /tmp/live-gate.json --require discovery --r
 
 Rows are named by suite (`discovery`, `text`, ...); a multi-model run emits
 `<model>:<suite>` row names and a nested `reports` array.
+
+## CI and release modality/live gates (#273)
+
+### Static modality surface gate
+
+`python3 scripts/check-modality-surface.py` is a blocking CI gate
+(`ci.yml` `release-policy` job), a local rehearsal gate
+(`scripts/release-check.sh`), and runs in both `release.yml` build (on the
+checked-out tag) and `live-verify.yml`. It fails closed and lists every
+missing surface among:
+
+- required `POST` gateway routes in `crates/strixd-gateway/src/lib.rs`:
+  `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`,
+  `/v1/rerank`, `/v1/audio/speech`, `/v1/audio/transcriptions`,
+  `/v1/audio/translations`, `/v1/images/generations`,
+  `/v1/images/edits`, `/v1/systemone`, `/v1/classify`
+  (`/v2/rerank` is an allowed bonus, never required);
+- the seven canonical `RecipeTask::as_str` task strings in
+  `crates/strixd-core/src/lib.rs` (`llm`, `embedding`, `rerank`, `tts`,
+  `asr`, `image`/`image_generation`, `decision`/`decide`);
+- the seven new `/api/v1/connect` endpoint fields in
+  `crates/strixd-gateway/src/connect.rs` (`audio_speech`,
+  `audio_transcriptions`, `audio_translations`, `images_generations`,
+  `images_edits`, `systemone`, `classify`) mapped to their canonical
+  paths;
+- matching authz route-classification literals in
+  `crates/strixd-gateway/src/authz.rs`.
+
+Comments, doc examples, and `#[cfg(test)]` code never satisfy the gate.
+On the pre-#252 tree the script intentionally fails (the before-evidence
+for #273); it passes once #252 lands the seven-modality surface (or the
+central task-alias table in the script is aligned to #252's final
+spelling).
+
+### Live hardware verification workflow and release publish gate
+
+`.github/workflows/live-verify.yml` (`workflow_dispatch`, serialized
+`live-verify` concurrency, self-hosted `[self-hosted, stx-halo, rocm,
+gfx1151]` labels) builds the requested tag, runs the static modality gate,
+then starts an isolated `strixd serve` on an ephemeral loopback port in
+18100-18999 with `HOME`/`XDG_*` under `$RUNNER_TEMP/live-verify`, inside
+`flock -w 3600 /tmp/strixd-gpu.lock -c 'free -h; ...'`, with a teardown
+trap that kills and reaps the server. It invokes `scripts/hw-smoke.py`,
+`scripts/verify-conformance.py`, `scripts/verify-openai-wire.py`, and
+`scripts/modality-probes.py`, aggregates the rows into a tag/commit-bound
+`strixd.release-gate-report.v1` `gate-report.json`, validates it with
+`scripts/check-gate-report.py --require ...`, and uploads the
+`live-verify-gate-report` artifact.
+
+Operator flow for a release:
+
+1. Dispatch `Live verification` from `main` with the release `tag`
+   (optionally `model`, plus runner-local `config_file` / disposable
+   `seed_db` paths when the isolated server needs a seeded route).
+2. Wait for the run to succeed and note its run id.
+3. Dispatch `Release` from `main` with `tag`,
+   `gate_report_run_id=<run id>`, `dry_run=false`.
+
+`release.yml` publish checks the run id is a successful
+`.github/workflows/live-verify.yml` `workflow_dispatch` run, downloads the
+`live-verify-gate-report` artifact, verifies its `tag` and `commit` match
+the release tag checkout, and runs `scripts/check-gate-report.py` with
+`--require` rows for hardware smoke (`install`, `doctor`, `load-chat`,
+`unload`), conformance (`discovery`, `chat`, `stream`, `embeddings`,
+`rerank`), wire (`chat_plain`, `chat_stream`), and all seven `modality-*`
+rows plus `connect-modalities`. Missing, failed, stale, or skipped
+required rows fail closed before any asset download or GitHub Release
+creation. Tag pushes still build but never publish (`publish` requires
+`workflow_dispatch`); `dry_run=true` still works without a gate report
+because publish is skipped.
+
+Honest status: this change wires and unit-tests the gates only with
+synthetic fixtures, stub HTTP servers, and textual workflow assertions. No
+live Strix Halo run of `live-verify.yml` was executed for this change and
+no release gate report artifact is claimed here.
 
 ## Live gate notes (strixd adaptation)
 

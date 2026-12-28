@@ -17,11 +17,13 @@
 # Gates, in order:
 #   1. Rust: cargo fmt --check, clippy -D warnings, cargo test,
 #      cargo deny check.
-#   2. Python: scripts/tests unittest discover; Tier Store schema
-#      floor -- the value in crates/strixd-store/src/lib.rs
-#      schema_version() must equal SCHEMA_FLOOR in
-#      scripts/release-policy.py (drift fails; the store is the
-#      source of truth and the script value is a duplicated floor).
+#   2. Python: scripts/tests unittest discover; seven-modality
+#      surface gate (scripts/check-modality-surface.py, fail-closed);
+#      Tier Store schema floor -- the value in
+#      crates/strixd-store/src/lib.rs schema_version() must equal
+#      SCHEMA_FLOOR in scripts/release-policy.py (drift fails; the
+#      store is the source of truth and the script value is a
+#      duplicated floor).
 #   3. WebUI: bun run lint, bun test, bun run build, fallow
 #      dead-code (dependencies are assumed present; no install).
 #   4. Runner-pin readiness: when STRIXD_RUNNERS_URL is configured
@@ -151,16 +153,22 @@ else
   fi
 fi
 
-# ── 2. Python gates: unit tests + Tier Store schema floor ────────────────────
-step "2. Python: scripts/tests + schema floor (strixd-store schema_version)"
+# ── 2. Python gates: unit tests + modality surface + schema floor ────────────
+step "2. Python: scripts/tests + modality surface + schema floor (strixd-store schema_version)"
 
 if ! command -v python3 >/dev/null 2>&1; then
-  fail "python3 not found -- install Python 3 (scripts/tests and the schema-floor gate are stdlib-only python3)"
+  fail "python3 not found -- install Python 3 (scripts/tests, modality surface, and the schema-floor gate are stdlib-only python3)"
 else
   if python3 -m unittest discover -s scripts/tests; then
     info "python3 -m unittest discover -s scripts/tests"
   else
     fail "python3 -m unittest discover -s scripts/tests"
+  fi
+
+  if python3 scripts/check-modality-surface.py; then
+    info "python3 scripts/check-modality-surface.py"
+  else
+    fail "modality surface gate failed (scripts/check-modality-surface.py): seven first-class modalities must be exposed"
   fi
 
   if python3 - <<'PY'

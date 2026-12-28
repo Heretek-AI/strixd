@@ -15,6 +15,10 @@ on:
         required: false
         type: boolean
         default: false
+      gate_report_run_id:
+        description: "Successful live-verify.yml workflow run id whose gate report authorizes publishing (required unless dry_run)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -191,6 +195,12 @@ jobs:
           ref: ${{ inputs.tag }}
           persist-credentials: false
 
+      # Fail-closed modality gate (#273): runs on the checked-out tag
+      # ref, so an old tag lacking the seven-modality surface (or even
+      # lacking this script) cannot build or publish.
+      - name: Modality surface gate (seven first-class modalities)
+        run: python3 scripts/check-modality-surface.py
+
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0 (SHA copied from ci.yml, labelled v2.0.2 there)
         with:
           bun-download-url: https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip
@@ -301,6 +311,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -309,6 +320,95 @@ jobs:
           # from a branch under a freshly created tag.
           ref: ${{ inputs.tag }}
           persist-credentials: false
+
+      # Fail-closed live/hardware gate (#273): publishing requires a
+      # successful live-verify.yml workflow_dispatch run on this exact
+      # tag (pass its run id as gate_report_run_id). dry_run never
+      # reaches this job, so dry-run policy evaluation needs no report.
+      - name: Require live verification gate report (fail-closed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_REPORT_RUN_ID: ${{ inputs.gate_report_run_id }}
+          RELEASE_TAG: ${{ needs.policy.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GATE_REPORT_RUN_ID}" ]; then
+            echo "::error::gate_report_run_id is required to publish ${RELEASE_TAG}: dispatch live-verify.yml on the tag and pass its successful run id (dry_run=true needs no report)."
+            exit 1
+          fi
+          case "${GATE_REPORT_RUN_ID}" in
+            *[!0-9]*)
+              echo "ERROR: gate_report_run_id must be numeric: ${GATE_REPORT_RUN_ID}" >&2
+              exit 1
+              ;;
+          esac
+          run_json="$RUNNER_TEMP/live-verify-run.json"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GATE_REPORT_RUN_ID}" > "$run_json"
+          python3 - "$run_json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          run = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if run.get("path") != ".github/workflows/live-verify.yml":
+              print(
+                  f"ERROR: gate report run is not .github/workflows/live-verify.yml: {run.get('path')!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if run.get("status") != "completed" or run.get("conclusion") != "success":
+              print(
+                  "ERROR: live-verify run is not a completed success: "
+                  f"status={run.get('status')!r} conclusion={run.get('conclusion')!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if run.get("event") != "workflow_dispatch":
+              print(
+                  f"ERROR: live-verify run must be workflow_dispatch: {run.get('event')!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          report_dir="$RUNNER_TEMP/live-verify-report"
+          rm -rf "$report_dir"
+          mkdir -p "$report_dir"
+          gh run download "$GATE_REPORT_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name live-verify-gate-report \
+            --dir "$report_dir"
+          report="$report_dir/gate-report.json"
+          test -f "$report"
+          expected_commit="$(git rev-parse HEAD)"
+          python3 - "$report" "$RELEASE_TAG" "$expected_commit" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          release_tag, expected_commit = sys.argv[2], sys.argv[3]
+          if report.get("tag") != release_tag:
+              print(
+                  f"ERROR: gate report tag {report.get('tag')!r} != release tag {release_tag!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if report.get("commit") != expected_commit:
+              print(
+                  f"ERROR: gate report commit {report.get('commit')!r} != release tag commit {expected_commit!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          python3 scripts/check-gate-report.py "$report" \
+            --require install --require doctor --require load-chat --require unload \
+            --require discovery --require chat --require stream \
+            --require embeddings --require rerank \
+            --require chat_plain --require chat_stream \
+            --require modality-llm --require modality-embedding \
+            --require modality-rerank --require modality-tts \
+            --require modality-asr --require modality-image \
+            --require modality-decision --require connect-modalities
 
       - name: Download release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
