@@ -74,7 +74,7 @@ fn seed_managed_tree(root: &Path) {
     }
     let files = [
         ("etc/strixd/config.toml", 0o640),
-        ("var/lib/strixd/strixd.db", 0o644),
+        ("var/lib/strixd/strixd.db", 0o600),
         ("usr/bin/strixd", 0o755),
         ("usr/lib/systemd/system/strixd.service", 0o644),
     ];
@@ -414,7 +414,7 @@ fn fix_regular_drifted_file_via_fd_converges_mode() {
     assert_eq!(outcome.fixed.len(), 1, "outcome: {outcome:?}");
     assert!(outcome.failed.is_empty(), "outcome: {outcome:?}");
     let after = fs::symlink_metadata(&db).expect("stat after");
-    assert_eq!(after.mode() & 0o7777, 0o644);
+    assert_eq!(after.mode() & 0o7777, 0o600);
     assert_eq!(after.dev(), before.dev());
     assert_eq!(after.ino(), before.ino());
     assert_eq!(after.uid(), before.uid());
@@ -458,6 +458,6 @@ fn fix_converges_systemd_state_dir_symlink_target_via_nofollow_walk() {
         fs::metadata(&models).expect("stat models").mode() & 0o7777,
         0o750
     );
-    assert_eq!(fs::metadata(&db).expect("stat db").mode() & 0o7777, 0o644);
+    assert_eq!(fs::metadata(&db).expect("stat db").mode() & 0o7777, 0o600);
     assert_eq!(audit_permissions(root.path(), &identity).drifted_count(), 0);
 }

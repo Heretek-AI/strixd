@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 
+use crate::fs_perms::{CONFIG_FILE_MODE, LOCK_FILE_MODE, STATE_DIR_MODE, create_dir_all_with_mode};
 use crate::{CoreError, StrixdConfig};
 
 /// When a settings change takes effect (S-28 attribute table).
@@ -590,12 +591,24 @@ fn acquire_file_lock(path: &Path, timeout: Duration) -> Result<FileLockGuard, Co
     let sidecar = lock_sidecar_path(path);
     let deadline = Instant::now() + timeout;
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&sidecar)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(LOCK_FILE_MODE);
+        }
+        match options.open(&sidecar) {
             Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(LOCK_FILE_MODE))
+                        .map_err(|source| ConfigWriteError::Io {
+                            path: sidecar.clone(),
+                            source,
+                        })?;
+                }
                 let stamp = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |duration| duration.as_millis());
@@ -845,6 +858,55 @@ fn diverged_paths(
         .collect())
 }
 
+/// Deterministic failure-injection stages for [`atomic_replace`]
+/// (issue #276). Test-only: compiled out of production builds so the
+/// write path is unchanged.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomicReplaceFault {
+    CreateTemp,
+    WriteTemp,
+    Rename,
+}
+
+#[cfg(test)]
+fn atomic_replace_faults() -> &'static Mutex<HashMap<PathBuf, AtomicReplaceFault>> {
+    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, AtomicReplaceFault>>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Arms a one-shot failure at `stage` for `target`'s next
+/// [`atomic_replace`] call. Test-only.
+#[cfg(test)]
+pub(crate) fn arm_atomic_replace_fault(target: &Path, stage: AtomicReplaceFault) {
+    atomic_replace_faults()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(target.to_path_buf(), stage);
+}
+
+#[cfg(test)]
+fn fail_if_armed(
+    target: &Path,
+    stage: AtomicReplaceFault,
+    error_path: &Path,
+) -> Result<(), ConfigWriteError> {
+    let mut faults = atomic_replace_faults()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if faults.get(target) == Some(&stage) {
+        faults.remove(target);
+        return Err(ConfigWriteError::Io {
+            path: error_path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("injected atomic replace failure at {stage:?}"),
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Atomic replace: same-dir temp -> write -> fsync -> rename ->
 /// dir fsync. Any failure before the rename removes the temp
 /// and leaves the original byte-identical.
@@ -854,20 +916,44 @@ fn atomic_replace(target: &Path, rendered: &str) -> Result<(), ConfigWriteError>
         path: temp_path.clone(),
         armed: true,
     };
+    #[cfg(test)]
+    fail_if_armed(target, AtomicReplaceFault::CreateTemp, &temp_path)?;
     {
-        let mut temp = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(CONFIG_FILE_MODE);
+        }
+        let mut temp = options
             .open(&temp_path)
             .map_err(|source| ConfigWriteError::Io {
                 path: temp_path.clone(),
                 source,
             })?;
-        // Preserve an existing target's permissions across the
-        // rename (the temp carries umask defaults).
-        if let Ok(metadata) = std::fs::metadata(target) {
-            let _ = temp.set_permissions(metadata.permissions());
+        // Explicit private mode independent of the ambient umask.
+        // Preserve a stricter existing target mode, but never widen
+        // beyond the managed config contract (0640).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let desired = std::fs::metadata(target).map_or(CONFIG_FILE_MODE, |metadata| {
+                let masked = metadata.mode() & 0o7777 & CONFIG_FILE_MODE;
+                if masked == 0 {
+                    CONFIG_FILE_MODE
+                } else {
+                    masked
+                }
+            });
+            temp.set_permissions(std::fs::Permissions::from_mode(desired))
+                .map_err(|source| ConfigWriteError::Io {
+                    path: temp_path.clone(),
+                    source,
+                })?;
         }
+        #[cfg(test)]
+        fail_if_armed(target, AtomicReplaceFault::WriteTemp, &temp_path)?;
         temp.write_all(rendered.as_bytes())
             .map_err(|source| ConfigWriteError::Io {
                 path: temp_path.clone(),
@@ -882,6 +968,8 @@ fn atomic_replace(target: &Path, rendered: &str) -> Result<(), ConfigWriteError>
             source,
         })?;
     }
+    #[cfg(test)]
+    fail_if_armed(target, AtomicReplaceFault::Rename, target)?;
     std::fs::rename(&temp_path, target).map_err(|source| ConfigWriteError::Io {
         path: target.to_path_buf(),
         source,
@@ -979,9 +1067,11 @@ impl ConfigStore {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent).map_err(|source| ConfigWriteError::Io {
-                path: parent.to_path_buf(),
-                source,
+            create_dir_all_with_mode(parent, STATE_DIR_MODE).map_err(|source| {
+                ConfigWriteError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                }
             })?;
         }
         // Process lock first (cheap, in-process), then the

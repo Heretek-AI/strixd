@@ -45,6 +45,75 @@ pub enum StoreError {
     /// a target that was not persisted.
     #[error("assignment {name} is pinned; lineup converge aborted")]
     LineupPinnedConflict { name: String },
+    /// Preparing or tightening a private store file failed.
+    #[error("store storage operation failed at {path}: {source}")]
+    StorageIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+const STORE_FILE_MODE: u32 = 0o600;
+
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = 0o400_000;
+
+/// Creates or tightens one private store file (`0600`) without
+/// following a symlink, independent of the ambient umask.
+fn prepare_private_store_file(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(O_NOFOLLOW)
+            .mode(STORE_FILE_MODE)
+            .open(path)
+            .map_err(|source| StoreError::StorageIo {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let metadata = file.metadata().map_err(|source| StoreError::StorageIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !metadata.is_file() {
+            return Err(StoreError::StorageIo {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "store path is not a regular file",
+                ),
+            });
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(STORE_FILE_MODE))
+            .map_err(|source| StoreError::StorageIo {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, STORE_FILE_MODE);
+    }
+    Ok(())
+}
+
+/// Creates/tightens `strixd.db`, `-wal` and `-shm` before SQLite
+/// opens the database, so SQLite inherits `0600` files instead of
+/// creating them under the ambient umask.
+fn prepare_store_files(path: &Path) -> Result<(), StoreError> {
+    prepare_private_store_file(path)?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    prepare_private_store_file(Path::new(&wal))?;
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    prepare_private_store_file(Path::new(&shm))?;
+    Ok(())
 }
 
 #[must_use]
@@ -791,6 +860,7 @@ impl Store {
     /// Opens (creating if missing) the `SQLite` file at `path`, enables
     /// `WAL` plus foreign-key enforcement, and runs embedded migrations.
     pub async fn connect(path: &Path) -> Result<Self, StoreError> {
+        prepare_store_files(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -835,6 +905,9 @@ impl Store {
         } else {
             Some(options.get_filename().to_path_buf())
         };
+        if let Some(path) = &db_path {
+            prepare_store_files(path)?;
+        }
         let options = options.busy_timeout(Duration::from_secs(5));
         Self::connect_pool_with_retry(options, is_memory, db_path).await
     }
@@ -908,6 +981,11 @@ impl Store {
         // in-memory database it returns `memory` and is not an error.
         journal_mode_wal_with_retry(&pool).await?;
         migrate_with_backup(&pool, db_path.as_deref()).await?;
+        // Re-tighten after init: SQLite may have (re)created a
+        // sidecar while switching journal mode.
+        if let Some(path) = db_path.as_deref() {
+            prepare_store_files(path)?;
+        }
         Ok(Self {
             pool,
             in_memory,
@@ -2720,6 +2798,70 @@ mod tests {
             .expect("insert slot");
         assert_eq!(store.list_slots().await.expect("list slots").len(), 1);
 
+        store.pool().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_database_modes_are_private_under_umask_000() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("P2_UMASK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 000; exec \"$0\" --exact \"$1\" --nocapture")
+                .arg(&exe)
+                .arg("tests::file_database_modes_are_private_under_umask_000")
+                .env("P2_UMASK_CHILD", "1")
+                .status()
+                .expect("spawn umask child");
+            assert!(status.success(), "child under umask 000 failed: {status}");
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "strixd-store-umask-000-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("strixd.db");
+        let mode_of = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("stat store file")
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        let wal = {
+            let mut p = path.as_os_str().to_os_string();
+            p.push("-wal");
+            PathBuf::from(p)
+        };
+        let shm = {
+            let mut p = path.as_os_str().to_os_string();
+            p.push("-shm");
+            PathBuf::from(p)
+        };
+        {
+            let store = Store::connect(&path).await.expect("file store");
+            store
+                .insert_slot(&sample_slot())
+                .await
+                .expect("force WAL write");
+            for file in [&path, &wal, &shm] {
+                assert_eq!(mode_of(file), 0o600, "{} must be 0600", file.display());
+            }
+            store.pool().close().await;
+        }
+        // Reconnect: SQLite may have removed sidecars on close; the
+        // next connect must recreate them 0600 again.
+        let store = Store::connect(&path).await.expect("reconnected file store");
+        for file in [&path, &wal, &shm] {
+            assert_eq!(mode_of(file), 0o600, "reconnect {}", file.display());
+        }
         store.pool().close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -271,6 +271,60 @@ fn writer_round_trips_and_preserves_comments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn writer_sets_clamps_and_preserves_private_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    // The umask-000 proof lives in tests/config_permissions.rs;
+    // this in-module test covers the sidecar lock mode and the
+    // clamp/preserve behavior on rewrite.
+    let mode_of =
+        |path: &PathBuf| fs::metadata(path).expect("stat path").permissions().mode() & 0o7777;
+    let dir = unique_temp_dir("modes");
+    let parent = dir.join("strixd");
+    let path = parent.join("config.toml");
+    let store = ConfigStore::new(&path);
+    let default = StrixdConfig::default();
+    let after = StrixdConfig {
+        bind_addr: "127.0.0.1:9090".to_string(),
+        ..default.clone()
+    };
+    store
+        .write_if_unchanged(&default, &after)
+        .expect("first write");
+    assert_eq!(mode_of(&parent), 0o750, "config dir must be 0750");
+    assert_eq!(mode_of(&path), 0o640, "config file must be 0640");
+
+    // An existing overly permissive file is clamped to the managed
+    // contract on the next atomic replace.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+    let current = store.load().expect("load");
+    let mut next = current.clone();
+    next.bind_addr = "127.0.0.1:9091".to_string();
+    store
+        .write_if_unchanged(&current, &next)
+        .expect("second write");
+    assert_eq!(mode_of(&path), 0o640, "existing 0666 must be clamped");
+
+    // A stricter existing mode is preserved, never widened.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let current = store.load().expect("load");
+    let mut next = current.clone();
+    next.bind_addr = "127.0.0.1:9092".to_string();
+    store
+        .write_if_unchanged(&current, &next)
+        .expect("third write");
+    assert_eq!(mode_of(&path), 0o600, "stricter existing mode must stay");
+
+    // The cross-process sidecar lock is created 0600 as well.
+    let lock_target = dir.join("lock-probe.toml");
+    let guard =
+        acquire_file_lock(&lock_target, Duration::from_secs(1)).expect("acquire sidecar lock");
+    assert_eq!(mode_of(&lock_sidecar_path(&lock_target)), 0o600);
+    drop(guard);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn writer_creates_missing_file_and_parent_dirs() {
     let dir = unique_temp_dir("create");
@@ -386,31 +440,87 @@ fn writer_lock_busy_on_fresh_sidecar_and_steals_stale_sidecar() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn writer_readonly_dir_failure_leaves_original_byte_identical() {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    // Fault injection: the directory becomes unwritable after
-    // seeding, so the same-dir temp cannot be created. The
-    // original file must survive byte-identical.
-    let dir = unique_temp_dir("readonly");
+/// Deterministic root-safe replacement for the old root-only
+/// readonly-directory test: every pre-rename stage failure must
+/// return an error, remove the temp, and leave the original
+/// byte-identical (issue #276).
+fn assert_atomic_fault_preserves_original(fault: AtomicReplaceFault, label: &str) {
+    let dir = unique_temp_dir(label);
     let path = dir.join("config.toml");
-    let original = "bind_addr = \"127.0.0.1:8080\"\n";
+    let original = "# seeded\nbind_addr = \"127.0.0.1:8080\"\n";
     fs::write(&path, original).expect("seed");
     let store = ConfigStore::new(&path);
     let current = store.load().expect("load");
     let mut after = current.clone();
     after.bind_addr = "127.0.0.1:9090".to_string();
-    #[cfg(unix)]
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("chmod ro");
-    let result = store.write_if_unchanged(&current, &after);
-    #[cfg(unix)]
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod back");
-    // Sidecar acquisition is also in the dir, so the failure
-    // surfaces there (Io or LockBusy-adjacent) — it must be an
-    // error and must not touch the original.
-    assert!(result.is_err(), "readonly dir write must fail");
-    assert_eq!(fs::read_to_string(&path).expect("read"), original);
+    arm_atomic_replace_fault(&path, fault);
+    let error = store
+        .write_if_unchanged(&current, &after)
+        .expect_err("injected atomic-replace failure must surface");
+    assert!(
+        matches!(error, ConfigWriteError::Io { .. }),
+        "expected Io error at {fault:?}, got {error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("read original"),
+        original,
+        "original must stay byte-identical after {fault:?} failure"
+    );
+    let leftovers: Vec<String> = fs::read_dir(&dir)
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.contains(".tmp.")
+                || name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp/lock leftovers after {fault:?}: {leftovers:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writer_temp_create_failure_leaves_original_byte_identical() {
+    assert_atomic_fault_preserves_original(AtomicReplaceFault::CreateTemp, "fault-create");
+}
+
+#[test]
+fn writer_temp_write_failure_leaves_original_byte_identical() {
+    assert_atomic_fault_preserves_original(AtomicReplaceFault::WriteTemp, "fault-write");
+}
+
+#[test]
+fn writer_rename_failure_leaves_original_byte_identical() {
+    assert_atomic_fault_preserves_original(AtomicReplaceFault::Rename, "fault-rename");
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_replaces_target_atomically_with_new_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = unique_temp_dir("atomic-inode");
+    let path = dir.join("config.toml");
+    fs::write(&path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed");
+    let before = fs::metadata(&path).expect("stat before").ino();
+    let store = ConfigStore::new(&path);
+    let current = store.load().expect("load");
+    let mut after = current.clone();
+    after.bind_addr = "127.0.0.1:9090".to_string();
+    store
+        .write_if_unchanged(&current, &after)
+        .expect("atomic write");
+    let after_inode = fs::metadata(&path).expect("stat after").ino();
+    assert_ne!(
+        before, after_inode,
+        "atomic replace must rename a new inode over the target (direct write keeps the inode)"
+    );
+    assert_eq!(store.load().expect("reload").bind_addr, "127.0.0.1:9090");
     let _ = fs::remove_dir_all(&dir);
 }
 

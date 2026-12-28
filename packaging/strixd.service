@@ -42,6 +42,9 @@ ConfigurationDirectory=strixd
 # drift.
 StateDirectoryMode=0750
 ConfigurationDirectoryMode=0750
+# Defense in depth for service-created paths; strixd itself also sets
+# explicit fail-closed modes independent of the ambient umask (#264).
+UMask=0027
 Environment=STATE_DIRECTORY=/var/lib/strixd
 Environment=CONFIGURATION_DIRECTORY=/etc/strixd
 

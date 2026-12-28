@@ -44,7 +44,7 @@ variables explicitly) with `SupplementaryGroups=render video` for
 | --- | --- |
 | Config | `/etc/strixd/config.toml` (created by you; missing file = built-in defaults) |
 | Database | `/var/lib/strixd/strixd.db` |
-| Tier Store `model_dir` (when unset in config; writing the compiled default `.local/share/strixd/models` verbatim counts as unset) | `/var/lib/strixd/models` |
+| Tier Store `model_dir` (when unset in config; the resolved default or legacy `.local/share/strixd/models` written verbatim counts as unset) | `/var/lib/strixd/models` |
 
 > **Loopback by default:** the service binds `127.0.0.1:8080` only.
 > Exposing the gateway on the LAN requires an explicit bind override
@@ -76,11 +76,15 @@ directory) or be allow-listed via a `ReadWritePaths=` drop-in;
 runtime.
 
 Development/user-mode runs are unchanged: invoking `strixd serve`
-directly still uses `~/.config/strixd/config.toml` and
-`~/.local/share/strixd/strixd.db` (with `$XDG_CONFIG_HOME` /
-`$XDG_DATA_HOME` respected). The systemd-provided
-`$CONFIGURATION_DIRECTORY` / `$STATE_DIRECTORY` take precedence only
-when systemd sets them.
+directly still uses `~/.config/strixd/config.toml`,
+`~/.local/share/strixd/strixd.db`, and the Tier Store `model_dir`
+anchored at `$XDG_DATA_HOME/strixd/models` (fallback
+`~/.local/share/strixd/models`), with `$XDG_CONFIG_HOME` /
+`$XDG_DATA_HOME` respected and never resolved against the launch
+working directory. State/config dirs are created `0750`, config
+`0640`, and the database with its WAL/SHM sidecars `0600` regardless
+of ambient `umask`. The systemd-provided `$CONFIGURATION_DIRECTORY` /
+`$STATE_DIRECTORY` take precedence only when systemd sets them.
 
 Migration note: this system service is the fresh-install path. Data
 from an earlier user-mode run (`~/.config/strixd`, `~/.local/share/strixd`)
@@ -157,11 +161,11 @@ Safe sequence:
     sudo sh -c 'for f in /var/lib/strixd/strixd.db*; do [ -e "$f" ] || continue; cp -a "$f" "$1/" || exit 1; done' _ "$destbak" \
       || { echo "destination backup failed; keeping $destbak, not removing anything" >&2; exit 1; }
     sudo rm -f /var/lib/strixd/strixd.db /var/lib/strixd/strixd.db-wal /var/lib/strixd/strixd.db-shm
-    sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0644 \
+    sudo install -o "$(sudo stat -Lc %u /var/lib/strixd)" -g "$(sudo stat -Lc %g /var/lib/strixd)" -m 0600 \
       "$snap" /var/lib/strixd/strixd.db \
       || { echo "install failed; keep $snapdir and do not start the service" >&2; exit 1; }
     cfg="${XDG_CONFIG_HOME:-$HOME/.config}/strixd/config.toml"
-    test -f "$cfg" && sudo install -m 0644 "$cfg" /etc/strixd/config.toml  # optional
+    test -f "$cfg" && sudo install -m 0640 "$cfg" /etc/strixd/config.toml  # optional
     ```
 
     The `[ -e "$f" ] || continue` loop handles the fresh-install

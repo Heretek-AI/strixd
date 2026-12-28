@@ -289,13 +289,17 @@ filesystem accepts the flag at open time; it does not prove aligned
   regular file with an execute bit (`fs::metadata` + Unix mode bits);
   doctor spawns no subprocesses and is strictly read-only.
 - Setup plan (pure builder, exact argv arrays, never `sh -c`):
-  `["tee", "/etc/modprobe.d/strixd-ttm.conf"]` with stdin
-  `options ttm pages_limit=29637704`, then `["modprobe", "ttm"]`, then
-  `["usermod", "-aG", "render,video", "<user>"]` (user injected from
-  `$USER` by the CLI; empty becomes the `<user>` placeholder). The CLI
-  prints the plan before anything runs; `--apply` executes the same
-  argv arrays via `tokio::process::Command` with piped stdin where the
-  plan carries one. **Omitted with reason:** the `ROCm` APT/RPM
+  `["/usr/bin/tee", "/etc/modprobe.d/strixd-ttm.conf"]` with stdin
+  `options ttm pages_limit=29637704`, then `["/usr/sbin/modprobe", "ttm"]`,
+  then `["/usr/sbin/usermod", "-aG", "render,video", "<user>"]` (absolute
+  trusted program paths since issue #269; the CLI resolves/validates them
+  without `PATH`, never trusts `$USER`, resolves the target from the real
+  euid and a validated `SUDO_USER` passwd entry, shell-quotes display
+  output, and stops on the first failure; empty becomes the `<user>`
+  placeholder for dry-run). The CLI prints the plan before anything runs;
+  `--apply` requires root and executes the same argv arrays via
+  `tokio::process::Command` with piped stdin where the plan carries one.
+  **Omitted with reason:** the `ROCm` APT/RPM
   repository steps from the milestone sketch are deliberately not
   planned — no distribution, repository URL, key, or package-manager
   flags were verified locally in M3, and inventing them would violate
@@ -5568,7 +5572,8 @@ Commands run locally (trimmed):
 - `strixd-sysfs::perms` owns the single `PERMISSION_TABLE`:
   `/etc/strixd` 0750, `/etc/strixd/config.toml` 0640,
   `/var/lib/strixd` 0750, `/var/lib/strixd/models` 0750,
-  `/var/lib/strixd/strixd.db` 0644 (service:service), and
+  `/var/lib/strixd/strixd.db` 0600 (service:service; tightened from
+  0644 by issue #264), and
   `/usr/bin/strixd` 0755 / `/usr/lib/systemd/system/strixd.service`
   0644 (root:root). `packaging/strixd.service` sets
   `StateDirectoryMode=0750` / `ConfigurationDirectoryMode=0750`

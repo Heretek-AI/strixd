@@ -10,6 +10,7 @@ pub mod accounting;
 pub mod budget;
 pub mod cache_contracts;
 pub mod config_store;
+pub mod fs_perms;
 pub mod host_guard;
 pub mod lineup;
 pub mod local_scan;
@@ -145,14 +146,59 @@ pub struct TierStore {
     pub nvme_tier_dir: Option<PathBuf>,
 }
 
-/// Compiled default `Tier Store` weights directory (relative).
-/// Public so the CLI can recognize "unset" (serde fills this value
-/// when `tier_store.model_dir` is absent) and, under the system
-/// service model (S-17), remap it under `$STATE_DIRECTORY`; an
-/// explicitly configured different value always wins.
+/// Legacy compiled relative default written by older configs.
+/// Recognized as "unset" alongside the resolved default so explicit
+/// legacy configs are migrated to the anchored path (issue #265).
+pub const LEGACY_DEFAULT_MODEL_DIR: &str = ".local/share/strixd/models";
+
+fn first_absolute_env_path(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value.and_then(|raw| {
+        std::env::split_paths(raw)
+            .find(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
+    })
+}
+
+/// Resolves the default `Tier Store` weights directory from explicit
+/// environment inputs: systemd `$STATE_DIRECTORY/models` first, then
+/// absolute `$XDG_DATA_HOME/strixd/models`, then absolute
+/// `$HOME/.local/share/strixd/models`. Empty/relative entries are
+/// ignored so the result never resolves against the launch cwd.
+#[must_use]
+pub fn default_model_dir_from(
+    state_directory: Option<&std::ffi::OsStr>,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = first_absolute_env_path(state_directory) {
+        return Some(dir.join("models"));
+    }
+    if let Some(dir) = xdg_data_home
+        .map(Path::new)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+    {
+        return Some(dir.join("strixd").join("models"));
+    }
+    home.map(Path::new)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+        .map(|home| home.join(".local/share/strixd/models"))
+}
+
+/// Default `Tier Store` weights directory anchored under
+/// `$STATE_DIRECTORY`, `$XDG_DATA_HOME`, or `$HOME` (never the
+/// process cwd). Public so the CLI can recognize "unset" in configs
+/// (serde fills this value when `tier_store.model_dir` is absent);
+/// an explicitly configured different value always wins. Falls back
+/// to the legacy relative constant only when no environment anchor
+/// exists at all (serve refuses that environment for lack of a data
+/// directory).
 #[must_use]
 pub fn default_model_dir() -> PathBuf {
-    PathBuf::from(".local/share/strixd/models")
+    default_model_dir_from(
+        std::env::var_os("STATE_DIRECTORY").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .unwrap_or_else(|| PathBuf::from(LEGACY_DEFAULT_MODEL_DIR))
 }
 
 /// Unified-RAM ceiling governing concurrent `Slot` lifecycle.
@@ -3910,6 +3956,44 @@ revision = "art/1.0"
         assert_eq!(cfg.default_channel, Channel::Nightly);
         assert_eq!(cfg.execution_mode, ExecutionMode::Native);
         assert_eq!(cfg.catalog_path, None);
+    }
+
+    #[test]
+    fn default_model_dir_resolves_absolute_state_then_xdg_then_home() {
+        use std::ffi::OsStr;
+        let state = OsStr::new("/var/lib/strixd");
+        let xdg = OsStr::new("/xdg-data");
+        let home = OsStr::new("/home/tester");
+        assert_eq!(
+            default_model_dir_from(Some(state), Some(xdg), Some(home)),
+            Some(PathBuf::from("/var/lib/strixd/models"))
+        );
+        assert_eq!(
+            default_model_dir_from(None, Some(xdg), Some(home)),
+            Some(PathBuf::from("/xdg-data/strixd/models"))
+        );
+        assert_eq!(
+            default_model_dir_from(None, None, Some(home)),
+            Some(PathBuf::from("/home/tester/.local/share/strixd/models"))
+        );
+        assert_eq!(default_model_dir_from(None, None, None), None);
+        // Empty and relative env entries never anchor against cwd.
+        let empty = OsStr::new("");
+        let relative = OsStr::new("relative/path");
+        assert_eq!(
+            default_model_dir_from(Some(empty), Some(empty), Some(empty)),
+            None
+        );
+        assert_eq!(
+            default_model_dir_from(Some(relative), Some(relative), Some(home)),
+            Some(PathBuf::from("/home/tester/.local/share/strixd/models"))
+        );
+        // systemd may list several directories: first absolute wins.
+        let multi = OsStr::new("/var/lib/strixd:/var/lib/other");
+        assert_eq!(
+            default_model_dir_from(Some(multi), Some(xdg), Some(home)),
+            Some(PathBuf::from("/var/lib/strixd/models"))
+        );
     }
 
     #[test]

@@ -288,7 +288,10 @@ impl TierStoreManager {
                 .clone()
                 .ok_or(RuntimeError::TierNotConfigured)?,
         };
-        std::fs::create_dir_all(&root)?;
+        strixd_core::fs_perms::create_dir_all_with_mode(
+            &root,
+            strixd_core::fs_perms::STATE_DIR_MODE,
+        )?;
         lstat_existing_components(&root)?;
         let canonical_root = std::fs::canonicalize(&root)?;
         if !std::fs::metadata(&canonical_root)?.is_dir() {
@@ -314,7 +317,10 @@ impl TierStoreManager {
                     return Err(RuntimeError::PathEscape { path: candidate });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    match std::fs::create_dir(&candidate) {
+                    match strixd_core::fs_perms::create_dir_with_mode(
+                        &candidate,
+                        strixd_core::fs_perms::STATE_DIR_MODE,
+                    ) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             match std::fs::symlink_metadata(&candidate) {
@@ -978,6 +984,44 @@ mod tests {
             mgr.resolve_recipe_literal("gufo/qwen", ArtifactTier::ModelDir, "model.gguf")
                 .is_ok()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tier_store_dirs_are_private_under_umask_000() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("P2_UMASK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 000; exec \"$0\" --exact \"$1\" --nocapture")
+                .arg(&exe)
+                .arg("tier_store::tests::tier_store_dirs_are_private_under_umask_000")
+                .env("P2_UMASK_CHILD", "1")
+                .status()
+                .expect("spawn umask child");
+            assert!(status.success(), "child under umask 000 failed: {status}");
+            return;
+        }
+        let root = temp_root("umask-000");
+        let mgr = manager(root.clone(), None);
+        let dest = mgr
+            .resolve_recipe_literal("gufo/qwen", ArtifactTier::ModelDir, "model.gguf")
+            .expect("resolve recipe literal");
+        let root_mode = std::fs::metadata(&root)
+            .expect("stat root")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(root_mode, 0o750, "models root must be 0750, not 0777");
+        let subdir = dest.parent().expect("recipe subdir");
+        let subdir_mode = std::fs::metadata(subdir)
+            .expect("stat recipe subdir")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(subdir_mode, 0o750, "recipe subdir must be 0750");
         let _ = std::fs::remove_dir_all(&root);
     }
 

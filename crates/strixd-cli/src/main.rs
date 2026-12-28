@@ -370,22 +370,23 @@ fn load_config() -> Result<StrixdConfig, String> {
     StrixdConfig::load_or_default(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Effective `Tier Store` for `serve` (S-17 system service model).
-/// Under the system service (`$STATE_DIRECTORY` set by systemd)
-/// an unset `tier_store.model_dir` — i.e. still equal to the
-/// compiled relative default from `strixd-core` — resolves to
-/// `$STATE_DIRECTORY/models` instead of the cwd-relative default,
-/// which is meaningless for a `DynamicUser=` service. An
-/// explicitly configured `model_dir` always wins (writing the
-/// compiled default verbatim counts as unset, since remapping
-/// is equality against `default_model_dir()`), as does the
-/// default when no state directory is present (user mode).
+/// Effective `Tier Store` for `serve` (S-17 system service model,
+/// #265 cwd anchoring). An unset `tier_store.model_dir` — still equal
+/// to the resolved default or the legacy compiled relative default
+/// written by older configs — resolves under `$STATE_DIRECTORY/models`
+/// when systemd provides a state directory, otherwise to the
+/// absolute XDG/HOME default (never the launch cwd). An explicitly
+/// configured different `model_dir` always wins.
 fn effective_tier_store(config: &StrixdConfig, state_directory: Option<&OsString>) -> TierStore {
     let mut tier_store = config.tier_store.clone();
-    if let Some(state) = first_path_entry(state_directory)
-        && tier_store.model_dir == strixd_core::default_model_dir()
-    {
-        tier_store.model_dir = state.join("models");
+    let resolved_default = strixd_core::default_model_dir();
+    let legacy_default = Path::new(strixd_core::LEGACY_DEFAULT_MODEL_DIR);
+    if tier_store.model_dir == resolved_default || tier_store.model_dir == legacy_default {
+        if let Some(state) = first_path_entry(state_directory) {
+            tier_store.model_dir = state.join("models");
+        } else if tier_store.model_dir == legacy_default {
+            tier_store.model_dir = resolved_default;
+        }
     }
     tier_store
 }
@@ -978,24 +979,226 @@ fn print_doctor_human(report: &DoctorReport) {
     print!("{}", format_doctor_human(report));
 }
 
-fn print_setup_plan(plan: &SetupPlan) {
+/// Shell-quotes one argv element for display (same POSIX single-quote
+/// rule as the doctor fix-step renderer): bare only for shell-safe
+/// characters, single-quoted with embedded quotes escaped otherwise.
+fn shell_quote_arg(arg: &str) -> String {
+    let bare = !arg.is_empty()
+        && arg.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'=' | b'+' | b'%' | b'@'
+                )
+        });
+    if bare {
+        arg.to_owned()
+    } else if arg.is_empty() {
+        "''".to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn render_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| shell_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_setup_plan(plan: &SetupPlan) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     for (index, command) in plan.commands.iter().enumerate() {
-        println!("{}. {}", index + 1, command.description);
-        println!("   $ {}", command.argv.join(" "));
+        let _ = writeln!(out, "{}. {}", index + 1, command.description);
+        let _ = writeln!(out, "   $ {}", render_argv(&command.argv));
         if let Some(stdin) = &command.stdin {
             for line in stdin.lines() {
-                println!("   | {line}");
+                let _ = writeln!(out, "   | {line}");
             }
+        }
+    }
+    out
+}
+
+fn print_setup_plan(plan: &SetupPlan) {
+    print!("{}", format_setup_plan(plan));
+}
+
+/// Absolute trusted setup binaries resolved without consulting `PATH`
+/// (issue #269). Tests inject alternate absolute paths through the
+/// same allowlist mapping.
+#[derive(Debug, Clone)]
+struct SetupPrograms {
+    tee: PathBuf,
+    modprobe: PathBuf,
+    usermod: PathBuf,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+impl SetupPrograms {
+    fn resolve_candidates(name: &str, candidates: &[&str]) -> Result<PathBuf> {
+        for candidate in candidates {
+            let path = Path::new(candidate);
+            if path.is_absolute() && is_executable_file(path) {
+                return Ok(path.to_path_buf());
+            }
+        }
+        bail!(
+            "required setup binary {name} not found at trusted absolute paths ({})",
+            candidates.join(", ")
+        );
+    }
+
+    fn system() -> Result<Self> {
+        Ok(Self {
+            tee: Self::resolve_candidates("tee", &[strixd_sysfs::SETUP_TEE_PROGRAM, "/bin/tee"])?,
+            modprobe: Self::resolve_candidates(
+                "modprobe",
+                &[
+                    strixd_sysfs::SETUP_MODPROBE_PROGRAM,
+                    "/sbin/modprobe",
+                    "/usr/bin/modprobe",
+                    "/bin/modprobe",
+                ],
+            )?,
+            usermod: Self::resolve_candidates(
+                "usermod",
+                &[
+                    strixd_sysfs::SETUP_USERMOD_PROGRAM,
+                    "/sbin/usermod",
+                    "/usr/bin/usermod",
+                    "/bin/usermod",
+                ],
+            )?,
+        })
+    }
+
+    fn for_program(&self, program: &str) -> Result<&Path> {
+        match program {
+            "tee" | "/usr/bin/tee" | "/bin/tee" => Ok(&self.tee),
+            "modprobe" | "/usr/sbin/modprobe" | "/sbin/modprobe" | "/usr/bin/modprobe"
+            | "/bin/modprobe" => Ok(&self.modprobe),
+            "usermod" | "/usr/sbin/usermod" | "/sbin/usermod" | "/usr/bin/usermod"
+            | "/bin/usermod" => Ok(&self.usermod),
+            other => bail!("untrusted setup program (not an absolute trusted binary): {other}"),
         }
     }
 }
 
-async fn run_setup_command(command: &SetupCommand) -> Result<()> {
+fn valid_setup_login(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    name.len() <= 32
+        && (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn passwd_uid_for_name(passwd: &str, name: &str) -> Option<u32> {
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let entry_name = fields.next()?;
+        if entry_name != name {
+            continue;
+        }
+        let _password = fields.next()?;
+        return fields.next()?.parse::<u32>().ok();
+    }
+    None
+}
+
+fn passwd_name_for_uid(passwd: &str, uid: u32) -> Option<String> {
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        let Some(entry_uid) = fields.next().and_then(|raw| raw.parse::<u32>().ok()) else {
+            continue;
+        };
+        if entry_uid == uid && valid_setup_login(name) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves the setup target account without trusting `$USER`: only
+/// the real effective uid and (when root) a validated `SUDO_USER`
+/// passwd entry are used. `--apply` requires effective uid 0 and a
+/// non-root target account; dry-run returns `None` for the `<user>`
+/// placeholder when no safe account is resolvable.
+fn resolve_setup_username(
+    apply: bool,
+    effective_uid: Option<u32>,
+    sudo_user: Option<&str>,
+    passwd: &str,
+) -> Result<Option<String>> {
+    if apply && effective_uid != Some(0) {
+        match effective_uid {
+            Some(uid) => {
+                bail!("setup --apply requires root (effective uid {uid}); nothing was changed")
+            }
+            None => bail!(
+                "setup --apply requires root (could not determine effective uid); nothing was changed"
+            ),
+        }
+    }
+    match effective_uid {
+        Some(0) => {
+            if let Some(raw) = sudo_user.map(str::trim).filter(|value| !value.is_empty()) {
+                if !valid_setup_login(raw) {
+                    bail!("invalid SUDO_USER username; refusing to choose a setup target account");
+                }
+                let Some(uid) = passwd_uid_for_name(passwd, raw) else {
+                    bail!("SUDO_USER account {raw} not found in /etc/passwd");
+                };
+                if uid == 0 || raw == "root" {
+                    bail!(
+                        "refusing to target root account for setup; run via sudo as the operator account"
+                    );
+                }
+                return Ok(Some(raw.to_string()));
+            }
+            if apply {
+                bail!(
+                    "setup --apply cannot determine a non-root target account (SUDO_USER is unset); run via sudo as the operator account"
+                );
+            }
+            Ok(None)
+        }
+        Some(uid) => Ok(passwd_name_for_uid(passwd, uid).filter(|name| name != "root")),
+        None => Ok(None),
+    }
+}
+
+async fn run_setup_command_with(command: &SetupCommand, programs: &SetupPrograms) -> Result<()> {
     let Some((program, args)) = command.argv.split_first() else {
         bail!("setup command has empty argv");
     };
-    println!("Running: {}", command.argv.join(" "));
-    let mut process = TokioCommand::new(program)
+    let executable = programs.for_program(program)?;
+    let rendered = render_argv(&command.argv);
+    println!("Running: {rendered}");
+    let mut process = TokioCommand::new(executable)
         .args(args)
         .stdin(if command.stdin.is_some() {
             Stdio::piped()
@@ -1008,27 +1211,26 @@ async fn run_setup_command(command: &SetupCommand) -> Result<()> {
     }
     let status = process.wait().await?;
     if status.success() {
-        println!("ok: {}", command.argv.join(" "));
+        println!("ok: {rendered}");
         Ok(())
     } else {
-        bail!("command failed with {status}: {}", command.argv.join(" "));
+        bail!("command failed with {status}: {rendered}")
     }
 }
 
-async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
-    let mut first_failure: Option<anyhow::Error> = None;
+async fn execute_setup_plan_with(plan: &SetupPlan, programs: &SetupPrograms) -> Result<()> {
     for command in &plan.commands {
-        if let Err(error) = run_setup_command(command).await {
-            eprintln!("failed: {}: {error}", command.argv.join(" "));
-            if first_failure.is_none() {
-                first_failure = Some(error);
-            }
+        if let Err(error) = run_setup_command_with(command, programs).await {
+            eprintln!("failed: {}: {error}", render_argv(&command.argv));
+            return Err(error);
         }
     }
-    match first_failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    Ok(())
+}
+
+async fn execute_setup_plan(plan: &SetupPlan) -> Result<()> {
+    let programs = SetupPrograms::system()?;
+    execute_setup_plan_with(plan, &programs).await
 }
 
 /// Derives the scheduler maps from a loaded catalog: recipes by
@@ -1517,9 +1719,13 @@ fn resolve_serve_bind<'a>(cli_bind: Option<&'a str>, config_bind_addr: &'a str) 
     cli_bind.unwrap_or(config_bind_addr)
 }
 
-async fn ensure_parent_dir(path: &Path) -> Result<()> {
+fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+        strixd_core::fs_perms::create_dir_all_with_mode(
+            parent,
+            strixd_core::fs_perms::STATE_DIR_MODE,
+        )
+        .map_err(|error| {
             anyhow::anyhow!("failed to create data dir {}: {error}", parent.display())
         })?;
     }
@@ -1592,7 +1798,7 @@ async fn run_serve(options: ServeOptions) -> Result<()> {
             "cannot determine data directory: set STATE_DIRECTORY (system service), XDG_DATA_HOME or HOME"
         )
     })?;
-    ensure_parent_dir(&db_path).await?;
+    ensure_parent_dir(&db_path)?;
     let store = Store::connect(&db_path).await.map_err(|error| {
         anyhow::anyhow!("failed to open store at {}: {error}", db_path.display())
     })?;
@@ -2139,14 +2345,22 @@ fn run_verify_channel_command(
 }
 
 /// `setup` command body: print the plan, optionally execute it.
-/// The target account is resolved BEFORE any host change: the
-/// dry-run keeps the `<user>` placeholder, but `--apply` never
-/// runs tee/modprobe ahead of a doomed usermod.
+/// The target account is resolved from the real effective uid and a
+/// validated `SUDO_USER` passwd entry BEFORE any host change (never
+/// `$USER`); the dry-run keeps the `<user>` placeholder when no safe
+/// account is resolvable, and `--apply` never runs tee/modprobe ahead
+/// of a doomed usermod.
 async fn run_setup(apply: bool) -> Result<()> {
-    let user = std::env::var("USER").unwrap_or_default();
-    if apply && user.trim().is_empty() {
-        bail!("--apply requires a target account: set USER (dry-run shows the placeholder plan)");
-    }
+    let effective_uid = tokio::fs::read_to_string("/proc/self/status")
+        .await
+        .ok()
+        .and_then(|status| strixd_sysfs::parse_effective_uid(&status));
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let passwd = tokio::fs::read_to_string("/etc/passwd")
+        .await
+        .unwrap_or_default();
+    let user = resolve_setup_username(apply, effective_uid, sudo_user.as_deref(), &passwd)?
+        .unwrap_or_default();
     let plan = strixd_sysfs::setup_plan(&user);
     print_setup_plan(&plan);
     if apply {
@@ -2458,23 +2672,49 @@ fn machine_fingerprint() -> Value {
     )
 }
 
-/// Writes `strixd.install-report.v1` (S-46): versions + the full
-/// doctor diagnosis (which already names failed checks such as
-/// missing `/dev/kfd`) to the well-known path beside the DB.
-/// The payload is doctor output only — no env values, tokens,
-/// or key material — and the parent dir is created as needed.
-/// Write failures surface as errors (postinstall is fail-soft
-/// and ignores them; interactive doctor callers see them).
-fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
-    let Some(db_path) = data_db_path() else {
-        anyhow::bail!(
-            "cannot resolve data directory for install report              (STATE_DIRECTORY, XDG_DATA_HOME and HOME are unset)"
-        );
-    };
-    let path = install_report_path(&db_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = 0o400_000;
+
+/// Temp file guard for the atomic install-report write.
+struct InstallReportTemp {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for InstallReportTemp {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+fn reject_symlink_install_report_path(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to write install report through symlink: {}",
+                path.display()
+            );
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            anyhow::bail!(
+                "refusing to replace non-regular install report path: {}",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            anyhow::bail!(
+                "cannot inspect install report path {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn render_install_report(report: &strixd_sysfs::DoctorReport) -> Result<String> {
     let payload = serde_json::json!({
         "schema": "strixd.install-report.v1",
         "generated_at": strixd_core::now_rfc3339_utc(),
@@ -2490,7 +2730,135 @@ fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
     if text.contains("Bearer ") || text.contains("STRIXD_API_KEYS") {
         anyhow::bail!("install report refused: payload contains secret-shaped content");
     }
-    std::fs::write(&path, text)?;
+    Ok(text)
+}
+
+fn create_install_report_temp(parent: &Path, file_name: &str) -> Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.tmp.{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(O_NOFOLLOW);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "cannot set install report temp mode {}: {error}",
+                                candidate.display()
+                            )
+                        })?;
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "cannot create install report temp file {}: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "could not allocate a unique install report temp file in {}",
+        parent.display()
+    ))
+}
+
+fn publish_install_report_text(path: &Path, parent: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    let file_name = path.file_name().map_or_else(
+        || "install-report.json".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let (temp_path, mut file) = create_install_report_temp(parent, &file_name)?;
+    let mut guard = InstallReportTemp {
+        path: temp_path.clone(),
+        armed: true,
+    };
+    file.write_all(text.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot write install report temp file {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    file.flush().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot flush install report temp file {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    file.sync_all().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot sync install report temp file {}: {error}",
+            temp_path.display()
+        )
+    })?;
+    drop(file);
+    std::fs::rename(&temp_path, path).map_err(|error| {
+        anyhow::anyhow!("cannot publish install report {}: {error}", path.display())
+    })?;
+    guard.armed = false;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Writes the report text atomically beside `path` without following
+/// a symlink at the final component (issue #266): an existing symlink
+/// is refused fail-closed, a legitimate regular report is atomically
+/// replaced via same-dir temp + rename, and a symlink raced in before
+/// the rename is replaced itself rather than followed.
+fn write_install_report_file(path: &Path, report: &strixd_sysfs::DoctorReport) -> Result<()> {
+    reject_symlink_install_report_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    strixd_core::fs_perms::create_dir_all_with_mode(parent, strixd_core::fs_perms::STATE_DIR_MODE)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "failed to create install report directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    let text = render_install_report(report)?;
+    publish_install_report_text(path, parent, &text)
+}
+
+/// Writes `strixd.install-report.v1` (S-46): versions + the full
+/// doctor diagnosis (which already names failed checks such as
+/// missing `/dev/kfd`) to the well-known path beside the DB.
+/// The payload is doctor output only — no env values, tokens,
+/// or key material — and the parent dir is created as needed.
+/// Write failures surface as errors (postinstall is fail-soft
+/// and ignores them; interactive doctor callers see them).
+fn write_install_report(report: &strixd_sysfs::DoctorReport) -> Result<()> {
+    let Some(db_path) = data_db_path() else {
+        anyhow::bail!(
+            "cannot resolve data directory for install report              (STATE_DIRECTORY, XDG_DATA_HOME and HOME are unset)"
+        );
+    };
+    let path = install_report_path(&db_path);
+    write_install_report_file(&path, report)?;
     // stderr, not stdout: `doctor --json --write-report` must
     // keep stdout a single parseable JSON document.
     eprintln!("wrote install report {}", path.display());
@@ -3107,6 +3475,107 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_install_report_refuses_symlinks_without_touching_victim() {
+        use std::os::unix::fs::symlink;
+        let dir = unique_temp_dir("report-symlink");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let victim = dir.join("victim");
+        let original = "ORIGINAL VICTIM CONTENT\n";
+        std::fs::write(&victim, original).expect("write victim");
+        let link = state.join("install-report.json");
+        symlink(&victim, &link).expect("plant report symlink");
+        let report = DoctorReport {
+            checks: Vec::new(),
+            ok: true,
+            amd_card: None,
+        };
+        let error = write_install_report_file(&link, &report)
+            .expect_err("symlink report path must fail closed");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            original,
+            "victim must be unchanged"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("stat symlink")
+                .file_type()
+                .is_symlink(),
+            "symlink must remain in place when refused"
+        );
+
+        // Dangling symlink is refused too and its nonexistent target
+        // must not be created.
+        let missing = dir.join("missing-victim");
+        let dangling = state.join("dangling-report.json");
+        symlink(&missing, &dangling).expect("plant dangling symlink");
+        let error = write_install_report_file(&dangling, &report)
+            .expect_err("dangling symlink must fail closed");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert!(!missing.exists(), "dangling target must not be created");
+
+        let dir_target = state.join("report-as-dir");
+        std::fs::create_dir(&dir_target).expect("target dir");
+        let error = write_install_report_file(&dir_target, &report)
+            .expect_err("non-regular target must be refused");
+        assert!(error.to_string().contains("non-regular"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_install_report_replaces_legitimate_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("report-replace");
+        let state = dir.join("nested").join("state");
+        let path = state.join("install-report.json");
+        let report = DoctorReport {
+            checks: Vec::new(),
+            ok: true,
+            amd_card: None,
+        };
+        write_install_report_file(&path, &report).expect("first write");
+        let first: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read report"))
+                .expect("report JSON");
+        assert_eq!(first["schema"], json!("strixd.install-report.v1"));
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("stat report")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&state)
+                .expect("stat report dir")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+
+        std::fs::write(&path, "{\"old\":true}\n").expect("seed old report");
+        write_install_report_file(&path, &report).expect("replace existing report");
+        let replaced: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read replaced"))
+                .expect("replaced JSON");
+        assert_eq!(replaced["schema"], json!("strixd.install-report.v1"));
+        let leftovers: Vec<String> = std::fs::read_dir(&state)
+            .expect("read state dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn doctor_human_format_shows_diagnosis_fields() {
         // S-18: the human rendering keeps the legacy
@@ -3228,6 +3697,43 @@ mod tests {
         assert_eq!(resolve_serve_bind(None, "127.0.0.1:8080"), "127.0.0.1:8080");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ensure_parent_dir_creates_private_state_dir_under_umask_000() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("P2_UMASK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 000; exec \"$0\" --exact \"$1\" --nocapture")
+                .arg(&exe)
+                .arg("tests::ensure_parent_dir_creates_private_state_dir_under_umask_000")
+                .env("P2_UMASK_CHILD", "1")
+                .status()
+                .expect("spawn umask child");
+            assert!(status.success(), "child under umask 000 failed: {status}");
+            return;
+        }
+        let root = unique_temp_dir("umask-000");
+        let db = root.join("xdg").join("strixd").join("strixd.db");
+        ensure_parent_dir(&db).expect("create state dir");
+        let xdg = root.join("xdg");
+        let state = xdg.join("strixd");
+        for dir in [&xdg, &state] {
+            assert_eq!(
+                std::fs::metadata(dir)
+                    .expect("stat created dir")
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o750,
+                "{} must be 0750",
+                dir.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn data_db_path_prefers_state_then_xdg_then_home() {
         let state = OsString::from("/var/lib/strixd");
@@ -3299,7 +3805,7 @@ mod tests {
     #[test]
     fn effective_tier_store_remaps_default_model_dir_under_state_only() {
         let state = OsString::from("/var/lib/strixd");
-        // Unset (compiled default) under the system service:
+        // Unset (resolved default) under the system service:
         // resolves under the state directory.
         let default_config = StrixdConfig::default();
         assert_eq!(
@@ -3330,6 +3836,115 @@ mod tests {
         assert_eq!(
             effective_tier_store(&default_config, Some(&empty)).model_dir,
             strixd_core::default_model_dir()
+        );
+    }
+
+    #[test]
+    fn effective_tier_store_migrates_legacy_relative_default() {
+        // Older configs may contain the compiled relative default
+        // verbatim: it counts as unset and resolves under the state
+        // directory or the anchored XDG/HOME default, never cwd.
+        let legacy = StrixdConfig {
+            tier_store: TierStore {
+                model_dir: PathBuf::from(strixd_core::LEGACY_DEFAULT_MODEL_DIR),
+                nvme_tier_dir: None,
+            },
+            ..StrixdConfig::default()
+        };
+        let state = OsString::from("/var/lib/strixd");
+        assert_eq!(
+            effective_tier_store(&legacy, Some(&state)).model_dir,
+            PathBuf::from("/var/lib/strixd/models")
+        );
+        let user_mode = effective_tier_store(&legacy, None).model_dir;
+        assert_eq!(user_mode, strixd_core::default_model_dir());
+        assert!(
+            user_mode.is_absolute() || std::env::var_os("HOME").is_none(),
+            "user-mode default should resolve absolute: {}",
+            user_mode.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_model_dir_and_tier_paths_ignore_launch_cwd() {
+        if std::env::var_os("P2_MODEL_CWD_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let root = unique_temp_dir("model-cwd");
+            let home = root.join("home");
+            let xdg = root.join("data");
+            let launch = root.join("launch");
+            std::fs::create_dir_all(&home).expect("home dir");
+            std::fs::create_dir_all(&xdg).expect("xdg dir");
+            std::fs::create_dir_all(&launch).expect("launch dir");
+            for (label, xdg_env) in [("xdg", Some(&xdg)), ("home", None)] {
+                let mut command = std::process::Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg("exec \"$0\" --exact \"$1\" --nocapture")
+                    .arg(&exe)
+                    .arg("tests::default_model_dir_and_tier_paths_ignore_launch_cwd")
+                    .current_dir(&launch)
+                    .env_remove("STATE_DIRECTORY")
+                    .env_remove("CONFIGURATION_DIRECTORY")
+                    .env("HOME", &home)
+                    .env("P2_MODEL_CWD_CHILD", label);
+                if let Some(xdg) = xdg_env {
+                    command.env("XDG_DATA_HOME", xdg);
+                } else {
+                    command.env_remove("XDG_DATA_HOME");
+                }
+                let status = command.status().expect("spawn cwd child");
+                assert!(status.success(), "child cwd case {label} failed: {status}");
+            }
+            assert!(
+                !launch.join(".local").exists(),
+                "launch cwd must not receive .local tier store dirs"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let label = std::env::var("P2_MODEL_CWD_CHILD").expect("child label");
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let expected = if label == "xdg" {
+            PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME"))
+                .join("strixd")
+                .join("models")
+        } else {
+            home.join(".local/share/strixd/models")
+        };
+        assert!(expected.is_absolute());
+        let config = StrixdConfig::default();
+        assert_eq!(config.tier_store.model_dir, expected);
+        let effective = effective_serve_config(config, None).expect("effective config");
+        assert_eq!(effective.tier_store.model_dir, expected);
+        let scan = strixd_core::scan_roots(std::slice::from_ref(&effective.tier_store.model_dir));
+        assert_eq!(scan.scan_roots.len(), 1);
+        assert!(
+            scan.scan_roots[0].path.is_absolute(),
+            "scan root must be absolute: {}",
+            scan.scan_roots[0].path.display()
+        );
+        assert_eq!(scan.scan_roots[0].path, expected);
+        let dest = TierStoreManager::new(effective.tier_store.clone())
+            .resolve_literal(strixd_core::ArtifactTier::ModelDir, "cwd-probe.bin")
+            .expect("resolve download dest");
+        assert!(
+            dest.is_absolute(),
+            "dest must be absolute: {}",
+            dest.display()
+        );
+        assert_eq!(
+            dest.file_name().and_then(|name| name.to_str()),
+            Some("cwd-probe.bin")
+        );
+        assert_eq!(
+            dest.parent(),
+            Some(
+                std::fs::canonicalize(&expected)
+                    .expect("canonical expected")
+                    .as_path()
+            )
         );
     }
 
@@ -4254,6 +4869,7 @@ mod tests {
         let unit = include_str!("../../../packaging/strixd.service");
         assert!(unit.contains("StateDirectoryMode=0750"));
         assert!(unit.contains("ConfigurationDirectoryMode=0750"));
+        assert!(unit.contains("UMask=0027"));
         for id in ["state_dir", "config_dir"] {
             let row = strixd_sysfs::PERMISSION_TABLE
                 .iter()
@@ -4547,6 +5163,232 @@ mod tests {
         assert_eq!(
             resolved.overlays[0].path,
             canonical.join(&subdir).join("overlay.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_setup_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let staged = dir.join(format!("{name}.tmp"));
+        std::fs::write(&staged, format!("#!/bin/sh\n{body}\n")).expect("write fake script");
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake script");
+        std::fs::rename(&staged, &path).expect("publish fake script");
+        path
+    }
+
+    #[test]
+    fn setup_target_user_uses_real_euid_and_validated_sudo_user() {
+        const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
+            operator:x:1000:1000:operator:/home/operator:/bin/bash\n\
+            nobody:x:65534:65534:nobody:/:/usr/sbin/nologin\n";
+        assert_eq!(
+            resolve_setup_username(false, Some(0), None, PASSWD).expect("dry-run placeholder"),
+            None
+        );
+        assert_eq!(
+            resolve_setup_username(false, Some(0), Some("operator"), PASSWD).expect("sudo dry-run"),
+            Some("operator".to_string())
+        );
+        assert_eq!(
+            resolve_setup_username(true, Some(0), Some("operator"), PASSWD).expect("apply target"),
+            Some("operator".to_string())
+        );
+        assert_eq!(
+            resolve_setup_username(false, Some(1000), Some("root"), PASSWD)
+                .expect("non-root ignores untrusted SUDO_USER"),
+            Some("operator".to_string())
+        );
+        assert_eq!(
+            resolve_setup_username(false, Some(4242), None, PASSWD).expect("unknown uid dry-run"),
+            None
+        );
+        // Hostile, malformed, missing, or root targets are refused.
+        for hostile in [
+            "ops user; rm -rf /",
+            "-o",
+            "a\nb",
+            "ghost",
+            "root",
+            "x:0:0",
+            "",
+        ] {
+            let result = resolve_setup_username(true, Some(0), Some(hostile), PASSWD);
+            assert!(result.is_err(), "hostile SUDO_USER {hostile:?} must fail");
+        }
+        assert!(resolve_setup_username(true, Some(0), None, PASSWD).is_err());
+        assert!(resolve_setup_username(true, Some(1000), Some("operator"), PASSWD).is_err());
+        assert!(resolve_setup_username(true, None, Some("operator"), PASSWD).is_err());
+        assert!(resolve_setup_username(true, None, None, PASSWD).is_err());
+    }
+
+    #[test]
+    fn setup_plan_display_shell_quotes_hostile_arguments() {
+        let plan = strixd_sysfs::setup_plan("ops user; rm -rf /");
+        let text = format_setup_plan(&plan);
+        assert!(
+            text.contains("$ /usr/sbin/usermod -aG render,video 'ops user; rm -rf /'"),
+            "hostile user must be quoted as one shell word: {text}"
+        );
+        assert!(
+            !text.contains("render,video ops user;"),
+            "unquoted hostile user leaked: {text}"
+        );
+        let quote = strixd_sysfs::setup_plan("a'b");
+        assert!(
+            format_setup_plan(&quote).contains("'a'\\''b'"),
+            "embedded single quote must be escaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_system_programs_ignore_fake_path_shims() {
+        if std::env::var_os("P2_SETUP_PATH_CHILD").is_none() {
+            let dir = unique_temp_dir("setup-path");
+            let fake_bin = dir.join("bin");
+            std::fs::create_dir_all(&fake_bin).expect("fake bin dir");
+            let log = dir.join("shim-executed.log");
+            for name in ["tee", "modprobe", "usermod"] {
+                let body = format!("printf '%s\\n' '{name}' >> '{}'\nexit 0", log.display());
+                write_fake_setup_script(&fake_bin, name, &body);
+            }
+            let exe = std::env::current_exe().expect("current test exe");
+            let status = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("tests::setup_system_programs_ignore_fake_path_shims")
+                .arg("--nocapture")
+                .env("P2_SETUP_PATH_CHILD", "1")
+                .env("P2_SETUP_FAKE_BIN", &fake_bin)
+                .env("PATH", &fake_bin)
+                .status()
+                .expect("spawn fake-path child");
+            assert!(status.success(), "fake-path child failed: {status}");
+            assert!(
+                !log.exists(),
+                "fake PATH shims must never be executed: {}",
+                log.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let fake_bin = PathBuf::from(std::env::var_os("P2_SETUP_FAKE_BIN").expect("fake bin env"));
+        let programs = SetupPrograms::system().expect("trusted setup binaries resolve");
+        for (program, expected_name) in [
+            (&programs.tee, "tee"),
+            (&programs.modprobe, "modprobe"),
+            (&programs.usermod, "usermod"),
+        ] {
+            assert!(
+                program.is_absolute() && is_executable_file(program),
+                "resolved trusted binary must be an absolute executable: {}",
+                program.display()
+            );
+            assert!(
+                !program.starts_with(&fake_bin),
+                "resolver must not use PATH shim {}",
+                program.display()
+            );
+            assert_eq!(
+                program.file_name().and_then(|name| name.to_str()),
+                Some(expected_name)
+            );
+        }
+        assert!(
+            programs.for_program("/tmp/evil/tee").is_err(),
+            "plan programs outside the trusted allowlist must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_setup_plan_stops_on_first_failure_with_injected_programs() {
+        let dir = unique_temp_dir("setup-stop");
+        let log = dir.join("log");
+        let tee = write_fake_setup_script(
+            &dir,
+            "fake-tee",
+            &format!(
+                "printf 'tee:%s\\n' \"$*\" >> '{}'\ncat >/dev/null",
+                log.display()
+            ),
+        );
+        let modprobe = write_fake_setup_script(
+            &dir,
+            "fake-modprobe",
+            &format!(
+                "printf 'modprobe:%s\\n' \"$*\" >> '{}'\nexit 7",
+                log.display()
+            ),
+        );
+        let usermod = write_fake_setup_script(
+            &dir,
+            "fake-usermod",
+            &format!("printf 'usermod:%s\\n' \"$*\" >> '{}'", log.display()),
+        );
+        let programs = SetupPrograms {
+            tee,
+            modprobe,
+            usermod,
+        };
+        let plan = strixd_sysfs::setup_plan("operator");
+        let error = execute_setup_plan_with(&plan, &programs)
+            .await
+            .expect_err("modprobe failure must stop the plan");
+        assert!(error.to_string().contains("exit status: 7"), "{error}");
+        let log_text = std::fs::read_to_string(&log).expect("read setup log");
+        assert!(
+            log_text.contains("tee:/etc/modprobe.d/strixd-ttm.conf"),
+            "{log_text}"
+        );
+        assert!(log_text.contains("modprobe:ttm"), "{log_text}");
+        assert!(
+            !log_text.contains("usermod"),
+            "plan must stop before usermod after modprobe failure: {log_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_setup_plan_passes_hostile_user_literally_without_shell() {
+        let dir = unique_temp_dir("setup-literal");
+        let log = dir.join("args.log");
+        let marker = dir.join("shell-injection-marker");
+        let script = |name: &str, consume_stdin: bool| {
+            let body = format!("printf 'ARG:%s\\n' \"$@\" >> '{}'", log.display());
+            let body = if consume_stdin {
+                format!("{body}\ncat >/dev/null")
+            } else {
+                body
+            };
+            write_fake_setup_script(&dir, name, &body)
+        };
+        let programs = SetupPrograms {
+            tee: script("fake-tee", true),
+            modprobe: script("fake-modprobe", false),
+            usermod: script("fake-usermod", false),
+        };
+        let hostile_user = format!("op; touch {}", marker.display());
+        let plan = strixd_sysfs::setup_plan(&hostile_user);
+        execute_setup_plan_with(&plan, &programs)
+            .await
+            .expect("literal argv execution succeeds");
+        let logged = std::fs::read_to_string(&log).expect("read args log");
+        assert!(
+            logged.contains(&format!("ARG:{hostile_user}")),
+            "hostile user must be passed as one literal argv: {logged}"
+        );
+        assert!(
+            !marker.exists(),
+            "no shell interpretation may occur for hostile user args"
+        );
+        let displayed = format_setup_plan(&plan);
+        assert!(
+            displayed.contains(&format!("'{hostile_user}'")),
+            "display must quote hostile user: {displayed}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
