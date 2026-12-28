@@ -393,6 +393,19 @@ class VerifyLiveGateTests(unittest.TestCase):
         self.assertEqual([r.suite for r in failed], ["draft"])
 
     def test_draft_gate_skips_when_mode_unknown_and_no_counters(self) -> None:
+        # A SKIP-only run has zero PASS results and must not be passed.
+        report = run_live_gate(
+            FakeClient(speculative_mode="unknown", draft_tokens=0),
+            "demo-model",
+            suites=("draft",),
+        )
+        self.assertFalse(report.passed)
+        self.assertEqual(report.results[-1].status, "SKIP")
+        document = report.to_dict()
+        self.assertFalse(document["passed"])
+        self.assertEqual(document["rows"][0]["status"], "skip")
+
+    def test_mixed_pass_and_skip_gate_report_still_passes(self) -> None:
         report = run_live_gate(
             FakeClient(speculative_mode="unknown", draft_tokens=0),
             "demo-model",
@@ -400,6 +413,27 @@ class VerifyLiveGateTests(unittest.TestCase):
         )
         self.assertTrue(report.passed)
         self.assertEqual(report.results[-1].status, "SKIP")
+        self.assertTrue(report.to_dict()["passed"])
+
+    def test_cli_skip_only_run_exits_nonzero(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "verify-live.py"),
+                "--url",
+                "http://127.0.0.1:1",
+                "--model",
+                "demo-model",
+                "--suites",
+                "draft",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("SUMMARY demo-model: FAIL", result.stdout)
 
     def test_cache_gate_fails_when_no_reuse(self) -> None:
         report = run_live_gate(FakeClient(cached_tokens=0), "demo-model", suites=("discovery", "cache"))

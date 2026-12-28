@@ -183,7 +183,7 @@ class GoldenLoopTests(unittest.TestCase):
             summaries, ok = golden_loop.run_golden_loop(
                 **base_kwargs(out, manifest=manifest)
             )
-            self.assertTrue(ok)
+            self.assertFalse(ok)
             self.assertEqual(summaries[0]["status"], "SKIP")
             document = json.loads((out / "missing.json").read_text(encoding="utf-8"))
             self.assertEqual(document["schema"], "strixd.live-gate.v1")
@@ -191,6 +191,31 @@ class GoldenLoopTests(unittest.TestCase):
             self.assertEqual(document["rows"][0]["status"], "skip")
             self.assertFalse(document["passed"])
             self.assertIn("weights missing", document["skip_reason"])
+
+    def test_cli_skip_only_run_exits_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            manifest = directory / "manifest.json"
+            manifest.write_text(
+                json.dumps({"targets": [{"id": "missing", "reason": "no asset"}]}),
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "golden-loop.py"),
+                    "--out",
+                    str(directory / "out"),
+                    "--manifest",
+                    str(manifest),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("GOLDEN-LOOP: FAIL", result.stdout)
 
     def test_spawned_isolated_server_runs_gate_and_is_cleaned_up(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

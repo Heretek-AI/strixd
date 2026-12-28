@@ -34,10 +34,14 @@ mapping rationale):
 
 2. Sibling shape (``strixd.verified-gate.v1``, as defined by
    ``strixd-runners/scripts/validate-gate-report.py`` and emitted by
-   ``strixd``'s ``POST /api/v1/benchmarks/gate-report``): fields
-   ``schema``, ``runner_id``, ``result`` (``pass``|``fail``),
-   ``sha256``, ``version``, optional ``url``/``hardware``/``metrics``
-   (free-form objects) and ``evaluated_at``. That schema has NO
+   ``strixd``'s ``POST /api/v1/benchmarks/gate-report``): required
+   fields ``schema``, ``runner_id``, ``result`` (``pass``|``fail``),
+   ``sha256`` (64 lowercase hex), ``version`` (non-empty, no
+   whitespace), and ``evaluated_at``; optional non-null evidence
+   fields ``url`` (https URL), ``hardware``/``metrics`` (non-empty
+   objects), plus additive evidence fields (``outcome``, ``lane``,
+   ``device``, ``workload``, ``correctness``, ``runner_image_digest``)
+   validated for shape when present. That schema has NO
    rows/summary/named-checks concept, so this checker maps it to a
    single synthesized row ``{name: runner_id, status: result}`` --
    plus any named checks found under ``metrics.checks`` or
@@ -78,6 +82,10 @@ Rules enforced in both shapes:
   from the rows themselves, never trusted from the summary);
 * running rows: any ``running`` row fails the report (the gate has
   not finished; a still-running report is not evidence);
+* wrapper reports must declare required named checks: a non-empty
+  embedded ``required`` list and/or at least one ``--require`` flag;
+  an unnamed self-asserted row set (e.g. one arbitrary passed row)
+  is rejected;
 * named-row pass required: every required name (embedded
   ``required`` list and/or ``--require`` CLI flags, unioned) must
   have at least one row with that name and status ``pass`` -- a
@@ -127,6 +135,7 @@ _HW_SMOKE_ROW_FIELDS = {
 MAX_AGE = datetime.timedelta(hours=24)
 MAX_SKEW = datetime.timedelta(minutes=5)
 
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _STATUS_ALIASES = {"skipped": "skip"}
 _ROW_STATUSES = {"pass", "fail", "running", "skip", "deferred"}
 _SUMMARY_KEYS = {"total", "pass", "fail", "skip", "skipped", "deferred", "running"}
@@ -190,11 +199,11 @@ def _named_checks(document: dict, errors: list[str]) -> list[dict]:
         parent = document.get(parent_name)
         if not isinstance(parent, dict):
             continue
-        checks = parent.get("checks")
-        if checks is None:
+        if "checks" not in parent:
             continue
+        checks = parent.get("checks")
         if not isinstance(checks, list):
-            errors.append(f"{parent_name}.checks must be a list when present")
+            errors.append(f"{parent_name}.checks must be a non-null list when present")
             continue
         rows.extend(checks)
     return rows
@@ -226,6 +235,64 @@ def _collect_rows(document: dict, errors: list[str]) -> list[dict] | None:
             errors.append("verified-gate report: runner_id must be a non-empty string")
         if result not in ("pass", "fail"):
             errors.append('verified-gate report: result must be "pass" or "fail"')
+        sha256 = document.get("sha256")
+        if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
+            errors.append(
+                "verified-gate report: sha256 must be 64 lowercase hex characters"
+            )
+        version = document.get("version")
+        if (
+            not isinstance(version, str)
+            or not version
+            or any(ch.isspace() for ch in version)
+        ):
+            errors.append(
+                "verified-gate report: version must be a non-empty string without whitespace"
+            )
+        # Evidence fields documented for the sibling schema must be
+        # non-null and well-shaped when present (a null placeholder is
+        # not evidence).
+        if "url" in document:
+            url = document.get("url")
+            if (
+                not isinstance(url, str)
+                or not url.startswith("https://")
+                or len(url) <= len("https://")
+                or any(ch.isspace() for ch in url)
+            ):
+                errors.append(
+                    "verified-gate report: url must be a non-null https URL string"
+                )
+        for field_name in ("hardware", "metrics"):
+            if field_name not in document:
+                continue
+            value = document.get(field_name)
+            if not isinstance(value, dict) or not value:
+                errors.append(
+                    f"verified-gate report: {field_name} must be a non-null non-empty object when present"
+                )
+        for field_name in ("outcome", "lane", "device"):
+            if field_name not in document:
+                continue
+            value = document.get(field_name)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(
+                    f"verified-gate report: {field_name} must be a non-empty string when present"
+                )
+        for field_name in ("workload", "correctness"):
+            if field_name not in document:
+                continue
+            value = document.get(field_name)
+            if not isinstance(value, dict) or not value:
+                errors.append(
+                    f"verified-gate report: {field_name} must be a non-null non-empty object when present"
+                )
+        if "runner_image_digest" in document:
+            digest = document.get("runner_image_digest")
+            if not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None:
+                errors.append(
+                    "verified-gate report: runner_image_digest must be 64 lowercase hex characters when present"
+                )
         named = _named_checks(document, errors)
         synthesized = (
             [{"name": runner_id, "status": result}]
@@ -418,6 +485,12 @@ def check_report(
         else:
             required.extend(embedded)
     required.extend(required_cli)
+    if schema != SIBLING_SCHEMA and not required:
+        errors.append(
+            "wrapper gate report must declare required named checks "
+            "(non-empty embedded 'required' list or --require NAME); "
+            "unnamed self-asserted rows are not accepted"
+        )
     seen: set[str] = set()
     for name in required:
         if name in seen:

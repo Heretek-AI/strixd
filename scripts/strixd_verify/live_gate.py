@@ -115,7 +115,11 @@ class GateReport:
 
     @property
     def passed(self) -> bool:
-        return all(r.status != "FAIL" for r in self.results)
+        # Zero-PASS / all-SKIP runs are not passes; at least one check
+        # must actually PASS and none may FAIL.
+        return any(r.status == "PASS" for r in self.results) and all(
+            r.status != "FAIL" for r in self.results
+        )
 
     def suite_rows(self) -> list[dict[str, Any]]:
         order: list[str] = []

@@ -104,7 +104,11 @@ class WrapperShapeTests(unittest.TestCase):
 
     def test_exactly_24h_old_passes(self):
         result = run_checker(
-            wrapper(good_rows(), evaluated_at="2026-12-20T12:00:00+00:00")
+            wrapper(
+                good_rows(),
+                required=["cargo-test"],
+                evaluated_at="2026-12-20T12:00:00+00:00",
+            )
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -117,7 +121,11 @@ class WrapperShapeTests(unittest.TestCase):
 
     def test_future_skew_within_5m_passes(self):
         result = run_checker(
-            wrapper(good_rows(), evaluated_at="2026-12-21T12:05:00+00:00")
+            wrapper(
+                good_rows(),
+                required=["cargo-test"],
+                evaluated_at="2026-12-21T12:05:00+00:00",
+            )
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -174,7 +182,7 @@ class WrapperShapeTests(unittest.TestCase):
             {"name": "cargo-test", "status": "pass"},
             {"name": "x", "status": "skipped"},
         ]
-        document = wrapper(rows)
+        document = wrapper(rows, required=["cargo-test"])
         # Rewrite the summary to the "skipped" spelling; still coherent.
         document["summary"] = {
             "total": 2,
@@ -201,7 +209,7 @@ class WrapperShapeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
 
     def test_hal0_generated_epoch_accepted(self):
-        document = wrapper(good_rows())
+        document = wrapper(good_rows(), required=["cargo-test"])
         del document["evaluated_at"]
         # 2026-12-21T11:00:00Z as epoch seconds.
         document["generated"] = 1797850800
@@ -237,7 +245,9 @@ class WrapperShapeTests(unittest.TestCase):
         # Regression (S-15 review): --help promises epoch seconds,
         # but CLI values arrive as strings; "1797854400" is
         # 2026-12-21T12:00:00Z, exactly NOW.
-        result = run_checker(wrapper(good_rows()), now="1797854400")
+        result = run_checker(
+            wrapper(good_rows(), required=["cargo-test"]), now="1797854400"
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_epoch_now_string_still_enforces_freshness(self):
@@ -249,7 +259,7 @@ class WrapperShapeTests(unittest.TestCase):
         self.assertIn("future", result.stderr)
 
     def test_stdin_input(self):
-        document = json.dumps(wrapper(good_rows()))
+        document = json.dumps(wrapper(good_rows(), required=["cargo-test"]))
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "-", "--now", NOW],
             input=document,
@@ -258,6 +268,69 @@ class WrapperShapeTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class IncompleteReportRejectionTests(unittest.TestCase):
+    def test_sibling_minimal_missing_sha_and_version_rejected(self):
+        document = {
+            "schema": "strixd.verified-gate.v1",
+            "runner_id": "x",
+            "result": "pass",
+            "evaluated_at": "2026-12-21T11:00:00+00:00",
+            "verified": None,
+        }
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("sha256", result.stderr)
+        self.assertIn("version", result.stderr)
+
+    def test_sibling_null_or_invalid_evidence_fields_rejected(self):
+        for extra, needle in (
+            ({"sha256": None}, "sha256"),
+            ({"sha256": "A" * 64}, "sha256"),
+            ({"version": None}, "version"),
+            ({"version": ""}, "version"),
+            ({"hardware": None}, "hardware"),
+            ({"metrics": None}, "metrics"),
+            ({"url": None}, "url"),
+        ):
+            document = {
+                "schema": "strixd.verified-gate.v1",
+                "runner_id": "llama-cpp-rocm-gfx1151",
+                "result": "pass",
+                "sha256": "a" * 64,
+                "version": "b1.2.3",
+                "hardware": {"device": "gfx1151"},
+                "metrics": {"tok_s": 42},
+                "evaluated_at": "2026-12-21T11:00:00+00:00",
+            }
+            document.update(extra)
+            with self.subTest(extra=extra):
+                result = run_checker(document)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(needle, result.stderr)
+
+    def test_wrapper_single_arbitrary_row_without_required_rejected(self):
+        document = {
+            "evaluated_at": "2026-12-21T11:00:00+00:00",
+            "summary": {
+                "total": 1,
+                "pass": 1,
+                "fail": 0,
+                "skip": 0,
+                "deferred": 0,
+                "running": 0,
+            },
+            "rows": [{"name": "anything", "status": "pass"}],
+        }
+        result = run_checker(document)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required", result.stderr)
+
+    def test_wrapper_empty_required_list_rejected(self):
+        result = run_checker(wrapper(good_rows(), required=[]))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required", result.stderr)
 
 
 class HwSmokeShapeTests(unittest.TestCase):

@@ -56,7 +56,9 @@ Golden fixtures and reviewed-reason divergences follow
 - `scripts/golden-parity.py` gates reviewed fixture divergences; it does
   not call a model.
 - A missing model route or absent live environment is `SKIP`/not run, never
-  a reported pass.
+  a reported pass. Verification CLIs exit non-zero when a run has zero PASS
+  results (all-SKIP or empty selection), and `scripts/check-gate-report.py`
+  rejects unnamed wrapper rows and incomplete sibling reports.
 
 ## Impact-manifest planner (#91 delta)
 

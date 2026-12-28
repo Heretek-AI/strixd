@@ -262,6 +262,7 @@ def run_golden_loop(
         out_dir = ensure_directory(out_dir)
     summaries: list[dict[str, Any]] = []
     any_fail = False
+    any_pass = False
     for target in targets:
         report_path = out_dir / f"{target.id}.json"
         if target.reason and dry_run:
@@ -368,7 +369,9 @@ def run_golden_loop(
                     "rows": document.get("rows", []),
                 }
             )
-            if not report.passed:
+            if report.passed:
+                any_pass = True
+            else:
                 any_fail = True
         except Exception as exc:  # noqa: BLE001 - one target failure does not abort loop
             any_fail = True
@@ -393,7 +396,9 @@ def run_golden_loop(
         finally:
             if proc is not None:
                 proc.stop()
-    return summaries, not any_fail
+    # A SKIP-only run has no passing target and is a FAIL/non-zero exit;
+    # dry-run remains an execution plan (no evidence claimed either way).
+    return summaries, not any_fail and (dry_run or any_pass)
 
 
 def build_parser() -> argparse.ArgumentParser:

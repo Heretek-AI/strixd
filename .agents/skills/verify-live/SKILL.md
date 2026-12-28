@@ -29,8 +29,11 @@ Read [docs/TESTING.md](../../../docs/TESTING.md) and
    ```
 2. **Collect machine-readable gate evidence when a route/host is live.**
    - `scripts/hw-smoke.py` emits `strixd.hw-smoke.v1`; check it with
-     `scripts/check-gate-report.py <report>` (also accepts wrapper and
-     `strixd.verified-gate.v1` shapes).
+     `scripts/check-gate-report.py <report> --require install --require doctor --require load-chat --require unload`
+     (wrapper reports must declare required names via `--require` or an
+     embedded `required` list; sibling `strixd.verified-gate.v1` reports must
+     carry `sha256`, `version`, and non-null evidence fields). SKIP-only or
+     zero-PASS verification runs are FAIL, never PASS.
    - `bash scripts/release-check.sh --local` rehearses Rust/WebUI/package
      gates without publishing; pass `--gate-report <path>` to validate a
      fresh coherent report. Missing tools or absent live evidence fail or

@@ -35,7 +35,9 @@
 #      (S-17 system service model) and NOT the old user unit at
 #      /usr/lib/systemd/user/strixd.service.
 #   6. Gate report: with --gate-report <path>, run
-#      scripts/check-gate-report.py on it. Without the flag this
+#      scripts/check-gate-report.py on it requiring the named smoke
+#      checks (install, doctor, load-chat, unload); an unnamed or
+#      all-SKIP self-asserted report fails. Without the flag this
 #      gate is SKIP-noted, not passed.
 #
 # Strictness decision (fail-closed ritual): a MISSING REQUIRED TOOL
@@ -378,10 +380,11 @@ if [[ -z "${GATE_REPORT}" ]]; then
   skip_note "no --gate-report <path> supplied; gate-report gate not run (SKIP, not pass). Pass --gate-report to check a fresh coherent report."
 elif ! command -v python3 >/dev/null 2>&1; then
   fail "python3 not found -- required to run scripts/check-gate-report.py"
-elif python3 scripts/check-gate-report.py "${GATE_REPORT}"; then
-  info "gate report accepted: python3 scripts/check-gate-report.py ${GATE_REPORT}"
+elif python3 scripts/check-gate-report.py "${GATE_REPORT}" \
+  --require install --require doctor --require load-chat --require unload; then
+  info "gate report accepted: python3 scripts/check-gate-report.py ${GATE_REPORT} --require install --require doctor --require load-chat --require unload"
 else
-  fail "gate report rejected: python3 scripts/check-gate-report.py ${GATE_REPORT}"
+  fail "gate report rejected: python3 scripts/check-gate-report.py ${GATE_REPORT} --require install --require doctor --require load-chat --require unload"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────
