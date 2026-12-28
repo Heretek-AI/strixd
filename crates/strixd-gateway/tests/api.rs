@@ -2590,6 +2590,60 @@ async fn local_model_scan_pairs_companions_and_reports_incomplete_split() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn model_scan_and_download_dest_paths_are_absolute() {
+    let root = TempRoot::new("absolute-tier");
+    let model_dir = root.path.join("models");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        },
+        ..StrixdConfig::default()
+    };
+    let state = store_state(vec![], Arc::new(UnavailableBackend))
+        .await
+        .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+
+    let (status, body) = get_json(&client, &format!("{base}/api/v1/models/scan")).await;
+    assert_eq!(status, 200, "scan body: {body}");
+    let scan_root = body["scan_roots"][0]["path"]
+        .as_str()
+        .expect("scan root path");
+    assert_eq!(Path::new(scan_root), model_dir.as_path());
+    assert!(
+        Path::new(scan_root).is_absolute(),
+        "scan root must be absolute: {scan_root}"
+    );
+
+    let response = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&json!({
+            "source": "file:///etc/passwd",
+            "dest_path": "cwd-probe.bin"
+        }))
+        .send()
+        .await
+        .expect("post download");
+    assert_eq!(response.status().as_u16(), 201);
+    let created: Value = response.json().await.expect("download json");
+    let dest_path = created["dest_path"].as_str().expect("dest_path");
+    let dest = Path::new(dest_path);
+    assert!(
+        dest.is_absolute(),
+        "dest_path must be absolute: {dest_path}"
+    );
+    let canonical_model_dir = std::fs::canonicalize(&model_dir).expect("canonical model_dir");
+    assert_eq!(dest.parent(), Some(canonical_model_dir.as_path()));
+    assert_eq!(
+        dest.file_name().and_then(|name| name.to_str()),
+        Some("cwd-probe.bin")
+    );
+    handle.abort();
+}
+
 /// Minimal backend exposing only fit/memory fixtures for MB-08 API tests.
 struct StatusBackend {
     fit: strixd_runtime::FitAssessment,

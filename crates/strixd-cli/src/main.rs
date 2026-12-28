@@ -370,22 +370,23 @@ fn load_config() -> Result<StrixdConfig, String> {
     StrixdConfig::load_or_default(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Effective `Tier Store` for `serve` (S-17 system service model).
-/// Under the system service (`$STATE_DIRECTORY` set by systemd)
-/// an unset `tier_store.model_dir` — i.e. still equal to the
-/// compiled relative default from `strixd-core` — resolves to
-/// `$STATE_DIRECTORY/models` instead of the cwd-relative default,
-/// which is meaningless for a `DynamicUser=` service. An
-/// explicitly configured `model_dir` always wins (writing the
-/// compiled default verbatim counts as unset, since remapping
-/// is equality against `default_model_dir()`), as does the
-/// default when no state directory is present (user mode).
+/// Effective `Tier Store` for `serve` (S-17 system service model,
+/// #265 cwd anchoring). An unset `tier_store.model_dir` — still equal
+/// to the resolved default or the legacy compiled relative default
+/// written by older configs — resolves under `$STATE_DIRECTORY/models`
+/// when systemd provides a state directory, otherwise to the
+/// absolute XDG/HOME default (never the launch cwd). An explicitly
+/// configured different `model_dir` always wins.
 fn effective_tier_store(config: &StrixdConfig, state_directory: Option<&OsString>) -> TierStore {
     let mut tier_store = config.tier_store.clone();
-    if let Some(state) = first_path_entry(state_directory)
-        && tier_store.model_dir == strixd_core::default_model_dir()
-    {
-        tier_store.model_dir = state.join("models");
+    let resolved_default = strixd_core::default_model_dir();
+    let legacy_default = Path::new(strixd_core::LEGACY_DEFAULT_MODEL_DIR);
+    if tier_store.model_dir == resolved_default || tier_store.model_dir == legacy_default {
+        if let Some(state) = first_path_entry(state_directory) {
+            tier_store.model_dir = state.join("models");
+        } else if tier_store.model_dir == legacy_default {
+            tier_store.model_dir = resolved_default;
+        }
     }
     tier_store
 }
@@ -3340,7 +3341,7 @@ mod tests {
     #[test]
     fn effective_tier_store_remaps_default_model_dir_under_state_only() {
         let state = OsString::from("/var/lib/strixd");
-        // Unset (compiled default) under the system service:
+        // Unset (resolved default) under the system service:
         // resolves under the state directory.
         let default_config = StrixdConfig::default();
         assert_eq!(
@@ -3371,6 +3372,115 @@ mod tests {
         assert_eq!(
             effective_tier_store(&default_config, Some(&empty)).model_dir,
             strixd_core::default_model_dir()
+        );
+    }
+
+    #[test]
+    fn effective_tier_store_migrates_legacy_relative_default() {
+        // Older configs may contain the compiled relative default
+        // verbatim: it counts as unset and resolves under the state
+        // directory or the anchored XDG/HOME default, never cwd.
+        let legacy = StrixdConfig {
+            tier_store: TierStore {
+                model_dir: PathBuf::from(strixd_core::LEGACY_DEFAULT_MODEL_DIR),
+                nvme_tier_dir: None,
+            },
+            ..StrixdConfig::default()
+        };
+        let state = OsString::from("/var/lib/strixd");
+        assert_eq!(
+            effective_tier_store(&legacy, Some(&state)).model_dir,
+            PathBuf::from("/var/lib/strixd/models")
+        );
+        let user_mode = effective_tier_store(&legacy, None).model_dir;
+        assert_eq!(user_mode, strixd_core::default_model_dir());
+        assert!(
+            user_mode.is_absolute() || std::env::var_os("HOME").is_none(),
+            "user-mode default should resolve absolute: {}",
+            user_mode.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_model_dir_and_tier_paths_ignore_launch_cwd() {
+        if std::env::var_os("P2_MODEL_CWD_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let root = unique_temp_dir("model-cwd");
+            let home = root.join("home");
+            let xdg = root.join("data");
+            let launch = root.join("launch");
+            std::fs::create_dir_all(&home).expect("home dir");
+            std::fs::create_dir_all(&xdg).expect("xdg dir");
+            std::fs::create_dir_all(&launch).expect("launch dir");
+            for (label, xdg_env) in [("xdg", Some(&xdg)), ("home", None)] {
+                let mut command = std::process::Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg("exec \"$0\" --exact \"$1\" --nocapture")
+                    .arg(&exe)
+                    .arg("tests::default_model_dir_and_tier_paths_ignore_launch_cwd")
+                    .current_dir(&launch)
+                    .env_remove("STATE_DIRECTORY")
+                    .env_remove("CONFIGURATION_DIRECTORY")
+                    .env("HOME", &home)
+                    .env("P2_MODEL_CWD_CHILD", label);
+                if let Some(xdg) = xdg_env {
+                    command.env("XDG_DATA_HOME", xdg);
+                } else {
+                    command.env_remove("XDG_DATA_HOME");
+                }
+                let status = command.status().expect("spawn cwd child");
+                assert!(status.success(), "child cwd case {label} failed: {status}");
+            }
+            assert!(
+                !launch.join(".local").exists(),
+                "launch cwd must not receive .local tier store dirs"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let label = std::env::var("P2_MODEL_CWD_CHILD").expect("child label");
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let expected = if label == "xdg" {
+            PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME"))
+                .join("strixd")
+                .join("models")
+        } else {
+            home.join(".local/share/strixd/models")
+        };
+        assert!(expected.is_absolute());
+        let config = StrixdConfig::default();
+        assert_eq!(config.tier_store.model_dir, expected);
+        let effective = effective_serve_config(config, None).expect("effective config");
+        assert_eq!(effective.tier_store.model_dir, expected);
+        let scan = strixd_core::scan_roots(std::slice::from_ref(&effective.tier_store.model_dir));
+        assert_eq!(scan.scan_roots.len(), 1);
+        assert!(
+            scan.scan_roots[0].path.is_absolute(),
+            "scan root must be absolute: {}",
+            scan.scan_roots[0].path.display()
+        );
+        assert_eq!(scan.scan_roots[0].path, expected);
+        let dest = TierStoreManager::new(effective.tier_store.clone())
+            .resolve_literal(strixd_core::ArtifactTier::ModelDir, "cwd-probe.bin")
+            .expect("resolve download dest");
+        assert!(
+            dest.is_absolute(),
+            "dest must be absolute: {}",
+            dest.display()
+        );
+        assert_eq!(
+            dest.file_name().and_then(|name| name.to_str()),
+            Some("cwd-probe.bin")
+        );
+        assert_eq!(
+            dest.parent(),
+            Some(
+                std::fs::canonicalize(&expected)
+                    .expect("canonical expected")
+                    .as_path()
+            )
         );
     }
 

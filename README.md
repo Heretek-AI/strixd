@@ -44,7 +44,7 @@ variables explicitly) with `SupplementaryGroups=render video` for
 | --- | --- |
 | Config | `/etc/strixd/config.toml` (created by you; missing file = built-in defaults) |
 | Database | `/var/lib/strixd/strixd.db` |
-| Tier Store `model_dir` (when unset in config; writing the compiled default `.local/share/strixd/models` verbatim counts as unset) | `/var/lib/strixd/models` |
+| Tier Store `model_dir` (when unset in config; the resolved default or legacy `.local/share/strixd/models` written verbatim counts as unset) | `/var/lib/strixd/models` |
 
 > **Loopback by default:** the service binds `127.0.0.1:8080` only.
 > Exposing the gateway on the LAN requires an explicit bind override
@@ -76,11 +76,15 @@ directory) or be allow-listed via a `ReadWritePaths=` drop-in;
 runtime.
 
 Development/user-mode runs are unchanged: invoking `strixd serve`
-directly still uses `~/.config/strixd/config.toml` and
-`~/.local/share/strixd/strixd.db` (with `$XDG_CONFIG_HOME` /
-`$XDG_DATA_HOME` respected). The systemd-provided
-`$CONFIGURATION_DIRECTORY` / `$STATE_DIRECTORY` take precedence only
-when systemd sets them.
+directly still uses `~/.config/strixd/config.toml`,
+`~/.local/share/strixd/strixd.db`, and the Tier Store `model_dir`
+anchored at `$XDG_DATA_HOME/strixd/models` (fallback
+`~/.local/share/strixd/models`), with `$XDG_CONFIG_HOME` /
+`$XDG_DATA_HOME` respected and never resolved against the launch
+working directory. State/config dirs are created `0750`, config
+`0640`, and the database with its WAL/SHM sidecars `0600` regardless
+of ambient `umask`. The systemd-provided `$CONFIGURATION_DIRECTORY` /
+`$STATE_DIRECTORY` take precedence only when systemd sets them.
 
 Migration note: this system service is the fresh-install path. Data
 from an earlier user-mode run (`~/.config/strixd`, `~/.local/share/strixd`)
