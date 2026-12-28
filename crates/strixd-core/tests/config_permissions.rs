@@ -1,4 +1,4 @@
-//! Issue #264: ConfigStore dir/file modes under ambient umask 000.
+//! Issue #264: `ConfigStore` dir/file modes under ambient umask 000.
 #![cfg(unix)]
 
 use std::fs;
