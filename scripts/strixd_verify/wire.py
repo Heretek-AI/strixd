@@ -77,7 +77,11 @@ class WireReport:
 
     @property
     def passed(self) -> bool:
-        return all(result.status != "FAIL" for result in self.results)
+        # An empty/zero-PASS run is never a pass; require at least one PASS
+        # and no FAIL.
+        return any(result.status == "PASS" for result in self.results) and all(
+            result.status != "FAIL" for result in self.results
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return build_wrapper(

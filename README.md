@@ -25,6 +25,13 @@ systemd host, `systemctl is-active strixd` reports `active` right after
 installation, with zero manual edits. On hosts without systemd (some
 containers/LXC), the maintainer scripts are guarded no-ops and the
 install still succeeds; start the service by your environment's means.
+The packages declare their runtime ABI requirements (`libc6` /
+`glibc >= 2.39`, `libgcc-s1` / `libgcc`) and fail the install if the
+systemd service cannot be started, instead of reporting a healthy
+install over a non-executable binary. Both packages install
+`/usr/share/doc/strixd/LICENSE` (Apache-2.0),
+`/usr/share/doc/strixd/THIRD_PARTY_NOTICES.md`, and
+`/usr/share/doc/strixd/licenses/MBufo-MIT.txt`.
 
 The service runs as a systemd `DynamicUser` named `strixd` (no static
 account is created; needs systemd ≥ 244 — the release the man page
@@ -181,7 +188,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd web && bun install && bun test && bun run build
 ```
 
-See [GLOSSARY.md](./GLOSSARY.md), [docs/README.md](./docs/README.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, architecture/contract docs, and milestone-by-milestone implementation guide. Adapted third-party material is recorded in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+See [GLOSSARY.md](./GLOSSARY.md), [docs/README.md](./docs/README.md), [docs/adr/](./docs/adr/), and [docs/IMPLEMENTATION_PROMPT.md](./docs/IMPLEMENTATION_PROMPT.md) for the domain model, architectural decisions, architecture/contract docs, and milestone-by-milestone implementation guide. strixd is licensed under [Apache-2.0](./LICENSE); adapted third-party material is recorded in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) and [licenses/MBufo-MIT.txt](./licenses/MBufo-MIT.txt).
 
 Client configuration guidance: [docs/AGENT_CLIENTS.md](./docs/AGENT_CLIENTS.md).
 

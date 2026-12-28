@@ -20,26 +20,49 @@
 # daemon-reload, and is-active are not policy-gated starts and
 # stay direct systemctl calls on both packagers.
 #
-# Fail-soft by contract: idempotent, and on systems without
-# systemd (containers, LXC without systemd as PID 1, chroots) it
-# does nothing and still exits 0 — a packaging script must never
-# fail the package install. The $1 argument differs between deb
-# ("configure") and rpm (instance count) and is ignored here.
+# Fail-closed on active systemd (#271): a failed start/restart (or
+# enable/daemon-reload) is reported on stderr and fails the maintainer
+# script, so installing on an unsupported host (e.g. glibc < 2.39,
+# where /usr/bin/strixd cannot exec) never reports a healthy install.
+# On systems without systemd (containers, LXC without systemd as PID 1,
+# chroots) the script is a guarded no-op and still exits 0; a policy-rc.d
+# denial is handled by deb-systemd-invoke (which exits 0).
+# The $1 argument differs between deb ("configure") and rpm (instance
+# count) and is ignored here.
 set -u
 
+FAILED=0
+
+report_failure() {
+  printf 'ERROR: strixd postinstall: %s\n' "$*" >&2
+  FAILED=1
+}
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  systemctl daemon-reload || true
-  systemctl enable strixd.service || true
+  if ! systemctl daemon-reload; then
+    report_failure "systemctl daemon-reload failed"
+  fi
+  if ! systemctl enable strixd.service; then
+    report_failure "systemctl enable strixd.service failed"
+  fi
   if command -v deb-systemd-invoke >/dev/null 2>&1; then
     if systemctl is-active --quiet strixd.service; then
-      deb-systemd-invoke restart strixd.service || true
+      if ! deb-systemd-invoke restart strixd.service; then
+        report_failure "deb-systemd-invoke restart strixd.service failed; the installed binary may not be executable on this host (check glibc >= 2.39 and libgcc-s1/libgcc)"
+      fi
     else
-      deb-systemd-invoke start strixd.service || true
+      if ! deb-systemd-invoke start strixd.service; then
+        report_failure "deb-systemd-invoke start strixd.service failed; the installed binary may not be executable on this host (check glibc >= 2.39 and libgcc-s1/libgcc)"
+      fi
     fi
   elif systemctl is-active --quiet strixd.service; then
-    systemctl restart strixd.service || true
+    if ! systemctl restart strixd.service; then
+      report_failure "systemctl restart strixd.service failed; the installed binary may not be executable on this host (check glibc >= 2.39 and libgcc-s1/libgcc)"
+    fi
   else
-    systemctl start strixd.service || true
+    if ! systemctl start strixd.service; then
+      report_failure "systemctl start strixd.service failed; the installed binary may not be executable on this host (check glibc >= 2.39 and libgcc-s1/libgcc)"
+    fi
   fi
 fi
 
@@ -48,12 +71,14 @@ fi
 # /dev/kfd) beside the store DB. Run with the packaged
 # service's directory settings (strixd.service), not the
 # installer's env (HOME=/root would probe/write the wrong
-# tree and miss /etc/strixd/config.toml). Fail-soft like
-# everything above: a report-write failure must never fail
-# the install.
+# tree and miss /etc/strixd/config.toml). Diagnostic-report
+# write failures stay fail-soft and never mask a service failure.
 if command -v strixd >/dev/null 2>&1; then
   STATE_DIRECTORY=/var/lib/strixd CONFIGURATION_DIRECTORY=/etc/strixd \
     strixd doctor --write-report >/dev/null 2>&1 || true
 fi
 
-exit 0
+if [ "$FAILED" -ne 0 ]; then
+  printf 'ERROR: strixd postinstall failed; package installation is incomplete because the systemd service did not start cleanly\n' >&2
+  exit 1
+fi

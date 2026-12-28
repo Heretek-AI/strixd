@@ -19,8 +19,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup update stable && rustup component add rustfmt clippy
+      # Pinned toolchain (#270): rust-toolchain.toml pins 1.101.0; never
+      # track an unpinned floating stable channel.
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal \
+            --component rustfmt --component clippy
+          rustup show
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -108,21 +114,34 @@ jobs:
         run: python3 scripts/check-pr-title.py --title-env PR_TITLE
 
   drift:
-    name: Cross-repo drift (glossary hash, Engine set, ADR refs)
+    name: Cross-repo drift (glossary, schemas, Engine/Task sets, ADR refs)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
+      # #275: lay out strixd + sibling public repos side by side under
+      # the workspace so --ci cross-compares pinned GLOSSARY, recipe/
+      # lineup schemas, Engine/Task sets, and the self-contained drift
+      # script enforces local pins even without siblings.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: strixd
           persist-credentials: false
 
-      # S-24: pinned GLOSSARY hash + pinned Engine set + ADR
-      # citation/index integrity. Sibling checkouts are absent
-      # in CI, so --ci enforces the pinned comparisons; the
-      # local three-repo layout additionally cross-checks the
-      # sibling copies when present.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Heretek-AI/strixd-recipes
+          path: strixd-recipes
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Heretek-AI/strixd-runners
+          path: strixd-runners
+          persist-credentials: false
+
       - name: Drift checks (S-24)
+        working-directory: strixd
         run: python3 scripts/check-drift.py --all --ci
 
   shellcheck:
@@ -249,14 +268,28 @@ jobs:
           dpkg-deb -c "$RUNNER_TEMP/pkg/strixd.deb" | tee "$RUNNER_TEMP/pkg/deb-list.txt"
           grep -Fq "./usr/bin/strixd" "$RUNNER_TEMP/pkg/deb-list.txt"
           grep -Fq "./usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"
+          # #246 license/notice compliance: both packages ship LICENSE,
+          # THIRD_PARTY_NOTICES.md, and the MBufo MIT license text.
+          for doc_path in \
+            "./usr/share/doc/strixd/LICENSE" \
+            "./usr/share/doc/strixd/THIRD_PARTY_NOTICES.md" \
+            "./usr/share/doc/strixd/licenses/MBufo-MIT.txt"; do
+            grep -Fq "$doc_path" "$RUNNER_TEMP/pkg/deb-list.txt"
+          done
           if grep -Fq "usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/deb-list.txt"; then
             echo "ERROR: .deb still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
             exit 1
           fi
 
+          echo "== .deb runtime dependencies (#271)"
+          dpkg-deb -f "$RUNNER_TEMP/pkg/strixd.deb" Depends | tee "$RUNNER_TEMP/pkg/deb-depends.txt"
+          grep -Fq "libc6 (>= 2.39)" "$RUNNER_TEMP/pkg/deb-depends.txt"
+          grep -Fq "libgcc-s1" "$RUNNER_TEMP/pkg/deb-depends.txt"
+
           echo "== .deb maintainer scripts (postinst/prerm/postrm must drive systemctl)"
           mkdir -p "$RUNNER_TEMP/pkg/deb-control"
           dpkg-deb -e "$RUNNER_TEMP/pkg/strixd.deb" "$RUNNER_TEMP/pkg/deb-control"
+          grep -Fq "Depends:" "$RUNNER_TEMP/pkg/deb-control/control"
           for script in postinst prerm postrm; do
             test -f "$RUNNER_TEMP/pkg/deb-control/$script"
             grep -Fq "systemctl" "$RUNNER_TEMP/pkg/deb-control/$script"
@@ -340,10 +373,21 @@ jobs:
           rpm -qpl "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-list.txt"
           grep -Fxq "/usr/bin/strixd" "$RUNNER_TEMP/pkg/rpm-list.txt"
           grep -Fxq "/usr/lib/systemd/system/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          for doc_path in \
+            "/usr/share/doc/strixd/LICENSE" \
+            "/usr/share/doc/strixd/THIRD_PARTY_NOTICES.md" \
+            "/usr/share/doc/strixd/licenses/MBufo-MIT.txt"; do
+            grep -Fxq "$doc_path" "$RUNNER_TEMP/pkg/rpm-list.txt"
+          done
           if grep -Fxq "/usr/lib/systemd/user/strixd.service" "$RUNNER_TEMP/pkg/rpm-list.txt"; then
             echo "ERROR: .rpm still ships the pre-S-17 user unit path /usr/lib/systemd/user/strixd.service" >&2
             exit 1
           fi
+
+          echo "== .rpm runtime dependencies (#271)"
+          rpm -qp --requires "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-requires.txt"
+          grep -Fq "glibc >= 2.39" "$RUNNER_TEMP/pkg/rpm-requires.txt"
+          grep -Fq "libgcc" "$RUNNER_TEMP/pkg/rpm-requires.txt"
 
           echo "== .rpm scriptlets (must drive systemctl)"
           rpm -qp --scripts "$RUNNER_TEMP/pkg/strixd.rpm" | tee "$RUNNER_TEMP/pkg/rpm-scripts.txt"
@@ -364,10 +408,43 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.0.2
+      # Pinned Bun 1.4.4, SHA-256 verified (#270): the official release
+      # archive digest from the bun-v1.4.4 SHASUMS256.txt asset.
+      - name: Install Bun 1.4.4 (SHA-256 verified)
+        env:
+          BUN_VERSION: "1.4.4"
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64)
+              asset="bun-linux-x64.zip"
+              sum="bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c"
+              ;;
+            aarch64 | arm64)
+              asset="bun-linux-aarch64.zip"
+              sum="baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e"
+              ;;
+            *)
+              echo "ERROR: unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 180 \
+            -o "$tmp/bun.zip" "$url"
+          printf '%s  %s\n' "$sum" "$tmp/bun.zip" | sha256sum -c -
+          python3 -m zipfile -e "$tmp/bun.zip" "$tmp"
+          install_root="$RUNNER_TEMP/bun/bin"
+          mkdir -p "$install_root"
+          install -m 0755 "$tmp/${asset%.zip}/bun" "$install_root/bun"
+          ln -sf "$install_root/bun" "$install_root/bunx"
+          echo "$install_root" >> "$GITHUB_PATH"
+          "$install_root/bun" --version
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Biome lint
         run: bun run lint
@@ -379,16 +456,16 @@ jobs:
         run: bun run build
 
       - name: Fallow dead-code check (blocking)
-        run: npx --yes "fallow@3.53.0" dead-code --no-cache
+        run: bun run dead-code
 
       # S-21: Playwright smoke over the production build (route-mocks
       # only, 2 viewports). CI=true makes the webServer build fresh
       # and never reuse an existing server; browsers are installed
-      # per-run (never committed), OS deps via --with-deps. The
-      # playwright version is pinned exactly (sonar githubactions:S8543)
-      # and must track @playwright/test in web/package.json.
+      # per-run (never committed), OS deps via --with-deps. Playwright
+      # is the exact devDependency pinned in web/package.json and
+      # installed from the frozen lockfile (no registry drift).
       - name: Install Playwright chromium
-        run: bunx playwright@1.66.1 install --with-deps chromium
+        run: bun run e2e:install
 
       - name: Playwright smoke (route-mocked, 2 viewports)
         run: bun run test:e2e

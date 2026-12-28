@@ -214,6 +214,16 @@ class WireVerifierTests(unittest.TestCase):
         self.assertTrue(report.passed, report.results)
         self.assertIn("cache accounting unreported", report.results[0].detail)
 
+    def test_empty_result_set_is_not_passed(self) -> None:
+        report = run_wire_checks(
+            FakeWireClient(),
+            "demo-model",
+            only=("does-not-exist",),
+        )
+        self.assertEqual(report.results, [])
+        self.assertFalse(report.passed)
+        self.assertFalse(report.to_dict()["passed"])
+
     def test_cli_writes_checker_compatible_report(self) -> None:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802

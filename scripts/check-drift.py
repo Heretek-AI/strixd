@@ -1,33 +1,44 @@
 #!/usr/bin/env python3
-"""Cross-repo drift control (S-24, issue #49).
+"""Cross-repo drift control (S-24, issue #49; #275 fail-closed hardening).
 
-Three checks, one per contract surface that must not silently
-drift:
+Contract surfaces that must not silently drift across the three
+Heretek-AI repos:
 
-* ``--glossary``: ``GLOSSARY.md`` is byte-identical in all
-  three Heretek-AI repos (strixd, strixd-runners,
-  strixd-recipes). This repo pins the canonical SHA-256; each
-  sibling repo pins the same value in its own copy of this
-  script. To change the glossary: edit all three copies to
-  identical bytes, then update the pinned hash here and in
-  both sibling scripts in the same change window (the CI job
-  in the repo whose copy diverged fails naming the file).
-* ``--engines``: the Engine set is identical across its three
-  owners — the Rust ``Engine`` enum in ``strixd-core``, the
-  JSON schema enum in strixd-recipes, and the Python
-  ``VALID_ENGINES`` set in strixd-recipes. In CI (siblings not
-  checked out) the Rust enum is compared against the pinned
-  set below; locally the sibling files are compared too when
-  present.
-* ``--adr-refs``: every ``ADR-NNNN`` citation in tracked
-  text files resolves to a tracked file under ``docs/adr/``
-  (or an explicitly allowlisted external citation, see
+* ``--glossary``: ``GLOSSARY.md`` is pinned by SHA-256. The same pins
+  live in this script, which is self-contained and can be copied
+  verbatim into ``strixd-recipes`` and ``strixd-runners`` so every repo
+  CI verifies its own local copy against the canonical pin.
+* ``--engines``: the Engine kebab-case set is pinned and checked on
+  every owner present locally (Rust ``Engine`` enum in strixd-core,
+  recipe schema engine enum, recipes validator ``VALID_ENGINES``, and
+  runners ``runners.json``); sibling copies are cross-compared when a
+  sibling checkout is present.
+* ``--tasks``: the RecipeTask modality set is pinned and checked on
+  every owner present locally (Rust ``RecipeTask`` enum, recipe schema
+  task enum, recipes validator ``VALID_TASKS``), with sibling
+  cross-checks when present.
+* ``--recipe-schema`` / ``--lineup-schema``: generated JSON Schemas are
+  pinned by SHA-256. Both the strixd layout
+  (``crates/strixd-core/schemas/...``) and the strixd-recipes mirror
+  layout (``schemas/...``) are recognized; sibling copies are also
+  compared byte-for-byte when present.
+* ``--adr-refs`` (strixd only): every ``ADR-NNNN`` citation in tracked
+  text files resolves to a tracked file under ``docs/adr/`` (or an
+  explicitly allowlisted external citation, see
   ``EXTERNAL_ADR_REFS``), and every ADR file is listed in
-  ``docs/adr/README.md``. ADR numbers are never reused; gaps
-  are documented in the index, never filled retroactively.
+  ``docs/adr/README.md``. ADR numbers are never reused; gaps are
+  documented in the index, never filled retroactively.
 
-Stdlib only. ``--ci`` selects the CI mode: sibling checkouts
-are not required (pinned comparisons still enforced).
+Fail-closed ``--ci`` without requiring sibling checkouts (#275): every
+selected check MUST verify at least one local pinned contract artifact;
+a missing local owner is an error (never a vacuous PASS). Missing
+sibling checkouts are tolerated under ``--ci`` only because the local
+pinned contract is enforced and the same script+pins run in each
+sibling CI; when sibling checkouts are present they are additionally
+compared. ``--allow-absent-siblings`` permits absent siblings outside
+``--ci`` for single-repo local runs and is never used in CI.
+
+Stdlib only.
 """
 
 from __future__ import annotations
@@ -40,6 +51,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
 
 # Canonical generated recipe JSON Schema SHA-256 (S-39):
 # crates/strixd-core/schemas/recipe.schema.json is generator
@@ -66,7 +78,8 @@ PINNED_GLOSSARY_SHA256 = (
 )
 
 # The Engine kebab-case set, mirrored in strixd-core (Rust
-# enum), strixd-recipes schema + validator (JSON/Python).
+# enum), strixd-recipes schema + validator (JSON/Python), and
+# strixd-runners runners.json.
 PINNED_ENGINES = frozenset(
     {
         "crucible-strix-halo",
@@ -74,6 +87,21 @@ PINNED_ENGINES = frozenset(
         "libosmos",
         "llama-cpp",
         "project-maya",
+    }
+)
+
+# The seven canonical RecipeTask modality names (ADR-0008, #252),
+# mirrored in strixd-core (Rust enum), strixd-recipes schema, and
+# strixd-recipes validator.
+PINNED_TASKS = frozenset(
+    {
+        "llm",
+        "embedding",
+        "rerank",
+        "tts",
+        "asr",
+        "decision",
+        "image",
     }
 )
 
@@ -118,16 +146,46 @@ ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")
 ADR_FILE_RE = re.compile(r"^(\d{4})-.*\.md$")
 SCAN_SUFFIXES = {".md", ".rs", ".py", ".toml", ".yml", ".yaml", ".sh", ".json"}
 
+RECIPE_SCHEMA_RELS = (
+    "crates/strixd-core/schemas/recipe.schema.json",
+    "schemas/recipe.schema.json",
+)
+LINEUP_SCHEMA_RELS = (
+    "crates/strixd-core/schemas/lineup.schema.json",
+    "schemas/lineup.schema.json",
+)
+SIBLING_REPOS = ("strixd", "strixd-recipes", "strixd-runners")
+
 
 def sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_glossary(root: Path, ci_mode: bool) -> list[str]:
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return left == right
+
+
+def _sibling_glossary_paths(root: Path, local: Path) -> list[Path]:
+    candidates: list[Path] = []
+    for sibling in SIBLING_REPOS:
+        candidate = root.parent / sibling / "GLOSSARY.md"
+        if _same_path(candidate, local):
+            continue
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def check_glossary(
+    root: Path, ci_mode: bool, *, allow_absent_siblings: bool = False
+) -> list[str]:
     errors: list[str] = []
     local = root / "GLOSSARY.md"
     if not local.is_file():
-        return [f"GLOSSARY.md: missing at {local}"]
+        return [f"GLOSSARY.md: missing at {local} (pinned hash cannot be verified)"]
     digest = sha256_of(local)
     if digest != PINNED_GLOSSARY_SHA256:
         errors.append(
@@ -135,8 +193,8 @@ def check_glossary(root: Path, ci_mode: bool) -> list[str]:
             f"{PINNED_GLOSSARY_SHA256} (sync all three repos and "
             "update the pin in scripts/check-drift.py)"
         )
-    for sibling in ("strixd-runners", "strixd-recipes"):
-        candidate = root.parent / sibling / "GLOSSARY.md"
+    absent_ok = ci_mode or allow_absent_siblings
+    for candidate in _sibling_glossary_paths(root, local):
         if candidate.is_file():
             sib_digest = sha256_of(candidate)
             if sib_digest != digest:
@@ -145,34 +203,59 @@ def check_glossary(root: Path, ci_mode: bool) -> list[str]:
                     f"GLOSSARY.md sha256 {digest} (glossary drift "
                     "between repos)"
                 )
-        elif not ci_mode:
+        elif not absent_ok:
             errors.append(
                 f"{candidate}: sibling glossary not found "
                 "(expected a sibling checkout next to this repo; "
-                "use --ci outside the three-repo layout)"
+                "use --ci for pinned single-repo verification)"
             )
     return errors
 
 
 RUST_ENGINE_RE = re.compile(r"pub enum Engine \{(?P<body>.*?)\n\}", re.DOTALL)
+RUST_TASK_ENUM_RE = re.compile(
+    r"pub enum RecipeTask \{(?P<body>.*?)\n\}", re.DOTALL
+)
 RUST_AS_STR_RE = re.compile(r'Self::\w+ => "([^"]+)"')
 
 
-def rust_engine_set(root: Path) -> set[str]:
-    source = (root / "crates/strixd-core/src/lib.rs").read_text(encoding="utf-8")
-    if RUST_ENGINE_RE.search(source) is None:
-        raise ValueError("Engine enum not found in crates/strixd-core/src/lib.rs")
-    # The kebab strings live in `impl Engine { fn as_str }` right
+def _rust_enum_wire_names(source: str, enum_name: str, label: str) -> set[str]:
+    enum_re = RUST_ENGINE_RE if enum_name == "Engine" else RUST_TASK_ENUM_RE
+    if enum_re.search(source) is None:
+        raise ValueError(f"{label} enum not found in crates/strixd-core/src/lib.rs")
+    # The kebab strings live in `impl <Enum> { fn as_str }` right
     # after the enum (serde rename_all = "kebab-case" must agree);
     # scope the arm scan to that impl block only.
-    impl_at = source.find("impl Engine {")
+    impl_at = source.find(f"impl {enum_name} {{")
     if impl_at < 0:
-        raise ValueError("impl Engine block not found in crates/strixd-core/src/lib.rs")
+        raise ValueError(
+            f"impl {enum_name} block not found in crates/strixd-core/src/lib.rs"
+        )
     block = source[impl_at : impl_at + 2048]
     names = RUST_AS_STR_RE.findall(block)
     if len(names) != len(set(names)) or not names:
-        raise ValueError(f"Engine as_str mapping malformed: {names!r}")
+        raise ValueError(f"{label} as_str mapping malformed: {names!r}")
     return set(names)
+
+
+def _rust_engine_set_file(path: Path) -> set[str]:
+    return _rust_enum_wire_names(
+        path.read_text(encoding="utf-8"), "Engine", "Engine"
+    )
+
+
+def _rust_task_set_file(path: Path) -> set[str]:
+    return _rust_enum_wire_names(
+        path.read_text(encoding="utf-8"), "RecipeTask", "RecipeTask"
+    )
+
+
+def rust_engine_set(root: Path) -> set[str]:
+    return _rust_engine_set_file(root / "crates/strixd-core/src/lib.rs")
+
+
+def rust_task_set(root: Path) -> set[str]:
+    return _rust_task_set_file(root / "crates/strixd-core/src/lib.rs")
 
 
 def schema_engine_set(path: Path) -> set[str]:
@@ -205,58 +288,293 @@ def schema_engine_set(path: Path) -> set[str]:
     return found
 
 
-def python_engine_set(path: Path) -> set[str]:
+def schema_task_set(path: Path) -> set[str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+
+    def find_task_node(node: object) -> dict | None:
+        if isinstance(node, dict):
+            if isinstance(node.get("RecipeTask"), dict):
+                return node["RecipeTask"]
+            for value in node.values():
+                found = find_task_node(value)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = find_task_node(item)
+                if found is not None:
+                    return found
+        return None
+
+    task_node = find_task_node(data)
+    if task_node is None:
+        raise ValueError(f"RecipeTask definition not found in {path}")
+    enum = task_node.get("enum")
+    if (
+        not isinstance(enum, list)
+        or not enum
+        or not all(isinstance(item, str) and item for item in enum)
+    ):
+        raise ValueError(f"RecipeTask enum malformed in {path}")
+    return set(enum)
+
+
+def _python_literal_set(path: Path, name: str) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "VALID_ENGINES"
+            isinstance(target, ast.Name) and target.id == name
             for target in node.targets
         ):
             value = ast.literal_eval(node.value)
             if isinstance(value, (set, frozenset)):
                 return {str(item) for item in value}
-    raise ValueError(f"VALID_ENGINES not found in {path}")
+    raise ValueError(f"{name} not found in {path}")
 
 
-def check_engines(root: Path, ci_mode: bool) -> list[str]:
+def python_engine_set(path: Path) -> set[str]:
+    return _python_literal_set(path, "VALID_ENGINES")
+
+
+def python_task_set(path: Path) -> set[str]:
+    return _python_literal_set(path, "VALID_TASKS")
+
+
+def runners_engine_set(path: Path) -> set[str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    runners = data.get("runners") if isinstance(data, dict) else None
+    if not isinstance(runners, list) or not runners:
+        raise ValueError(f"runners list missing or empty in {path}")
+    engines: set[str] = set()
+    for index, row in enumerate(runners):
+        if not isinstance(row, dict):
+            raise ValueError(f"runners[{index}] is not an object in {path}")
+        engine = row.get("engine")
+        if not isinstance(engine, str) or not engine:
+            raise ValueError(f"runners[{index}].engine missing in {path}")
+        engines.add(engine)
+    return engines
+
+
+def _local_recipe_schema_path(root: Path) -> tuple[str | None, Path | None]:
+    for rel in RECIPE_SCHEMA_RELS:
+        path = root / rel
+        if path.is_file():
+            return rel, path
+    return None, None
+
+
+def _local_lineup_schema_path(root: Path) -> tuple[str | None, Path | None]:
+    for rel in LINEUP_SCHEMA_RELS:
+        path = root / rel
+        if path.is_file():
+            return rel, path
+    return None, None
+
+
+def _sibling_recipe_schema_path(root: Path, local_rel: str) -> Path:
+    if local_rel.startswith("crates/"):
+        return root.parent / "strixd-recipes" / "schemas" / "recipe.schema.json"
+    return (
+        root.parent
+        / "strixd"
+        / "crates"
+        / "strixd-core"
+        / "schemas"
+        / "recipe.schema.json"
+    )
+
+
+def _sibling_lineup_schema_path(root: Path, local_rel: str) -> Path:
+    if local_rel.startswith("crates/"):
+        return root.parent / "strixd-recipes" / "schemas" / "lineup.schema.json"
+    return (
+        root.parent
+        / "strixd"
+        / "crates"
+        / "strixd-core"
+        / "schemas"
+        / "lineup.schema.json"
+    )
+
+
+def _check_owner_sets(
+    root: Path,
+    *,
+    pin: frozenset[str],
+    kind: str,
+    local_owners: list[tuple[str, Callable[[Path], set[str]], Path]],
+    sibling_owners: list[tuple[str, Callable[[Path], set[str]], Path]],
+    ci_mode: bool,
+    allow_absent_siblings: bool,
+    missing_sibling_error: Callable[[Path], str],
+) -> list[str]:
     errors: list[str] = []
-    owners: dict[str, set[str]] = {}
-    try:
-        owners["strixd-core Engine enum (Rust)"] = rust_engine_set(root)
-    except (OSError, ValueError) as error:
-        errors.append(f"strixd-core Engine enum (Rust): {error}")
-    schema_path = root.parent / "strixd-recipes" / "schemas" / "recipe.schema.json"
-    if schema_path.is_file():
-        try:
-            owners["strixd-recipes recipe.schema.json (JSON)"] = schema_engine_set(
-                schema_path
-            )
-        except (OSError, ValueError, json.JSONDecodeError) as error:
-            errors.append(f"strixd-recipes recipe.schema.json (JSON): {error}")
-    elif not ci_mode:
+    values: dict[str, set[str]] = {}
+    if not local_owners:
         errors.append(
-            f"{schema_path}: sibling schema not found (use --ci outside the layout)"
+            f"no local {kind} contract owner found under {root} "
+            "(at least one pinned local artifact is required; --ci never vacates)"
         )
-    validator_path = root.parent / "strixd-recipes" / "scripts" / "validate-recipes.py"
-    if validator_path.is_file():
+    for label, loader, path in local_owners:
         try:
-            owners["strixd-recipes VALID_ENGINES (Python)"] = python_engine_set(
-                validator_path
-            )
-        except (OSError, ValueError, SyntaxError) as error:
-            errors.append(f"strixd-recipes VALID_ENGINES (Python): {error}")
-    elif not ci_mode:
-        errors.append(
-            f"{validator_path}: sibling validator not found (use --ci outside the layout)"
-        )
-    for owner, values in owners.items():
-        if values != PINNED_ENGINES:
+            values[label] = loader(path)
+        except (OSError, ValueError, SyntaxError, json.JSONDecodeError) as error:
+            errors.append(f"{label}: {error}")
+    absent_ok = ci_mode or allow_absent_siblings
+    for label, loader, path in sibling_owners:
+        if any(_same_path(path, local_path) for _, _, local_path in local_owners):
+            continue
+        if path.is_file():
+            try:
+                values[label] = loader(path)
+            except (OSError, ValueError, SyntaxError, json.JSONDecodeError) as error:
+                errors.append(f"{label}: {error}")
+        elif not absent_ok:
+            errors.append(missing_sibling_error(path))
+    for owner, actual in values.items():
+        if actual != pin:
             errors.append(
-                f"{owner}: engine set differs from pinned set "
-                f"(only here: {sorted(values - PINNED_ENGINES)}, "
-                f"only pinned: {sorted(PINNED_ENGINES - values)})"
+                f"{owner}: set differs from pinned set "
+                f"(only here: {sorted(actual - pin)}, "
+                f"only pinned: {sorted(pin - actual)})"
             )
     return errors
+
+
+def check_engines(
+    root: Path, ci_mode: bool, *, allow_absent_siblings: bool = False
+) -> list[str]:
+    rust_path = root / "crates/strixd-core/src/lib.rs"
+    local_rust = (
+        [("strixd-core Engine enum (Rust)", _rust_engine_set_file, rust_path)]
+        if rust_path.is_file()
+        else []
+    )
+    local_schema: list[tuple[str, Callable[[Path], set[str]], Path]] = []
+    local_schema_rel, local_schema_path = _local_recipe_schema_path(root)
+    if local_schema_path is not None and local_schema_rel is not None:
+        local_schema = [
+            (
+                f"recipe schema engine enum ({local_schema_rel})",
+                schema_engine_set,
+                local_schema_path,
+            )
+        ]
+    validator_path = root / "scripts/validate-recipes.py"
+    local_validator: list[tuple[str, Callable[[Path], set[str]], Path]] = []
+    if validator_path.is_file():
+        local_validator = [
+            (
+                "strixd-recipes VALID_ENGINES (Python)",
+                python_engine_set,
+                validator_path,
+            )
+        ]
+    runners_path = root / "runners.json"
+    local_runners: list[tuple[str, Callable[[Path], set[str]], Path]] = []
+    if runners_path.is_file():
+        local_runners = [
+            ("strixd-runners runners.json engines (JSON)", runners_engine_set, runners_path)
+        ]
+    sibling_owners: list[tuple[str, Callable[[Path], set[str]], Path]] = [
+        (
+            "strixd-core Engine enum (Rust)",
+            _rust_engine_set_file,
+            root.parent / "strixd" / "crates/strixd-core/src/lib.rs",
+        ),
+        (
+            "strixd-recipes recipe.schema.json (JSON)",
+            schema_engine_set,
+            root.parent / "strixd-recipes" / "schemas" / "recipe.schema.json",
+        ),
+        (
+            "strixd-recipes VALID_ENGINES (Python)",
+            python_engine_set,
+            root.parent / "strixd-recipes" / "scripts" / "validate-recipes.py",
+        ),
+        (
+            "strixd-runners runners.json engines (JSON)",
+            runners_engine_set,
+            root.parent / "strixd-runners" / "runners.json",
+        ),
+    ]
+
+    def missing(path: Path) -> str:
+        return f"{path}: sibling engine contract not found (use --ci for pinned local checks)"
+
+    return _check_owner_sets(
+        root,
+        pin=PINNED_ENGINES,
+        kind="Engine",
+        local_owners=local_rust + local_schema + local_validator + local_runners,
+        sibling_owners=sibling_owners,
+        ci_mode=ci_mode,
+        allow_absent_siblings=allow_absent_siblings,
+        missing_sibling_error=missing,
+    )
+
+
+def check_tasks(
+    root: Path, ci_mode: bool, *, allow_absent_siblings: bool = False
+) -> list[str]:
+    rust_path = root / "crates/strixd-core/src/lib.rs"
+    local_rust = (
+        [("strixd-core RecipeTask enum (Rust)", _rust_task_set_file, rust_path)]
+        if rust_path.is_file()
+        else []
+    )
+    local_schema: list[tuple[str, Callable[[Path], set[str]], Path]] = []
+    local_schema_rel, local_schema_path = _local_recipe_schema_path(root)
+    if local_schema_path is not None and local_schema_rel is not None:
+        local_schema = [
+            (
+                f"recipe schema RecipeTask enum ({local_schema_rel})",
+                schema_task_set,
+                local_schema_path,
+            )
+        ]
+    validator_path = root / "scripts/validate-recipes.py"
+    local_validator: list[tuple[str, Callable[[Path], set[str]], Path]] = []
+    if validator_path.is_file():
+        local_validator = [
+            (
+                "strixd-recipes VALID_TASKS (Python)",
+                python_task_set,
+                validator_path,
+            )
+        ]
+    sibling_owners: list[tuple[str, Callable[[Path], set[str]], Path]] = [
+        (
+            "strixd-core RecipeTask enum (Rust)",
+            _rust_task_set_file,
+            root.parent / "strixd" / "crates/strixd-core/src/lib.rs",
+        ),
+        (
+            "strixd-recipes recipe.schema.json RecipeTask enum (JSON)",
+            schema_task_set,
+            root.parent / "strixd-recipes" / "schemas" / "recipe.schema.json",
+        ),
+        (
+            "strixd-recipes VALID_TASKS (Python)",
+            python_task_set,
+            root.parent / "strixd-recipes" / "scripts" / "validate-recipes.py",
+        ),
+    ]
+
+    def missing(path: Path) -> str:
+        return f"{path}: sibling task contract not found (use --ci for pinned local checks)"
+
+    return _check_owner_sets(
+        root,
+        pin=PINNED_TASKS,
+        kind="RecipeTask",
+        local_owners=local_rust + local_schema + local_validator,
+        sibling_owners=sibling_owners,
+        ci_mode=ci_mode,
+        allow_absent_siblings=allow_absent_siblings,
+        missing_sibling_error=missing,
+    )
 
 
 def tracked_files(root: Path) -> list[Path]:
@@ -333,71 +651,78 @@ def check_adr_refs(root: Path) -> list[str]:
     return errors
 
 
-def check_recipe_schema(root: Path, ci_mode: bool) -> list[str]:
-    rel = "crates/strixd-core/schemas/recipe.schema.json"
-    local = root / rel
-    if not local.is_file():
-        return [f"{rel}: missing at {local}"]
+def _check_pinned_schema(
+    root: Path,
+    *,
+    rels: tuple[str, str],
+    pin: str,
+    ci_mode: bool,
+    allow_absent_siblings: bool,
+) -> list[str]:
+    local_rel, local = _local_recipe_schema_path(root) if rels == RECIPE_SCHEMA_RELS else _local_lineup_schema_path(root)
+    if local is None or local_rel is None:
+        return [
+            f"{rels[0]} or {rels[1]}: missing at {root} "
+            "(a locally pinned schema is required; --ci never vacates)"
+        ]
     errors: list[str] = []
     digest = sha256_of(local)
-    if digest != PINNED_RECIPE_SCHEMA_SHA256:
+    if digest != pin:
         errors.append(
-            f"{rel}: sha256 {digest} != pinned "
-            f"{PINNED_RECIPE_SCHEMA_SHA256} (regenerate with "
-            "generate-recipe-schema, mirror to strixd-recipes, "
-            "update the pin in scripts/check-drift.py)"
+            f"{local_rel}: sha256 {digest} != pinned {pin} "
+            f"(regenerate with generate-{local_rel.split('/')[-1].replace('.schema.json', '')}-schema, "
+            "mirror to strixd-recipes, update the pin in scripts/check-drift.py)"
         )
-    candidate = root.parent / "strixd-recipes" / "schemas" / "recipe.schema.json"
+    candidate = (
+        _sibling_recipe_schema_path(root, local_rel)
+        if rels == RECIPE_SCHEMA_RELS
+        else _sibling_lineup_schema_path(root, local_rel)
+    )
     if candidate.is_file():
         sib_digest = sha256_of(candidate)
         if sib_digest != digest:
+            label = "recipe" if rels == RECIPE_SCHEMA_RELS else "lineup"
             errors.append(
-                f"{candidate}: sha256 {sib_digest} != {rel} sha256 "
-                f"{digest} (recipe schema drift between repos)"
+                f"{candidate}: sha256 {sib_digest} != {local_rel} sha256 "
+                f"{digest} ({label} schema drift between repos)"
             )
-    elif not ci_mode:
+    elif not (ci_mode or allow_absent_siblings):
         errors.append(
-            f"{candidate}: sibling recipe schema not found "
+            f"{candidate}: sibling schema not found "
             "(expected a sibling checkout next to this repo; "
-            "use --ci outside the three-repo layout)"
+            "use --ci for pinned single-repo verification)"
         )
     return errors
 
 
-def check_lineup_schema(root: Path, ci_mode: bool) -> list[str]:
-    rel = "crates/strixd-core/schemas/lineup.schema.json"
-    local = root / rel
-    if not local.is_file():
-        return [f"{rel}: missing at {local}"]
-    errors: list[str] = []
-    digest = sha256_of(local)
-    if digest != PINNED_LINEUP_SCHEMA_SHA256:
-        errors.append(
-            f"{rel}: sha256 {digest} != pinned "
-            f"{PINNED_LINEUP_SCHEMA_SHA256} (regenerate with "
-            "generate-lineup-schema, mirror to strixd-recipes, "
-            "update the pin in scripts/check-drift.py)"
-        )
-    candidate = root.parent / "strixd-recipes" / "schemas" / "lineup.schema.json"
-    if candidate.is_file():
-        sib_digest = sha256_of(candidate)
-        if sib_digest != digest:
-            errors.append(
-                f"{candidate}: sha256 {sib_digest} != {rel} sha256 "
-                f"{digest} (lineup schema drift between repos)"
-            )
-    elif not ci_mode:
-        errors.append(
-            f"{candidate}: sibling lineup schema not found "
-            "(expected a sibling checkout next to this repo; "
-            "use --ci outside the three-repo layout)"
-        )
-    return errors
+def check_recipe_schema(
+    root: Path, ci_mode: bool, *, allow_absent_siblings: bool = False
+) -> list[str]:
+    return _check_pinned_schema(
+        root,
+        rels=RECIPE_SCHEMA_RELS,
+        pin=PINNED_RECIPE_SCHEMA_SHA256,
+        ci_mode=ci_mode,
+        allow_absent_siblings=allow_absent_siblings,
+    )
+
+
+def check_lineup_schema(
+    root: Path, ci_mode: bool, *, allow_absent_siblings: bool = False
+) -> list[str]:
+    return _check_pinned_schema(
+        root,
+        rels=LINEUP_SCHEMA_RELS,
+        pin=PINNED_LINEUP_SCHEMA_SHA256,
+        ci_mode=ci_mode,
+        allow_absent_siblings=allow_absent_siblings,
+    )
 
 
 CHECKS = {
     "glossary": check_glossary,
     "engines": check_engines,
+    "tasks": check_tasks,
     "recipe-schema": check_recipe_schema,
     "lineup-schema": check_lineup_schema,
 }
@@ -412,10 +737,18 @@ def main(argv: list[str] | None = None) -> int:
         help="repository root (default: parent of scripts/)",
     )
     parser.add_argument(
-        "--ci", action="store_true", help="CI mode: siblings may be absent"
+        "--ci",
+        action="store_true",
+        help="CI mode: pinned local contracts replace absent sibling checkouts",
+    )
+    parser.add_argument(
+        "--allow-absent-siblings",
+        action="store_true",
+        help="permit absent sibling checkouts outside --ci (never use in CI)",
     )
     parser.add_argument("--glossary", action="store_true")
     parser.add_argument("--engines", action="store_true")
+    parser.add_argument("--tasks", action="store_true")
     parser.add_argument("--adr-refs", action="store_true")
     parser.add_argument("--recipe-schema", action="store_true")
     parser.add_argument("--lineup-schema", action="store_true")
@@ -426,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.all or not (
         args.glossary
         or args.engines
+        or args.tasks
         or args.adr_refs
         or args.recipe_schema
         or args.lineup_schema
@@ -433,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
         selected = [
             "glossary",
             "engines",
+            "tasks",
             "adr-refs",
             "recipe-schema",
             "lineup-schema",
@@ -442,6 +777,8 @@ def main(argv: list[str] | None = None) -> int:
             selected.append("glossary")
         if args.engines:
             selected.append("engines")
+        if args.tasks:
+            selected.append("tasks")
         if args.adr_refs:
             selected.append("adr-refs")
         if args.recipe_schema:
@@ -453,7 +790,9 @@ def main(argv: list[str] | None = None) -> int:
         if name == "adr-refs":
             errors = check_adr_refs(root)
         else:
-            errors = CHECKS[name](root, args.ci)
+            errors = CHECKS[name](
+                root, args.ci, allow_absent_siblings=args.allow_absent_siblings
+            )
         if errors:
             failed = True
             print(f"FAIL {name}:")

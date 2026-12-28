@@ -16,7 +16,7 @@ commands and trimmed output in the PR evidence section.
 | Runtime/supervisor/scheduler | `cargo test -p strixd-runtime`; check ratchet changes if adding spawn/env sites |
 | Gateway routes/auth/streaming | `cargo test -p strixd-gateway`; live checks via `scripts/hw-smoke.py` / gate report when a route is loaded. Run `hw-smoke.py` only against a disposable slot: after a successful doctor check it unloads the selected slot even if the chat probe fails. |
 | CLI | `cargo test -p strixd-cli`; `cargo run -p strixd-cli -- --help` |
-| WebUI | `cd web && bun run lint && bun test && bun run build && npx --yes fallow@3.53.0 dead-code --no-cache`, plus `bun run test:e2e` for route/UI changes (stop any server already listening on port 4173 first so Playwright builds the current checkout instead of reusing a stale server) |
+| WebUI | `cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun test && bun run build && bun run dead-code` (fallow 3.53.0 and Playwright 1.66.1 are exact devDependencies pinned by `bun.lock`), plus `bun run test:e2e` for route/UI changes after `bun run e2e:install` (stop any server already listening on port 4173 first so Playwright builds the current checkout instead of reusing a stale server) |
 | Packaging/release | `bash scripts/release-check.sh` (local rehearsal only; never publishes) |
 | Performance claim | Correctness probe first, then `scripts/bench-report.py` artifact + `scripts/prof.py`/`scripts/isa_mix.py` analysis; no hand-edited table numbers |
 
@@ -40,6 +40,17 @@ CI passes the PR title through an environment variable
 (`--title-env PR_TITLE`) so untrusted text is not interpolated into shell
 commands.
 
+`scripts/check-drift.py` is self-contained and carries the pinned
+GLOSSARY/schema hashes plus the Engine and RecipeTask sets, so the same
+script copy can run in `strixd-recipes` and `strixd-runners` CI. Every
+selected check must verify at least one local pinned contract owner even
+under `--ci` (missing owners or drifted local copies fail closed; sibling
+checkouts are additionally cross-compared when present). strixd CI checks
+out the two public sibling repos beside strixd for that cross-check; the
+sibling CI copies run `python3 scripts/check-drift.py --glossary --engines
+--tasks --recipe-schema --lineup-schema --ci` (recipes) and
+`python3 scripts/check-drift.py --glossary --engines --ci` (runners).
+
 ## Golden fixtures and differential parity
 
 Golden fixtures and reviewed-reason divergences follow
@@ -56,7 +67,9 @@ Golden fixtures and reviewed-reason divergences follow
 - `scripts/golden-parity.py` gates reviewed fixture divergences; it does
   not call a model.
 - A missing model route or absent live environment is `SKIP`/not run, never
-  a reported pass.
+  a reported pass. Verification CLIs exit non-zero when a run has zero PASS
+  results (all-SKIP or empty selection), and `scripts/check-gate-report.py`
+  rejects unnamed wrapper rows and incomplete sibling reports.
 
 ## Impact-manifest planner (#91 delta)
 

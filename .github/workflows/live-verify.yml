@@ -56,8 +56,12 @@ jobs:
       - name: Modality surface gate (static, fail-closed)
         run: python3 scripts/check-modality-surface.py
 
-      - name: Install Rust toolchain
-        run: rustup update stable
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal \
+            --component rustfmt --component clippy
+          rustup show
 
       - name: Build strixd binary from the verified tag
         run: |

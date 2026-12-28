@@ -24,8 +24,9 @@
 #      SCHEMA_FLOOR in scripts/release-policy.py (drift fails; the
 #      store is the source of truth and the script value is a
 #      duplicated floor).
-#   3. WebUI: bun run lint, bun test, bun run build, fallow
-#      dead-code (dependencies are assumed present; no install).
+#   3. WebUI: bun run lint, bun test, bun run build, bun run
+#      dead-code (dependencies are assumed present from the frozen
+#      lockfile; no unpinned npx/bunx download).
 #   4. Runner-pin readiness: when STRIXD_RUNNERS_URL is configured
 #      (the env var crates/strixd-cli reads), its manifest URL must
 #      be reachable. When unset this gate is SKIP-noted, not passed.
@@ -34,17 +35,19 @@
 #      (S-17 system service model) and NOT the old user unit at
 #      /usr/lib/systemd/user/strixd.service.
 #   6. Gate report: with --gate-report <path>, run
-#      scripts/check-gate-report.py on it. Without the flag this
+#      scripts/check-gate-report.py on it requiring the named smoke
+#      checks (install, doctor, load-chat, unload); an unnamed or
+#      all-SKIP self-asserted report fails. Without the flag this
 #      gate is SKIP-noted, not passed.
 #
 # Strictness decision (fail-closed ritual): a MISSING REQUIRED TOOL
-# (cargo, cargo-deny, python3, bun, fallow/npx, nfpm, curl when a
-# runners URL is configured) FAILS the rehearsal with an install
-# hint -- a ritual that silently passes without its tools proves
-# nothing. The two operator-supplied evidence gates above (runners
-# URL configured? gate report supplied?) SKIP-note instead, because
-# --local by definition cannot fabricate that evidence; a skip is
-# listed in the summary and is never reported as a pass.
+# (cargo, cargo-deny, python3, bun, fallow via the pinned web
+# devDependency, nfpm, curl when a runners URL is configured) FAILS
+# the rehearsal with an install hint -- a ritual that silently passes
+# without its tools proves nothing. The two operator-supplied evidence
+# gates above (runners URL configured? gate report supplied?) SKIP-note
+# instead, because --local by definition cannot fabricate that evidence;
+# a skip is listed in the summary and is never reported as a pass.
 
 set -uo pipefail
 
@@ -212,7 +215,7 @@ fi
 step "3. WebUI: bun lint, test, build, fallow (deps assumed present)"
 
 if ! command -v bun >/dev/null 2>&1; then
-  fail "bun not found -- install Bun 1.4.4 (see docs/IMPLEMENTATION_PROMPT.md toolchain baseline)"
+  fail "bun not found -- install pinned Bun 1.4.4 (SHA-256-verified steps in .github/workflows/ci.yml)"
 else
   if (cd web && bun run lint); then
     info "web: bun run lint"
@@ -229,20 +232,10 @@ else
   else
     fail "web: bun run build"
   fi
-  if command -v fallow >/dev/null 2>&1; then
-    if (cd web && fallow dead-code --no-cache); then
-      info "web: fallow dead-code --no-cache"
-    else
-      fail "web: fallow dead-code --no-cache"
-    fi
-  elif command -v npx >/dev/null 2>&1; then
-    if (cd web && npx --yes "fallow@3.53.0" dead-code --no-cache); then
-      info "web: npx fallow@3.53.0 dead-code --no-cache (CI-pinned fallback)"
-    else
-      fail "web: npx fallow@3.53.0 dead-code --no-cache"
-    fi
+  if (cd web && bun run dead-code); then
+    info "web: bun run dead-code (fallow 3.53.0 from the pinned lockfile)"
   else
-    fail "fallow not found and no npx fallback -- install fallow 3.53.0 (or npx --yes fallow@3.53.0, as in .github/workflows/ci.yml)"
+    fail "web: bun run dead-code (install pinned devDependencies with bun install --frozen-lockfile --ignore-scripts)"
   fi
 fi
 
@@ -278,7 +271,7 @@ else
 fi
 
 # ── 5. Package contents (nfpm .deb) ───────────────────────────────────────────
-step "5. Package contents: nfpm .deb contains /usr/bin/strixd + systemd system unit"
+step "5. Package contents: nfpm .deb contains /usr/bin/strixd, unit, notices, and runtime deps"
 
 if ! command -v nfpm >/dev/null 2>&1; then
   fail "nfpm not found -- install pinned nfpm 2.49.2 (SHA-256-verified steps in .github/workflows/release.yml)"
@@ -306,18 +299,26 @@ import tarfile
 from pathlib import Path
 
 # Expected paths are the ones packaging/nfpm.yaml ships (S-17
-# system service model): /usr/bin/strixd and
-# /usr/lib/systemd/system/strixd.service. The pre-S-17 user unit
-# path must NOT come back.
-EXPECTED = {"usr/bin/strixd", "usr/lib/systemd/system/strixd.service"}
+# system service model plus #246 license/notice texts):
+# /usr/bin/strixd, /usr/lib/systemd/system/strixd.service, and
+# /usr/share/doc/strixd/{LICENSE,THIRD_PARTY_NOTICES.md,
+# licenses/MBufo-MIT.txt}. The pre-S-17 user unit path must NOT come
+# back.
+EXPECTED = {
+    "usr/bin/strixd",
+    "usr/lib/systemd/system/strixd.service",
+    "usr/share/doc/strixd/LICENSE",
+    "usr/share/doc/strixd/THIRD_PARTY_NOTICES.md",
+    "usr/share/doc/strixd/licenses/MBufo-MIT.txt",
+}
 FORBIDDEN = {"usr/lib/systemd/user/strixd.service"}
 
 data = Path(os.environ["STRIXD_DEB"]).read_bytes()
 if not data.startswith(b"!<arch>\n"):
     print("FAIL  built .deb is not an ar archive", file=sys.stderr)
     sys.exit(1)
+members: dict[str, bytes] = {}
 offset = 8
-member = None
 while offset + 60 <= len(data):
     header = data[offset:offset + 60]
     name = header[0:16].decode("ascii", "replace").strip().rstrip("/")
@@ -325,14 +326,15 @@ while offset + 60 <= len(data):
         size = int(header[48:58].decode("ascii").strip())
     except ValueError:
         break
-    if name.startswith("data.tar"):
-        member = data[offset + 60:offset + 60 + size]
-        break
+    if name.startswith(("data.tar", "control.tar")):
+        members[name] = data[offset + 60:offset + 60 + size]
     offset += 60 + size + (size % 2)
-if member is None:
+data_member = next((value for key, value in members.items() if key.startswith("data.tar")), None)
+control_member = next((value for key, value in members.items() if key.startswith("control.tar")), None)
+if data_member is None:
     print("FAIL  built .deb has no data.tar member", file=sys.stderr)
     sys.exit(1)
-with tarfile.open(fileobj=io.BytesIO(member), mode="r:*") as archive:
+with tarfile.open(fileobj=io.BytesIO(data_member), mode="r:*") as archive:
     names = {entry.name.lstrip("./") for entry in archive.getmembers()}
 print("deb contents: " + ", ".join(sorted(names)))
 missing = sorted(EXPECTED - names)
@@ -343,9 +345,25 @@ forbidden = sorted(FORBIDDEN & names)
 if forbidden:
     print(f"FAIL  built .deb still ships the pre-S-17 user unit path(s): {forbidden}", file=sys.stderr)
     sys.exit(1)
+if control_member is None:
+    print("FAIL  built .deb has no control.tar member", file=sys.stderr)
+    sys.exit(1)
+with tarfile.open(fileobj=io.BytesIO(control_member), mode="r:*") as archive:
+    control_entry = archive.extractfile("./control")
+    control = control_entry.read().decode("utf-8", "replace") if control_entry else ""
+depends_lines = [line for line in control.splitlines() if line.startswith("Depends:")]
+if not depends_lines:
+    print("FAIL  built .deb control has no Depends: field", file=sys.stderr)
+    sys.exit(1)
+depends = " ".join(depends_lines)
+for requirement in ("libc6 (>= 2.39)", "libgcc-s1"):
+    if requirement not in depends:
+        print(f"FAIL  built .deb Depends missing {requirement!r}: {depends}", file=sys.stderr)
+        sys.exit(1)
+print(f"deb Depends: {depends}")
 PY
       then
-        info "nfpm .deb contains /usr/bin/strixd and /usr/lib/systemd/system/strixd.service (no user unit)"
+        info "nfpm .deb contains /usr/bin/strixd, systemd system unit, LICENSE/THIRD_PARTY_NOTICES/license texts, and libc6>=2.39/libgcc-s1 deps (no user unit)"
       else
         fail "nfpm .deb package contents (see packaging/nfpm.yaml)"
       fi
@@ -362,10 +380,11 @@ if [[ -z "${GATE_REPORT}" ]]; then
   skip_note "no --gate-report <path> supplied; gate-report gate not run (SKIP, not pass). Pass --gate-report to check a fresh coherent report."
 elif ! command -v python3 >/dev/null 2>&1; then
   fail "python3 not found -- required to run scripts/check-gate-report.py"
-elif python3 scripts/check-gate-report.py "${GATE_REPORT}"; then
-  info "gate report accepted: python3 scripts/check-gate-report.py ${GATE_REPORT}"
+elif python3 scripts/check-gate-report.py "${GATE_REPORT}" \
+  --require install --require doctor --require load-chat --require unload; then
+  info "gate report accepted: python3 scripts/check-gate-report.py ${GATE_REPORT} --require install --require doctor --require load-chat --require unload"
 else
-  fail "gate report rejected: python3 scripts/check-gate-report.py ${GATE_REPORT}"
+  fail "gate report rejected: python3 scripts/check-gate-report.py ${GATE_REPORT} --require install --require doctor --require load-chat --require unload"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────

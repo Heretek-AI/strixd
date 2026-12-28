@@ -94,7 +94,8 @@ class ConformanceReport:
             return False
         if self.baseline and self.baseline.get("differences"):
             return False
-        return True
+        # Zero-PASS / all-SKIP runs are not passes.
+        return any(s.status == "PASS" for s in self.suites)
 
     def baseline_document(self) -> dict[str, Any]:
         return {

@@ -602,6 +602,38 @@ class ModalityAndLiveGateWiringTests(unittest.TestCase):
         )
 
 
+class ReleaseSupplyChainPinningTests(unittest.TestCase):
+    def test_release_build_pins_rust_and_sha256_verified_bun(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build = _build_section(workflow)
+        self.assertNotIn("rustup update stable", build)
+        self.assertNotIn("bun-download-url", build)
+        self.assertNotIn("oven-sh/setup-bun", build)
+        self.assertIn("rustup toolchain install 1.101.0", build)
+        self.assertIn("rustup show", build)
+        self.assertIn('BUN_VERSION: "1.4.4"', build)
+        self.assertIn(
+            "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c",
+            build,
+        )
+        self.assertIn(
+            "baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e",
+            build,
+        )
+        self.assertIn("sha256sum -c -", build)
+        self.assertIn("bun install --frozen-lockfile --ignore-scripts", build)
+
+    def test_live_verify_pins_rust_toolchain(self):
+        text = LIVE_VERIFY.read_text(encoding="utf-8")
+        self.assertNotIn("rustup update stable", text)
+        self.assertIn("rustup toolchain install 1.101.0", text)
+        self.assertIn("rustup show", text)
+
+    def test_rust_toolchain_file_declares_pinned_version(self):
+        toolchain = (REPO_ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+        self.assertRegex(toolchain, r'(?m)^channel = "1\.101\.0"$')
+
+
 class LiveVerifyWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.text = LIVE_VERIFY.read_text(encoding="utf-8")

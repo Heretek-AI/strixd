@@ -27,13 +27,47 @@ contents:
     dst: /usr/lib/systemd/system/strixd.service
     file_info:
       mode: 0644
+  # License and attribution texts must accompany binary distributions
+  # (#246): Apache-2.0 for strixd itself plus the MIT notice/license
+  # for adapted MBufo code. Packaged under /usr/share/doc/strixd per
+  # Debian/Fedora documentation conventions.
+  - src: ./LICENSE
+    dst: /usr/share/doc/strixd/LICENSE
+    file_info:
+      mode: 0644
+  - src: ./THIRD_PARTY_NOTICES.md
+    dst: /usr/share/doc/strixd/THIRD_PARTY_NOTICES.md
+    file_info:
+      mode: 0644
+  - src: ./licenses/MBufo-MIT.txt
+    dst: /usr/share/doc/strixd/licenses/MBufo-MIT.txt
+    file_info:
+      mode: 0644
 
 # Maintainer scripts (deb postinst/prerm/postrm, rpm
 # %post/%preun/%postun — same nfpm `scripts:` keys, verified
 # against nfpm 2.49.2 configuration docs). All three are
-# fail-soft and idempotent: guarded on systemctl + a running
-# systemd, and they always exit 0.
+# idempotent and guarded on systemctl + a running systemd; service
+# start/stop failures are reported and fail the maintainer script
+# (#271) rather than being silently swallowed.
 scripts:
   postinstall: ./packaging/scripts/postinstall.sh
   preremove: ./packaging/scripts/preremove.sh
   postremove: ./packaging/scripts/postremove.sh
+
+# Runtime ABI dependencies (#271). The release binary's NEEDED entries
+# are libgcc_s.so.1, libm.so.6, libc.so.6, and ld-linux-x86-64.so.2,
+# and its highest required symbol version is GLIBC_2.39. `libm` is part
+# of the `libc6`/`glibc` package on the supported Debian and Fedora
+# baselines. Express the distro-specific package names per packager so
+# installing on an older glibc host fails dependency resolution instead
+# of silently installing a non-executable binary.
+overrides:
+  deb:
+    depends:
+      - "libc6 (>= 2.39)"
+      - libgcc-s1
+  rpm:
+    depends:
+      - "glibc >= 2.39"
+      - libgcc

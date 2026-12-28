@@ -35,7 +35,11 @@ def build_wrapper(
     document: dict[str, Any] = {
         "schema": schema,
         "evaluated_at": evaluated_at or utc_now_rfc3339(),
-        "passed": all(row["status"] != "fail" for row in rows),
+        # A report is passed only with at least one explicit pass and no
+        # fail/running rows; an all-SKIP run is never a reported pass.
+        "passed": bool(rows)
+        and any(row["status"] == "pass" for row in rows)
+        and all(row["status"] not in ("fail", "running") for row in rows),
         "summary": summarize_rows(rows),
         "rows": rows,
     }

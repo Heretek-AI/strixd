@@ -352,6 +352,38 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(by_name["rerank"].status, "SKIP")
         self.assertIn("HTTP 404", by_name["responses"].detail)
 
+    def test_skip_only_conformance_report_is_not_passed(self) -> None:
+        report = self.run_report(
+            embedding_model=None,
+            rerank_model=None,
+            suites=("embeddings", "rerank"),
+        )
+        self.assertFalse(report.passed)
+        self.assertTrue(all(s.status == "SKIP" for s in report.suites))
+        document = report_to_dict(report)
+        self.assertFalse(document["passed"])
+        self.assertTrue(all(row["status"] == "skip" for row in document["rows"]))
+
+    def test_cli_skip_only_run_exits_nonzero(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "verify-conformance.py"),
+                "--url",
+                self.url,
+                "--model",
+                "demo-model",
+                "--suites",
+                "embeddings,rerank",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("SUMMARY demo-model: FAIL", result.stdout)
+
     def test_missing_explicit_embedding_model_is_failure_not_skip(self) -> None:
         report = self.run_report(embedding_model="nope", suites=("embeddings",))
         self.assertFalse(report.passed)

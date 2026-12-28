@@ -17,7 +17,9 @@ that gate:
 2. Required copied-code attribution (the pinned MBufo commit) is present.
 3. Every file carrying an ``Adapted from MBufo`` header is listed in the
    notices table, and every listed path exists.
-4. ``deny.toml`` still declares the four cargo-deny policy sections
+4. A root ``LICENSE`` exists with the Apache-2.0 license text (the
+   workspace Cargo license is Apache-2.0 and the packages ship it).
+5. ``deny.toml`` still declares the four cargo-deny policy sections
    (``advisories``, ``licenses``, ``bans``, ``sources``) that CI runs.
 
 Usage:
@@ -36,6 +38,7 @@ REQUIRED_COMPONENT = "MBufo"
 PINNED_MBUFO_COMMIT = "235c2736e5a3eb2a1a9e14245f09733e7db81d3b"
 REQUIRED_COLUMNS = ("Component", "License", "Source", "Adapted files")
 NOTICE_PATH = "THIRD_PARTY_NOTICES.md"
+LICENSE_PATH = "LICENSE"
 DENY_PATH = "deny.toml"
 DENY_SECTIONS = ("advisories", "licenses", "bans", "sources")
 CODE_SUFFIXES = {".py", ".sh", ".rs", ".toml", ".json", ".yml", ".yaml"}
@@ -140,6 +143,20 @@ def scan_adapted_files(repo_root: Path) -> set[str]:
 
 def check_notices(repo_root: Path) -> tuple[int, list[str]]:
     errors: list[str] = []
+    license_file = repo_root / LICENSE_PATH
+    if not license_file.is_file():
+        errors.append(f"missing required license file: {LICENSE_PATH}")
+    else:
+        license_text = license_file.read_text(encoding="utf-8")
+        if (
+            "Apache License" not in license_text
+            or "Version 2.0, January 2004" not in license_text
+            or "END OF TERMS AND CONDITIONS" not in license_text
+        ):
+            errors.append(
+                f"{LICENSE_PATH}: missing canonical Apache License 2.0 text "
+                "(workspace license is Apache-2.0)"
+            )
     notice_file = repo_root / NOTICE_PATH
     if not notice_file.is_file():
         return 0, [f"missing required notice file: {NOTICE_PATH}"]
@@ -218,7 +235,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {error}")
         return 1
     print(
-        f"[check-notices] OK: {adapted_count} adapted file(s) attributed, "
+        f"[check-notices] OK: Apache-2.0 LICENSE present, "
+        f"{adapted_count} adapted file(s) attributed, "
         f"cargo-deny policy sections present"
     )
     return 0

@@ -42,6 +42,17 @@ python3 scripts/check-gate-report.py /tmp/live-gate.json --require discovery --r
 Rows are named by suite (`discovery`, `text`, ...); a multi-model run emits
 `<model>:<suite>` row names and a nested `reports` array.
 
+**Pass semantics (#274):** all four verification CLIs (`verify-live.py`,
+`verify-conformance.py`, `verify-openai-wire.py`, `golden-loop.py`) report
+PASS/exit 0 only when at least one check actually PASSes and none FAILs.
+A zero-PASS or all-`SKIP` run is FAIL/exit 1; `SKIP`/`DRY` never counts as a
+pass. `scripts/check-gate-report.py` requires wrapper-shaped reports to name
+required checks via a non-empty embedded `required` list or `--require`
+(rejecting unnamed self-asserted rows), requires `strixd.verified-gate.v1`
+reports to carry `sha256`, `version`, and non-null evidence fields, and
+requires every named check to have a passing row (a skipped required row
+fails).
+
 ## CI and release modality/live gates (#273)
 
 ### Static modality surface gate
@@ -126,7 +137,8 @@ no release gate report artifact is claimed here.
   as text-only, a 200 is verified against the red/blue split image.
 - Speculative counters come from usage (`draft_tokens` /
   `draft_tokens_accepted`); when the mode is unknown and no counters are
-  reported the draft suite SKIPs rather than failing.
+  reported the draft suite SKIPs rather than failing the draft check, but a
+  run whose only result is that SKIP (zero PASS) is a FAIL/exit 1.
 - The `admin` suite uses `GET /api/v1/slots` and optional
   `GET /api/v1/memory` (bearer token with management scope, e.g. the UI token).
   Missing `/api/v1/memory` (404) is tolerated; stalled slots and
@@ -182,8 +194,10 @@ from `/v1/models` on an isolated loopback URL. Ports `8080`, `8741`, and
 `8742` are forbidden production/legacy ports; only loopback hosts are
 accepted. `serve_cmd` processes are started in their own process group and
 only those owned groups are terminated. Missing targets are recorded as SKIP
-reports with a reason (never PASS). `--dry-run` prints targets without spawning
-or writing output.
+reports with a reason (never PASS), and a run with no PASS target (all SKIP)
+is FAIL/exit 1; mixed runs pass only with at least one PASS and no failure.
+`--dry-run` prints targets without spawning or writing output and is a plan,
+not verification evidence.
 
 ## Live LXC 156 evidence (2026-12-27, strixd 0.2.1 on `127.0.0.1:8080`)
 
