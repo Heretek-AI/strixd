@@ -45,7 +45,10 @@ use strixd_core::{
     ArtifactTier, Assignment, Channel, CoreError, Engine, RecipeArtifact, Route, Slot, SlotState,
     Tune, now_rfc3339_utc,
 };
-use strixd_runtime::{Downloader, RunnerRegistryClient, TierStoreManager, hf_resolve_url};
+use strixd_runtime::{
+    Downloader, RunnerRegistryClient, RuntimeError, TierStoreManager, ensure_disk_space,
+    hf_resolve_url, part_path, required_download_bytes, resumable_prefix_len,
+};
 use strixd_store::{
     ApiKeyRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord,
     PromptRecord, RouteRecord, SlotRecord, Store, StoreError, TuneRecord, new_record_id,
@@ -376,6 +379,23 @@ fn slot_in_use_response(id: &str, in_use: u32) -> Response {
         }
     });
     (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
+fn insufficient_storage_response(required_bytes: u64, available_bytes: u64) -> Response {
+    let body = json!({
+        "error": {
+            "message": format!(
+                "insufficient disk space for download: required {required_bytes} bytes, available {available_bytes} bytes"
+            ),
+            "type": "server_error",
+            "code": "insufficient_storage",
+            "details": {
+                "required_bytes": required_bytes,
+                "available_bytes": available_bytes,
+            },
+        }
+    });
+    (StatusCode::INSUFFICIENT_STORAGE, Json(body)).into_response()
 }
 
 fn backend_error(error: &GatewayError) -> Response {
@@ -4237,6 +4257,9 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
             return bad_request_body("invalid download destination");
         }
     };
+    if let Err(response) = preflight_download_space(&dest, &download_url).await {
+        return response;
+    }
     let stamp = now_ms();
     let draft = DownloadRecord {
         id: new_record_id(),
@@ -4277,6 +4300,54 @@ async fn create_download_inner(state: GatewayState, body: Bytes) -> Response {
         }
     });
     created_json(redacted_download_json(&response_record))
+}
+
+/// Disk-space preflight for `POST /api/v1/downloads`: probe the
+/// upstream size without streaming the body, subtract any resumable
+/// `.part` prefix, and reject with `507 insufficient_storage` before
+/// a pending row is inserted or any byte is written when free space on
+/// the destination `Tier Store` filesystem cannot cover the remaining
+/// bytes. When the upstream reports no size (or cannot be probed) the
+/// runtime downloader enforces the same check as soon as the response
+/// headers arrive (and per chunk for unknown-length streams).
+async fn preflight_download_space(dest: &std::path::Path, url: &str) -> Result<(), Response> {
+    // Client construction and probe failures are surfaced by the
+    // spawned downloader on the row, matching prior behavior.
+    let Ok(downloader) = Downloader::with_default_client() else {
+        return Ok(());
+    };
+    let Ok(Some(total_bytes)) = downloader.probe_total_bytes(url).await else {
+        return Ok(());
+    };
+    let part = part_path(dest);
+    let resume_from = resumable_prefix_len(&part, url);
+    let required_bytes = required_download_bytes(total_bytes, resume_from);
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let available_bytes = downloader
+        .available_space(parent)
+        .map_err(|_| storage_check_failed())?;
+    ensure_disk_space(available_bytes, required_bytes).map_err(|error| match error {
+        RuntimeError::InsufficientDisk {
+            required_bytes,
+            available_bytes,
+        } => insufficient_storage_response(required_bytes, available_bytes),
+        _ => storage_check_failed(),
+    })
+}
+
+fn storage_check_failed() -> Response {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failed to determine free disk space for download",
+        "server_error",
+        "disk_space_check_failed",
+    )
 }
 
 async fn download_to_tier(

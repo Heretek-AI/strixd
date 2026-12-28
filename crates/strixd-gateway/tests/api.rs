@@ -20,6 +20,8 @@ use strixd_core::{
 };
 use strixd_gateway::{GatewayState, SysfsRoots, UnavailableBackend, api_keys_from_plaintext};
 use strixd_store::Store;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use common::{
     Captured, FnResponder, MockBackend, loopback_state, spawn_gateway, spawn_mock, test_route,
@@ -1360,6 +1362,106 @@ async fn downloads_503_without_store_and_kickoff_completes_with_store() {
     assert_eq!(std::fs::read(scoped_dest).expect("scoped file"), payload);
     handle.abort();
     mock.stop();
+}
+
+#[tokio::test]
+async fn download_create_rejects_insufficient_space_with_507_before_inserting_row() {
+    const HUGE: u64 = 1 << 50;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_loop = Arc::clone(&seen);
+    let mock = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_conn = Arc::clone(&seen_loop);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 2048];
+                loop {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let method = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().next())
+                    .unwrap_or("")
+                    .to_string();
+                seen_conn.lock().expect("seen lock").push(method.clone());
+                let response = if method == "HEAD" {
+                    "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {HUGE}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    let root = TempRoot::new("downloads-507");
+    let model_dir = root.path.join("models");
+    let config = StrixdConfig {
+        tier_store: TierStore {
+            model_dir: model_dir.clone(),
+            nvme_tier_dir: None,
+        },
+        ..StrixdConfig::default()
+    };
+    let state = store_state(vec![test_route("test-model")], Arc::new(UnavailableBackend))
+        .await
+        .with_config(config);
+    let (base, handle) = spawn_gateway(state).await;
+    let client = reqwest::Client::new();
+    let source = format!("http://127.0.0.1:{}/big.gguf", addr.port());
+    let response = client
+        .post(format!("{base}/api/v1/downloads"))
+        .json(&json!({ "source": source }))
+        .send()
+        .await
+        .expect("post download");
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.expect("json body");
+    assert_eq!(status, 507, "body: {body}");
+    assert_eq!(body["error"]["code"], "insufficient_storage");
+    assert_eq!(body["error"]["type"], "server_error");
+    assert_eq!(body["error"]["details"]["required_bytes"], json!(HUGE));
+    let available = body["error"]["details"]["available_bytes"]
+        .as_u64()
+        .expect("available bytes");
+    assert!(available < HUGE);
+    let (list_status, list) = get_json(&client, &format!("{base}/api/v1/downloads")).await;
+    assert_eq!(list_status, 200);
+    assert_eq!(list, json!([]), "rejected download must not insert a row");
+    assert_eq!(
+        std::fs::read_dir(&model_dir).expect("model dir").count(),
+        0,
+        "rejected download must not create .part or destination"
+    );
+    let methods = seen.lock().expect("seen lock").clone();
+    assert!(
+        methods.iter().any(|method| method == "HEAD"),
+        "probe should try HEAD first: {methods:?}"
+    );
+    assert!(
+        methods.iter().any(|method| method == "GET"),
+        "probe should fall back to Range GET: {methods:?}"
+    );
+    handle.abort();
+    mock.abort();
 }
 
 #[tokio::test]

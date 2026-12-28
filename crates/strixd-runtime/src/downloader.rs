@@ -6,9 +6,16 @@
 //! via an HTTP `Range` request; progress is reported on a channel and,
 //! when a [`Store`] draft is supplied, persisted to the `downloads`
 //! table (state `downloading`, then `complete` or `failed` — a row is
-//! never left claiming progress that did not happen).
+//! never left claiming progress that did not happen). Before streaming,
+//! the destination filesystem's free space is checked against the
+//! remaining bytes (total minus any resumable prefix); unknown-length
+//! streams are checked per chunk. Local write failures prune the
+//! unusable `.part` fail-closed and persist the bytes actually left on
+//! disk.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -36,6 +43,56 @@ pub struct DownloadProgress {
     pub downloaded: u64,
     /// Total expected size when the server reported one.
     pub total: Option<u64>,
+}
+
+/// Remaining bytes required for a download: the declared total minus
+/// any already-downloaded resumable prefix (`total - resume_from`),
+/// saturating at zero.
+#[must_use]
+pub fn required_download_bytes(total_bytes: u64, resume_from: u64) -> u64 {
+    total_bytes.saturating_sub(resume_from)
+}
+
+/// Fails closed when the destination filesystem has fewer free bytes
+/// than the download still requires.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::InsufficientDisk`] when
+/// `available_bytes < required_bytes`.
+pub fn ensure_disk_space(available_bytes: u64, required_bytes: u64) -> Result<(), RuntimeError> {
+    if available_bytes < required_bytes {
+        Err(RuntimeError::InsufficientDisk {
+            required_bytes,
+            available_bytes,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Length of a resumable `.part` prefix for `url`: the file must be a
+/// regular file (never a symlink) with a matching identity sidecar
+/// (`<part>.meta`), mirroring [`load_resume_identity`]. Unknown or
+/// mismatched prefixes count as zero because a download would truncate
+/// and restart from byte zero.
+#[must_use]
+pub fn resumable_prefix_len(part: &Path, url: &str) -> u64 {
+    match std::fs::symlink_metadata(part) {
+        Ok(metadata) if metadata.is_file() => match meta_load(part) {
+            Some(meta) if meta.url == url => metadata.len(),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Parent directory of a destination path (the filesystem whose free
+/// space matters for writes).
+fn destination_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Process-wide registry of in-flight destination locks.
@@ -78,11 +135,54 @@ impl Drop for DestinationGuard {
     }
 }
 
+/// Source of free-space measurements on a destination filesystem.
+///
+/// Production uses [`fs4::available_space`] (a safe `statvfs` wrapper);
+/// tests can inject a deterministic probe via
+/// [`Downloader::with_space_probe`].
+type AvailableSpaceFn = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+
+#[derive(Clone)]
+struct SpaceProbe {
+    override_fn: Option<Arc<AvailableSpaceFn>>,
+}
+
+impl fmt::Debug for SpaceProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpaceProbe")
+            .field("overridden", &self.override_fn.is_some())
+            .finish()
+    }
+}
+
+impl SpaceProbe {
+    const fn system() -> Self {
+        Self { override_fn: None }
+    }
+
+    fn with_fn<F>(probe: F) -> Self
+    where
+        F: Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    {
+        Self {
+            override_fn: Some(Arc::new(probe)),
+        }
+    }
+
+    fn available(&self, path: &Path) -> Result<u64, RuntimeError> {
+        match &self.override_fn {
+            Some(probe) => probe(path).map_err(RuntimeError::Io),
+            None => fs4::available_space(path).map_err(RuntimeError::Io),
+        }
+    }
+}
+
 /// HTTP downloader with an injectable [`reqwest::Client`] (tests inject
 /// a plain client pointed at a loopback mock server).
 #[derive(Debug, Clone)]
 pub struct Downloader {
     client: reqwest::Client,
+    space: SpaceProbe,
 }
 
 impl Default for Downloader {
@@ -126,7 +226,74 @@ impl Downloader {
     /// Creates a downloader around an injected client.
     #[must_use]
     pub const fn new(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            space: SpaceProbe::system(),
+        }
+    }
+
+    /// Creates a downloader around an injected client and free-space
+    /// probe (deterministic disk-preflight tests).
+    #[must_use]
+    pub fn with_space_probe<F>(client: reqwest::Client, probe: F) -> Self
+    where
+        F: Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    {
+        Self {
+            client,
+            space: SpaceProbe::with_fn(probe),
+        }
+    }
+
+    /// Free bytes available on the filesystem containing `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Io`] when the filesystem statistics
+    /// cannot be read.
+    pub fn available_space(&self, path: &Path) -> Result<u64, RuntimeError> {
+        self.space.available(path)
+    }
+
+    /// Probes the upstream source for its total byte size without
+    /// downloading the body: `HEAD` first (`Content-Length`), then a
+    /// `GET` with `Range: bytes=0-0` (which yields either a `206`
+    /// `Content-Range` total or a `200` `Content-Length`). Returns
+    /// `Ok(None)` when the server reports no length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidUrl`] for a disallowed URL and
+    /// [`RuntimeError::Http`] when the probe request fails.
+    pub async fn probe_total_bytes(&self, url: &str) -> Result<Option<u64>, RuntimeError> {
+        let parsed = validate_download_url(url)?;
+        if let Ok(response) = self.client.head(parsed.clone()).send().await
+            && response.status().is_success()
+            && let Some(length) = response.content_length()
+        {
+            return Ok(Some(length));
+        }
+        let response = self
+            .client
+            .get(parsed)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .send()
+            .await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::PARTIAL_CONTENT
+            && let Some((_, _, total)) = parse_content_range(response.headers())
+        {
+            return Ok(Some(total));
+        }
+        if status.is_success() {
+            if let Some(length) = response.content_length() {
+                return Ok(Some(length));
+            }
+            if let Some((_, _, total)) = parse_content_range(response.headers()) {
+                return Ok(Some(total));
+            }
+        }
+        Ok(None)
     }
 
     /// Creates a downloader with a default client: a 10-second connect
@@ -148,7 +315,10 @@ impl Downloader {
             .read_timeout(UPSTREAM_READ_IDLE)
             .redirect(redirect_policy())
             .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            space: SpaceProbe::system(),
+        })
     }
 
     /// Downloads `url` to `dest`, resuming from an existing `.part`
@@ -163,6 +333,13 @@ impl Downloader {
     /// * Only `https://` URLs are fetched, plus `http://` to loopback
     ///   hosts (`127.0.0.1`, `::1`, `localhost`) so tests can run a
     ///   local mock server. Anything else is [`RuntimeError::InvalidUrl`].
+    /// * Before streaming, the destination filesystem must have free
+    ///   space for `total - resumed_prefix` bytes
+    ///   ([`RuntimeError::InsufficientDisk`] otherwise); when the total
+    ///   is unknown, each chunk is checked before writing. A local
+    ///   write error (e.g. `ENOSPC`) removes the `.part` file and its
+    ///   identity sidecar and records the bytes still on disk (zero),
+    ///   while transport errors keep the valid prefix for resume.
     /// * When `expected_sha256` is `Some`, the `.part` file is hashed
     ///   after streaming; a mismatch deletes the `.part` file and
     ///   returns [`RuntimeError::Sha256Mismatch`].
@@ -264,7 +441,6 @@ impl Downloader {
         persist_state(store, record, downloaded, None, "downloading")
             .await
             .into_result()?;
-
         let total: Option<u64>;
         let mut restarted = false;
         loop {
@@ -304,43 +480,45 @@ impl Downloader {
             if status != reqwest::StatusCode::OK && !append {
                 return Err(http_status_error(response));
             }
-            // Persist response identity for future resumes (a 200 to a
-            // resume request restarts from zero via stream truncation).
-            resume_meta = persist_response_identity(part, url, &response);
             // Validate the 206 slice BEFORE writing a single byte.
             let mut expected_slice: Option<u64> = None;
+            let mut restarted_part_bytes = 0_u64;
             if append {
-                let offset = downloaded;
-                let (slice_total, slice_len) = validate_partial_slice(&response, url, offset)?;
+                let (slice_total, slice_len) = validate_partial_slice(&response, url, downloaded)?;
                 total = Some(slice_total);
                 expected_slice = Some(slice_len);
             } else {
+                restarted_part_bytes = existing_part_allocated_bytes(part).await;
                 downloaded = 0;
                 total = response.content_length();
             }
+            if let Err((error, on_disk)) = self
+                .preflight_response_space(dest, part, total, downloaded, restarted_part_bytes)
+                .await
+            {
+                persist_state(store, record, on_disk, total, "failed").await;
+                return Err(error);
+            }
+            // Persist response identity for future resumes (a 200 to a
+            // resume request restarts from zero via stream truncation).
+            resume_meta = persist_response_identity(part, url, &response);
             let before = downloaded;
             downloaded = stream_response(
-                response, part, append, downloaded, total, progress, store, record,
+                response,
+                part,
+                append,
+                downloaded,
+                total,
+                progress,
+                store,
+                record,
+                &self.space,
             )
             .await?;
-            // Slice gate (206 only) with rollback of rejected bytes.
-            if append {
-                check_streamed_slice(part, url, before, downloaded, expected_slice, record).await?;
-            }
-            // Length gate: a server-reported total must match the bytes
-            // actually on disk before anything can be finalized.
-            if let Some(expected_total) = total
-                && downloaded != expected_total
-            {
-                return Err(RuntimeError::IncompleteDownload {
-                    url: url.to_string(),
-                    expected: expected_total,
-                    actual: downloaded,
-                });
-            }
+            let slice_gate = expected_slice.map(|slice_len| (before, slice_len));
+            validate_streamed_length(part, url, slice_gate, downloaded, total, record).await?;
             break;
         }
-
         finalize_part(
             part,
             dest,
@@ -354,6 +532,69 @@ impl Downloader {
         .await?;
         Ok(dest.to_path_buf())
     }
+
+    /// Disk-space preflight for one response before any byte is
+    /// written. A 200 restart truncates the old `.part`, so its
+    /// allocated blocks (`restarted_part_bytes`) join the effective
+    /// free space; a 206 resume only needs the remaining slice.
+    /// Returns the error together with the truthful on-disk byte
+    /// count to persist on the failed row.
+    async fn preflight_response_space(
+        &self,
+        dest: &Path,
+        part: &Path,
+        total: Option<u64>,
+        downloaded: u64,
+        restarted_part_bytes: u64,
+    ) -> Result<(), (RuntimeError, u64)> {
+        let Some(total_bytes) = total else {
+            return Ok(());
+        };
+        let required = required_download_bytes(total_bytes, downloaded);
+        if required == 0 {
+            return Ok(());
+        }
+        let space_path = destination_parent(dest);
+        let available = match self.space.available(space_path) {
+            Ok(available) => available,
+            Err(error) => {
+                let on_disk = existing_part_len(part).await.unwrap_or(downloaded);
+                return Err((error, on_disk));
+            }
+        };
+        let effective_available = available.saturating_add(restarted_part_bytes);
+        if let Err(error) = ensure_disk_space(effective_available, required) {
+            let on_disk = existing_part_len(part).await.unwrap_or(downloaded);
+            return Err((error, on_disk));
+        }
+        Ok(())
+    }
+}
+
+/// Post-stream gates: a `206` slice must match its declared length
+/// (rolling back rejected bytes), and any server-reported total must
+/// equal the bytes actually on disk before finalization.
+async fn validate_streamed_length(
+    part: &Path,
+    url: &str,
+    slice_gate: Option<(u64, u64)>,
+    downloaded: u64,
+    total: Option<u64>,
+    record: &mut Option<DownloadRecord>,
+) -> Result<(), RuntimeError> {
+    if let Some((before, slice_len)) = slice_gate {
+        check_streamed_slice(part, url, before, downloaded, Some(slice_len), record).await?;
+    }
+    if let Some(expected_total) = total
+        && downloaded != expected_total
+    {
+        return Err(RuntimeError::IncompleteDownload {
+            url: url.to_string(),
+            expected: expected_total,
+            actual: downloaded,
+        });
+    }
+    Ok(())
 }
 
 /// Validates a `206` response's slice against the resume offset and
@@ -581,45 +822,168 @@ async fn prepare_record(
     Ok(Some(record))
 }
 
+/// Classification of a stream failure: transport/read errors keep the
+/// valid `.part` prefix for resume; local write errors prune the
+/// unusable partial fail-closed.
+#[derive(Debug)]
+enum StreamFailure {
+    Transport(RuntimeError),
+    LocalWrite(RuntimeError),
+}
+
 /// Streams a response body into the `.part` file (appending for a
 /// resumed `206`, truncating for a fresh or restarted `200`), sending
 /// progress and persisting per chunk. Any failure marks the store row
-/// `failed` before the error is returned; the `.part` file is kept so
-/// a later attempt can resume.
+/// `failed` before the error is returned. The `.part` file is kept on
+/// transport/read failures so a later attempt can resume; a local
+/// write failure (e.g. `ENOSPC`) discards the partial and records the
+/// bytes actually left on disk.
 #[allow(clippy::too_many_arguments)]
 async fn stream_response(
     response: reqwest::Response,
     part: &Path,
     append: bool,
-    mut downloaded: u64,
+    downloaded: u64,
     total: Option<u64>,
     progress: &UnboundedSender<DownloadProgress>,
     store: Option<&Store>,
     record: &mut Option<DownloadRecord>,
+    space: &SpaceProbe,
 ) -> Result<u64, RuntimeError> {
     let _ = progress.send(DownloadProgress { downloaded, total });
-    let result = async {
-        let mut file = open_part(part, append).await?;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
-            file.write_all(&bytes).await?;
-            let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            downloaded = downloaded.saturating_add(length);
-            let _ = progress.send(DownloadProgress { downloaded, total });
-            persist_state(store, record, downloaded, total, "downloading")
-                .await
-                .into_result()?;
-        }
-        file.flush().await?;
-        Ok::<u64, RuntimeError>(downloaded)
-    }
-    .await;
-    match result {
-        Ok(finished) => Ok(finished),
+    let mut file = match open_part(part, append).await {
+        Ok(file) => file,
         Err(error) => {
             persist_state(store, record, downloaded, total, "failed").await;
-            Err(error)
+            return Err(error);
+        }
+    };
+    let mut context = StreamContext {
+        part,
+        total,
+        progress,
+        store,
+        record,
+        space,
+    };
+    context
+        .stream_response_with_writer(&mut file, response, downloaded)
+        .await
+}
+
+/// Invariant streaming context for one response: destination `.part`
+/// path, declared total, progress sink, store row, and free-space
+/// probe. Grouped so the streaming helpers stay within argument limits
+/// without lint exemptions.
+struct StreamContext<'a> {
+    part: &'a Path,
+    total: Option<u64>,
+    progress: &'a UnboundedSender<DownloadProgress>,
+    store: Option<&'a Store>,
+    record: &'a mut Option<DownloadRecord>,
+    space: &'a SpaceProbe,
+}
+
+impl StreamContext<'_> {
+    async fn stream_response_with_writer<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        file: &mut W,
+        response: reqwest::Response,
+        downloaded: u64,
+    ) -> Result<u64, RuntimeError> {
+        let mut committed = downloaded;
+        let parent = destination_parent(self.part);
+        let outcome = self
+            .stream_chunks(file, response, parent, &mut committed)
+            .await;
+        match outcome {
+            Ok(()) => Ok(committed),
+            Err(StreamFailure::Transport(error)) => {
+                persist_state(self.store, self.record, committed, self.total, "failed").await;
+                Err(error)
+            }
+            Err(StreamFailure::LocalWrite(error)) => {
+                // Fail closed on a local write failure: remove the unusable
+                // `.part` (and its identity sidecar) so the filesystem is
+                // not left full, and record only bytes still on disk.
+                let remaining = discard_unusable_part(self.part).await;
+                persist_state(self.store, self.record, remaining, self.total, "failed").await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn stream_chunks<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        file: &mut W,
+        response: reqwest::Response,
+        parent: &Path,
+        committed: &mut u64,
+    ) -> Result<(), StreamFailure> {
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|error| StreamFailure::Transport(error.into()))?;
+            let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if self.total.is_none() {
+                // Unknown total: fail closed before writing a chunk that
+                // free space cannot hold.
+                let available = self
+                    .space
+                    .available(parent)
+                    .map_err(StreamFailure::LocalWrite)?;
+                ensure_disk_space(available, length).map_err(StreamFailure::LocalWrite)?;
+            }
+            write_chunk(file, &bytes)
+                .await
+                .map_err(|error| StreamFailure::LocalWrite(error.into()))?;
+            *committed = committed.saturating_add(length);
+            let _ = self.progress.send(DownloadProgress {
+                downloaded: *committed,
+                total: self.total,
+            });
+            persist_state(
+                self.store,
+                self.record,
+                *committed,
+                self.total,
+                "downloading",
+            )
+            .await
+            .into_result()
+            .map_err(StreamFailure::Transport)?;
+        }
+        file.flush()
+            .await
+            .map_err(|error| StreamFailure::LocalWrite(error.into()))?;
+        Ok(())
+    }
+}
+
+/// Writes one chunk and waits for the blocking write to complete
+/// (`flush` drains `tokio::fs::File`'s background write and surfaces
+/// deferred `ENOSPC`/I/O errors). Bytes are counted only after this
+/// returns `Ok`, so progress never over-reports persisted data.
+async fn write_chunk<W: tokio::io::AsyncWrite + Unpin>(
+    file: &mut W,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    file.write_all(bytes).await?;
+    file.flush().await
+}
+
+/// Removes (or zeroes) an unusable `.part` after a local write error
+/// and returns the bytes still persisted on disk.
+async fn discard_unusable_part(part: &Path) -> u64 {
+    meta_remove(part);
+    match tokio::fs::remove_file(part).await {
+        Ok(()) => 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => {
+            if truncate_part(part).await.is_ok() {
+                0
+            } else {
+                existing_part_len(part).await.unwrap_or(0)
+            }
         }
     }
 }
@@ -942,6 +1306,27 @@ async fn existing_part_len(part: &Path) -> Result<u64, RuntimeError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Bytes actually allocated to an existing `.part` file (what a 200
+/// restart's truncation can reclaim; sparse files reclaim less than
+/// their apparent length, so free-space math never overestimates).
+async fn existing_part_allocated_bytes(part: &Path) -> u64 {
+    match tokio::fs::symlink_metadata(part).await {
+        Ok(metadata) if metadata.is_file() => metadata_allocated_bytes(&metadata),
+        _ => 0,
+    }
+}
+
+#[cfg(unix)]
+fn metadata_allocated_bytes(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.blocks().saturating_mul(512)
+}
+
+#[cfg(not(unix))]
+fn metadata_allocated_bytes(metadata: &std::fs::Metadata) -> u64 {
+    metadata.len()
 }
 
 /// Opens the `.part` file for writing with `O_NOFOLLOW`: append mode
@@ -1982,5 +2367,426 @@ mod tests {
                 "{source} gave {error:?}"
             );
         }
+    }
+
+    /// Simulates `tokio::fs::File`'s delayed write error: `poll_write`
+    /// accepts the chunk immediately, while `poll_flush` surfaces the
+    /// underlying `ENOSPC`.
+    #[derive(Debug, Default)]
+    struct FlushFailingWriter {
+        accepted: usize,
+        flushes: usize,
+    }
+
+    impl tokio::io::AsyncWrite for FlushFailingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            this.accepted += buf.len();
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            this.flushes += 1;
+            std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(28)))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn disk_preflight_accounts_for_resume_and_boundary() {
+        assert_eq!(required_download_bytes(2_097_152, 0), 2_097_152);
+        assert_eq!(required_download_bytes(2_097_152, 1_048_576), 1_048_576);
+        assert_eq!(required_download_bytes(100, 250), 0);
+        assert!(ensure_disk_space(2_097_152, 2_097_152).is_ok());
+        let error = ensure_disk_space(1_048_575, 1_048_576).expect_err("shortfall rejected");
+        assert!(
+            matches!(
+                error,
+                RuntimeError::InsufficientDisk {
+                    required_bytes: 1_048_576,
+                    available_bytes: 1_048_575,
+                }
+            ),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_prefix_len_requires_matching_meta_identity() {
+        let root = temp_root("resume-prefix");
+        let dest = resolved_dest(&root);
+        let part = part_path(&dest);
+        std::fs::write(&part, &CONTENT[..10]).expect("seed part");
+        // No sidecar: prefix cannot be trusted as resumable.
+        assert_eq!(resumable_prefix_len(&part, "https://example.com/a"), 0);
+        meta_store(
+            &part,
+            &PartMeta {
+                url: "https://example.com/a".to_string(),
+                etag: None,
+                last_modified: None,
+            },
+        )
+        .expect("write meta");
+        assert_eq!(resumable_prefix_len(&part, "https://example.com/a"), 10);
+        assert_eq!(resumable_prefix_len(&part, "https://example.com/b"), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn download_preflight_rejects_insufficient_disk_before_writing() {
+        let root = temp_root("preflight-deny");
+        let dest = resolved_dest(&root);
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let store = Store::connect_memory().await.expect("memory store");
+        let downloader = Downloader::with_space_probe(reqwest::Client::new(), |_| Ok(10));
+        let (sender, _receiver) = unbounded_channel();
+        let error = downloader
+            .download(
+                &server.url,
+                &dest,
+                None,
+                sender,
+                Some((&store, draft("dl-deny", &server.url, &dest, None))),
+            )
+            .await
+            .expect_err("insufficient space must reject");
+        let expected_total = u64::try_from(CONTENT.len()).expect("len fits");
+        assert!(
+            matches!(
+                error,
+                RuntimeError::InsufficientDisk {
+                    required_bytes,
+                    available_bytes: 10,
+                } if required_bytes == expected_total
+            ),
+            "got {error:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(part_path(&dest))
+                .is_err_and(|error| { error.kind() == std::io::ErrorKind::NotFound }),
+            "no .part may be created when preflight rejects"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dest).is_err(),
+            "destination must not appear"
+        );
+        let row = store
+            .get_download("dl-deny")
+            .await
+            .expect("get row")
+            .expect("row present");
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.downloaded_bytes, 0);
+        assert_eq!(
+            row.total_bytes,
+            Some(i64::try_from(CONTENT.len()).expect("len fits"))
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_preflight_requires_only_remaining_bytes() {
+        let root = temp_root("preflight-resume");
+        let dest = resolved_dest(&root);
+        let prefix_len = 20;
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let total = u64::try_from(CONTENT.len()).expect("len fits");
+        let remaining = total - u64::try_from(prefix_len).expect("len fits");
+        // One byte short of remaining: rejected, keeping the prefix.
+        seed_part_with_identity(&dest, &CONTENT[..prefix_len], &server.url);
+        let store = Store::connect_memory().await.expect("memory store");
+        let short_downloader =
+            Downloader::with_space_probe(reqwest::Client::new(), move |_| Ok(remaining - 1));
+        let (sender, _receiver) = unbounded_channel();
+        let error = short_downloader
+            .download(
+                &server.url,
+                &dest,
+                None,
+                sender,
+                Some((&store, draft("dl-short", &server.url, &dest, None))),
+            )
+            .await
+            .expect_err("one byte short must reject");
+        assert!(
+            matches!(
+                error,
+                RuntimeError::InsufficientDisk {
+                    required_bytes,
+                    available_bytes,
+                } if required_bytes == remaining && available_bytes == remaining - 1
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(part_path(&dest)).expect("prefix kept"),
+            CONTENT[..prefix_len]
+        );
+        let row = store
+            .get_download("dl-short")
+            .await
+            .expect("get row")
+            .expect("row present");
+        assert_eq!(row.state, "failed");
+        assert_eq!(
+            row.downloaded_bytes,
+            i64::try_from(prefix_len).expect("len fits")
+        );
+        // Exactly the remaining bytes: accepted and resumed.
+        let exact_downloader =
+            Downloader::with_space_probe(reqwest::Client::new(), move |_| Ok(remaining));
+        let (sender, _receiver) = unbounded_channel();
+        let finished = exact_downloader
+            .download(&server.url, &dest, None, sender, None)
+            .await
+            .expect("exact remaining bytes must pass");
+        assert_eq!(finished, dest);
+        assert_eq!(std::fs::read(&dest).expect("dest bytes"), CONTENT);
+        let expected_range = Some(format!("bytes={prefix_len}-"));
+        assert!(
+            !server.ranges().is_empty()
+                && server.ranges().iter().all(|range| range == &expected_range),
+            "every upstream request must resume at the prefix offset: {:?}",
+            server.ranges()
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn write_flush_enospc_is_not_counted_as_downloaded() {
+        let root = temp_root("enospc-account");
+        let dest = resolved_dest(&root);
+        let part = part_path(&dest);
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        let response = reqwest::Client::new()
+            .get(&server.url)
+            .send()
+            .await
+            .expect("mock response");
+        let store = Store::connect_memory().await.expect("memory store");
+        let (sender, _receiver) = unbounded_channel();
+        let mut record = Some(draft("dl-enospc", &server.url, &dest, None));
+        let space = SpaceProbe::system();
+        let mut context = StreamContext {
+            part: &part,
+            total: Some(u64::try_from(CONTENT.len()).expect("len fits")),
+            progress: &sender,
+            store: Some(&store),
+            record: &mut record,
+            space: &space,
+        };
+        let mut writer = FlushFailingWriter::default();
+        let mut committed = 0_u64;
+        let error = context
+            .stream_chunks(&mut writer, response, &root, &mut committed)
+            .await
+            .expect_err("flush ENOSPC must fail");
+        assert!(
+            matches!(
+                error,
+                StreamFailure::LocalWrite(RuntimeError::Io(ref io))
+                    if io.raw_os_error() == Some(28)
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(writer.accepted, CONTENT.len());
+        assert_eq!(writer.flushes, 1, "chunk must be flushed before counting");
+        assert_eq!(committed, 0, "unflushed bytes must not be counted");
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_write_failure_prunes_part_and_records_persisted_bytes() {
+        let root = temp_root("enospc-prune");
+        let dest = resolved_dest(&root);
+        let part = part_path(&dest);
+        let server = spawn_mock(CONTENT.to_vec(), RangeMode::Honor).await;
+        std::fs::write(&part, &CONTENT[..10]).expect("seed partial");
+        meta_store(
+            &part,
+            &PartMeta {
+                url: server.url.clone(),
+                etag: None,
+                last_modified: None,
+            },
+        )
+        .expect("seed meta");
+        let store = Store::connect_memory().await.expect("memory store");
+        let mut row = draft("dl-prune", &server.url, &dest, None);
+        row.state = "downloading".to_string();
+        row.downloaded_bytes = 10;
+        store.insert_download(&row).await.expect("insert row");
+        let mut record = Some(row);
+        let response = reqwest::Client::new()
+            .get(&server.url)
+            .send()
+            .await
+            .expect("mock response");
+        let (sender, _receiver) = unbounded_channel();
+        let mut writer = FlushFailingWriter::default();
+        let space = SpaceProbe::system();
+        let mut context = StreamContext {
+            part: &part,
+            total: Some(u64::try_from(CONTENT.len()).expect("len fits")),
+            progress: &sender,
+            store: Some(&store),
+            record: &mut record,
+            space: &space,
+        };
+        let error = context
+            .stream_response_with_writer(&mut writer, response, 10)
+            .await
+            .expect_err("local write failure must surface");
+        assert!(
+            matches!(error, RuntimeError::Io(ref io) if io.raw_os_error() == Some(28)),
+            "got {error:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&part)
+                .is_err_and(|error| { error.kind() == std::io::ErrorKind::NotFound }),
+            "unusable .part must be pruned on a write failure"
+        );
+        assert!(
+            std::fs::symlink_metadata(meta_path(&part))
+                .is_err_and(|error| { error.kind() == std::io::ErrorKind::NotFound }),
+            "identity sidecar must be pruned with the .part"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dest).is_err(),
+            "destination must not appear"
+        );
+        let persisted = store
+            .get_download("dl-prune")
+            .await
+            .expect("get row")
+            .expect("row present");
+        assert_eq!(persisted.state, "failed");
+        assert_eq!(
+            persisted.downloaded_bytes, 0,
+            "pruned partial reports zero persisted bytes"
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unknown_length_stream_fails_before_writing_beyond_free_space() {
+        let root = temp_root("unknown-length");
+        let dest = resolved_dest(&root);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = CONTENT.to_vec();
+        let handle = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0_u8; 2048];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = socket.write_all(&body).await;
+            let _ = socket.flush().await;
+        });
+        let url = format!("http://{addr}/model.gguf");
+        let store = Store::connect_memory().await.expect("memory store");
+        let downloader = Downloader::with_space_probe(reqwest::Client::new(), |_| Ok(0));
+        let (sender, _receiver) = unbounded_channel();
+        let error = downloader
+            .download(
+                &url,
+                &dest,
+                None,
+                sender,
+                Some((&store, draft("dl-unknown", &url, &dest, None))),
+            )
+            .await
+            .expect_err("unknown-length stream must respect free space");
+        assert!(
+            matches!(
+                error,
+                RuntimeError::InsufficientDisk {
+                    available_bytes: 0,
+                    required_bytes,
+                } if required_bytes > 0
+            ),
+            "got {error:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(part_path(&dest))
+                .is_err_and(|error| { error.kind() == std::io::ErrorKind::NotFound }),
+            "no partial may remain after the guard rejects"
+        );
+        let row = store
+            .get_download("dl-unknown")
+            .await
+            .expect("get row")
+            .expect("row present");
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.downloaded_bytes, 0);
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn probe_total_bytes_falls_back_to_range_get_when_head_is_unsupported() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = [0_u8; 2048];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let method = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().next())
+                    .unwrap_or("")
+                    .to_string();
+                methods.push(method.clone());
+                let response = if method == "HEAD" {
+                    "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        2 * 1024 * 1024
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+            methods
+        });
+        let downloader = Downloader::new(reqwest::Client::new());
+        let total = downloader
+            .probe_total_bytes(&format!("http://{addr}/big.gguf"))
+            .await
+            .expect("probe");
+        assert_eq!(total, Some(2 * 1024 * 1024));
+        let methods = handle.await.expect("join");
+        assert_eq!(methods, vec!["HEAD".to_string(), "GET".to_string()]);
     }
 }
