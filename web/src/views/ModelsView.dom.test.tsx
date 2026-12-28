@@ -91,6 +91,37 @@ describe("ModelsView fit preview (MB-06)", () => {
     }
   });
 
+  test("renders each Recipe task modality with llm as the default", async () => {
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      let payload: unknown = [];
+      if (url.includes("/fit")) {
+        payload = fit;
+      } else if (url.includes("/api/v1/recipes")) {
+        payload = [
+          { ...recipe, id: "recipes/embed", name: "Embed Recipe", task: "embedding" },
+          { ...recipe, id: "recipes/chat", name: "Chat Recipe" },
+        ];
+      } else if (url.includes("/api/v1/memory")) {
+        payload = memory;
+      }
+      return { ok: true, status: 200, json: async () => payload } as Response;
+    }) as unknown as typeof fetch;
+
+    const view = mount(withClient(<ModelsView />));
+    try {
+      await settle();
+      const text = view.container.textContent ?? "";
+      expect(text).toContain("Embed Recipe");
+      expect(text).toContain("Chat Recipe");
+      expect(text).toContain("embedding");
+      expect(text).toContain("llm");
+      expect(text).toContain("Task");
+    } finally {
+      view.unmount();
+    }
+  });
+
   test("measured provenance renders with its date", async () => {
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input);

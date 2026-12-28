@@ -6,6 +6,7 @@ import {
   DashboardView,
   LogsView,
   ModelsView,
+  PlaygroundView,
   PromptsView,
   RoutesView,
   RunnersView,
@@ -27,6 +28,7 @@ import type { ViewName } from "./route";
 export const AREAS = [
   { name: "dashboard", label: COPY.nav.dashboard, View: DashboardView },
   { name: "models", label: COPY.nav.models, View: ModelsView },
+  { name: "playground", label: COPY.nav.playground, View: PlaygroundView },
   { name: "runners", label: COPY.nav.runners, View: RunnersView },
   { name: "routes", label: COPY.nav.routes, View: RoutesView },
   { name: "tunes", label: COPY.nav.tunes, View: TunesView },

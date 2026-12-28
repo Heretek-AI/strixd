@@ -104,6 +104,24 @@ describe("installMockApi /v1 fallback (CodeRabbit PR #115 regression)", () => {
     expect(state.fulfilled?.body).toContain("[DONE]");
   });
 
+  test("registers 7-modality /v1 stubs after the /v1 fallback", async () => {
+    const { page } = await installFake();
+    const fallbackIndex = page.indexOf("**/v1/**");
+    for (const pattern of [
+      "**/v1/embeddings",
+      "**/v1/rerank",
+      "**/v1/audio/speech",
+      "**/v1/audio/transcriptions",
+      "**/v1/audio/translations",
+      "**/v1/systemone",
+      "**/v1/classify",
+      "**/v1/images/generations",
+      "**/v1/images/edits",
+    ]) {
+      expect(page.indexOf(pattern)).toBeGreaterThan(fallbackIndex);
+    }
+  });
+
   test("the /api/v1 catch-all still records unmatched management requests", async () => {
     const { page, handle } = await installFake();
     const { route, state } = fakeRoute(`${BASE}/api/v1/nope`);

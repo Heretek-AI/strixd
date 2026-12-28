@@ -3,6 +3,7 @@ export { ChatView } from "./ChatView";
 export { DashboardView } from "./DashboardView";
 export { LogsView } from "./LogsView";
 export { ModelsView } from "./ModelsView";
+export { PlaygroundView } from "./PlaygroundView";
 export { PromptsView } from "./PromptsView";
 export { RoutesView } from "./RoutesView";
 export { RunnersView } from "./RunnersView";
