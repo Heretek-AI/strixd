@@ -215,8 +215,11 @@ not verification evidence.
   `insufficient_scope`).
 - `verify-openai-wire.py` selected checks: 6/7 passed (same `stop` limitation).
 - `verify-conformance.py` selected suites: 7/8 passed; `tool-choice` hit the
-  same upstream `tool_choice: auto only` limitation. `/v1/responses` returned
-  upstream 404 on libosmos and maps to SKIP.
+  same upstream `tool_choice: auto only` limitation. At the audit baseline
+  `/v1/responses` returned upstream 404 on libosmos and mapped to SKIP;
+  #284 adds a Responses→Chat Completions translator for non-native engines
+  and makes conformance report required-endpoint 404s as FAIL (a fresh live
+  run post-fix is not claimed in this historical note).
 - `serving-bench.py` one-round runs against `nemochonk-nano-liberated-q1`
   produced a `strixd.serving-benchmark.v1` report and an S-37 record body
   (`decode_tok_s=93.79`, `prefill_tok_s=710.70`, client TTFT 346.38ms after

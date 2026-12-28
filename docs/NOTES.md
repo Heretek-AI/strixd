@@ -919,14 +919,16 @@ unknown-slot operations plus unload reaping the pid, and a
   store-backed lookup via `get_api_key_by_hash` (disabled keys
   rejected, store errors fail closed to `401` + `warn`).
 - **Env bootstrap (M7 only).** `STRIXD_API_KEYS` (comma-separated
-  plaintext, hashed at load via `sha2`) and `STRIXD_UI_TOKEN`
-  seed the in-memory key set; the CLI `serve` arm builds state via
-  `env_state(bind)` (single source of truth: `serve(state)`
-  validates and binds from the same state; construction itself
-  rejects keyless non-loopback binds) with no routes/recipes
-  (`UnavailableBackend`; any model `404`s at the route check,
-  models `[]`). The previous `build_router()` signature is
-  preserved (health-only stub) for compatibility.
+  plaintext, hashed at load via `sha2`; bare/`inference:` entries are
+  inference-scoped, `admin:<key>` entries are admin-scoped for
+  management/WebUI/`/mcp/admin`, #267) and `STRIXD_UI_TOKEN` seed the
+  in-memory key set; malformed/duplicate entries fail startup loudly.
+  The CLI `serve` arm builds state via `env_state(bind)` (single
+  source of truth: `serve(state)` validates and binds from the same
+  state; construction itself rejects keyless non-loopback binds) with
+  no routes/recipes (`UnavailableBackend`; any model `404`s at the
+  route check, models `[]`). The previous `build_router()` signature
+  is preserved (health-only stub) for compatibility.
 - **Smoke check.** `cargo run -p strixd-cli -- serve --bind
   0.0.0.0:18099` (no keys env) exits with
   `Error: gateway config: non-loopback bind 0.0.0.0:18099
@@ -1173,8 +1175,9 @@ unweakened.
   (the SPA test accepts either contract hermetically);
   `.gitkeep` untouched and no `dist` output staged.
 - **CLI clients (`crates/strixd-cli`).** Global `--api-url`
-  (default `http://127.0.0.1:8080`) and `--token` (default:
-  first `STRIXD_API_KEYS` entry) apply to the new client
+  (default `http://127.0.0.1:8080`) and `--token` (default: first
+  `admin:` entry of `STRIXD_API_KEYS`, else its first entry) apply to
+  the new client
   subcommands: `models` (`GET /v1/models`), `runners
   [--channel] [--engine]`, `slots list|unload <id>|pin <id>
   [--pinned|--unpinned]` (plain `pin <id>` pins; `--unpinned`
@@ -4966,11 +4969,11 @@ Commands run locally (trimmed):
 
 - Scopes: `KeyScope` in core (`inference` default / `admin`),
   persisted as `api_keys.scopes` (migration 0006, schema v6;
-  release-policy floor pin bumped in step). Env-minted keys are
-  inference-only unless explicitly minted admin via the API —
-  the migration note for operators: `STRIXD_API_KEYS` keys can
-  no longer reach management routes; use the UI token or a
-  minted admin key.
+  release-policy floor pin bumped in step). `STRIXD_API_KEYS`
+  entries stay inference-only; admin-scoped env keys are minted
+  explicitly with the `admin:<key>` entry syntax in `STRIXD_API_KEYS`
+  (#267), alongside the UI token or a minted admin key. Bare
+  `STRIXD_API_KEYS` entries cannot reach management routes.
 - Tiers: `PresentedTier::ApiKeyAdmin` joins the enum
   (auth-status wire value `api_key_admin`). Admission in
   `require_auth`: Inference class admits any valid credential;

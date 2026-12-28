@@ -94,7 +94,9 @@ pub fn ensure_disk_space(available_bytes: u64, required_bytes: u64) -> Result<()
 pub fn resumable_prefix_len(part: &Path, url: &str, expected_sha256: Option<&str>) -> u64 {
     match std::fs::symlink_metadata(part) {
         Ok(metadata) if metadata.is_file() => match meta_load(part) {
-            Some(meta) if meta.url == url && meta.can_resume(expected_sha256) => metadata.len(),
+            Some(meta) if meta.url_hash == url_hash(url) && meta.can_resume(expected_sha256) => {
+                metadata.len()
+            }
             _ => 0,
         },
         _ => 0,
@@ -947,7 +949,7 @@ fn persist_response_identity(
         (response_etag, response_last_modified)
     };
     let meta = PartMeta {
-        url: url.to_string(),
+        url_hash: url_hash(url),
         etag,
         last_modified,
     };
@@ -970,7 +972,9 @@ async fn load_resume_identity(
         return Ok(None);
     }
     match meta_load(part) {
-        Some(meta) if meta.url == url && meta.can_resume(expected_sha256) => Ok(Some(meta)),
+        Some(meta) if meta.url_hash == url_hash(url) && meta.can_resume(expected_sha256) => {
+            Ok(Some(meta))
+        }
         _ => {
             truncate_part(part).await?;
             meta_remove(part);
@@ -1405,10 +1409,11 @@ const fn hex_value(byte: u8) -> Option<u8> {
 }
 
 /// Path of the resume-identity sidecar for a `.part` file
-/// (`<dest>.part.meta`): stores the source URL plus the response
-/// validators (`ETag`/`Last-Modified`, when the server sent any) so a
-/// later resume can send `If-Range` and prove the prefix still
-/// belongs to the same representation.
+/// (`<dest>.part.meta`): stores the SHA-256 of the source URL (never
+/// the raw URL, which may carry credentials/query tokens) plus the
+/// response validators (`ETag`/`Last-Modified`, when the server sent
+/// any) so a later resume can send `If-Range` and prove the prefix
+/// still belongs to the same representation.
 fn meta_path(part: &Path) -> PathBuf {
     let mut os = part.as_os_str().to_os_string();
     os.push(".meta");
@@ -1417,7 +1422,7 @@ fn meta_path(part: &Path) -> PathBuf {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PartMeta {
-    url: String,
+    url_hash: String,
     etag: Option<String>,
     last_modified: Option<String>,
 }
@@ -1474,31 +1479,48 @@ impl PartMeta {
     }
 }
 
+fn url_hash(url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    to_hex(&hasher.finalize())
+}
+
 fn meta_load(part: &Path) -> Option<PartMeta> {
     let raw = std::fs::read_to_string(meta_path(part)).ok()?;
-    let mut url = None;
+    let mut url_hash_value = None;
+    let mut legacy_url = None;
     let mut etag = None;
     let mut last_modified = None;
     for line in raw.lines() {
-        if let Some(value) = line.strip_prefix("url=") {
-            url = Some(value.to_string());
+        if let Some(value) = line.strip_prefix("url_sha256=") {
+            url_hash_value = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("url=") {
+            // Legacy sidecar written before #262 stored the raw URL.
+            legacy_url = Some(value.to_string());
         } else if let Some(value) = line.strip_prefix("etag=") {
             etag = Some(value.to_string());
         } else if let Some(value) = line.strip_prefix("last-modified=") {
             last_modified = Some(value.to_string());
         }
     }
-    url.map(|url| PartMeta {
-        url,
-        etag,
-        last_modified,
+    let converted = url_hash_value.or_else(|| legacy_url.as_deref().map(url_hash));
+    converted.map(|url_hash| {
+        let meta = PartMeta {
+            url_hash,
+            etag,
+            last_modified,
+        };
+        if legacy_url.is_some() && meta_store(part, &meta).is_err() {
+            // Best-effort scrub; reading still uses the hashed identity.
+        }
+        meta
     })
 }
 
 fn meta_store(part: &Path, meta: &PartMeta) -> Result<(), RuntimeError> {
     use std::fmt::Write as _;
     use std::io::Write as _;
-    let mut body = format!("url={}\n", meta.url);
+    let mut body = format!("url_sha256={}\n", meta.url_hash);
     if let Some(etag) = &meta.etag {
         let _ = writeln!(body, "etag={etag}");
     }
@@ -2291,7 +2313,7 @@ mod tests {
         meta_store(
             &part,
             &PartMeta {
-                url: url.to_string(),
+                url_hash: url_hash(url),
                 etag: etag.map(str::to_string),
                 last_modified: last_modified.map(str::to_string),
             },
@@ -2951,7 +2973,7 @@ mod tests {
         meta_store(
             &part,
             &PartMeta {
-                url: url.to_string(),
+                url_hash: url_hash(url),
                 etag: None,
                 last_modified: None,
             },
@@ -2969,7 +2991,7 @@ mod tests {
         meta_store(
             &part,
             &PartMeta {
-                url: url.to_string(),
+                url_hash: url_hash(url),
                 etag: Some("\"v1\"".to_string()),
                 last_modified: None,
             },
@@ -2979,7 +3001,7 @@ mod tests {
         meta_store(
             &part,
             &PartMeta {
-                url: url.to_string(),
+                url_hash: url_hash(url),
                 etag: None,
                 last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
             },
@@ -2991,7 +3013,7 @@ mod tests {
         meta_store(
             &part,
             &PartMeta {
-                url: url.to_string(),
+                url_hash: url_hash(url),
                 etag: Some("W/\"v1\"".to_string()),
                 last_modified: None,
             },
@@ -2999,6 +3021,34 @@ mod tests {
         .expect("write weak etag meta");
         assert_eq!(resumable_prefix_len(&part, url, None), 0);
         assert_eq!(resumable_prefix_len(&part, url, Some(&expected)), 10);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_sidecar_hashes_url_and_never_persists_query_token() {
+        let root = temp_root("meta-hash");
+        let dest = resolved_dest(&root);
+        let part = part_path(&dest);
+        std::fs::write(&part, &CONTENT[..10]).expect("seed part");
+        let url = "http://127.0.0.1:18080/model.gguf?token=METALEAT_SECRET";
+        meta_store(
+            &part,
+            &PartMeta {
+                url_hash: url_hash(url),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+            },
+        )
+        .expect("write meta");
+        let raw = std::fs::read_to_string(meta_path(&part)).expect("meta sidecar");
+        assert!(!raw.contains("METALEAT_SECRET"), "{raw}");
+        assert!(!raw.contains(url), "{raw}");
+        assert!(raw.contains("url_sha256="), "{raw}");
+        assert_eq!(resumable_prefix_len(&part, url, None), 10);
+        assert_eq!(
+            resumable_prefix_len(&part, "http://127.0.0.1:18080/other", None),
+            0
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3186,7 +3236,7 @@ mod tests {
         meta_store(
             &part,
             &PartMeta {
-                url: server.url.clone(),
+                url_hash: url_hash(&server.url),
                 etag: None,
                 last_modified: None,
             },

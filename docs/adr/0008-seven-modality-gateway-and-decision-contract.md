@@ -76,6 +76,7 @@ used by clients.
   full JSON Schema compiler; unsupported schema keywords fail explicitly
   at request time instead of being ignored.
 - Cross-modality dispatch validation (rejecting an endpoint whose task
-  does not match the resolved Recipe) remains the P2 follow-up tracked in
-  #283; this ADR only makes the target task explicit in the surface and
-  recipe metadata.
+  does not match the resolved Recipe) landed in the P2 follow-up #283:
+  gateway dispatch compares every resolved Recipe task with the endpoint
+  matrix and fails closed before Slot load, and non-gufo adapters reject
+  non-llm launches until verified task flags exist.

@@ -1,16 +1,21 @@
-//! Responses API typed SSE normalization: ensures every JSON event that
-//! carries a `type` is emitted as a typed `event:` frame with a
-//! monotonic `sequence_number` starting at 0.
+//! Responses API support: typed SSE normalization for native
+//! `/v1/responses` engines plus a Responses -> Chat Completions
+//! request/response/SSE translator for engines without native support
+//! (`#284`).
 //!
 //! Adapted from `MBufo`'s typed Responses stream contract
 //! `src/cli/serve/chat_responses.hpp` at commit
 //! `235c2736e5a3eb2a1a9e14245f09733e7db81d3b` (Copyright (c) 2026 gufo
 //! contributors, MIT License). See `THIRD_PARTY_NOTICES.md`.
 //!
-//! Valid upstream frames are passed through byte-for-byte; only frames
-//! missing a typed event line or carrying a missing/non-monotonic
-//! `sequence_number` are rewritten. Non-JSON SSE frames and comments
-//! pass through unchanged.
+//! Native passthrough (`gufo`) keeps upstream frames byte-for-byte
+//! except missing typed envelopes/sequence numbers, which are
+//! normalized. Non-native engines translate the request to
+//! `/v1/chat/completions`, translate the non-stream response, and
+//! translate the Chat SSE stream into typed Responses events with
+//! monotonic `sequence_number`, preserving text, tool calls, reasoning
+//! content, and upstream-reported usage. Known lossy edges are
+//! recorded on [`responses_request_to_chat`].
 
 use std::error::Error;
 
@@ -188,8 +193,19 @@ where
     })
 }
 
+mod translate;
+
+pub use translate::{
+    ResponsesStreamTranslator, chat_response_to_responses, responses_request_to_chat,
+};
+pub(crate) use translate::{
+    apply_resolved_reasoning_to_chat_request, translate_chat_stream_to_responses,
+};
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn valid_frames() -> String {
@@ -262,5 +278,114 @@ mod tests {
             ),
             "got {text}"
         );
+    }
+
+    #[test]
+    fn request_translation_maps_multimodal_schema_tools_and_lossy_fields() {
+        let request = json!({
+            "model": "m",
+            "instructions": "sys",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "input_image", "image_url": "https://example.invalid/a.png"}
+                ]
+            }],
+            "max_output_tokens": 128,
+            "temperature": 0.1,
+            "top_p": 0.9,
+            "parallel_tool_calls": false,
+            "text": {"format": {
+                "type": "json_schema",
+                "name": "answer",
+                "strict": true,
+                "schema": {"type": "object"}
+            }},
+            "tools": [
+                {"type": "function", "name": "f", "description": "d", "parameters": {"type": "object"}},
+                {"type": "web_search"}
+            ],
+            "tool_choice": "required",
+            "stream": true,
+            "previous_response_id": "resp_old"
+        });
+        let chat = responses_request_to_chat(&request);
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": "sys"})
+        );
+        assert_eq!(chat["messages"][1]["role"], "user");
+        assert_eq!(chat["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(chat["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            chat["messages"][1]["content"][1]["image_url"]["url"],
+            "https://example.invalid/a.png"
+        );
+        assert_eq!(chat["max_tokens"], 128);
+        assert_eq!(chat["temperature"], 0.1);
+        assert_eq!(chat["top_p"], 0.9);
+        assert_eq!(chat["parallel_tool_calls"], false);
+        assert_eq!(
+            chat["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "strict": true,
+                    "schema": {"type": "object"}
+                }
+            })
+        );
+        assert_eq!(chat["tools"].as_array().expect("tools").len(), 1);
+        assert_eq!(chat["tools"][0]["function"]["name"], "f");
+        assert_eq!(chat["tool_choice"], "required");
+        assert_eq!(chat["stream_options"]["include_usage"], true);
+        assert!(chat.get("previous_response_id").is_none());
+        assert!(chat.get("input").is_none());
+    }
+
+    #[test]
+    fn stream_translator_reports_upstream_error_and_stops() {
+        let mut translator = ResponsesStreamTranslator::new(Some("m"));
+        let out = translator.push_chat_chunk(&json!({
+            "id": "chatcmpl-e",
+            "error": {"code": "rate_limit", "message": "slow down"}
+        }));
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("event: response.created\n"), "{text}");
+        assert!(text.contains("event: error\n"), "{text}");
+        assert!(text.contains("\"sequence_number\":1"), "{text}");
+        assert_eq!(
+            translator.push_chat_chunk(&json!({"choices": []})),
+            Vec::<u8>::new()
+        );
+        assert_eq!(translator.finish(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn chat_response_translation_marks_length_incomplete_and_usage() {
+        let chat = json!({
+            "id": "chatcmpl-len",
+            "created": 7,
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "partial"},
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 8, "total_tokens": 13}
+        });
+        let response = chat_response_to_responses(&chat, Some("fallback"));
+        assert_eq!(response["id"], "resp_chatcmpl-len");
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(
+            response["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(response["usage"]["input_tokens"], 5);
+        assert_eq!(response["usage"]["output_tokens"], 8);
+        assert_eq!(response["usage"]["total_tokens"], 13);
+        assert_eq!(response["output"][0]["content"][0]["text"], "partial");
     }
 }

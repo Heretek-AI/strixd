@@ -342,15 +342,18 @@ class ConformanceTests(unittest.TestCase):
             )
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
-    def test_unsupported_and_unconfigured_suites_skip(self) -> None:
+    def test_required_endpoint_404_fails_while_optional_suites_skip(self) -> None:
+        # #284: /v1/responses is a required LLM endpoint; a 404 must be
+        # FAIL, not a silent SKIP. Unconfigured optional modality suites
+        # (embeddings/rerank without a model) remain SKIP.
         StubHandler.responses_enabled = False
         report = self.run_report(embedding_model=None, rerank_model=None)
         by_name = {s.name: s for s in report.suites}
-        self.assertTrue(report.passed, [s for s in report.suites if s.status == "FAIL"])
-        self.assertEqual(by_name["responses"].status, "SKIP")
+        self.assertFalse(report.passed)
+        self.assertEqual(by_name["responses"].status, "FAIL")
         self.assertEqual(by_name["embeddings"].status, "SKIP")
         self.assertEqual(by_name["rerank"].status, "SKIP")
-        self.assertIn("HTTP 404", by_name["responses"].detail)
+        self.assertIn("404", by_name["responses"].detail)
 
     def test_skip_only_conformance_report_is_not_passed(self) -> None:
         report = self.run_report(
@@ -425,12 +428,12 @@ class ConformanceTests(unittest.TestCase):
         StubHandler.responses_enabled = False
         first = self.run_report()
         baseline = first.baseline_document()
-        self.assertEqual({s.name: s.status for s in first.suites}["responses"], "SKIP")
+        self.assertEqual({s.name: s.status for s in first.suites}["responses"], "FAIL")
         StubHandler.responses_enabled = True
         improved = self.run_report(baseline=baseline)
         self.assertFalse(improved.passed)
         self.assertIn(
-            "responses: status changed 'SKIP' -> 'PASS'",
+            "responses: status changed 'FAIL' -> 'PASS'",
             improved.baseline["differences"],
         )
 

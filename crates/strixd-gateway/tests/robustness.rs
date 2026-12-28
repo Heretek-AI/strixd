@@ -201,7 +201,7 @@ fn lan_state(backend: Arc<TestBackend>) -> GatewayState {
         vec![test_route("test-model")],
         api_keys_from_plaintext(&["infer-key".to_string()]),
         Some("admin-token".to_string()),
-        "192.0.2.10:18080".parse().expect("bind"),
+        "0.0.0.0:18080".parse().expect("bind"),
         backend,
     )
     .expect("state")
@@ -403,7 +403,7 @@ async fn admission_global_queue_full_taxonomy() {
         vec![test_route("test-model")],
         keys,
         None,
-        "192.0.2.10:18080".parse().expect("bind"),
+        "0.0.0.0:18080".parse().expect("bind"),
         backend,
     )
     .expect("state")

@@ -174,6 +174,17 @@ pub(crate) async fn handle_messages(
             &format!("model {model:?} not found"),
         );
     }
+    if let Some(actual) = state
+        .incompatible_model_task(&model, strixd_core::RecipeTask::Llm)
+        .await
+    {
+        return crate::endpoint_task_mismatch_response(
+            "/v1/messages",
+            &model,
+            strixd_core::RecipeTask::Llm,
+            actual,
+        );
+    }
     let capability = state.reasoning_capability_for_model(&model).await;
     let reasoning_applied = match validate_messages_controls(&parsed, &capability, false) {
         Ok(applied) => applied,
@@ -330,6 +341,17 @@ pub(crate) async fn handle_count_tokens(
             StatusCode::NOT_FOUND,
             "not_found_error",
             &format!("model {model:?} not found"),
+        );
+    }
+    if let Some(actual) = state
+        .incompatible_model_task(&model, strixd_core::RecipeTask::Llm)
+        .await
+    {
+        return crate::endpoint_task_mismatch_response(
+            "/v1/messages/count_tokens",
+            &model,
+            strixd_core::RecipeTask::Llm,
+            actual,
         );
     }
     let capability = state.reasoning_capability_for_model(&model).await;

@@ -368,7 +368,7 @@ async fn count_tokens_resolves_assignment_ids_and_unloaded_native_is_501() {
 #[tokio::test]
 async fn responses_stream_emits_typed_events_with_monotonic_sequence_numbers() {
     let mock = spawn_mock(openai_responder()).await;
-    let backend = backend_for(&mock, Engine::LlamaCpp);
+    let backend = backend_for(&mock, Engine::Gufo);
     let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();

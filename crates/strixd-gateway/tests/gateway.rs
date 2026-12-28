@@ -124,6 +124,7 @@ async fn lowercase_bearer_scheme_is_accepted() {
     let client = reqwest::Client::new();
     let response = client
         .get(format!("{base}/v1/models"))
+        .header("Host", "192.0.2.10:18080")
         .header("Authorization", "bearer secret")
         .send()
         .await
@@ -609,7 +610,7 @@ async fn slot_not_ready_returns_503_with_slot_not_ready_code() {
 #[tokio::test]
 async fn responses_proxies_passthrough() {
     let mock = spawn_mock(gateway_responder(GatewayMockConfig::default())).await;
-    let backend = backend_for(&mock, Engine::LlamaCpp);
+    let backend = backend_for(&mock, Engine::Gufo);
     let state = loopback_state(vec![test_route("test-model")], backend, Vec::new());
     let (base, handle) = spawn_gateway(state).await;
     let client = reqwest::Client::new();

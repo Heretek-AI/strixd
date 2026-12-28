@@ -410,19 +410,18 @@ def _suite_cache(ctx: _Context) -> tuple[str, Any]:
 
 
 def _suite_responses(ctx: _Context) -> tuple[str, Any]:
-    try:
-        resp = ctx.client.request_json(
-            "POST",
-            "/v1/responses",
-            {
-                "model": ctx.model,
-                "input": "Reply with exactly: ok",
-                "max_output_tokens": min(ctx.max_tokens, 64),
-            },
-        )
-    except ServerError as exc:
-        _check_http_error_for_optional(exc, "/v1/responses")
-        raise
+    # Required LLM endpoint (ADR-0008): every HTTP error, including a
+    # 404 from an engine without native support or translation, is a
+    # FAIL -- never a SKIP (#284).
+    resp = ctx.client.request_json(
+        "POST",
+        "/v1/responses",
+        {
+            "model": ctx.model,
+            "input": "Reply with exactly: ok",
+            "max_output_tokens": min(ctx.max_tokens, 64),
+        },
+    )
     if resp.get("object") != "response":
         raise AssertionError(f"/v1/responses object={resp.get('object')!r}")
     if resp.get("status") not in ("completed", "incomplete"):
@@ -442,19 +441,16 @@ def _suite_responses(ctx: _Context) -> tuple[str, Any]:
 
 
 def _suite_messages(ctx: _Context) -> tuple[str, Any]:
-    try:
-        resp = ctx.client.request_json(
-            "POST",
-            "/v1/messages",
-            {
-                "model": ctx.model,
-                "max_tokens": min(ctx.max_tokens, 128),
-                "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
-            },
-        )
-    except ServerError as exc:
-        _check_http_error_for_optional(exc, "/v1/messages")
-        raise
+    # Required LLM endpoint (ADR-0008): HTTP errors are FAIL, not SKIP.
+    resp = ctx.client.request_json(
+        "POST",
+        "/v1/messages",
+        {
+            "model": ctx.model,
+            "max_tokens": min(ctx.max_tokens, 128),
+            "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
+        },
+    )
     if resp.get("type") != "message" or resp.get("role") != "assistant":
         raise AssertionError(
             f"/v1/messages type/role invalid: {resp.get('type')!r}/{resp.get('role')!r}"
