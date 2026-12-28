@@ -452,31 +452,87 @@ fn writer_lock_busy_on_fresh_sidecar_and_steals_stale_sidecar() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn writer_readonly_dir_failure_leaves_original_byte_identical() {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    // Fault injection: the directory becomes unwritable after
-    // seeding, so the same-dir temp cannot be created. The
-    // original file must survive byte-identical.
-    let dir = unique_temp_dir("readonly");
+/// Deterministic root-safe replacement for the old root-only
+/// readonly-directory test: every pre-rename stage failure must
+/// return an error, remove the temp, and leave the original
+/// byte-identical (issue #276).
+fn assert_atomic_fault_preserves_original(fault: AtomicReplaceFault, label: &str) {
+    let dir = unique_temp_dir(label);
     let path = dir.join("config.toml");
-    let original = "bind_addr = \"127.0.0.1:8080\"\n";
+    let original = "# seeded\nbind_addr = \"127.0.0.1:8080\"\n";
     fs::write(&path, original).expect("seed");
     let store = ConfigStore::new(&path);
     let current = store.load().expect("load");
     let mut after = current.clone();
     after.bind_addr = "127.0.0.1:9090".to_string();
-    #[cfg(unix)]
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("chmod ro");
-    let result = store.write_if_unchanged(&current, &after);
-    #[cfg(unix)]
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod back");
-    // Sidecar acquisition is also in the dir, so the failure
-    // surfaces there (Io or LockBusy-adjacent) — it must be an
-    // error and must not touch the original.
-    assert!(result.is_err(), "readonly dir write must fail");
-    assert_eq!(fs::read_to_string(&path).expect("read"), original);
+    arm_atomic_replace_fault(&path, fault);
+    let error = store
+        .write_if_unchanged(&current, &after)
+        .expect_err("injected atomic-replace failure must surface");
+    assert!(
+        matches!(error, ConfigWriteError::Io { .. }),
+        "expected Io error at {fault:?}, got {error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("read original"),
+        original,
+        "original must stay byte-identical after {fault:?} failure"
+    );
+    let leftovers: Vec<String> = fs::read_dir(&dir)
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.contains(".tmp.")
+                || name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp/lock leftovers after {fault:?}: {leftovers:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writer_temp_create_failure_leaves_original_byte_identical() {
+    assert_atomic_fault_preserves_original(AtomicReplaceFault::CreateTemp, "fault-create");
+}
+
+#[test]
+fn writer_temp_write_failure_leaves_original_byte_identical() {
+    assert_atomic_fault_preserves_original(AtomicReplaceFault::WriteTemp, "fault-write");
+}
+
+#[test]
+fn writer_rename_failure_leaves_original_byte_identical() {
+    assert_atomic_fault_preserves_original(AtomicReplaceFault::Rename, "fault-rename");
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_replaces_target_atomically_with_new_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = unique_temp_dir("atomic-inode");
+    let path = dir.join("config.toml");
+    fs::write(&path, "bind_addr = \"127.0.0.1:8080\"\n").expect("seed");
+    let before = fs::metadata(&path).expect("stat before").ino();
+    let store = ConfigStore::new(&path);
+    let current = store.load().expect("load");
+    let mut after = current.clone();
+    after.bind_addr = "127.0.0.1:9090".to_string();
+    store
+        .write_if_unchanged(&current, &after)
+        .expect("atomic write");
+    let after_inode = fs::metadata(&path).expect("stat after").ino();
+    assert_ne!(
+        before, after_inode,
+        "atomic replace must rename a new inode over the target (direct write keeps the inode)"
+    );
+    assert_eq!(store.load().expect("reload").bind_addr, "127.0.0.1:9090");
     let _ = fs::remove_dir_all(&dir);
 }
 

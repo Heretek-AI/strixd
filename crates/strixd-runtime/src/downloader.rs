@@ -3002,6 +3002,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_part_no_follow_rejects_symlink_swap_and_preserves_victim() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("open-part-symlink");
+        let dest = resolved_dest(&root);
+        let part = part_path(&dest);
+        // The resume check sees a regular .part, then the path is
+        // swapped for a symlink before open_part runs (issue #276
+        // mutant r08: dropping O_NOFOLLOW makes this follow/fail).
+        std::fs::write(&part, &CONTENT[..8]).expect("seed regular part");
+        let prefix = existing_part_len(&part).await.expect("regular part len");
+        assert_eq!(prefix, 8);
+        let victim = root.join("victim.bin");
+        let victim_bytes = b"victim-must-not-change";
+        std::fs::write(&victim, victim_bytes).expect("write victim");
+        std::fs::remove_file(&part).expect("remove regular part");
+        symlink(&victim, &part).expect("plant swapped symlink");
+        for append in [false, true] {
+            let error = open_part(&part, append)
+                .await
+                .expect_err("O_NOFOLLOW must reject the symlink swap");
+            assert!(
+                matches!(&error, RuntimeError::SymlinkRejected { path } if path == &part),
+                "append={append}: got {error:?}"
+            );
+            assert_eq!(
+                std::fs::read(&victim).expect("read victim"),
+                victim_bytes,
+                "append={append}: symlink target must not be modified"
+            );
+            assert!(
+                std::fs::symlink_metadata(&part)
+                    .expect("stat swapped path")
+                    .file_type()
+                    .is_symlink(),
+                "append={append}: symlink must remain in place"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn download_preflight_rejects_insufficient_disk_before_writing() {
         let root = temp_root("preflight-deny");
