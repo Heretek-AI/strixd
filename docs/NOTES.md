@@ -6906,3 +6906,22 @@ Verification commands (LXC 156):
   `schemas/recipe.schema.json` and update
   `scripts/validate-recipes.py` `VALID_TASKS` to include `tts`, `asr`,
   `decision`, `image`.
+
+## T02-01 (#233) — live-adjusted eviction and deferred-victim restore
+
+- `SlotScheduler::live_adjusted_capacity` is the single S-32 live
+  reconciliation helper used by `admission_snapshot_excluding`,
+  `evict_until_fits_excluding` and `try_restore_deferred_victims`.
+  Admission records `AdmissionEvaluation.unattributed_bytes` (live
+  usage above slot estimates); eviction computes its stop condition as
+  current slot estimates plus that fixed unattributed pressure against
+  the live-capped allocatable ceiling, matching the planned victim
+  prefix instead of skipping victims under live pressure.
+- Deferred victim restore compares live-adjusted used + need against
+  the live-capped ceiling with the baseline unattributed pressure held
+  fixed across sequential spawns, so live pressure cannot be
+  overcommitted.
+- Regression tests: `live_pressure_admission_evicts_planned_victim`
+  (T02-01 probe), `live_total_ceiling_evicts_planned_victim`, and
+  `deferred_victim_restore_respects_live_pressure` in
+  `strixd-runtime::scheduler` tests.
