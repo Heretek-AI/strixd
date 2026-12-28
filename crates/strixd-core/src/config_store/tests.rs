@@ -273,26 +273,14 @@ fn writer_round_trips_and_preserves_comments() {
 
 #[cfg(unix)]
 #[test]
-fn writer_creates_private_modes_under_umask_000() {
+fn writer_sets_clamps_and_preserves_private_modes() {
     use std::os::unix::fs::PermissionsExt;
-    if std::env::var_os("P2_UMASK_CHILD").is_none() {
-        // `umask` is process-global; re-exec this exact test in a
-        // child shell with umask 000.
-        let exe = std::env::current_exe().expect("current test exe");
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("umask 000; exec \"$0\" --exact \"$1\" --nocapture")
-            .arg(&exe)
-            .arg("config_store::tests::writer_creates_private_modes_under_umask_000")
-            .env("P2_UMASK_CHILD", "1")
-            .status()
-            .expect("spawn umask child");
-        assert!(status.success(), "child under umask 000 failed: {status}");
-        return;
-    }
+    // The umask-000 proof lives in tests/config_permissions.rs;
+    // this in-module test covers the sidecar lock mode and the
+    // clamp/preserve behavior on rewrite.
     let mode_of =
         |path: &PathBuf| fs::metadata(path).expect("stat path").permissions().mode() & 0o7777;
-    let dir = unique_temp_dir("umask-000");
+    let dir = unique_temp_dir("modes");
     let parent = dir.join("strixd");
     let path = parent.join("config.toml");
     let store = ConfigStore::new(&path);
@@ -304,8 +292,8 @@ fn writer_creates_private_modes_under_umask_000() {
     store
         .write_if_unchanged(&default, &after)
         .expect("first write");
-    assert_eq!(mode_of(&parent), 0o750, "config dir must not be 0777");
-    assert_eq!(mode_of(&path), 0o640, "config file must not be 0666");
+    assert_eq!(mode_of(&parent), 0o750, "config dir must be 0750");
+    assert_eq!(mode_of(&path), 0o640, "config file must be 0640");
 
     // An existing overly permissive file is clamped to the managed
     // contract on the next atomic replace.
