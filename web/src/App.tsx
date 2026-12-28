@@ -5,6 +5,7 @@ import { AREAS, NavList, PhoneBar } from "./app/areas";
 import { useRoute } from "./app/route";
 import { subscribeUnauthorized } from "./lib/authEvents";
 import { doctorSeverity } from "./lib/format";
+import { shellHardware } from "./lib/hardware";
 import { AuthGate } from "./ui/AuthGate";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { ToastViewport } from "./ui/Toasts";
@@ -120,6 +121,7 @@ export function App() {
   const activeArea = AREAS.find((area) => area.name === route.view);
   // Every registry View takes no props.
   const ActiveView = activeArea?.View as unknown as ComponentType | undefined;
+  const hardware = shellHardware(doctorQuery.data);
 
   // Do not mount authenticated views before the access posture is
   // known (or while the gate is required): that is what produced a
@@ -155,12 +157,12 @@ export function App() {
                 strixd
               </p>
             </div>
-            <p className="label-mono mt-1.5">Heretek-AI · Strix Halo</p>
+            <p className="label-mono mt-1.5">Heretek-AI · Operator Console</p>
           </div>
           <NavList label="Primary" currentView={route.view} className="mt-5 flex flex-col gap-1" />
           <div className="mt-auto border-t border-line pt-4">
             <p className="font-mono text-[10px] tracking-[0.1em] text-mute uppercase whitespace-nowrap">
-              gfx1151 · RDNA 3.5 · XDNA 2
+              {hardware.footerLabel}
             </p>
           </div>
         </aside>
@@ -175,7 +177,20 @@ export function App() {
                 <span>strixd</span>
               </p>
               <p className="label-mono hidden md:block">
-                AMD Strix Halo <span className="text-fg-2">gfx1151</span> · Inference Control Plane
+                {hardware.card !== null ? (
+                  <>
+                    AMD {hardware.card}
+                    {hardware.gfx !== null && hardware.gfx !== hardware.card ? (
+                      <>
+                        {" "}
+                        <span className="text-fg-2">{hardware.gfx}</span>
+                      </>
+                    ) : null}
+                  </>
+                ) : (
+                  "Hardware unknown"
+                )}{" "}
+                · Inference Control Plane
               </p>
               <div className="flex items-center gap-2">
                 <p className="flex items-center gap-2 rounded-sm border border-line bg-surface px-2.5 py-1 font-mono text-xs text-fg-2">

@@ -61,18 +61,29 @@ const defaultDoctor: DoctorReport = {
   checks: [
     {
       name: "AMD card",
-      id: "amd-card",
+      id: "amd_gpu_card",
       status: "pass",
       severity: "ok",
       confidence: "high",
-      detail: "Smoke AMD card present (gfx1151).",
+      detail: "found AMD card card0 (vendor 0x1002, gfx1151)",
+      evidence: ["smoke", "gfx target = gfx1151"],
+      next_steps: [],
+      fixable: false,
+    },
+    {
+      name: "NPU readiness",
+      id: "npu_readiness",
+      status: "pass",
+      severity: "ok",
+      confidence: "medium",
+      detail: "NPU passive readout (presence only, not validated): accel=yes; amd-vpu module=yes",
       evidence: ["smoke"],
       next_steps: [],
       fixable: false,
     },
   ],
   ok: true,
-  amd_card: "gfx1151 smoke",
+  amd_card: "card0",
 };
 
 const defaultSlots: Slot[] = [

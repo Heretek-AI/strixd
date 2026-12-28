@@ -145,6 +145,22 @@ pub fn discover_amd_card(root: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
+/// Maps an AMD PCI device id (the `device/device` sysfs attribute)
+/// to its RDNA 3.5 gfx target. Mirrors the sibling runner PCI table:
+/// Strix Point / Gorgon Point 0x150e is gfx1150; Strix Halo / Gorgon
+/// Halo 0x1586-0x1588 are gfx1151. Any other id yields `None` (no
+/// architecture claim).
+#[must_use]
+fn gfx_target_for_pci_id(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let id = normalized.rsplit(':').next().unwrap_or(&normalized);
+    match id {
+        "0x150e" | "150e" => Some("gfx1150"),
+        "0x1586" | "0x1587" | "0x1588" | "1586" | "1587" | "1588" => Some("gfx1151"),
+        _ => None,
+    }
+}
+
 fn read_temperatures(device: &Path) -> (Option<i64>, Option<i64>) {
     let mut edge: Option<i64> = None;
     let mut junction: Option<i64> = None;
@@ -2155,18 +2171,39 @@ pub fn doctor_with_memlock(
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
     });
+    // #257: expose the RDNA 3.5 gfx target derived from the PCI
+    // device id in the card check, so the WebUI chrome can show
+    // real host hardware instead of a hardcoded gfx1151. Unknown
+    // ids make no gfx claim.
+    let amd_gfx_target = amd_card_path.as_ref().and_then(|path| {
+        read_trimmed(&path.join("device").join("device"))
+            .as_deref()
+            .and_then(gfx_target_for_pci_id)
+    });
     let amd_check = match (&amd_card, &amd_card_path) {
-        (Some(name), Some(path)) => diagnosed(
-            "amd_gpu_card",
-            DoctorStatus::Pass,
-            DoctorConfidence::High,
-            format!("found AMD card {name} (vendor {AMD_VENDOR_ID})"),
-            vec![format!(
+        (Some(name), Some(path)) => {
+            let detail = match amd_gfx_target {
+                Some(target) => {
+                    format!("found AMD card {name} (vendor {AMD_VENDOR_ID}, {target})")
+                }
+                None => format!("found AMD card {name} (vendor {AMD_VENDOR_ID})"),
+            };
+            let mut evidence = vec![format!(
                 "{} = {AMD_VENDOR_ID}",
                 path.join("device").join("vendor").display()
-            )],
-            Vec::new(),
-        ),
+            )];
+            if let Some(target) = amd_gfx_target {
+                evidence.push(format!("gfx target = {target}"));
+            }
+            diagnosed(
+                "amd_gpu_card",
+                DoctorStatus::Pass,
+                DoctorConfidence::High,
+                detail,
+                evidence,
+                Vec::new(),
+            )
+        }
         _ => diagnosed(
             "amd_gpu_card",
             DoctorStatus::Fail,
@@ -2365,6 +2402,10 @@ mod tests {
         root.write(
             &format!("{prefix}class/drm/{card}/device/vendor"),
             "0x1002\n",
+        );
+        root.write(
+            &format!("{prefix}class/drm/{card}/device/device"),
+            "0x1586\n",
         );
         root.write(
             &format!("{prefix}class/drm/{card}/device/gpu_busy_percent"),
@@ -2579,6 +2620,52 @@ mod tests {
             .iter()
             .find(|entry| entry.name == name)
             .unwrap_or_else(|| panic!("missing check {name}"))
+    }
+
+    #[test]
+    fn amd_gpu_card_check_reports_gfx_target_from_pci_id() {
+        let fixture = pass_fixture();
+        let report = run_doctor(&fixture);
+        let amd = check_named(&report, "amd_gpu_card");
+        assert!(
+            amd.detail.contains("gfx1151"),
+            "expected gfx1151 in detail: {}",
+            amd.detail
+        );
+        assert!(
+            amd.evidence.iter().any(|line| line.contains("gfx1151")),
+            "expected gfx1151 in evidence: {:?}",
+            amd.evidence
+        );
+
+        // #257: a gfx1150 (Strix Point / PCI 0x150e) host must not be
+        // labelled gfx1151.
+        let gfx1150 = pass_fixture();
+        gfx1150
+            .root
+            .write("sys/class/drm/card1/device/device", "0x150e\n");
+        let report = run_doctor(&gfx1150);
+        let amd = check_named(&report, "amd_gpu_card");
+        assert!(
+            amd.detail.contains("gfx1150"),
+            "expected gfx1150 in detail: {}",
+            amd.detail
+        );
+        assert!(!amd.detail.contains("gfx1151"), "{}", amd.detail);
+
+        // Unknown PCI id: no gfx claim at all.
+        let unknown = pass_fixture();
+        unknown
+            .root
+            .write("sys/class/drm/card1/device/device", "0x9999\n");
+        let report = run_doctor(&unknown);
+        let amd = check_named(&report, "amd_gpu_card");
+        assert!(!amd.detail.contains("gfx"), "{}", amd.detail);
+        assert!(
+            !amd.evidence.iter().any(|line| line.contains("gfx")),
+            "{:?}",
+            amd.evidence
+        );
     }
 
     #[test]
