@@ -291,6 +291,59 @@ fn parse_disposition(value: &str) -> Result<(String, Vec<(String, String)>), Mul
 /// Parses `; name=value; name="quoted \"value\""` parameters. Parameter
 /// names are ASCII case-insensitive; quoted values support backslash
 /// escapes. CR/LF and control characters are rejected everywhere.
+fn skip_ows(bytes: &[u8], index: &mut usize) {
+    while *index < bytes.len() && matches!(bytes[*index], b' ' | b'\t') {
+        *index += 1;
+    }
+}
+
+fn parse_parameter_name(
+    input: &str,
+    bytes: &[u8],
+    index: &mut usize,
+) -> Result<String, MultipartError> {
+    let name_start = *index;
+    while *index < bytes.len() && !matches!(bytes[*index], b'=' | b';' | b' ' | b'\t') {
+        let byte = bytes[*index];
+        if !(0x21..=0x7e).contains(&byte) || byte == b'"' {
+            return Err(MultipartError::Malformed("invalid parameter name"));
+        }
+        *index += 1;
+    }
+    if *index == name_start {
+        return Err(MultipartError::Malformed("empty parameter name"));
+    }
+    let name = input[name_start..*index].to_ascii_lowercase();
+    skip_ows(bytes, index);
+    if *index >= bytes.len() || bytes[*index] != b'=' {
+        return Err(MultipartError::Malformed("parameter missing '='"));
+    }
+    *index += 1;
+    skip_ows(bytes, index);
+    if *index >= bytes.len() {
+        return Err(MultipartError::Malformed("parameter value missing"));
+    }
+    Ok(name)
+}
+
+fn parse_parameter_value(bytes: &[u8], index: &mut usize) -> Result<Vec<u8>, MultipartError> {
+    if bytes[*index] == b'"' {
+        let value = parse_quoted_parameter(bytes, index)?;
+        skip_ows(bytes, index);
+        if *index < bytes.len() && bytes[*index] != b';' {
+            return Err(MultipartError::Malformed(
+                "unexpected data after quoted parameter",
+            ));
+        }
+        Ok(value)
+    } else {
+        parse_unquoted_parameter(bytes, index)
+    }
+}
+
+/// Parses `; name=value; name="quoted \"value\""` parameters. Parameter
+/// names are ASCII case-insensitive; quoted values support backslash
+/// escapes. CR/LF and control characters are rejected everywhere.
 fn parse_parameters(input: &str) -> Result<Vec<(String, String)>, MultipartError> {
     let bytes = input.as_bytes();
     let mut index = 0_usize;
@@ -302,45 +355,8 @@ fn parse_parameters(input: &str) -> Result<Vec<(String, String)>, MultipartError
         if index >= bytes.len() {
             break;
         }
-        let name_start = index;
-        while index < bytes.len() && !matches!(bytes[index], b'=' | b';' | b' ' | b'\t') {
-            let byte = bytes[index];
-            if !(0x21..=0x7e).contains(&byte) || byte == b'"' {
-                return Err(MultipartError::Malformed("invalid parameter name"));
-            }
-            index += 1;
-        }
-        if index == name_start {
-            return Err(MultipartError::Malformed("empty parameter name"));
-        }
-        let name = input[name_start..index].to_ascii_lowercase();
-        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-            index += 1;
-        }
-        if index >= bytes.len() || bytes[index] != b'=' {
-            return Err(MultipartError::Malformed("parameter missing '='"));
-        }
-        index += 1;
-        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            return Err(MultipartError::Malformed("parameter value missing"));
-        }
-        let value_bytes = if bytes[index] == b'"' {
-            let value = parse_quoted_parameter(bytes, &mut index)?;
-            while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-                index += 1;
-            }
-            if index < bytes.len() && bytes[index] != b';' {
-                return Err(MultipartError::Malformed(
-                    "unexpected data after quoted parameter",
-                ));
-            }
-            value
-        } else {
-            parse_unquoted_parameter(bytes, &mut index)?
-        };
+        let name = parse_parameter_name(input, bytes, &mut index)?;
+        let value_bytes = parse_parameter_value(bytes, &mut index)?;
         let value = String::from_utf8(value_bytes)
             .map_err(|_| MultipartError::Malformed("parameter value must be UTF-8"))?;
         out.push((name, value));

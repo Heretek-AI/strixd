@@ -7,9 +7,8 @@
 -- restore it after the rename (an empty ledger after retention pruning
 -- must never reuse previously issued ids).
 
-CREATE TEMP TABLE usage_events_old_seq (seq INTEGER NOT NULL);
-INSERT INTO usage_events_old_seq (seq)
-SELECT seq FROM sqlite_sequence WHERE name = 'usage_events';
+CREATE TEMP TABLE usage_events_old_seq AS
+SELECT name, seq FROM sqlite_sequence WHERE name = 'usage_events';
 
 CREATE TABLE usage_events_new (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,16 +64,11 @@ FROM usage_events;
 DROP TABLE usage_events;
 ALTER TABLE usage_events_new RENAME TO usage_events;
 
-INSERT INTO sqlite_sequence (name, seq)
-SELECT 'usage_events', seq
-FROM usage_events_old_seq
-WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'usage_events');
+DELETE FROM sqlite_sequence
+WHERE name IN (SELECT name FROM usage_events_old_seq);
 
-UPDATE sqlite_sequence
-SET seq = (SELECT seq FROM usage_events_old_seq)
-WHERE name = 'usage_events'
-  AND EXISTS (SELECT 1 FROM usage_events_old_seq)
-  AND seq < (SELECT seq FROM usage_events_old_seq);
+INSERT INTO sqlite_sequence (name, seq)
+SELECT name, seq FROM usage_events_old_seq;
 
 DROP TABLE usage_events_old_seq;
 
