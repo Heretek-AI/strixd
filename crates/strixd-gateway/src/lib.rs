@@ -8336,11 +8336,13 @@ pub fn gateway_config_from_parts(
     allowed_origins_value: Option<&str>,
 ) -> Result<GatewayConfig, GatewayError> {
     let entries = parse_env_api_key_entries(api_keys_value)?;
+    let plain_keys: Vec<String> = entries.iter().map(|entry| entry.key.clone()).collect();
+    let mut api_keys = api_keys_from_plaintext(&plain_keys);
     let mut inference_index = 0_usize;
     let mut admin_index = 0_usize;
-    let mut api_keys = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let id = match entry.scope {
+    for (config, entry) in api_keys.iter_mut().zip(entries.iter()) {
+        config.scopes = entry.scope;
+        config.id = match entry.scope {
             strixd_core::KeyScope::Inference => {
                 inference_index += 1;
                 format!("env-{inference_index}")
@@ -8350,14 +8352,6 @@ pub fn gateway_config_from_parts(
                 format!("env-admin-{admin_index}")
             }
         };
-        api_keys.push(ApiKeyConfig {
-            id,
-            label: String::new(),
-            key_hash: sha256_hex(&entry.key),
-            created_at_unix_ms: None,
-            disabled: false,
-            scopes: entry.scope,
-        });
     }
     let ui_token = ui_token_value
         .filter(|token| !token.trim().is_empty())
