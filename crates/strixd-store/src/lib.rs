@@ -49,7 +49,7 @@ pub enum StoreError {
 
 #[must_use]
 pub const fn schema_version() -> u32 {
-    11
+    12
 }
 
 /// Lowest schema version this binary will open (S-42 upgrade
@@ -91,17 +91,24 @@ pub struct SlotRecord {
 }
 
 /// One persisted `Route`: a stable `/v1/*` alias naming one
-/// persistent `Assignment` (`assignment_name`, S-25/ADR-0005 Q3).
+/// persistent primary `Assignment` (`assignment_name`, S-25/ADR-0005
+/// Q3) plus an optional ordered failover chain of fallback
+/// Assignments (issue #281 / ADR-0006 amendment).
 /// `recipe_ids_json` is the legacy JSON array of `Recipe` ids: kept
 /// for pre-backfill rows (NULL `assignment_name`) and written
 /// alongside new rows for one release, then dropped.
-/// `legacy_recipe_ids_json` preserves the deprecated
-/// `recipe_ids[1..]` tail one release (ignored by resolution).
+/// `fallback_assignment_names_json` is the ordered JSON array of
+/// fallback Assignment names (NULL = none; migration 0012) and
+/// `owns_assignments` marks implicit Assignments owned by this Route
+/// for lifecycle cleanup. `legacy_recipe_ids_json` preserves the
+/// deprecated `recipe_ids[1..]` mirror one release.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct RouteRecord {
     pub alias: String,
     pub recipe_ids_json: String,
     pub assignment_name: Option<String>,
+    pub fallback_assignment_names_json: Option<String>,
+    pub owns_assignments: bool,
     pub legacy_recipe_ids_json: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1110,12 +1117,15 @@ impl Store {
     pub async fn insert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
         sqlx::query(
             "INSERT INTO routes (alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
              legacy_recipe_ids_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.alias)
         .bind(&record.recipe_ids_json)
         .bind(&record.assignment_name)
+        .bind(&record.fallback_assignment_names_json)
+        .bind(record.owns_assignments)
         .bind(&record.legacy_recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -1128,6 +1138,7 @@ impl Store {
     pub async fn get_route(&self, alias: &str) -> Result<Option<RouteRecord>, StoreError> {
         let record = sqlx::query_as::<_, RouteRecord>(
             "SELECT alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
              legacy_recipe_ids_json, created_at, updated_at \
              FROM routes WHERE alias = ?",
         )
@@ -1141,6 +1152,7 @@ impl Store {
     pub async fn list_routes(&self) -> Result<Vec<RouteRecord>, StoreError> {
         let records = sqlx::query_as::<_, RouteRecord>(
             "SELECT alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
              legacy_recipe_ids_json, created_at, updated_at FROM routes \
              ORDER BY created_at ASC, alias ASC",
         )
@@ -1153,11 +1165,14 @@ impl Store {
     pub async fn update_route(&self, record: &RouteRecord) -> Result<bool, StoreError> {
         let result = sqlx::query(
             "UPDATE routes SET recipe_ids_json = ?, assignment_name = ?, \
+             fallback_assignment_names_json = ?, owns_assignments = ?, \
              legacy_recipe_ids_json = ?, created_at = ?, \
              updated_at = ? WHERE alias = ?",
         )
         .bind(&record.recipe_ids_json)
         .bind(&record.assignment_name)
+        .bind(&record.fallback_assignment_names_json)
+        .bind(record.owns_assignments)
         .bind(&record.legacy_recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -1168,27 +1183,34 @@ impl Store {
     }
 
     /// Inserts a `Route` record, or updates `recipe_ids_json`,
-    /// `assignment_name`/`legacy_recipe_ids_json` (S-25), and
-    /// `updated_at` of the existing row with the same alias
-    /// (preserving its original `created_at`).
+    /// `assignment_name`/`legacy_recipe_ids_json` (S-25), the
+    /// ordered failover chain columns (issue #281), and `updated_at`
+    /// of the existing row with the same alias (preserving its
+    /// original `created_at`).
     pub async fn upsert_route(&self, record: &RouteRecord) -> Result<RouteRecord, StoreError> {
         // RETURNING yields the persisted row (stored `created_at`
         // survives a conflict update).
         sqlx::query_as::<_, RouteRecord>(
             "INSERT INTO routes (alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
              legacy_recipe_ids_json, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(alias) DO UPDATE SET \
              recipe_ids_json = excluded.recipe_ids_json, \
              assignment_name = excluded.assignment_name, \
+             fallback_assignment_names_json = excluded.fallback_assignment_names_json, \
+             owns_assignments = excluded.owns_assignments, \
              legacy_recipe_ids_json = excluded.legacy_recipe_ids_json, \
              updated_at = excluded.updated_at \
              RETURNING alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
              legacy_recipe_ids_json, created_at, updated_at",
         )
         .bind(&record.alias)
         .bind(&record.recipe_ids_json)
         .bind(&record.assignment_name)
+        .bind(&record.fallback_assignment_names_json)
+        .bind(record.owns_assignments)
         .bind(&record.legacy_recipe_ids_json)
         .bind(record.created_at)
         .bind(record.updated_at)
@@ -1204,6 +1226,117 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Atomically persists one Route update: upserts the Route row
+    /// (preserving `created_at` on conflict), upserts the implicit
+    /// Assignment rows with their ordered metadata, and deletes the
+    /// removed owned Assignment rows, all in one transaction
+    /// (issue #281 lifecycle).
+    ///
+    /// # Errors
+    ///
+    /// Bubbles up the underlying [`StoreError`]; the transaction rolls
+    /// back on any failure.
+    pub async fn apply_route_update(
+        &self,
+        route: &RouteRecord,
+        assignments_upsert: &[AssignmentRecord],
+        assignments_delete: &[String],
+    ) -> Result<RouteRecord, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let persisted = sqlx::query_as::<_, RouteRecord>(
+            "INSERT INTO routes (alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
+             legacy_recipe_ids_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(alias) DO UPDATE SET \
+             recipe_ids_json = excluded.recipe_ids_json, \
+             assignment_name = excluded.assignment_name, \
+             fallback_assignment_names_json = excluded.fallback_assignment_names_json, \
+             owns_assignments = excluded.owns_assignments, \
+             legacy_recipe_ids_json = excluded.legacy_recipe_ids_json, \
+             updated_at = excluded.updated_at \
+             RETURNING alias, recipe_ids_json, assignment_name, \
+             fallback_assignment_names_json, owns_assignments, \
+             legacy_recipe_ids_json, created_at, updated_at",
+        )
+        .bind(&route.alias)
+        .bind(&route.recipe_ids_json)
+        .bind(&route.assignment_name)
+        .bind(&route.fallback_assignment_names_json)
+        .bind(route.owns_assignments)
+        .bind(&route.legacy_recipe_ids_json)
+        .bind(route.created_at)
+        .bind(route.updated_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        for record in assignments_upsert {
+            sqlx::query(
+                "INSERT INTO assignments (name, recipe_id, tune_ref, execution_mode, \
+                 pinned, priority, max_inflight, overrides_json, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(name) DO UPDATE SET \
+                 recipe_id = excluded.recipe_id, \
+                 tune_ref = excluded.tune_ref, \
+                 execution_mode = excluded.execution_mode, \
+                 pinned = excluded.pinned, \
+                 priority = excluded.priority, \
+                 max_inflight = excluded.max_inflight, \
+                 overrides_json = excluded.overrides_json, \
+                 updated_at = excluded.updated_at",
+            )
+            .bind(&record.name)
+            .bind(&record.recipe_id)
+            .bind(&record.tune_ref)
+            .bind(&record.execution_mode)
+            .bind(record.pinned)
+            .bind(record.priority)
+            .bind(record.max_inflight)
+            .bind(&record.overrides_json)
+            .bind(record.created_at)
+            .bind(record.updated_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for name in assignments_delete {
+            sqlx::query("DELETE FROM assignments WHERE name = ?")
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(persisted)
+    }
+
+    /// Atomically deletes one Route row and the owned Assignment rows
+    /// listed in `assignments_delete` (issue #281). Returns `false`
+    /// (rolling back) when the Route row did not exist.
+    ///
+    /// # Errors
+    ///
+    /// Bubbles up the underlying [`StoreError`].
+    pub async fn delete_route_and_assignments(
+        &self,
+        alias: &str,
+        assignments_delete: &[String],
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query("DELETE FROM routes WHERE alias = ?")
+            .bind(alias)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        for name in assignments_delete {
+            sqlx::query("DELETE FROM assignments WHERE name = ?")
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Inserts an `Assignment` record and returns it. Fails when
@@ -1498,17 +1631,22 @@ impl Store {
         for record in routes_upsert {
             sqlx::query(
                 "INSERT INTO routes (alias, recipe_ids_json, assignment_name, \
+                 fallback_assignment_names_json, owns_assignments, \
                  legacy_recipe_ids_json, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(alias) DO UPDATE SET \
                  recipe_ids_json = excluded.recipe_ids_json, \
                  assignment_name = excluded.assignment_name, \
+                 fallback_assignment_names_json = excluded.fallback_assignment_names_json, \
+                 owns_assignments = excluded.owns_assignments, \
                  legacy_recipe_ids_json = excluded.legacy_recipe_ids_json, \
                  updated_at = excluded.updated_at",
             )
             .bind(&record.alias)
             .bind(&record.recipe_ids_json)
             .bind(&record.assignment_name)
+            .bind(&record.fallback_assignment_names_json)
+            .bind(record.owns_assignments)
             .bind(&record.legacy_recipe_ids_json)
             .bind(record.created_at)
             .bind(record.updated_at)
@@ -2477,6 +2615,8 @@ mod tests {
             alias: "strixd/muse-glimmer".to_string(),
             recipe_ids_json: r#"["libosmos/muse-glimmer-1.5"]"#.to_string(),
             assignment_name: Some("strixd/muse-glimmer".to_string()),
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
@@ -2585,9 +2725,9 @@ mod tests {
 
     #[test]
     fn schema_version_tracks_latest_migration() {
-        // Migration 0011 (usage_events 7-modality endpoints) is the
-        // latest embedded migration.
-        assert_eq!(schema_version(), 11);
+        // Migration 0012 (route failover chain) is the latest
+        // embedded migration (0011 added 7-modality usage labels).
+        assert_eq!(schema_version(), 12);
     }
 
     fn sample_tune(id: &str, stamp: &str, edited: bool) -> TuneRecord {
@@ -3235,6 +3375,72 @@ mod tests {
                 .delete_route("strixd/muse-glimmer")
                 .await
                 .expect("delete missing route")
+        );
+    }
+
+    #[tokio::test]
+    async fn route_chain_columns_update_and_owned_delete_round_trip() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let mut route = sample_route();
+        route.fallback_assignment_names_json = Some(r#"["strixd/muse-glimmer#2"]"#.to_string());
+        route.owns_assignments = true;
+        let inserted = store.insert_route(&route).await.expect("insert route");
+        assert_eq!(
+            inserted.fallback_assignment_names_json.as_deref(),
+            Some(r#"["strixd/muse-glimmer#2"]"#)
+        );
+        assert!(inserted.owns_assignments);
+
+        let mut fallback = sample_assignment();
+        fallback.name = "strixd/muse-glimmer#2".to_string();
+        fallback.recipe_id = "recipes/fallback".to_string();
+        route.fallback_assignment_names_json =
+            Some(r#"["strixd/muse-glimmer#2","strixd/muse-glimmer#3"]"#.to_string());
+        route.updated_at = 1_700_000_050_000;
+        let returned = store
+            .apply_route_update(&route, std::slice::from_ref(&fallback), &[])
+            .await
+            .expect("apply route update");
+        assert_eq!(returned.created_at, inserted.created_at);
+        assert_eq!(returned.updated_at, route.updated_at);
+        assert_eq!(
+            store
+                .get_assignment("strixd/muse-glimmer#2")
+                .await
+                .expect("get fallback"),
+            Some(fallback.clone())
+        );
+
+        // Missing route delete rolls back without deleting assignments.
+        assert!(
+            !store
+                .delete_route_and_assignments("missing", &[fallback.name.clone()])
+                .await
+                .expect("delete missing route")
+        );
+        assert!(
+            store
+                .get_assignment("strixd/muse-glimmer#2")
+                .await
+                .expect("get fallback")
+                .is_some()
+        );
+        assert!(
+            store
+                .delete_route_and_assignments("strixd/muse-glimmer", &[fallback.name])
+                .await
+                .expect("delete route with owned assignment")
+        );
+        assert_eq!(
+            store.get_route("strixd/muse-glimmer").await.expect("get"),
+            None
+        );
+        assert_eq!(
+            store
+                .get_assignment("strixd/muse-glimmer#2")
+                .await
+                .expect("get deleted fallback"),
+            None
         );
     }
 
@@ -4207,6 +4413,8 @@ mod tests {
             alias: alias.to_string(),
             recipe_ids_json: "[\"recipes/test\"]".to_string(),
             assignment_name: Some(assignment.to_string()),
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,

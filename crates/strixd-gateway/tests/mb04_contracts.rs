@@ -322,6 +322,8 @@ async fn count_tokens_resolves_assignment_ids_and_unloaded_native_is_501() {
         vec![strixd_core::Route {
             alias: "legacy-alias".to_string(),
             assignment_name: "canonical-id".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }],
         Arc::new(MockBackend::new(&mock, Engine::CrucibleStrixHalo)),

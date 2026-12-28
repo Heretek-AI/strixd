@@ -78,6 +78,8 @@ impl LineupRoute {
         Route {
             alias: self.alias.clone(),
             assignment_name: self.assignment_name.clone(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }
     }
@@ -1001,6 +1003,8 @@ mod tests {
         Route {
             alias: alias.to_string(),
             assignment_name: assignment_name.to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }
     }

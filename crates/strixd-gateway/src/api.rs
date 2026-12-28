@@ -50,8 +50,9 @@ use strixd_runtime::{
     hf_resolve_url, part_path, required_download_bytes, resumable_prefix_len,
 };
 use strixd_store::{
-    ApiKeyRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord, DownloadRecord,
-    PromptRecord, RouteRecord, SlotRecord, Store, StoreError, TuneRecord, new_record_id,
+    ApiKeyRecord, AssignmentRecord, AuditRecord, BenchmarkRecord, ChatMessageRecord, ChatRecord,
+    DownloadRecord, PromptRecord, RouteRecord, SlotRecord, Store, StoreError, TuneRecord,
+    new_record_id,
 };
 
 use super::{GatewayError, GatewayState, SlotBackend, TuneSnapshot, WebAssets, is_loopback_bind};
@@ -111,7 +112,13 @@ pub(crate) fn router(state: &GatewayState) -> Router {
         .route("/api/v1/models/scan", get(scan_local_models))
         .route("/api/v1/runners", get(list_runners))
         .route("/api/v1/routes", get(list_routes).post(create_route))
-        .route("/api/v1/routes/{alias}", get(get_route))
+        .route(
+            "/api/v1/routes/{alias}",
+            get(get_route)
+                .put(update_route)
+                .patch(patch_route)
+                .delete(delete_route),
+        )
         .route("/api/v1/assignments", get(list_assignments))
         .route(
             "/api/v1/assignments/{name}/effective-tune",
@@ -1516,6 +1523,8 @@ async fn apply_lineup_plan(state: &GatewayState, plan: &LineupPlan) -> Result<()
             alias: route.alias.clone(),
             recipe_ids_json,
             assignment_name: Some(route.assignment_name.clone()),
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: now,
             updated_at: now,
@@ -2597,19 +2606,24 @@ async fn list_runners(
     Json(value).into_response()
 }
 
-/// Read-time `Route` response shape (S-25): `{alias,
-/// assignment_name, recipe_id?, legacy_recipe_ids_json?}` where
-/// `recipe_id` is joined from the persisted `Assignment` for UI
-/// continuity (omitted when no store/assignment is known — the
-/// `Route` itself no longer carries it). The legacy tail field is
-/// present only when set (one-release deprecation).
-fn route_response_json(route: &Route, recipe_id: Option<&str>) -> Value {
+/// Read-time `Route` response shape (S-25 + issue #281): `{alias,
+/// assignment_name, recipe_id?, recipe_ids?, legacy_recipe_ids_json?}`
+/// where `recipe_id`/`recipe_ids` are joined in chain order from the
+/// persisted `Assignment` (omitted when no store/assignment is
+/// known). `recipe_ids` (ordered array) is emitted only when the
+/// chain has more than one Recipe, preserving the single-Recipe wire
+/// shape. The legacy tail field stays present only when set
+/// (one-release compatibility mirror).
+fn route_response_json(route: &Route, recipe_ids: &[String]) -> Value {
     let mut value = json!({
         "alias": route.alias,
         "assignment_name": route.assignment_name,
     });
-    if let Some(recipe_id) = recipe_id {
+    if let Some(recipe_id) = recipe_ids.first() {
         value["recipe_id"] = json!(recipe_id);
+    }
+    if recipe_ids.len() > 1 {
+        value["recipe_ids"] = json!(recipe_ids);
     }
     if let Some(legacy) = &route.legacy_recipe_ids_json {
         value["legacy_recipe_ids_json"] = json!(legacy);
@@ -2617,34 +2631,55 @@ fn route_response_json(route: &Route, recipe_id: Option<&str>) -> Value {
     value
 }
 
-/// Resolves the joined `recipe_id` for one route from the store
-/// (best-effort: `None` without a store or assignment row).
-async fn joined_recipe_id(state: &GatewayState, route: &Route) -> Option<String> {
-    let store = state.store.as_ref()?;
-    match store.get_assignment(&route.assignment_name).await {
-        Ok(Some(record)) => Some(record.recipe_id),
-        Ok(None) | Err(_) => None,
+/// Ordered recipe ids for one Route's assignment chain, joined from
+/// the assignment-name -> recipe-id snapshot (best-effort: missing
+/// assignments are skipped).
+fn route_recipe_ids(
+    route: &Route,
+    recipes: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    route
+        .assignment_names()
+        .into_iter()
+        .filter_map(|name| recipes.get(name).cloned())
+        .collect()
+}
+
+/// Store-only assignment recipe lookup for management read/audit
+/// responses (never touches the inference backend worker, which may
+/// be blocked on a lineup/gate seam in tests or its own lock).
+async fn stored_assignment_recipe_map(
+    state: &GatewayState,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Some(store) = &state.store
+        && let Ok(rows) = store.list_assignments().await
+    {
+        for row in rows {
+            map.insert(row.name, row.recipe_id);
+        }
     }
+    map
+}
+
+/// Redacted route snapshot for audit before/after capture.
+async fn route_audit_value(state: &GatewayState, alias: &str) -> Option<Value> {
+    let route = state.find_route(alias)?;
+    let recipes = stored_assignment_recipe_map(state).await;
+    let recipe_ids = route_recipe_ids(&route, &recipes);
+    let mut value = route_response_json(&route, &recipe_ids);
+    redact_config(&mut value);
+    Some(value)
 }
 
 pub(crate) async fn list_routes(State(state): State<GatewayState>) -> Response {
     let routes = state.routes_snapshot();
-    // One assignments read for the whole list (joined recipe_id).
-    let mut recipes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Some(store) = &state.store
-        && let Ok(records) = store.list_assignments().await
-    {
-        for record in records {
-            recipes.insert(record.name, record.recipe_id);
-        }
-    }
+    let recipes = stored_assignment_recipe_map(&state).await;
     let values: Vec<Value> = routes
         .iter()
         .map(|route| {
-            let mut value = route_response_json(
-                route,
-                recipes.get(&route.assignment_name).map(String::as_str),
-            );
+            let recipe_ids = route_recipe_ids(route, &recipes);
+            let mut value = route_response_json(route, &recipe_ids);
             redact_config(&mut value);
             value
         })
@@ -2655,8 +2690,9 @@ pub(crate) async fn list_routes(State(state): State<GatewayState>) -> Response {
 async fn get_route(State(state): State<GatewayState>, Path(alias): Path<String>) -> Response {
     match state.find_route(&alias) {
         Some(route) => {
-            let recipe_id = joined_recipe_id(&state, &route).await;
-            let mut value = route_response_json(&route, recipe_id.as_deref());
+            let recipes = stored_assignment_recipe_map(&state).await;
+            let recipe_ids = route_recipe_ids(&route, &recipes);
+            let mut value = route_response_json(&route, &recipe_ids);
             redact_config(&mut value);
             Json(value).into_response()
         }
@@ -3641,8 +3677,16 @@ async fn create_route(
     .await
 }
 
-/// Persists a newly claimed route (and its implicit assignment)
-/// before backend registration; records the intended
+fn fallback_names_json(route: &Route) -> Option<String> {
+    if route.fallback_assignment_names.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&route.fallback_assignment_names).ok()
+    }
+}
+
+/// Persists a newly claimed route (and its implicit assignment
+/// chain) before backend registration; records the intended
 /// `created_at` on the guard BEFORE the write (finding 19) so a
 /// cancel mid-write still scoped-deletes a landed row. No store
 /// = memory-only no-op.
@@ -3650,7 +3694,7 @@ async fn create_route(
 async fn persist_new_route(
     state: &GatewayState,
     route: &Route,
-    implicit_assignment: Option<&Assignment>,
+    implicit_assignments: &[Assignment],
     explicit_recipe_id: Option<&str>,
     legacy_full_ids: Option<&Vec<String>>,
     guard: &mut RouteClaimGuard,
@@ -3659,11 +3703,12 @@ async fn persist_new_route(
         return Ok(());
     };
     let now = now_ms();
-    // S-25: persist the implicit assignment BEFORE the route
-    // (persist-before-register, S-01 pattern); a failure is a
-    // 500 `store_failure` and the armed claim guard rolls the
-    // in-memory claim back exactly like a route-write failure.
-    if let Some(assignment) = implicit_assignment {
+    // S-25/issue #281: persist every implicit chain assignment
+    // BEFORE the route (persist-before-register, S-01 pattern);
+    // a failure is a 500 `store_failure` and the armed claim
+    // guard rolls the in-memory claim back exactly like a
+    // route-write failure.
+    for assignment in implicit_assignments {
         let record = crate::assignment_record_from_core(assignment, now);
         if let Err(error) = store.upsert_assignment(&record).await {
             tracing::warn!(
@@ -3694,6 +3739,8 @@ async fn persist_new_route(
         alias: route.alias.clone(),
         recipe_ids_json,
         assignment_name: Some(route.assignment_name.clone()),
+        fallback_assignment_names_json: fallback_names_json(route),
+        owns_assignments: route.owns_assignments,
         legacy_recipe_ids_json: route.legacy_recipe_ids_json.clone(),
         created_at: now,
         updated_at: now,
@@ -3711,123 +3758,224 @@ async fn persist_new_route(
     }
 }
 
-/// Normalized `create_route` inputs (S-25): the `Route` to
-/// register plus the side data its persistence/response need.
+/// Normalized route inputs: the `Route` to register, its implicit
+/// ordered `Assignment` chain (empty for explicit bindings), and the
+/// ordered recipe ids used in responses.
 struct NormalizedRoute {
     route: Route,
-    implicit_assignment: Option<Assignment>,
+    implicit_assignments: Vec<Assignment>,
     explicit_recipe_id: Option<String>,
     legacy_full_ids: Option<Vec<String>>,
+    recipe_ids: Vec<String>,
 }
 
-/// S-25 normalization (ADR-0005 Q3): an explicit
+/// Shared normalization for Route create/update: an explicit
 /// `assignment_name` must already exist in the store (400
-/// `loc: ["assignment_name"]` otherwise; store-less states
-/// cannot check and accept); the legacy `recipe_ids` form
-/// derives an implicit assignment (name := alias). Runs BEFORE
-/// the alias claim so a 400 never registers anything.
+/// `loc: ["assignment_name"]` otherwise; store-less states cannot
+/// check and accept); the `recipe_ids` form derives an ordered
+/// implicit Assignment chain (primary name := alias, fallbacks
+/// `alias#N`), bounded by `MAX_ROUTE_CHAIN_LEN` with duplicate /
+/// cycle rejection. Runs BEFORE any claim/write so a 400 never
+/// registers anything.
+async fn normalize_explicit_route(
+    state: &GatewayState,
+    alias: String,
+    name: String,
+) -> Result<NormalizedRoute, Response> {
+    // S-63: referencing a quarantined Assignment is a structured
+    // refusal carrying the quarantine reason.
+    match state.backend.quarantined_assignments().await {
+        Ok(entries) => {
+            if let Some(entry) = entries.into_iter().find(|entry| entry.name == name) {
+                let message = redact_log_line(&format!(
+                    "assignment {} is quarantined: {}",
+                    entry.name, entry.reason
+                ));
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    &message,
+                    "invalid_request_error",
+                    "assignment_quarantined",
+                ));
+            }
+        }
+        Err(error) => return Err(backend_error(&error)),
+    }
+    let mut explicit_recipe_id = None;
+    if let Some(store) = &state.store {
+        match store.get_assignment(&name).await {
+            Ok(Some(record)) => explicit_recipe_id = Some(record.recipe_id),
+            Ok(None) => {
+                return Err(bad_request_field(
+                    "assignment_name",
+                    "assignment_name does not match an existing assignment",
+                ));
+            }
+            Err(error) => return Err(store_failure(&error)),
+        }
+    }
+    let recipe_ids = explicit_recipe_id.iter().cloned().collect();
+    Ok(NormalizedRoute {
+        route: Route {
+            alias,
+            assignment_name: name,
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
+            legacy_recipe_ids_json: None,
+        },
+        implicit_assignments: Vec::new(),
+        explicit_recipe_id,
+        legacy_full_ids: None,
+        recipe_ids,
+    })
+}
+
+async fn normalize_recipe_chain(
+    state: &GatewayState,
+    alias: String,
+    ids: Vec<String>,
+    requested_tune_ref: Option<String>,
+    max_inflight: Option<u32>,
+    priority: Option<i64>,
+) -> Result<NormalizedRoute, Response> {
+    if ids.len() > strixd_core::MAX_ROUTE_CHAIN_LEN {
+        return Err(bad_request_field(
+            "recipe_ids",
+            &format!(
+                "recipe_ids must contain at most {} entries",
+                strixd_core::MAX_ROUTE_CHAIN_LEN
+            ),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for recipe_id in &ids {
+        if !seen.insert(recipe_id) {
+            return Err(bad_request_field(
+                "recipe_ids",
+                "recipe_ids must not repeat a recipe (duplicate/cycle refused)",
+            ));
+        }
+    }
+    if max_inflight == Some(0) {
+        return Err(bad_request_field(
+            "max_inflight",
+            "max_inflight must be positive when set (absent = unlimited)",
+        ));
+    }
+    let mut implicit_assignments = Vec::with_capacity(ids.len());
+    for (index, recipe_id) in ids.iter().enumerate() {
+        let name = if index == 0 {
+            alias.clone()
+        } else {
+            strixd_core::fallback_assignment_name(&alias, index + 1)
+        };
+        let candidate = Assignment {
+            name,
+            recipe_id: recipe_id.clone(),
+            tune_ref: if index == 0 {
+                requested_tune_ref.clone()
+            } else {
+                None
+            },
+            execution_mode: None,
+            pinned: false,
+            priority: priority.map(|priority| priority.clamp(0, 255)),
+            overrides: strixd_core::TuneOverrides::default(),
+            max_inflight,
+        };
+        // The primary Assignment inherits Route-level validation
+        // (body-level details preserved); derived fallback names are
+        // validated here.
+        if index > 0
+            && let Err(error) = candidate.validate()
+        {
+            return Err(bad_request_field(
+                "recipe_ids",
+                &redact_log_line(&error.to_string()),
+            ));
+        }
+        // S-26/S-27: validate the Tune binding against the backend's
+        // catalog before accepting the route (400 on unresolvable).
+        let validated = match state.backend.validate_assignment(candidate).await {
+            Ok(validated) => validated,
+            Err(error) => {
+                let message = redact_log_line(&error.to_string());
+                let field = if index == 0 { "tune_ref" } else { "recipe_ids" };
+                return Err(bad_request_field(field, &message));
+            }
+        };
+        implicit_assignments.push(validated);
+    }
+    let fallback_assignment_names: Vec<String> = implicit_assignments
+        .iter()
+        .skip(1)
+        .map(|assignment| assignment.name.clone())
+        .collect();
+    let legacy_recipe_ids_json = if ids.len() > 1 {
+        serde_json::to_string(&ids[1..]).ok()
+    } else {
+        None
+    };
+    Ok(NormalizedRoute {
+        route: Route {
+            alias: alias.clone(),
+            assignment_name: alias,
+            fallback_assignment_names,
+            owns_assignments: true,
+            legacy_recipe_ids_json,
+        },
+        implicit_assignments,
+        explicit_recipe_id: None,
+        legacy_full_ids: Some(ids.clone()),
+        recipe_ids: ids,
+    })
+}
+
+async fn normalize_route_binding(
+    state: &GatewayState,
+    alias: String,
+    assignment_name: Option<String>,
+    recipe_ids: Option<Vec<String>>,
+    requested_tune_ref: Option<String>,
+    max_inflight: Option<u32>,
+    priority: Option<i64>,
+) -> Result<NormalizedRoute, Response> {
+    match assignment_name {
+        Some(name) => normalize_explicit_route(state, alias, name).await,
+        None => match recipe_ids {
+            Some(ids) if !ids.is_empty() => {
+                normalize_recipe_chain(
+                    state,
+                    alias,
+                    ids,
+                    requested_tune_ref,
+                    max_inflight,
+                    priority,
+                )
+                .await
+            }
+            _ => Err(bad_request_field(
+                "assignment_name",
+                "assignment_name or recipe_ids is required",
+            )),
+        },
+    }
+}
+
 async fn normalize_route_request(
     state: &GatewayState,
     request: RouteRequest,
 ) -> Result<NormalizedRoute, Response> {
-    let alias = request.alias;
-    let requested_tune_ref = request.tune_ref;
-    let mut implicit_assignment: Option<Assignment> = None;
-    let mut explicit_recipe_id: Option<String> = None;
-    let mut legacy_full_ids: Option<Vec<String>> = None;
-    let (assignment_name, legacy_recipe_ids_json) = match request.assignment_name {
-        Some(name) => {
-            // S-63: referencing a quarantined Assignment is a
-            // structured refusal carrying the quarantine reason.
-            match state.backend.quarantined_assignments().await {
-                Ok(entries) => {
-                    if let Some(entry) = entries.into_iter().find(|entry| entry.name == name) {
-                        let message = redact_log_line(&format!(
-                            "assignment {} is quarantined: {}",
-                            entry.name, entry.reason
-                        ));
-                        return Err(api_error(
-                            StatusCode::CONFLICT,
-                            &message,
-                            "invalid_request_error",
-                            "assignment_quarantined",
-                        ));
-                    }
-                }
-                Err(error) => return Err(backend_error(&error)),
-            }
-            if let Some(store) = &state.store {
-                match store.get_assignment(&name).await {
-                    Ok(Some(record)) => explicit_recipe_id = Some(record.recipe_id),
-                    Ok(None) => {
-                        return Err(bad_request_field(
-                            "assignment_name",
-                            "assignment_name does not match an existing assignment",
-                        ));
-                    }
-                    Err(error) => return Err(store_failure(&error)),
-                }
-            }
-            (name, None)
-        }
-        None => match request.recipe_ids {
-            Some(ids) if !ids.is_empty() => {
-                let tail = if ids.len() > 1 {
-                    serde_json::to_string(&ids[1..]).ok()
-                } else {
-                    None
-                };
-                if request.max_inflight == Some(0) {
-                    return Err(bad_request_field(
-                        "max_inflight",
-                        "max_inflight must be positive when set (absent = unlimited)",
-                    ));
-                }
-                let candidate = Assignment {
-                    name: alias.clone(),
-                    recipe_id: ids[0].clone(),
-                    tune_ref: requested_tune_ref,
-                    execution_mode: None,
-                    pinned: false,
-                    priority: request.priority.map(|priority| priority.clamp(0, 255)),
-                    overrides: strixd_core::TuneOverrides::default(),
-                    max_inflight: request.max_inflight,
-                };
-                // S-26/S-27: validate the Tune binding against the
-                // backend's catalog before accepting the route. A
-                // missing tune_ref on a slim Recipe defaults to the
-                // derived tune id when present; otherwise the
-                // resolver's error refuses registration (400) so a
-                // created route can never be unresolvable.
-                let validated = match state.backend.validate_assignment(candidate).await {
-                    Ok(validated) => validated,
-                    Err(error) => {
-                        let message = redact_log_line(&error.to_string());
-                        return Err(bad_request_field("tune_ref", &message));
-                    }
-                };
-                implicit_assignment = Some(validated);
-                legacy_full_ids = Some(ids);
-                (alias.clone(), tail)
-            }
-            _ => {
-                return Err(bad_request_field(
-                    "assignment_name",
-                    "assignment_name or recipe_ids is required",
-                ));
-            }
-        },
-    };
-    Ok(NormalizedRoute {
-        route: Route {
-            alias,
-            assignment_name,
-            legacy_recipe_ids_json,
-        },
-        implicit_assignment,
-        explicit_recipe_id,
-        legacy_full_ids,
-    })
+    normalize_route_binding(
+        state,
+        request.alias,
+        request.assignment_name,
+        request.recipe_ids,
+        request.tune_ref,
+        request.max_inflight,
+        request.priority,
+    )
+    .await
 }
 
 async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
@@ -3845,9 +3993,10 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
     };
     let NormalizedRoute {
         route,
-        implicit_assignment,
+        implicit_assignments,
         explicit_recipe_id,
         legacy_full_ids,
+        recipe_ids,
     } = normalized;
     // S-10: core validation failures map to `details` with a
     // body-level loc. The message is the core validator's own
@@ -3885,7 +4034,7 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
     if let Err(response) = persist_new_route(
         &state,
         &route,
-        implicit_assignment.as_ref(),
+        &implicit_assignments,
         explicit_recipe_id.as_deref(),
         legacy_full_ids.as_ref(),
         &mut guard,
@@ -3894,15 +4043,15 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
     {
         return response;
     }
-    // S-25: register an implicit assignment with the backend
-    // BEFORE the route registration below, so the worker resolves
-    // the new route immediately. A failure returns while the
-    // claim guard is still armed (its rollback releases the claim
-    // and deletes the persisted route row).
-    if let Some(assignment) = &implicit_assignment
-        && let Err(error) = state.backend.add_assignment(assignment.clone()).await
-    {
-        return backend_error(&error);
+    // S-25/issue #281: register every implicit chain assignment with
+    // the backend BEFORE the route registration below, so the worker
+    // resolves the new route immediately. A failure returns while
+    // the claim guard is still armed (its rollback releases the
+    // claim and deletes the persisted route row).
+    for assignment in &implicit_assignments {
+        if let Err(error) = state.backend.add_assignment(assignment.clone()).await {
+            return backend_error(&error);
+        }
     }
     // REGISTRATION phase (findings 9+15+16+20): from here the
     // lifecycle task owns settlement. Spawn it detached, then
@@ -3955,12 +4104,511 @@ async fn create_route_inner(state: GatewayState, body: Bytes) -> Response {
             ));
         }
     }
-    let joined_recipe = explicit_recipe_id
-        .clone()
-        .or_else(|| implicit_assignment.as_ref().map(|a| a.recipe_id.clone()));
-    let mut value = route_response_json(&route, joined_recipe.as_deref());
+    let mut value = route_response_json(&route, &recipe_ids);
     redact_config(&mut value);
     created_json(value)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRouteRequest {
+    /// Optional alias echo; must match the path alias (renames are
+    /// refused, mirroring the Tune PUT contract).
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    assignment_name: Option<String>,
+    #[serde(default)]
+    recipe_ids: Option<Vec<String>>,
+    #[serde(default)]
+    tune_ref: Option<String>,
+    #[serde(default)]
+    max_inflight: Option<u32>,
+    #[serde(default)]
+    priority: Option<i64>,
+}
+
+/// Whether an Assignment needs its Slot unloaded/reloaded on a
+/// Route update (binding fields only; a pin-only change is applied
+/// to the live Slot without a restart, matching lineup converge).
+fn assignment_binding_changed(old: &AssignmentRecord, new: &AssignmentRecord) -> bool {
+    old.recipe_id != new.recipe_id
+        || old.tune_ref != new.tune_ref
+        || old.execution_mode != new.execution_mode
+        || old.priority != new.priority
+        || old.max_inflight != new.max_inflight
+        || old.overrides_json != new.overrides_json
+}
+
+async fn update_route(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(alias): Path<String>,
+    body: Bytes,
+) -> Response {
+    let before = route_audit_value(&state, &alias).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "route.update",
+        alias.clone(),
+        before,
+        |_| {},
+        update_route_inner(state, alias, body, true),
+    )
+    .await
+}
+
+async fn patch_route(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(alias): Path<String>,
+    body: Bytes,
+) -> Response {
+    let before = route_audit_value(&state, &alias).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "route.update",
+        alias.clone(),
+        before,
+        |_| {},
+        update_route_inner(state, alias, body, false),
+    )
+    .await
+}
+
+struct UpdateBindingInput {
+    assignment_name: Option<String>,
+    recipe_ids: Option<Vec<String>>,
+    tune_ref: Option<String>,
+    max_inflight: Option<u32>,
+    priority: Option<i64>,
+}
+
+fn parse_update_binding(
+    alias: &str,
+    body: &Bytes,
+    full_replace: bool,
+) -> Result<UpdateBindingInput, Response> {
+    let request: UpdateRouteRequest = parse_json_body(body)?;
+    if let Some(body_alias) = &request.alias
+        && body_alias != alias
+    {
+        return Err(bad_request_field(
+            "alias",
+            "route alias in body must match the path alias (renames are refused)",
+        ));
+    }
+    let (assignment_name, recipe_ids) = match (request.assignment_name, request.recipe_ids) {
+        (Some(_name), Some(_)) if !full_replace => {
+            return Err(bad_request_field(
+                "assignment_name",
+                "provide either assignment_name or recipe_ids, not both",
+            ));
+        }
+        (Some(name), _) => (Some(name), None),
+        (None, Some(ids)) => (None, Some(ids)),
+        (None, None) => {
+            return Err(bad_request_field(
+                "assignment_name",
+                "assignment_name or recipe_ids is required",
+            ));
+        }
+    };
+    Ok(UpdateBindingInput {
+        assignment_name,
+        recipe_ids,
+        tune_ref: request.tune_ref,
+        max_inflight: request.max_inflight,
+        priority: request.priority,
+    })
+}
+
+struct PreparedRouteUpdate {
+    route_record: RouteRecord,
+    assignment_records: Vec<AssignmentRecord>,
+    delete_names: Vec<String>,
+    changed_or_removed: Vec<String>,
+}
+
+fn ensure_owned_unreferenced(
+    state: &GatewayState,
+    alias: &str,
+    old_owned: &[String],
+) -> Result<(), Response> {
+    for other in state.routes_snapshot() {
+        if other.alias == alias {
+            continue;
+        }
+        if let Some(conflict) = other
+            .assignment_names()
+            .into_iter()
+            .find(|name| old_owned.iter().any(|owned| owned == name))
+        {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                &format!(
+                    "route {} cannot change owned assignment {}: still referenced by route {}",
+                    redact_log_line(alias),
+                    redact_log_line(conflict),
+                    redact_log_line(&other.alias)
+                ),
+                "invalid_request_error",
+                "route_in_use",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_update_assignments(
+    state: &GatewayState,
+    alias: &str,
+    existing: &Route,
+    old_owned: &[String],
+    new_owned: &[String],
+    assignment_records: &mut [AssignmentRecord],
+    changed_or_removed: &mut Vec<String>,
+) -> Result<(), Response> {
+    let Some(store) = &state.store else {
+        return Ok(());
+    };
+    let mut existing_records: std::collections::HashMap<String, AssignmentRecord> =
+        std::collections::HashMap::new();
+    for name in old_owned.iter().chain(new_owned.iter()) {
+        match store.get_assignment(name).await {
+            Ok(Some(record)) => {
+                existing_records.insert(name.clone(), record);
+            }
+            Ok(None) => {}
+            Err(error) => return Err(store_failure(&error)),
+        }
+    }
+    for record in assignment_records.iter_mut() {
+        if old_owned.contains(&record.name)
+            && let Some(old) = existing_records.get(&record.name)
+        {
+            record.pinned = old.pinned;
+        }
+    }
+    for name in new_owned {
+        let Some(old) = existing_records.get(name) else {
+            continue;
+        };
+        if !old_owned.contains(name) && !existing.assignment_names().contains(&name.as_str()) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                &format!(
+                    "assignment {} already exists and is not owned by route {}",
+                    redact_log_line(name),
+                    redact_log_line(alias)
+                ),
+                "invalid_request_error",
+                "assignment_exists",
+            ));
+        }
+        if let Some(new) = assignment_records
+            .iter()
+            .find(|record| &record.name == name)
+            && assignment_binding_changed(old, new)
+            && !changed_or_removed.contains(name)
+        {
+            changed_or_removed.push(name.clone());
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_route_update(
+    state: &GatewayState,
+    alias: &str,
+    existing: &Route,
+    normalized: &NormalizedRoute,
+    store_record: Option<&RouteRecord>,
+    now: i64,
+) -> Result<PreparedRouteUpdate, Response> {
+    let old_owned: Vec<String> = if existing.owns_assignments {
+        existing
+            .assignment_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let new_owned: Vec<String> = if normalized.route.owns_assignments {
+        normalized
+            .route
+            .assignment_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let new_chain: Vec<String> = normalized
+        .route
+        .assignment_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    ensure_owned_unreferenced(state, alias, &old_owned)?;
+    let mut assignment_records: Vec<AssignmentRecord> = normalized
+        .implicit_assignments
+        .iter()
+        .map(|assignment| crate::assignment_record_from_core(assignment, now))
+        .collect();
+    let mut changed_or_removed: Vec<String> = Vec::new();
+    let delete_names: Vec<String> = old_owned
+        .iter()
+        .filter(|name| !new_chain.contains(name))
+        .cloned()
+        .collect();
+    reconcile_update_assignments(
+        state,
+        alias,
+        existing,
+        &old_owned,
+        &new_owned,
+        &mut assignment_records,
+        &mut changed_or_removed,
+    )
+    .await?;
+    for name in &delete_names {
+        if !changed_or_removed.contains(name) {
+            changed_or_removed.push(name.clone());
+        }
+    }
+    let full_ids: Vec<String> = match &normalized.legacy_full_ids {
+        Some(ids) => ids.clone(),
+        None => normalized
+            .explicit_recipe_id
+            .iter()
+            .cloned()
+            .collect::<Vec<String>>(),
+    };
+    let Ok(recipe_ids_json) = serde_json::to_string(&full_ids) else {
+        return Err(bad_request_field("recipe_ids", "invalid recipe_ids"));
+    };
+    let route_record = RouteRecord {
+        alias: alias.to_string(),
+        recipe_ids_json,
+        assignment_name: Some(normalized.route.assignment_name.clone()),
+        fallback_assignment_names_json: fallback_names_json(&normalized.route),
+        owns_assignments: normalized.route.owns_assignments,
+        legacy_recipe_ids_json: normalized.route.legacy_recipe_ids_json.clone(),
+        created_at: store_record.map_or(now, |stored| stored.created_at),
+        updated_at: now,
+    };
+    Ok(PreparedRouteUpdate {
+        route_record,
+        assignment_records,
+        delete_names,
+        changed_or_removed,
+    })
+}
+
+async fn apply_route_update_backend(
+    state: &GatewayState,
+    alias: &str,
+    route: &Route,
+    implicit_assignments: &[Assignment],
+    changed_or_removed: &[String],
+) -> Result<(), Response> {
+    for name in changed_or_removed {
+        if let Err(error) = state.backend.remove_assignment(name).await {
+            tracing::warn!(
+                alias = %alias,
+                assignment = %name,
+                error = %error,
+                "failed to unload changed/removed assignment from backend during route update"
+            );
+        }
+    }
+    for assignment in implicit_assignments {
+        if let Err(error) = state.backend.add_assignment(assignment.clone()).await {
+            return Err(backend_error(&error));
+        }
+    }
+    if let Err(error) = state.backend.add_route(route.clone()).await {
+        return Err(backend_error(&error));
+    }
+    Ok(())
+}
+
+async fn update_route_inner(
+    state: GatewayState,
+    alias: String,
+    body: Bytes,
+    full_replace: bool,
+) -> Response {
+    let input = match parse_update_binding(&alias, &body, full_replace) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let _mutation_guard = state.lineup_lock.clone().lock_owned().await;
+    let Some(existing) = state.find_route(&alias) else {
+        return not_found(&format!("route {alias} not found"));
+    };
+    let store_record = match &state.store {
+        Some(store) => match store.get_route(&alias).await {
+            Ok(Some(record)) => Some(record),
+            Ok(None) => return not_found(&format!("route {alias} not found")),
+            Err(error) => return store_failure(&error),
+        },
+        None => None,
+    };
+    let normalized = match normalize_route_binding(
+        &state,
+        alias.clone(),
+        input.assignment_name,
+        input.recipe_ids,
+        input.tune_ref,
+        input.max_inflight,
+        input.priority,
+    )
+    .await
+    {
+        Ok(normalized) => normalized,
+        Err(response) => return response,
+    };
+    if let Err(error) = normalized.route.validate() {
+        let message = error.to_string();
+        return bad_request_detailed(&message, vec![FieldError::body_level(message.clone())]);
+    }
+    let now = now_ms();
+    let prepared = match prepare_route_update(
+        &state,
+        &alias,
+        &existing,
+        &normalized,
+        store_record.as_ref(),
+        now,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    if let Some(store) = &state.store
+        && let Err(error) = store
+            .apply_route_update(
+                &prepared.route_record,
+                &prepared.assignment_records,
+                &prepared.delete_names,
+            )
+            .await
+    {
+        return store_failure(&error);
+    }
+    if let Err(response) = apply_route_update_backend(
+        &state,
+        &alias,
+        &normalized.route,
+        &normalized.implicit_assignments,
+        &prepared.changed_or_removed,
+    )
+    .await
+    {
+        return response;
+    }
+    if !state.replace_route(normalized.route.clone()) {
+        return not_found(&format!("route {alias} not found"));
+    }
+    let mut value = route_response_json(&normalized.route, &normalized.recipe_ids);
+    redact_config(&mut value);
+    Json(value).into_response()
+}
+
+async fn delete_route(
+    State(state): State<GatewayState>,
+    actor: Option<Extension<crate::authz::ActorInfo>>,
+    request_id: Option<Extension<crate::RequestId>>,
+    Path(alias): Path<String>,
+) -> Response {
+    let before = route_audit_value(&state, &alias).await;
+    audited(
+        state.clone(),
+        AuditCtx(actor, request_id),
+        "route.delete",
+        alias.clone(),
+        before,
+        |_| {},
+        delete_route_inner(state, alias),
+    )
+    .await
+}
+
+async fn delete_route_inner(state: GatewayState, alias: String) -> Response {
+    let _mutation_guard = state.lineup_lock.clone().lock_owned().await;
+    let Some(existing) = state.find_route(&alias) else {
+        return not_found(&format!("route {alias} not found"));
+    };
+    let owned: Vec<String> = if existing.owns_assignments {
+        existing
+            .assignment_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for other in state.routes_snapshot() {
+        if other.alias == alias {
+            continue;
+        }
+        if let Some(conflict) = other
+            .assignment_names()
+            .into_iter()
+            .find(|name| owned.iter().any(|owned_name| owned_name == name))
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                &format!(
+                    "route {} cannot be deleted: owned assignment {} is referenced by route {}",
+                    redact_log_line(&alias),
+                    redact_log_line(conflict),
+                    redact_log_line(&other.alias)
+                ),
+                "invalid_request_error",
+                "route_in_use",
+            );
+        }
+    }
+    if let Some(store) = &state.store {
+        match store.delete_route_and_assignments(&alias, &owned).await {
+            Ok(true) => {}
+            Ok(false) => return not_found(&format!("route {alias} not found")),
+            Err(error) => return store_failure(&error),
+        }
+    }
+    state.remove_route(&alias);
+    if let Err(error) = state.backend.remove_route(existing.clone()).await {
+        tracing::warn!(
+            alias = %alias,
+            error = %error,
+            "failed to remove route from backend during route delete"
+        );
+    }
+    for name in &owned {
+        if let Err(error) = state.backend.remove_assignment(name).await {
+            tracing::warn!(
+                alias = %alias,
+                assignment = %name,
+                error = %error,
+                "failed to remove owned assignment from backend during route delete"
+            );
+        }
+    }
+    Json(json!({
+        "alias": alias,
+        "deleted": true,
+        "deleted_assignments": owned,
+    }))
+    .into_response()
 }
 
 /// Settlement context for one `create_route` registration
@@ -5847,6 +6495,8 @@ mod tests {
         let route = Route {
             alias: "guard-model".to_string(),
             assignment_name: "guard-model".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         };
         assert!(state.insert_route(route.clone()));
@@ -5910,6 +6560,8 @@ mod tests {
         let route = Route {
             alias: "cancelled-model".to_string(),
             assignment_name: "cancelled-model".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         };
         assert!(state.insert_route(route.clone()));
@@ -5918,6 +6570,8 @@ mod tests {
                 alias: route.alias.clone(),
                 recipe_ids_json: r#"["recipes/test"]"#.to_string(),
                 assignment_name: Some(route.assignment_name.clone()),
+                fallback_assignment_names_json: None,
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
                 created_at: 1_700_000_000_000,
                 updated_at: 1_700_000_000_000,
@@ -5981,6 +6635,8 @@ mod tests {
         let route = Route {
             alias: "raced-model".to_string(),
             assignment_name: "raced-model".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         };
         assert!(state.insert_route(route.clone()));
@@ -5990,6 +6646,8 @@ mod tests {
                 alias: route.alias.clone(),
                 recipe_ids_json: r#"["recipes/test"]"#.to_string(),
                 assignment_name: Some(route.assignment_name.clone()),
+                fallback_assignment_names_json: None,
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
                 created_at: 1_700_000_000_000,
                 updated_at: 1_700_000_000_000,
@@ -6007,6 +6665,8 @@ mod tests {
                 alias: route.alias.clone(),
                 recipe_ids_json: r#"["recipes/other"]"#.to_string(),
                 assignment_name: Some(route.assignment_name.clone()),
+                fallback_assignment_names_json: None,
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
                 created_at: 1_700_000_500_000,
                 updated_at: 1_700_000_500_000,

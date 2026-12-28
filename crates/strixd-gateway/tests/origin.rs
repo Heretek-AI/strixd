@@ -20,6 +20,8 @@ fn test_route(alias: &str) -> Route {
     Route {
         alias: alias.to_string(),
         assignment_name: alias.to_string(),
+        fallback_assignment_names: Vec::new(),
+        owns_assignments: false,
         legacy_recipe_ids_json: None,
     }
 }

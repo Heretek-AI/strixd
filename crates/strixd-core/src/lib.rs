@@ -3130,25 +3130,53 @@ struct RouteLegacy {
     #[serde(default)]
     recipe_ids: Option<Vec<String>>,
     #[serde(default)]
+    fallback_assignment_names: Vec<String>,
+    #[serde(default)]
+    owns_assignments: bool,
+    #[serde(default)]
     legacy_recipe_ids_json: Option<String>,
 }
 
+/// Maximum number of Recipes in one Route failover chain (ADR-0006
+/// amendment). Bounded so a misconfigured Route can never fan out
+/// into an unbounded series of load attempts; mirrors the reference
+/// alias-manager depth cap (10).
+pub const MAX_ROUTE_CHAIN_LEN: usize = 10;
+
+/// Deterministic name for an implicit fallback `Assignment` created
+/// from a Route's ordered `recipe_ids` chain. `position` is the
+/// 1-based position in the chain (2 for the second Recipe, ...).
+#[must_use]
+pub fn fallback_assignment_name(alias: &str, position: usize) -> String {
+    format!("{alias}#{position}")
+}
+
 /// A stable API model alias on the `/v1/*` gateway naming one
-/// persistent `Assignment` (S-25, ADR-0005 Q3; one `Assignment` per
-/// `Route`, many `Route`s may name one `Assignment`).
+/// primary persistent `Assignment` (S-25, ADR-0005 Q3) plus an
+/// optional ordered failover chain of fallback Assignments tried in
+/// order when the primary fails to resolve/load (ADR-0006 amendment).
 ///
-/// `recipe_ids` was replaced (S-34): resolution only ever read
-/// `.first()`, so the list implied a fallback that never happened.
-/// Deserialization still accepts the legacy `{alias, recipe_ids}`
-/// payload for one release (see [`RouteLegacy`]); serialization
-/// emits only the new shape.
+/// Deserialization accepts both the new `{alias, assignment_name}`
+/// form and the legacy `{alias, recipe_ids}` payload for one release
+/// (see [`RouteLegacy`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Route {
     pub alias: String,
     pub assignment_name: String,
-    /// Deprecated tail of a legacy `recipe_ids` list (`[1..]`),
-    /// preserved one release by the backfill/API layer; ignored by
-    /// resolution and dropped at the next break.
+    /// Ordered fallback `Assignment` names tried after
+    /// `assignment_name` when its load fails (bounded by
+    /// [`MAX_ROUTE_CHAIN_LEN`]; unique within the chain).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_assignment_names: Vec<String>,
+    /// Whether the `Assignment`s in this Route's chain are owned by
+    /// the Route (implicitly created from `recipe_ids`) and cleaned
+    /// up with it. Explicit `assignment_name` Routes own nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub owns_assignments: bool,
+    /// Deprecated mirror of a legacy `recipe_ids` tail (`[1..]`),
+    /// preserved one release for wire compatibility. It is no longer
+    /// the failover source of truth (the ordered chain is); dropped
+    /// at the next break.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_recipe_ids_json: Option<String>,
 }
@@ -3189,6 +3217,8 @@ impl TryFrom<RouteLegacy> for Route {
                 .assignment_name
                 .unwrap_or_else(|| legacy.alias.clone()),
             alias: legacy.alias,
+            fallback_assignment_names: legacy.fallback_assignment_names,
+            owns_assignments: legacy.owns_assignments,
             legacy_recipe_ids_json,
         })
     }
@@ -3205,6 +3235,16 @@ impl<'de> Deserialize<'de> for Route {
 }
 
 impl Route {
+    /// Ordered `Assignment` chain for this Route: primary first, then
+    /// fallbacks in configured order.
+    #[must_use]
+    pub fn assignment_names(&self) -> Vec<&str> {
+        let mut names = Vec::with_capacity(1 + self.fallback_assignment_names.len());
+        names.push(self.assignment_name.as_str());
+        names.extend(self.fallback_assignment_names.iter().map(String::as_str));
+        names
+    }
+
     /// Checks the invariants a `Route` must satisfy before it can serve.
     pub fn validate(&self) -> Result<(), CoreError> {
         if is_blank_or_whitespace(&self.alias) {
@@ -3217,6 +3257,28 @@ impl Route {
                 "route {} must name an assignment",
                 self.alias
             )));
+        }
+        if 1 + self.fallback_assignment_names.len() > MAX_ROUTE_CHAIN_LEN {
+            return Err(validation(format!(
+                "route {} failover chain exceeds the maximum of {MAX_ROUTE_CHAIN_LEN} assignments",
+                self.alias
+            )));
+        }
+        let mut seen: Vec<&str> = vec![self.assignment_name.as_str()];
+        for fallback in &self.fallback_assignment_names {
+            if is_blank_or_whitespace(fallback) {
+                return Err(validation(format!(
+                    "route {} fallback assignment name must be non-empty without whitespace",
+                    self.alias
+                )));
+            }
+            if seen.contains(&fallback.as_str()) {
+                return Err(validation(format!(
+                    "route {} failover chain repeats assignment {fallback} (duplicate/cycle refused)",
+                    self.alias
+                )));
+            }
+            seen.push(fallback.as_str());
         }
         Ok(())
     }
@@ -4940,6 +5002,8 @@ sha256 = "{sha}"
         let mut route = Route {
             alias: "strixd/muse-glimmer".to_string(),
             assignment_name: "strixd/muse-glimmer".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         };
         assert!(route.validate().is_ok());
@@ -5007,6 +5071,31 @@ sha256 = "{sha}"
         bad = assignment.clone();
         bad.tune_ref = Some("-leading-dash".to_string());
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn route_chain_validation_bounds_duplicates_and_names() {
+        let mut chain = Route {
+            alias: "chain".to_string(),
+            assignment_name: "chain".to_string(),
+            fallback_assignment_names: vec![
+                fallback_assignment_name("chain", 2),
+                fallback_assignment_name("chain", 3),
+            ],
+            owns_assignments: true,
+            legacy_recipe_ids_json: None,
+        };
+        assert_eq!(
+            chain.assignment_names(),
+            vec!["chain", "chain#2", "chain#3"]
+        );
+        assert!(chain.validate().is_ok());
+        chain.fallback_assignment_names.push("chain".to_string());
+        assert!(chain.validate().is_err());
+        chain.fallback_assignment_names = (2..=MAX_ROUTE_CHAIN_LEN + 1)
+            .map(|position| fallback_assignment_name("chain", position))
+            .collect();
+        assert!(chain.validate().is_err());
     }
 
     #[test]

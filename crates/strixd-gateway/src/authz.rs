@@ -143,6 +143,7 @@ enum MethodTag {
     Get,
     Post,
     Put,
+    Patch,
     Delete,
 }
 
@@ -153,6 +154,7 @@ impl MethodTag {
             Self::Get => Some(Method::GET),
             Self::Post => Some(Method::POST),
             Self::Put => Some(Method::PUT),
+            Self::Patch => Some(Method::PATCH),
             Self::Delete => Some(Method::DELETE),
         }
     }
@@ -285,6 +287,21 @@ static ROUTE_RUNS: &[RouteRun] = &[
             "/api/v1/tool-defaults",
             "/api/v1/startup-models",
         ],
+    },
+    RouteRun {
+        method: MethodTag::Put,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/routes/{alias}"],
+    },
+    RouteRun {
+        method: MethodTag::Patch,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/routes/{alias}"],
+    },
+    RouteRun {
+        method: MethodTag::Delete,
+        class: RouteClass::ManagementWrite,
+        patterns: &["/api/v1/routes/{alias}"],
     },
     RouteRun {
         method: MethodTag::Post,

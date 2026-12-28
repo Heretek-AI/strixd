@@ -105,29 +105,43 @@ impl UsageContext {
         state: &GatewayState,
         target: &crate::UpstreamTarget,
         model: &str,
+        resolved_assignment: Option<&str>,
         endpoint: Endpoint,
         stream: bool,
     ) -> Self {
         let routes = state.routes_snapshot();
-        // Assignment-first, mirroring the scheduler's authoritative
-        // two-map resolution (`resolve_assignment_name`): a model
-        // naming an Assignment dispatch­es to that Assignment even
-        // when a Route alias collides with the same string.
-        let known_assignment = routes.iter().any(|r| r.assignment_name == model);
-        let (route_alias, assignment_name) = if known_assignment {
-            let alias = routes
-                .iter()
-                .find(|r| r.assignment_name == model)
-                .map(|r| r.alias.clone());
-            (alias, Some(model.to_string()))
-        } else if let Some(route) = routes.iter().find(|r| r.alias == model) {
-            (
-                Some(route.alias.clone()),
-                Some(route.assignment_name.clone()),
-            )
-        } else {
-            (None, None)
-        };
+        // Assignment-first collision rule, mirroring the scheduler:
+        // a model naming an Assignment referenced elsewhere resolves
+        // to that Assignment; otherwise a Route alias uses the
+        // concrete chain Assignment selected for this dispatch.
+        let route_alias = routes
+            .iter()
+            .find(|r| r.alias == model)
+            .map(|r| r.alias.clone())
+            .or_else(|| {
+                resolved_assignment.and_then(|assignment| {
+                    routes
+                        .iter()
+                        .find(|r| r.assignment_names().contains(&assignment))
+                        .map(|r| r.alias.clone())
+                })
+            })
+            .or_else(|| {
+                routes
+                    .iter()
+                    .find(|r| r.assignment_name == model)
+                    .map(|r| r.alias.clone())
+            });
+        let assignment_name = resolved_assignment.map(str::to_string).or_else(|| {
+            if routes.iter().any(|r| r.assignment_name == model) {
+                Some(model.to_string())
+            } else {
+                routes
+                    .iter()
+                    .find(|r| r.alias == model)
+                    .map(|r| r.assignment_name.clone())
+            }
+        });
         let recipe_id = {
             let slot_id = if target.slot_id.is_empty() {
                 None

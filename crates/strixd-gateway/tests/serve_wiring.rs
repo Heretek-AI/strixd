@@ -119,6 +119,12 @@ async fn route_created_via_api_survives_restart() {
                 .assignment_name
                 .clone()
                 .unwrap_or_else(|| record.alias.clone()),
+            fallback_assignment_names: record
+                .fallback_assignment_names_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .unwrap_or_default(),
+            owns_assignments: record.owns_assignments,
             legacy_recipe_ids_json: record.legacy_recipe_ids_json.clone(),
         })
         .collect();
@@ -315,6 +321,8 @@ fn fake_backend(store: Option<Store>) -> SchedulerBackend {
         vec![Route {
             alias: "fake-model".to_string(),
             assignment_name: "fake-model".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
@@ -624,6 +632,8 @@ fn fixture_catalog_backend(
     let route = Route {
         alias: "fixture-model".to_string(),
         assignment_name: "fixture-model".to_string(),
+        fallback_assignment_names: Vec::new(),
+        owns_assignments: false,
         legacy_recipe_ids_json: None,
     };
     let mut assignments = HashMap::new();
@@ -728,11 +738,15 @@ async fn evicted_slot_row_is_deleted_after_next_load() {
             Route {
                 alias: "model-a".to_string(),
                 assignment_name: "model-a".to_string(),
+                fallback_assignment_names: Vec::new(),
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
             },
             Route {
                 alias: "model-b".to_string(),
                 assignment_name: "model-b".to_string(),
+                fallback_assignment_names: Vec::new(),
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
             },
         ],
@@ -891,6 +905,8 @@ async fn container_mode_launch_carries_configured_image() {
             vec![Route {
                 alias: "container-model".to_string(),
                 assignment_name: "container-model".to_string(),
+                fallback_assignment_names: Vec::new(),
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
             }],
             recipes,
@@ -950,11 +966,7 @@ async fn container_mode_launch_carries_configured_image() {
 async fn watchdog_tick_tombstones_killed_child_without_api_call() {
     let _port_guard = SLOT_PORT_LOCK.lock().await;
     let backend = fake_backend_with_watchdog_interval(
-        vec![Route {
-            alias: "fake-model".to_string(),
-            assignment_name: "fake-model".to_string(),
-            legacy_recipe_ids_json: None,
-        }],
+        vec![assignment_route("fake-model", "fake-model")],
         4 * 1024 * 1024 * 1024,
         None,
         std::time::Duration::from_millis(50),
@@ -1096,6 +1108,8 @@ async fn tick_sweeps_row_for_entry_prune_discovered_death() {
         vec![Route {
             alias: "fake-model".to_string(),
             assignment_name: "fake-model".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
@@ -1185,6 +1199,8 @@ async fn stored_pin_restore_on_reload_preserves_flap_count() {
         vec![Route {
             alias: "fake-model".to_string(),
             assignment_name: "fake-model".to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         }],
         4 * 1024 * 1024 * 1024,
@@ -1307,6 +1323,8 @@ async fn host_memory_refusal_names_both_numbers_and_builds_nothing() {
             vec![Route {
                 alias: "big-model".to_string(),
                 assignment_name: "big-model".to_string(),
+                fallback_assignment_names: Vec::new(),
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
             }],
             recipes,
@@ -1518,11 +1536,15 @@ async fn failed_load_restores_evicted_slot_row() {
                 Route {
                     alias: "model-a".to_string(),
                     assignment_name: "model-a".to_string(),
+                    fallback_assignment_names: Vec::new(),
+                    owns_assignments: false,
                     legacy_recipe_ids_json: None,
                 },
                 Route {
                     alias: "model-b".to_string(),
                     assignment_name: "model-b".to_string(),
+                    fallback_assignment_names: Vec::new(),
+                    owns_assignments: false,
                     legacy_recipe_ids_json: None,
                 },
             ],
@@ -2117,6 +2139,8 @@ fn lane_routes(aliases: &[&str]) -> Vec<Route> {
         .map(|alias| Route {
             alias: (*alias).to_string(),
             assignment_name: (*alias).to_string(),
+            fallback_assignment_names: Vec::new(),
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
         })
         .collect()
@@ -2689,6 +2713,8 @@ fn assignment_route(alias: &str, assignment_name: &str) -> Route {
     Route {
         alias: alias.to_string(),
         assignment_name: assignment_name.to_string(),
+        fallback_assignment_names: Vec::new(),
+        owns_assignments: false,
         legacy_recipe_ids_json: None,
     }
 }
@@ -2732,6 +2758,8 @@ async fn backfill_rewires_legacy_rows_and_is_idempotent() {
             alias: "legacy-model".to_string(),
             recipe_ids_json: r#"["recipes/test","recipes/tail"]"#.to_string(),
             assignment_name: None,
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
@@ -2743,6 +2771,8 @@ async fn backfill_rewires_legacy_rows_and_is_idempotent() {
             alias: "broken-model".to_string(),
             recipe_ids_json: "[]".to_string(),
             assignment_name: None,
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: 1_700_000_000_001,
             updated_at: 1_700_000_000_001,
@@ -3460,6 +3490,8 @@ async fn host_guard_probe_is_re_evaluated_for_fit_and_memory_status() {
     let routes = vec![Route {
         alias: "fake-model".to_string(),
         assignment_name: "fake-model".to_string(),
+        fallback_assignment_names: Vec::new(),
+        owns_assignments: false,
         legacy_recipe_ids_json: None,
     }];
     let assignments = assignments_for_routes(&routes, "recipes/test");
@@ -3999,6 +4031,8 @@ async fn lineup_fixture() -> (
                 alias: route.alias.clone(),
                 recipe_ids_json: "[\"recipes/test\"]".to_string(),
                 assignment_name: Some(route.assignment_name.clone()),
+                fallback_assignment_names_json: None,
+                owns_assignments: false,
                 legacy_recipe_ids_json: None,
                 created_at: 1,
                 updated_at: 1,
@@ -4240,6 +4274,8 @@ async fn lineup_converge_rejects_invalid_rows_but_applies_rest() {
             alias: "keep".to_string(),
             recipe_ids_json: "[\"recipes/test\"]".to_string(),
             assignment_name: Some("keep".to_string()),
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: 1,
             updated_at: 1,
@@ -4671,6 +4707,8 @@ async fn lineup_pin_only_converge_updates_live_slot_without_restart() {
             alias: "pin-model".to_string(),
             recipe_ids_json: "[\"recipes/test\"]".to_string(),
             assignment_name: Some("pin-model".to_string()),
+            fallback_assignment_names_json: None,
+            owns_assignments: false,
             legacy_recipe_ids_json: None,
             created_at: 1,
             updated_at: 1,

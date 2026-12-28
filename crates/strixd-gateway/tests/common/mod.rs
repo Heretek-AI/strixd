@@ -253,6 +253,10 @@ pub struct MockBackend {
     in_use: Option<u32>,
     /// Aliases passed to `ensure_loaded` in call order (startup restore tests).
     ensure_calls: Arc<Mutex<Vec<String>>>,
+    /// Per-alias `ensure_loaded` overrides for route failover tests.
+    ensure_targets: Arc<Mutex<std::collections::HashMap<String, UpstreamTarget>>>,
+    ensure_errors: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    ensure_crash_loops: Arc<Mutex<std::collections::HashMap<String, (String, u64)>>>,
 }
 
 #[allow(dead_code)]
@@ -290,7 +294,46 @@ impl MockBackend {
             assignments: Vec::new(),
             in_use: None,
             ensure_calls: Arc::new(Mutex::new(Vec::new())),
+            ensure_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_errors: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_crash_loops: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// Overrides `ensure_loaded(alias)` to return `target`.
+    #[must_use]
+    pub fn with_ensure_target(self, alias: &str, target: UpstreamTarget) -> Self {
+        self.ensure_targets
+            .lock()
+            .expect("ensure targets lock")
+            .insert(alias.to_string(), target);
+        self
+    }
+
+    /// Overrides `ensure_loaded(alias)` to fail with a backend error.
+    #[must_use]
+    pub fn with_ensure_error(self, alias: &str, message: &str) -> Self {
+        self.ensure_errors
+            .lock()
+            .expect("ensure errors lock")
+            .insert(alias.to_string(), message.to_string());
+        self
+    }
+
+    /// Overrides `ensure_loaded(alias)` to be refused by the crash-loop
+    /// breaker.
+    #[must_use]
+    pub fn with_ensure_crash_looping(
+        self,
+        alias: &str,
+        slot_id: &str,
+        retry_after_secs: u64,
+    ) -> Self {
+        self.ensure_crash_loops
+            .lock()
+            .expect("ensure crash loops lock")
+            .insert(alias.to_string(), (slot_id.to_string(), retry_after_secs));
+        self
     }
 
     pub fn with_target(base_url: String, engine: Engine) -> Self {
@@ -317,6 +360,9 @@ impl MockBackend {
             assignments: Vec::new(),
             in_use: None,
             ensure_calls: Arc::new(Mutex::new(Vec::new())),
+            ensure_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_errors: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_crash_loops: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -339,6 +385,9 @@ impl MockBackend {
             assignments: Vec::new(),
             in_use: None,
             ensure_calls: Arc::new(Mutex::new(Vec::new())),
+            ensure_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_errors: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_crash_loops: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -364,6 +413,9 @@ impl MockBackend {
             assignments: Vec::new(),
             in_use: None,
             ensure_calls: Arc::new(Mutex::new(Vec::new())),
+            ensure_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_errors: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_crash_loops: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -386,6 +438,9 @@ impl MockBackend {
             assignments: Vec::new(),
             in_use: None,
             ensure_calls: Arc::new(Mutex::new(Vec::new())),
+            ensure_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_errors: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_crash_loops: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -411,6 +466,9 @@ impl MockBackend {
             assignments: Vec::new(),
             in_use: None,
             ensure_calls: Arc::new(Mutex::new(Vec::new())),
+            ensure_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_errors: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ensure_crash_loops: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -517,9 +575,39 @@ impl SlotBackend for MockBackend {
         let crash_looping = self.crash_looping.clone();
         let not_ready = self.not_ready.clone();
         let calls = Arc::clone(&self.ensure_calls);
+        let ensure_targets = Arc::clone(&self.ensure_targets);
+        let ensure_errors = Arc::clone(&self.ensure_errors);
+        let ensure_crash_loops = Arc::clone(&self.ensure_crash_loops);
         let alias = alias.to_string();
         Box::pin(async move {
-            calls.lock().expect("ensure calls lock").push(alias);
+            calls.lock().expect("ensure calls lock").push(alias.clone());
+            if let Some(target) = ensure_targets
+                .lock()
+                .expect("ensure targets lock")
+                .get(&alias)
+                .cloned()
+            {
+                return Ok(target);
+            }
+            if let Some(message) = ensure_errors
+                .lock()
+                .expect("ensure errors lock")
+                .get(&alias)
+                .cloned()
+            {
+                return Err(strixd_gateway::GatewayError::Backend(message));
+            }
+            if let Some((slot_id, retry_after_secs)) = ensure_crash_loops
+                .lock()
+                .expect("ensure crash loops lock")
+                .get(&alias)
+                .cloned()
+            {
+                return Err(strixd_gateway::GatewayError::CrashLooping {
+                    slot_id,
+                    retry_after_secs,
+                });
+            }
             if let Some((slot_id, retry_after_secs)) = crash_looping {
                 return Err(strixd_gateway::GatewayError::CrashLooping {
                     slot_id,
@@ -699,6 +787,8 @@ pub fn test_route(alias: &str) -> Route {
     Route {
         alias: alias.to_string(),
         assignment_name: alias.to_string(),
+        fallback_assignment_names: Vec::new(),
+        owns_assignments: false,
         legacy_recipe_ids_json: None,
     }
 }
