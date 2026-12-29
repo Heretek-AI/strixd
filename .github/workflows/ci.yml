@@ -11,6 +11,10 @@ permissions:
   contents: read
 
 jobs:
+  shared:
+    name: Shared checks
+    uses: Heretek-AI/.github/.github/workflows/checks.yml@239546dbc00d40b6c9d86128c2cb1142f595caac # main
+
   rust:
     name: Rust fmt, clippy, test, deny
     runs-on: ubuntu-24.04
@@ -469,3 +473,19 @@ jobs:
 
       - name: Playwright smoke (route-mocked, 2 viewports)
         run: bun run test:e2e
+
+  # The one result a merge depends on. List every job above under `needs`.
+  required:
+    name: Required
+    # Runs even when a job above failed: GitHub counts a skipped check as passed.
+    if: always()
+    needs: [shared, rust, release-policy, drift, shellcheck, package-contents, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job above must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"'
+          echo "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null
