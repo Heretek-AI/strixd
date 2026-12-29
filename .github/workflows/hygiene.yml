@@ -10,6 +10,6 @@ permissions:
 
 jobs:
   hygiene:
-    uses: Heretek-AI/.github/.github/workflows/hygiene.yml@d83e83a385e803588b3d9db161b72e1da8c92830 # main
+    uses: Heretek-AI/.github/.github/workflows/hygiene.yml@3754394ef9bf7c28ca4bb3ca3cdb9fece3b38d67 # main
     with:
       audit_workflows: true
