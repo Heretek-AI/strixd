@@ -1,0 +1,15 @@
+# Findings by gitleaks that are not secrets. Never add a credential that was ever real: revoke it instead.
+
+# Made-up keys that the test looks for in the output.
+4fde83ad1750cada84c4c22caf3f759500330f97:crates/strixd-runtime/src/supervisor/tests.rs:generic-api-key:130
+4fde83ad1750cada84c4c22caf3f759500330f97:crates/strixd-runtime/src/supervisor/tests.rs:generic-api-key:131
+
+# A made-up password in a test address.
+d5ade149a6214a056f251058eb914038d93c02a3:crates/strixd-gateway/tests/secret_persistence.rs:generic-api-key:103
+
+# AMD's public key fingerprint.
+22a221d0fced0921a2dd062d15db439b37da75bd:docs/NOTES.md:generic-api-key:6433
+
+# Made-up credentials that the redaction tests must hide.
+982c01eb962899c3bdae91070af772885c446bda:crates/strixd-core/tests/fixtures/redaction_shapes.json:generic-api-key:15
+982c01eb962899c3bdae91070af772885c446bda:crates/strixd-core/tests/fixtures/redaction_shapes.json:jwt:23
