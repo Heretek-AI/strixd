@@ -59,7 +59,7 @@ jobs:
           || startsWith(github.event.comment.body, '@open-code-review')
         )
       )
-    uses: Heretek-AI/.github/.github/workflows/ocr-review.yml@d83e83a385e803588b3d9db161b72e1da8c92830 # main
+    uses: Heretek-AI/.github/.github/workflows/ocr-review.yml@3754394ef9bf7c28ca4bb3ca3cdb9fece3b38d67 # main
     secrets:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_TOKEN }}
