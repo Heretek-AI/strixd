@@ -13,7 +13,7 @@ permissions:
 jobs:
   shared:
     name: Shared checks
-    uses: Heretek-AI/.github/.github/workflows/checks.yml@0bf1c007012cc22ef1e0f143f6845b908c9c0427 # main
+    uses: Heretek-AI/.github/.github/workflows/checks.yml@239546dbc00d40b6c9d86128c2cb1142f595caac # main
 
   rust:
     name: Rust fmt, clippy, test, deny
