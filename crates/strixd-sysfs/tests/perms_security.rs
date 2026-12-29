@@ -315,6 +315,7 @@ fn fix_permissions_race_swap_never_mutates_victim() {
     let stop_swapper = Arc::clone(&stop);
     let swap_target = target.clone();
     let swap_victim = victim.clone();
+    let (swapping, first_swap) = std::sync::mpsc::channel();
     let swapper = std::thread::spawn(move || {
         let mut swaps = 0_u64;
         while !stop_swapper.load(Ordering::Relaxed) {
@@ -332,10 +333,15 @@ fn fix_permissions_race_swap_never_mutates_victim() {
             let _ = fs::remove_file(&swap_target);
             let _ = symlink(&swap_victim, &swap_target);
             swaps += 1;
+            let _ = swapping.send(());
             std::thread::yield_now();
         }
         swaps
     });
+    // On a busy machine the loop below could finish before the new thread ever ran.
+    first_swap
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("swapper did not start");
 
     let mut violation: Option<String> = None;
     let mut saw_failure = false;
